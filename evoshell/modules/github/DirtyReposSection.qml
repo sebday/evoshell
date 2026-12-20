@@ -19,8 +19,6 @@ Item {
   property string fontFamily: Theme.font.family
   property bool hasGithubData: false
 
-  signal closePanelRequested()
-
   readonly property string repoScript: Util.localPath(Qt.resolvedUrl("bin/repo-dirty-status"))
   readonly property string repoSettingsScript: Util.localPath(Qt.resolvedUrl("bin/repo-settings"))
   readonly property string repoCommitScript: Util.localPath(Qt.resolvedUrl("bin/repo-agent-commit"))
@@ -36,7 +34,6 @@ Item {
   property var repoSetupCandidates: []
   property string repoSetupError: ""
   property bool repoSetupSaving: false
-  property string expandedRepoPath: ""
   property string committingRepoPath: ""
 
   readonly property var repoList: (repoData && repoData.ok === true && repoData.repos instanceof Array)
@@ -74,10 +71,6 @@ Item {
 
   function refreshIfLoaded() {
     if (repoLoaded) refresh(true)
-  }
-
-  function collapse() {
-    expandedRepoPath = ""
   }
 
   function applyRepoPayload(raw) {
@@ -143,27 +136,8 @@ Item {
     refresh(true)
   }
 
-  function openRepo(path) {
-    var dir = path ? String(path) : ""
-    if (!dir) return
-    // A second launch with gtk-single-instance joins the running Ghostty and
-    // inherits that window's directory, ignoring --working-directory.
-    Quickshell.execDetached([
-      "/usr/bin/ghostty",
-      "--gtk-single-instance=false",
-      "--working-directory=" + dir
-    ])
-    closePanelRequested()
-  }
-
   function agentEnv() {
     return "EVO_GITHUB_AGENT=" + String(setting("agent", "grok"))
-  }
-
-  function runRepoAction(script, path) {
-    var dir = path ? String(path) : ""
-    if (!dir || !script) return
-    Quickshell.execDetached(["env", agentEnv(), "bash", script, dir])
   }
 
   function commitRepo(path) {
@@ -197,16 +171,6 @@ Item {
     }
     if (command.length <= 2) return
     repoPushAllProc.run(command)
-  }
-
-  function toggleRepoExpand(path) {
-    var dir = path ? String(path) : ""
-    if (!dir) return
-    expandedRepoPath = expandedRepoPath === dir ? "" : dir
-  }
-
-  function repoExpanded(path) {
-    return expandedRepoPath !== "" && expandedRepoPath === String(path || "")
   }
 
   JsonPollRunner {
@@ -402,182 +366,83 @@ Item {
 
           Item {
             required property var modelData
-            readonly property bool repoOpen: root.repoExpanded(modelData.path)
             width: repoColumn.width
             implicitHeight: repoCard.implicitHeight
 
             Rectangle {
               id: repoCard
               width: parent.width
-              implicitHeight: repoCardColumn.implicitHeight + Theme.space(8)
+              implicitHeight: repoHeaderLayout.implicitHeight + Theme.space(8)
               radius: Theme.cornerRadius
-              color: (repoHeaderHit.containsMouse || root.repoExpanded(modelData.path))
-                ? Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.08)
-                : "transparent"
+              color: "transparent"
 
-              Column {
-                id: repoCardColumn
+              RowLayout {
+                id: repoHeaderLayout
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.top: parent.top
                 anchors.leftMargin: Theme.space(4)
                 anchors.rightMargin: Theme.space(4)
                 anchors.topMargin: Theme.space(4)
-                spacing: Theme.spacing.labelGap
+                spacing: Theme.space(8)
 
-                Item {
-                  id: repoHeader
-                  width: parent.width
-                  implicitHeight: repoHeaderLayout.implicitHeight
+                ColumnLayout {
+                  Layout.fillWidth: true
+                  Layout.alignment: Qt.AlignVCenter
+                  spacing: Theme.spacing.labelGap
 
-                  RowLayout {
-                    id: repoHeaderLayout
-                    width: parent.width
-                    spacing: Theme.space(8)
-
-                    ColumnLayout {
-                      Layout.fillWidth: true
-                      Layout.alignment: Qt.AlignVCenter
-                      spacing: Theme.spacing.labelGap
-
-                      Text {
-                        textFormat: Text.PlainText
-                        Layout.fillWidth: true
-                        text: modelData.name || ""
-                        color: (repoHeaderHit.containsMouse || root.repoExpanded(modelData.path))
-                          ? root.accent : root.foreground
-                        font.family: root.fontFamily
-                        font.pixelSize: Theme.font.bodySmall
-                        font.bold: true
-                        elide: Text.ElideRight
-                      }
-
-                      Text {
-                        textFormat: Text.PlainText
-                        Layout.fillWidth: true
-                        text: "~/" + (modelData.parent || "projects") + "/" + (modelData.name || "")
-                        color: root.dim
-                        font.family: root.fontFamily
-                        font.pixelSize: Theme.font.caption
-                        elide: Text.ElideRight
-                      }
-                    }
-
-                    RowLayout {
-                      Layout.alignment: Qt.AlignVCenter
-                      spacing: Theme.spacing.xs
-
-                      StatusPill {
-                        visible: modelData.unstaged === true
-                        text: Model.unstagedPillLabel(modelData.dirtyCount)
-                        textColor: root.urgent
-                        foreground: root.foreground
-                        fontFamily: root.fontFamily
-                      }
-
-                      StatusPill {
-                        visible: (parseInt(modelData.unpushed, 10) || 0) > 0
-                        text: Model.unpushedPillLabel(modelData.unpushed)
-                        textColor: root.accent
-                        foreground: root.foreground
-                        fontFamily: root.fontFamily
-                      }
-                    }
+                  Text {
+                    textFormat: Text.PlainText
+                    Layout.fillWidth: true
+                    text: modelData.name || ""
+                    color: root.foreground
+                    font.family: root.fontFamily
+                    font.pixelSize: Theme.font.bodySmall
+                    font.bold: true
+                    elide: Text.ElideRight
                   }
 
-                  MouseArea {
-                    id: repoHeaderHit
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: root.toggleRepoExpand(modelData.path)
+                  Text {
+                    textFormat: Text.PlainText
+                    Layout.fillWidth: true
+                    text: "~/" + (modelData.parent || "projects") + "/" + (modelData.name || "")
+                    color: root.dim
+                    font.family: root.fontFamily
+                    font.pixelSize: Theme.font.caption
+                    elide: Text.ElideRight
                   }
                 }
 
-                Item {
-                  id: repoDetailsClip
-                  width: parent.width
-                  height: repoOpen ? detailsColumn.implicitHeight : 0
-                  clip: true
+                RowLayout {
+                  Layout.alignment: Qt.AlignVCenter
+                  spacing: Theme.spacing.xs
 
-                  Behavior on height {
-                    NumberAnimation { duration: 260; easing.type: Easing.OutCubic }
+                  StatusPill {
+                    visible: modelData.unstaged === true
+                    text: Model.unstagedPillLabel(modelData.dirtyCount)
+                    textColor: root.urgent
+                    foreground: root.foreground
+                    fontFamily: root.fontFamily
                   }
 
-                  Column {
-                    id: detailsColumn
-                    width: parent.width
-                    spacing: Theme.spacing.labelGap
-                    topPadding: Theme.space(2)
-                    bottomPadding: Theme.space(2)
-                    y: repoOpen ? 0 : -Theme.space(6)
-                    opacity: repoOpen ? 1 : 0
+                  StatusPill {
+                    visible: (parseInt(modelData.unpushed, 10) || 0) > 0
+                    text: Model.unpushedPillLabel(modelData.unpushed)
+                    textColor: root.accent
+                    foreground: root.foreground
+                    fontFamily: root.fontFamily
+                  }
 
-                    Behavior on y {
-                      NumberAnimation { duration: 260; easing.type: Easing.OutCubic }
-                    }
-
-                    Behavior on opacity {
-                      NumberAnimation { duration: 180; easing.type: Easing.OutCubic }
-                    }
-
-                    Repeater {
-                      model: Model.repoDetailItems(modelData)
-
-                      Row {
-                        required property var modelData
-                        width: parent.width
-                        spacing: Theme.space(8)
-
-                        Text {
-                          textFormat: Text.PlainText
-                          width: Theme.space(72)
-                          text: modelData.label
-                          color: root.dim
-                          font.family: root.fontFamily
-                          font.pixelSize: Theme.font.caption
-                        }
-
-                        Text {
-                          textFormat: Text.PlainText
-                          width: parent.width - Theme.space(72) - parent.spacing
-                          text: modelData.value
-                          color: root.foreground
-                          font.family: root.fontFamily
-                          font.pixelSize: Theme.font.caption
-                          wrapMode: Text.Wrap
-                        }
-                      }
-                    }
-
-                    Row {
-                      width: parent.width
-                      spacing: Theme.space(2)
-                      topPadding: Theme.space(4)
-
-                      RepoIconButton {
-                        icon: "󰜘"
-                        tooltip: root.committingRepoPath === modelData.path
-                          ? "Committing…"
-                          : "Commit with agent"
-                        visible: modelData.unstaged === true
-                        iconColor: root.urgent
-                        onClicked: root.commitRepo(modelData.path)
-                      }
-
-                      RepoIconButton {
-                        icon: "󰁝"
-                        tooltip: "Push"
-                        visible: (parseInt(modelData.unpushed, 10) || 0) > 0
-                        onClicked: root.runRepoAction(root.repoPushScript, modelData.path)
-                      }
-
-                      RepoIconButton {
-                        icon: "󰆍"
-                        tooltip: "Open in terminal"
-                        onClicked: root.openRepo(modelData.path)
-                      }
-                    }
+                  RepoIconButton {
+                    Layout.alignment: Qt.AlignVCenter
+                    icon: "󰜘"
+                    spinning: root.committingRepoPath === modelData.path
+                      || (root.committingAll && modelData.unstaged === true)
+                    tooltip: spinning ? "Committing…" : "Commit with agent"
+                    visible: modelData.unstaged === true
+                    iconColor: root.urgent
+                    enabled: !spinning
+                    onClicked: root.commitRepo(modelData.path)
                   }
                 }
               }
@@ -589,31 +454,43 @@ Item {
   }
 
   component RepoIconButton: MouseArea {
+    id: repoIconButton
     property string icon: ""
     property string tooltip: ""
     property color iconColor: root.dim
     property color hoverColor: root.accent
     property string fontFamily: root.fontFamily
+    property bool spinning: false
 
     width: iconText.implicitWidth + Theme.space(10)
     height: iconText.implicitHeight + Theme.space(6)
     hoverEnabled: true
-    cursorShape: Qt.PointingHandCursor
+    cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
 
     Text {
       textFormat: Text.PlainText
       id: iconText
       anchors.centerIn: parent
-      text: parent.icon
-      color: parent.containsMouse ? parent.hoverColor : parent.iconColor
-      font.family: parent.fontFamily
+      text: repoIconButton.icon
+      color: repoIconButton.containsMouse ? repoIconButton.hoverColor : repoIconButton.iconColor
+      font.family: repoIconButton.fontFamily
       font.pixelSize: Theme.font.body
+      rotation: 0
+      transformOrigin: Item.Center
+
+      RotationAnimation on rotation {
+        from: 0
+        to: 360
+        duration: 900
+        loops: Animation.Infinite
+        running: repoIconButton.spinning && !Theme.reduceMotion
+      }
     }
 
     PanelToolTip {
-      visible: parent.containsMouse
-      text: parent.tooltip
-      fontFamily: parent.fontFamily
+      visible: repoIconButton.containsMouse
+      text: repoIconButton.tooltip
+      fontFamily: repoIconButton.fontFamily
     }
   }
 }

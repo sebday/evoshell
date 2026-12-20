@@ -35,6 +35,8 @@ Panel {
   property var folderRows: []
   property string folderError: ""
   property bool foldersLoading: false
+  property string editingFolder: ""
+  property string pathDraft: ""
 
   Behavior on shownSynced {
     NumberAnimation { duration: 450; easing.type: Easing.OutCubic }
@@ -55,7 +57,6 @@ Panel {
   readonly property real syncedBytes: Math.max(0, Number(data && data.syncedBytes) || 0)
   readonly property var displayAccounts: Array.isArray(data && data.accounts) ? data.accounts : []
   readonly property var displayErrors: Array.isArray(data && data.errors) ? data.errors : []
-  readonly property var displayRecent: Model.recentFiles(data)
   readonly property var displayFiles: Array.isArray(data && data.files) ? data.files : []
 
   function applyPayload(raw) {
@@ -101,7 +102,6 @@ Panel {
       syncedFiles: Number(current.syncedFiles) || 0,
       syncedBytes: Number(current.syncedBytes) || 0,
       needsSetup: current.needsSetup === true,
-      insyncRunning: current.insyncRunning === true,
       daemon: current.daemon === true
     }
     syncAnimatedStats()
@@ -137,11 +137,15 @@ Panel {
       settingsPair = ""
       folderRows = []
       folderError = ""
+      editingFolder = ""
+      pathDraft = ""
       return
     }
     settingsPair = pairId
     folderRows = []
     folderError = ""
+    editingFolder = ""
+    pathDraft = ""
     loadFolders()
   }
 
@@ -155,6 +159,30 @@ Panel {
   function setFolderIncluded(folder, included) {
     if (!settingsPair || !folder || folderProc.running) return
     folderProc.command = ["bash", statusScript, "set-folder", settingsPair, String(folder), included ? "include" : "exclude"]
+    folderProc.running = true
+  }
+
+  function beginFolderPath(folder, path) {
+    editingFolder = String(folder || "")
+    pathDraft = String(path || "")
+    Qt.callLater(function() {
+      if (folderPathField.visible) folderPathField.forceActiveFocus()
+    })
+  }
+
+  function saveFolderPath() {
+    if (!settingsPair || !editingFolder || folderProc.running) return
+    var dest = String(pathDraft || "").trim()
+    if (!dest) return
+    folderProc.command = ["bash", statusScript, "set-folder", settingsPair, editingFolder, "path", dest]
+    folderProc.running = true
+  }
+
+  function moveFolderToRoot(folder) {
+    if (!settingsPair || !folder || folderProc.running) return
+    editingFolder = ""
+    pathDraft = ""
+    folderProc.command = ["bash", statusScript, "set-folder", settingsPair, String(folder), "path", "default"]
     folderProc.running = true
   }
 
@@ -223,8 +251,13 @@ Panel {
     stderr: StdioCollector { id: foldersErr }
     onExited: function(exitCode) {
       var raw = String(foldersOut.text || "").trim()
-      if (!raw && exitCode !== 0)
-        root.folderError = String(foldersErr.text || "Could not load folders").trim()
+      if (!raw) {
+        root.foldersLoading = false
+        root.folderError = exitCode !== 0
+          ? String(foldersErr.text || "Could not load folders").trim()
+          : "Could not load folders"
+        return
+      }
       root.applyFolders(raw)
     }
   }
@@ -235,9 +268,18 @@ Panel {
     stderr: StdioCollector { id: folderErr }
     onExited: function(exitCode) {
       var raw = String(folderOut.text || "").trim()
-      if (!raw && exitCode !== 0)
-        root.folderError = String(folderErr.text || "Could not save folder").trim()
+      if (exitCode !== 0) {
+        var err = String(folderErr.text || "").trim()
+        root.foldersLoading = false
+        root.folderError = err || "Could not save folder"
+        root.refresh()
+        return
+      }
       root.applyFolders(raw)
+      if (root.folderError === "") {
+        root.editingFolder = ""
+        root.pathDraft = ""
+      }
       root.refresh()
     }
   }
@@ -262,6 +304,7 @@ Panel {
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
+      blocked: folderPathField.activeFocus
       onCloseRequested: root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
 
@@ -330,11 +373,125 @@ Panel {
               label: "synced"
             }
 
-            StatTile {
+            Item {
+              id: syncingTile
               width: (parent.width - parent.spacing * 2) / 3
-              value: Model.formatCount(root.shownSyncing)
-              label: "syncing"
-              valueColor: root.shownSyncing > 0 ? root.accent : root.foreground
+              implicitHeight: syncingStat.implicitHeight
+              height: implicitHeight
+
+              StatTile {
+                id: syncingStat
+                anchors.fill: parent
+                value: Model.formatCount(root.shownSyncing)
+                label: "syncing"
+                valueColor: root.shownSyncing > 0 ? root.accent : root.foreground
+              }
+
+              Text {
+                id: syncingLegendMetrics
+                visible: false
+                text: "syncing"
+                font.family: root.fontFamily
+                font.pixelSize: Theme.font.caption
+                font.bold: true
+              }
+
+              Canvas {
+                id: syncingChase
+                anchors.fill: parent
+                visible: root.iconBusy
+                antialiasing: true
+                property real phase: 0
+
+                NumberAnimation on phase {
+                  running: syncingChase.visible && root.opened
+                  loops: Animation.Infinite
+                  from: 0
+                  to: 1
+                  duration: 3200
+                  easing.type: Easing.Linear
+                }
+
+                onPhaseChanged: requestPaint()
+                onWidthChanged: requestPaint()
+                onHeightChanged: requestPaint()
+                onVisibleChanged: if (visible) requestPaint()
+
+                onPaint: {
+                  var ctx = getContext("2d")
+                  if (ctx.reset) ctx.reset()
+                  ctx.clearRect(0, 0, width, height)
+
+                  var lw = 2
+                  var legendOffset = Math.max(1, syncingLegendMetrics.implicitHeight) / 2
+                  var radius = Math.min(Theme.fieldsetCornerRadius, Math.max(0, (Math.min(width, height - legendOffset) - lw) / 2))
+                  var left = lw / 2
+                  var top = legendOffset + lw / 2
+                  var boxW = Math.max(0, width - lw)
+                  var boxH = Math.max(0, height - legendOffset - lw)
+                  if (boxW < 4 || boxH < 4) return
+
+                  var right = left + boxW
+                  var bottom = top + boxH
+                  var sweep = Math.PI / 2
+                  var straightW = Math.max(0, boxW - 2 * radius)
+                  var straightH = Math.max(0, boxH - 2 * radius)
+                  var perimeter = straightW * 2 + straightH * 2 + sweep * radius * 4
+                  var dash = Math.max(18, perimeter * 0.22)
+
+                  ctx.lineWidth = lw
+                  ctx.lineJoin = "round"
+                  ctx.lineCap = "round"
+                  ctx.strokeStyle = root.accent
+                  if (ctx.setLineDash)
+                    ctx.setLineDash([dash, Math.max(1, perimeter - dash)])
+                  ctx.lineDashOffset = -phase * perimeter
+
+                  ctx.beginPath()
+                  ctx.moveTo(left + radius, top)
+                  ctx.lineTo(right - radius, top)
+                  if (radius > 0) ctx.arc(right - radius, top + radius, radius, -sweep, 0)
+                  ctx.lineTo(right, bottom - radius)
+                  if (radius > 0) ctx.arc(right - radius, bottom - radius, radius, 0, sweep)
+                  ctx.lineTo(left + radius, bottom)
+                  if (radius > 0) ctx.arc(left + radius, bottom - radius, radius, sweep, Math.PI)
+                  ctx.lineTo(left, top + radius)
+                  if (radius > 0) ctx.arc(left + radius, top + radius, radius, Math.PI, Math.PI + sweep)
+                  ctx.closePath()
+                  ctx.stroke()
+                }
+
+                Connections {
+                  target: root
+                  function onAccentChanged() { syncingChase.requestPaint() }
+                }
+              }
+
+              Item {
+                visible: root.iconBusy
+                x: Theme.space(14)
+                y: 0
+                width: Math.min(syncingLegendMetrics.implicitWidth + Theme.space(8), Math.max(Theme.space(24), syncingTile.width - Theme.space(14) - Theme.space(6)))
+                height: Math.max(1, syncingLegendMetrics.implicitHeight)
+
+                Rectangle {
+                  anchors.fill: parent
+                  color: Theme.popups.background
+                }
+
+                Text {
+                  x: Theme.space(4)
+                  width: Math.max(1, parent.width - Theme.space(8))
+                  anchors.verticalCenter: parent.verticalCenter
+                  textFormat: Text.PlainText
+                  text: "syncing"
+                  color: Qt.darker(Theme.foreground, 1.55)
+                  font.family: Theme.font.family
+                  font.pixelSize: Theme.font.caption
+                  font.bold: true
+                  elide: Text.ElideRight
+                }
+              }
             }
 
             StatTile {
@@ -342,17 +499,6 @@ Panel {
               value: Model.formatBytes(root.syncedBytes)
               label: "size"
             }
-          }
-
-          Text {
-            visible: root.data && root.data.insyncRunning === true
-            width: parent.width
-            textFormat: Text.PlainText
-            text: "Insync is still running. CloudSync will wait until it is stopped."
-            color: root.urgent
-            font.family: root.fontFamily
-            font.pixelSize: Theme.font.bodySmall
-            wrapMode: Text.WordWrap
           }
 
           Item {
@@ -425,6 +571,17 @@ Panel {
                   }
 
                   Text {
+                    visible: root.settingsPair === String(modelData.id || "") && String(modelData.local || "") !== ""
+                    width: parent.width
+                    textFormat: Text.PlainText
+                    text: String(modelData.local || "")
+                    color: root.dim
+                    font.family: root.fontFamily
+                    font.pixelSize: Theme.font.caption
+                    elide: Text.ElideMiddle
+                  }
+
+                  Text {
                     visible: root.settingsPair === String(modelData.id || "") && root.foldersLoading
                     width: parent.width
                     textFormat: Text.PlainText
@@ -457,14 +614,37 @@ Panel {
                         required property var modelData
                         width: parent.width
                         name: String(modelData.name || "")
+                        path: String(modelData.path || "")
+                        moved: modelData.moved === true
                         included: modelData.included === true
                         enabled: !folderProc.running
                         onClicked: root.setFolderIncluded(modelData.name, modelData.included !== true)
+                        onMoveClicked: root.beginFolderPath(modelData.name, modelData.path)
+                        onRootClicked: root.moveFolderToRoot(modelData.name)
                       }
                     }
                   }
                 }
               }
+            }
+          }
+
+          TextField {
+            id: folderPathField
+            width: parent.width
+            visible: root.settingsPair !== "" && root.editingFolder !== ""
+            text: root.pathDraft
+            placeholderText: root.editingFolder ? ("Path for " + root.editingFolder) : "Folder path"
+            foreground: root.foreground
+            accent: root.accent
+            font.family: root.fontFamily
+            verticalPadding: Theme.space(4)
+            onTextEdited: root.pathDraft = text
+            onAccepted: root.saveFolderPath()
+            Keys.onEscapePressed: function(event) {
+              root.editingFolder = ""
+              root.pathDraft = ""
+              event.accepted = true
             }
           }
 
@@ -519,7 +699,7 @@ Panel {
               anchors.right: parent.right
               anchors.top: parent.top
               anchors.topMargin: filesLegend.visible ? filesLegend.height / 2 : 0
-              height: filesColumn.implicitHeight + Theme.space(32)
+              height: filesFlick.height + Theme.space(32)
               color: "transparent"
               radius: Theme.space(8)
               border.width: 1
@@ -545,7 +725,7 @@ Panel {
                 x: Theme.space(4)
                 anchors.verticalCenter: parent.verticalCenter
                 textFormat: Text.PlainText
-                text: "syncing"
+                text: "activity"
                 color: root.dim
                 font.family: root.fontFamily
                 font.pixelSize: Theme.font.caption
@@ -553,91 +733,54 @@ Panel {
               }
             }
 
-            Column {
-              id: filesColumn
+            Flickable {
+              id: filesFlick
               anchors.left: filesFrame.left
               anchors.right: filesFrame.right
               anchors.top: filesFrame.top
               anchors.topMargin: Theme.space(16)
               anchors.leftMargin: Theme.space(12)
               anchors.rightMargin: Theme.space(12)
-              spacing: Theme.space(8)
-
-              Repeater {
-                model: root.displayFiles.slice(0, 6)
-
-                RecentRow {
-                  required property var modelData
-                  width: filesColumn.width
-                  file: ({ name: modelData.name || modelData.path, provider: modelData.detail || modelData.action, at: 0 })
+              readonly property int maxRows: 5
+              readonly property real maxHeight: {
+                var rows = []
+                for (var i = 0; i < filesColumn.children.length; ++i) {
+                  var child = filesColumn.children[i]
+                  if (child && child.file !== undefined && child.visible && child.height > 1)
+                    rows.push(child)
                 }
+                var n = Math.min(maxRows, rows.length)
+                if (n <= 0)
+                  return filesColumn.implicitHeight
+                var total = 0
+                for (var j = 0; j < n; ++j)
+                  total += rows[j].height
+                return total + filesColumn.spacing * Math.max(0, n - 1)
               }
-            }
-          }
-
-          Item {
-            id: recentBox
-            visible: root.displayRecent.length > 0
-            width: parent.width
-            implicitHeight: recentFrame.height + (recentLegend.visible ? recentLegend.height / 2 : 0)
-
-            Rectangle {
-              id: recentFrame
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.top: parent.top
-              anchors.topMargin: recentLegend.visible ? recentLegend.height / 2 : 0
-              height: recentColumn.implicitHeight + Theme.space(32)
-              color: "transparent"
-              radius: Theme.space(8)
-              border.width: 1
-              border.color: Qt.rgba(root.dim.r, root.dim.g, root.dim.b, 0.9)
-              antialiasing: true
-            }
-
-            Item {
-              id: recentLegend
-              x: Theme.space(14)
-              y: 0
-              width: recentLegendText.implicitWidth + Theme.space(8)
-              height: Math.max(1, recentLegendText.implicitHeight)
-              visible: recentBox.visible
-
-              Rectangle {
-                anchors.fill: parent
-                color: Theme.popups.background
+              height: Math.min(filesColumn.implicitHeight, maxHeight)
+              contentWidth: width
+              contentHeight: filesColumn.implicitHeight
+              clip: true
+              boundsBehavior: Flickable.StopAtBounds
+              flickableDirection: Flickable.VerticalFlick
+              interactive: contentHeight > height
+              ScrollBar.vertical: ScrollBar {
+                policy: filesFlick.contentHeight > filesFlick.height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
               }
 
-              Text {
-                id: recentLegendText
-                x: Theme.space(4)
-                anchors.verticalCenter: parent.verticalCenter
-                textFormat: Text.PlainText
-                text: "recent"
-                color: root.dim
-                font.family: root.fontFamily
-                font.pixelSize: Theme.font.caption
-                font.bold: true
-              }
-            }
+              Column {
+                id: filesColumn
+                width: filesFlick.width
+                spacing: Theme.space(8)
 
-            Column {
-              id: recentColumn
-              anchors.left: recentFrame.left
-              anchors.right: recentFrame.right
-              anchors.top: recentFrame.top
-              anchors.topMargin: Theme.space(16)
-              anchors.leftMargin: Theme.space(12)
-              anchors.rightMargin: Theme.space(12)
-              spacing: Theme.space(8)
+                Repeater {
+                  model: root.displayFiles
 
-              Repeater {
-                model: root.displayRecent
-
-                RecentRow {
-                  required property var modelData
-                  width: recentColumn.width
-                  file: modelData
+                  ActivityRow {
+                    required property var modelData
+                    width: filesColumn.width
+                    file: modelData
+                  }
                 }
               }
             }
@@ -647,50 +790,68 @@ Panel {
     }
   }
 
-  component RecentRow: Row {
+  component ActivityRow: Column {
     property var file: null
-    spacing: Theme.spacing.sm
+    spacing: Theme.spacing.labelGap
     width: parent.width
-
-    Item {
-      id: iconSlot
-      width: details.height
-      height: details.height
-
-      Text {
-        textFormat: Text.PlainText
-        anchors.centerIn: parent
-        text: Model.fileIcon(file ? file.name : "")
-        color: root.foreground
-        opacity: 0.72
-        font.family: root.fontFamily
-        font.pixelSize: Math.round(parent.height * 0.78)
-      }
+    readonly property string direction: file && file.direction ? String(file.direction) : ""
+    readonly property bool transferring: file && file.action === "syncing" && Number(file.total) > 0
+    readonly property real progress: {
+      if (!transferring)
+        return 0
+      var pct = Number(file.percent)
+      if (!isFinite(pct))
+        pct = 0
+      return Math.max(0, Math.min(1, pct / 100))
     }
 
-    Column {
-      id: details
-      width: parent.width - iconSlot.width - parent.spacing
-      spacing: Theme.spacing.labelGap
+    Text {
+      textFormat: Text.PlainText
+      width: parent.width
+      text: Model.plain(file && file.name, 160)
+      color: root.foreground
+      font.family: root.fontFamily
+      font.pixelSize: Theme.font.body
+      elide: Text.ElideMiddle
+    }
+
+    Row {
+      width: parent.width
+      spacing: Theme.space(4)
 
       Text {
+        id: directionMark
+        visible: direction === "up" || direction === "down"
         textFormat: Text.PlainText
-        width: parent.width
-        text: Model.plain(file && file.name, 160)
-        color: root.foreground
+        text: direction === "down" ? "󰁅" : "󰁝"
+        color: root.accent
         font.family: root.fontFamily
-        font.pixelSize: Theme.font.body
-        elide: Text.ElideMiddle
+        font.pixelSize: Theme.font.caption
       }
 
       Text {
+        width: parent.width - (directionMark.visible ? directionMark.implicitWidth + parent.spacing : 0)
         textFormat: Text.PlainText
-        width: parent.width
-        text: Model.recentMeta(file)
+        text: Model.plain(file && (file.detail || file.action), 80)
         color: root.dim
         font.family: root.fontFamily
         font.pixelSize: Theme.font.caption
         elide: Text.ElideRight
+      }
+    }
+
+    Rectangle {
+      visible: transferring
+      width: parent.width
+      height: Theme.space(3)
+      radius: height / 2
+      color: Qt.rgba(root.dim.r, root.dim.g, root.dim.b, 0.28)
+
+      Rectangle {
+        width: parent.width * progress
+        height: parent.height
+        radius: parent.radius
+        color: root.accent
       }
     }
   }
@@ -788,24 +949,68 @@ Panel {
   component FolderRow: Item {
     id: folderRow
     property string name: ""
+    property string path: ""
+    property bool moved: false
     property bool included: true
     property bool enabled: true
     signal clicked()
+    signal moveClicked()
+    signal rootClicked()
 
-    height: Theme.space(22)
+    height: folderRow.moved ? Theme.space(34) : Theme.space(22)
     opacity: enabled ? 1 : Theme.opacityDisabled
 
     Text {
+      id: folderName
       anchors.left: parent.left
-      anchors.right: folderSwitch.left
+      anchors.right: folderRoot.left
       anchors.rightMargin: Theme.space(8)
-      anchors.verticalCenter: parent.verticalCenter
+      anchors.top: parent.top
+      anchors.topMargin: folderRow.moved ? Theme.space(1) : 0
+      height: folderRow.moved ? Theme.space(18) : parent.height
+      verticalAlignment: Text.AlignVCenter
       textFormat: Text.PlainText
       text: folderRow.name
       color: folderMouse.containsMouse ? root.accent : root.foreground
       font.family: root.fontFamily
       font.pixelSize: Theme.font.body
       elide: Text.ElideRight
+    }
+
+    Text {
+      visible: folderRow.moved
+      anchors.left: parent.left
+      anchors.right: folderRoot.left
+      anchors.rightMargin: Theme.space(8)
+      anchors.top: folderName.bottom
+      textFormat: Text.PlainText
+      text: folderRow.path
+      color: root.dim
+      font.family: root.fontFamily
+      font.pixelSize: Theme.font.caption
+      elide: Text.ElideMiddle
+    }
+
+    AccountIconButton {
+      id: folderRoot
+      visible: folderRow.moved
+      width: folderRow.moved ? Theme.space(22) : 0
+      anchors.right: folderMove.left
+      anchors.rightMargin: folderRow.moved ? Theme.space(2) : 0
+      anchors.verticalCenter: parent.verticalCenter
+      icon: "󰋜"
+      tooltip: "Use account root"
+      onClicked: folderRow.rootClicked()
+    }
+
+    AccountIconButton {
+      id: folderMove
+      anchors.right: folderSwitch.left
+      anchors.rightMargin: Theme.space(4)
+      anchors.verticalCenter: parent.verticalCenter
+      icon: "󰉒"
+      tooltip: "Set folder location"
+      onClicked: folderRow.moveClicked()
     }
 
     ToggleSwitch {
@@ -822,7 +1027,10 @@ Panel {
 
     MouseArea {
       id: folderMouse
-      anchors.fill: parent
+      anchors.left: parent.left
+      anchors.right: folderRoot.left
+      anchors.top: parent.top
+      anchors.bottom: parent.bottom
       enabled: folderRow.enabled
       hoverEnabled: true
       cursorShape: Qt.PointingHandCursor

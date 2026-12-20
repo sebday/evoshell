@@ -29,7 +29,6 @@ function emptyData(error) {
     syncedFiles: 0,
     syncedBytes: 0,
     needsSetup: false,
-    insyncRunning: false,
     daemon: false
   }
 }
@@ -61,7 +60,6 @@ function parsePayload(raw) {
     syncedFiles: nonNegative(json.syncedFiles),
     syncedBytes: nonNegative(json.syncedBytes),
     needsSetup: json.needsSetup === true,
-    insyncRunning: json.insyncRunning === true,
     daemon: json.daemon === true
   }
 }
@@ -72,7 +70,7 @@ function recentFiles(data) {
   for (var i = 0; i < rows.length && out.length < 3; i++) {
     var row = rows[i]
     var name = plain(row && row.name, 160)
-    if (!name) continue
+    if (!name || name.indexOf("\"") >= 0) continue
     out.push({
       name: name,
       provider: plain(row && row.provider, 40),

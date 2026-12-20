@@ -6,14 +6,15 @@ RCLONE_BIN="${WATCH_RCLONE:-$HOME/.local/bin/rclone}"
 RCLONE_CONFIG="${WATCH_RCLONE_CONFIG:-$HOME/.config/cloudsync/rclone.conf}"
 REMOTE="${WATCH_REMOTE:-gdrive-home}"
 STATE_DIR="${WATCH_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/evo-watch}"
+CACHE_DIR="${WATCH_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/evo-watch}"
 PORT="${WATCH_PORT:-18765}"
 ADDR="127.0.0.1:${PORT}"
 USER_NAME="watch"
 
 VIDEO_EXT_RE='\.(mkv|mp4|avi|m4v|mpg|mpeg|mov|webm|wmv)$'
 
-mkdir -p "$STATE_DIR"
-chmod 700 "$STATE_DIR"
+mkdir -p "$STATE_DIR" "$CACHE_DIR/thumbs"
+chmod 700 "$STATE_DIR" "$CACHE_DIR" "$CACHE_DIR/thumbs"
 
 json_error() {
   python3 -c 'import json,sys; print(json.dumps({"ok": False, "error": sys.argv[1], "tv": [], "films": [], "tvCount": 0, "filmCount": 0}))' "$1"
@@ -62,10 +63,11 @@ cmd_list() {
     return 0
   fi
 
-  TV_JSON="$tv_json" FILMS_JSON="$films_json" python3 - <<'PY'
-import json, os, re
+  TV_JSON="$tv_json" FILMS_JSON="$films_json" CACHE_DIR="$CACHE_DIR" python3 - <<'PY'
+import hashlib, json, os, re
 
 video_re = re.compile(r"\.(mkv|mp4|avi|m4v|mpg|mpeg|mov|webm|wmv)$", re.I)
+cache_dir = os.environ.get("CACHE_DIR") or ""
 
 def load(raw):
     try:
@@ -77,6 +79,25 @@ def load(raw):
 def title_of(name):
     base = name.rsplit("/", 1)[-1]
     return video_re.sub("", base)
+
+def display_name(rel):
+    parts = [part for part in str(rel or "").split("/") if part]
+    if not parts:
+        return ""
+    parts[-1] = video_re.sub("", parts[-1])
+    return "/".join(parts)
+
+def cached_thumb(path, size):
+    if not cache_dir:
+        return ""
+    key = hashlib.sha256(f"{path}|{size}".encode()).hexdigest()
+    cache = os.path.join(cache_dir, "thumbs", key + ".jpg")
+    try:
+        if os.path.isfile(cache) and os.path.getsize(cache) > 0:
+            return cache
+    except OSError:
+        return ""
+    return ""
 
 def collect(rows, prefix):
     items = []
@@ -108,19 +129,27 @@ for item in tv_items:
     if show not in index:
         index[show] = {"name": show, "episodes": []}
         shows.append(index[show])
-    index[show]["episodes"].append({
-        "name": item["name"] if len(parts) == 1 else "/".join(parts[1:]),
+    episode = {
+        "name": item["name"] if len(parts) == 1 else display_name("/".join(parts[1:])),
         "path": item["path"],
         "size": item["size"],
-    })
+    }
+    thumb = cached_thumb(item["path"], item["size"])
+    if thumb:
+        episode["thumb"] = thumb
+    index[show]["episodes"].append(episode)
 
 films = []
 for item in film_items:
-    films.append({
-        "name": item["rel"],
+    film = {
+        "name": display_name(item["rel"]),
         "path": item["path"],
         "size": item["size"],
-    })
+    }
+    thumb = cached_thumb(item["path"], item["size"])
+    if thumb:
+        film["thumb"] = thumb
+    films.append(film)
 
 print(json.dumps({
     "ok": True,
@@ -210,28 +239,31 @@ allowed_path() {
   [[ "$path" =~ $VIDEO_EXT_RE ]] || return 1
 }
 
-cmd_play() {
-  local path="${1:-}"
-  if [[ -z "$path" ]] || ! allowed_path "$path"; then
-    echo "invalid watch path" >&2
-    return 1
-  fi
-  if ! rclone_ready; then
-    echo "rclone not found" >&2
-    return 1
-  fi
-  ensure_server
-  local secret url header_file
-  secret="$(cat "$(secret_file)")"
-  url="$(PATH_VALUE="$path" PORT_VALUE="$PORT" python3 - <<'PY'
-import os, urllib.parse
-path = os.environ["PATH_VALUE"]
-port = os.environ["PORT_VALUE"]
-encoded = "/".join(urllib.parse.quote(part, safe="") for part in path.split("/"))
-print(f"http://127.0.0.1:{port}/{encoded}")
+allowed_folder() {
+  local path="$1"
+  [[ -n "$path" ]] || return 1
+  [[ "$path" != *$'\n'* ]] || return 1
+  [[ "$path" != *..* ]] || return 1
+  [[ "$path" != */ ]] || return 1
+  [[ "$path" =~ ^Videos/(TV|Films)/.+$ ]] || return 1
+}
+
+thumb_cache_path() {
+  local path="$1"
+  local size="${2:-0}"
+  local key
+  key="$(PATH_VALUE="$path" SIZE_VALUE="$size" python3 - <<'PY'
+import hashlib, os
+raw = f"{os.environ['PATH_VALUE']}|{os.environ['SIZE_VALUE']}".encode()
+print(hashlib.sha256(raw).hexdigest())
 PY
 )"
-  # Keep the serve password out of the mpv command line.
+  printf '%s\n' "$CACHE_DIR/thumbs/${key}.jpg"
+}
+
+write_auth_header() {
+  local secret header_file
+  secret="$(cat "$(secret_file)")"
   header_file="$STATE_DIR/mpv-http.conf"
   umask 077
   AUTH_USER="$USER_NAME" AUTH_SECRET="$secret" HEADER_FILE="$header_file" python3 - <<'PY'
@@ -244,9 +276,174 @@ with open(path, "w", encoding="utf-8") as fh:
     fh.write(f"http-header-fields=Authorization: Basic {token}\n")
 os.chmod(path, 0o600)
 PY
+}
+
+stream_url() {
+  local path="$1"
+  PATH_VALUE="$path" PORT_VALUE="$PORT" python3 - <<'PY'
+import os, urllib.parse
+path = os.environ["PATH_VALUE"]
+port = os.environ["PORT_VALUE"]
+encoded = "/".join(urllib.parse.quote(part, safe="") for part in path.split("/"))
+print(f"http://127.0.0.1:{port}/{encoded}")
+PY
+}
+
+grab_frame() {
+  local url="$1"
+  local header_file="$2"
+  local out="$3"
+  local start="$4"
+  local tmp
+  tmp="$(mktemp -d)"
+  if timeout 35 mpv --no-config --really-quiet --no-audio --no-sub --no-terminal \
+    --frames=1 --start="$start" --vf=scale=192:-2 \
+    --vo=image --vo-image-outdir="$tmp" --vo-image-format=jpg --vo-image-jpeg-quality=82 \
+    --include="$header_file" "$url" >/dev/null 2>&1; then
+    local frame
+    frame="$(find "$tmp" -type f -name '*.jpg' | head -n 1)"
+    if [[ -n "$frame" && -s "$frame" ]]; then
+      mv -f "$frame" "$out"
+      rm -rf "$tmp"
+      return 0
+    fi
+  fi
+  rm -rf "$tmp"
+  return 1
+}
+
+cmd_thumb() {
+  local path="${1:-}"
+  local size="${2:-0}"
+  if [[ -z "$path" ]] || ! allowed_path "$path"; then
+    echo "invalid watch path" >&2
+    return 1
+  fi
+  [[ "$size" =~ ^[0-9]+$ ]] || size=0
+  local cache
+  cache="$(thumb_cache_path "$path" "$size")"
+  if [[ -s "$cache" ]]; then
+    printf '%s\n' "$cache"
+    return 0
+  fi
+  if ! rclone_ready; then
+    echo "rclone not found" >&2
+    return 1
+  fi
+  ensure_server
+  ensure_secret
+  write_auth_header
+  local url header_file tmp
+  url="$(stream_url "$path")"
+  header_file="$STATE_DIR/mpv-http.conf"
+  tmp="${cache}.tmp.$$"
+  if grab_frame "$url" "$header_file" "$tmp" 20 || grab_frame "$url" "$header_file" "$tmp" 2; then
+    mv -f "$tmp" "$cache"
+    chmod 600 "$cache"
+    printf '%s\n' "$cache"
+    return 0
+  fi
+  rm -f "$tmp"
+  echo "thumbnail failed" >&2
+  return 1
+}
+
+cmd_play() {
+  local path="${1:-}"
+  if [[ -z "$path" ]] || ! allowed_path "$path"; then
+    echo "invalid watch path" >&2
+    return 1
+  fi
+  if ! rclone_ready; then
+    echo "rclone not found" >&2
+    return 1
+  fi
+  ensure_server
+  ensure_secret
+  write_auth_header
+  local url header_file
+  url="$(stream_url "$path")"
+  # Keep the serve password out of the mpv command line.
+  header_file="$STATE_DIR/mpv-http.conf"
   local title
   title="$(basename "$path")"
   setsid mpv --force-window=yes --title="$title" --include="$header_file" "$url" >/dev/null 2>&1 < /dev/null &
+}
+
+cmd_play_folder() {
+  local folder="${1:-}"
+  folder="${folder%/}"
+  if ! allowed_folder "$folder"; then
+    echo "invalid watch folder" >&2
+    return 1
+  fi
+  if ! rclone_ready; then
+    echo "rclone not found" >&2
+    return 1
+  fi
+
+  local json_file
+  json_file="$(mktemp)"
+  if ! list_remote "$folder" >"$json_file"; then
+    rm -f "$json_file"
+    echo "could not list folder" >&2
+    return 1
+  fi
+
+  local paths=()
+  local path
+  while IFS= read -r path; do
+    [[ -n "$path" ]] || continue
+    paths+=("$path")
+  done < <(FOLDER="$folder" JSON_FILE="$json_file" python3 - <<'PY'
+import json, os, re
+
+video_re = re.compile(r"\.(mkv|mp4|avi|m4v|mpg|mpeg|mov|webm|wmv)$", re.I)
+folder = os.environ["FOLDER"]
+try:
+    rows = json.loads(open(os.environ["JSON_FILE"], encoding="utf-8").read() or "[]")
+except (OSError, json.JSONDecodeError):
+    rows = []
+if not isinstance(rows, list):
+    rows = []
+
+paths = []
+for row in rows:
+    if not isinstance(row, dict) or row.get("IsDir"):
+        continue
+    rel = str(row.get("Path") or "").strip().lstrip("/")
+    if not rel or ".." in rel.split("/"):
+        continue
+    if not video_re.search(rel):
+        continue
+    paths.append(folder + "/" + rel)
+paths.sort(key=str.lower)
+for path in paths:
+    print(path)
+PY
+)
+  rm -f "$json_file"
+
+  if [[ ${#paths[@]} -eq 0 ]]; then
+    echo "no videos in folder" >&2
+    return 1
+  fi
+
+  ensure_server
+  ensure_secret
+  write_auth_header
+  local header_file playlist title
+  # Keep the serve password out of the mpv command line.
+  header_file="$STATE_DIR/mpv-http.conf"
+  playlist="$STATE_DIR/playlist.m3u"
+  umask 077
+  : >"$playlist"
+  for path in "${paths[@]}"; do
+    stream_url "$path" >>"$playlist"
+  done
+  chmod 600 "$playlist"
+  title="$(basename "$folder")"
+  setsid mpv --force-window=yes --title="$title" --include="$header_file" --playlist="$playlist" >/dev/null 2>&1 < /dev/null &
 }
 
 case "${1:-list}" in
@@ -256,8 +453,14 @@ case "${1:-list}" in
   play)
     cmd_play "${2:-}"
     ;;
+  play-folder)
+    cmd_play_folder "${2:-}"
+    ;;
+  thumb)
+    cmd_thumb "${2:-}" "${3:-0}"
+    ;;
   *)
-    echo "usage: $0 list|play <path>" >&2
+    echo "usage: $0 list|play <path>|play-folder <path>|thumb <path> [size]" >&2
     exit 1
     ;;
 esac
