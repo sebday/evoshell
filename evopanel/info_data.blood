@@ -1,0 +1,1449 @@
+namespace evopanel
+
+// ---- Info Panels (`secmon`, `btc`, `spcx`, `weather`, `calendar`) ----
+// Owned by Stage 2 worker `panel-info`.
+
+// ---- Local Formatting, Date & Domain Helpers ----
+
+priv fn info_round_i64(x: f64) -> i64 {
+    if x >= 0.0 { (x + 0.5).to_i64() } else { (x - 0.5).to_i64() }
+}
+
+priv fn parse_2d_at(s: str, off: u64) -> i64 {
+    if off + 2u64 > s.len() { return -1 }
+    let a = s.byte(off)
+    let b = s.byte(off + 1u64)
+    if a < 48u8 || a > 57u8 || b < 48u8 || b > 57u8 { return -1 }
+    (a - 48u8).to_i64() * 10 + (b - 48u8).to_i64()
+}
+
+priv fn parse_4d_at(s: str, off: u64) -> i64 {
+    if off + 4u64 > s.len() { return -1 }
+    let acc: i64 = 0
+    for i in 0u64..4u64 {
+        let b = s.byte(off + i)
+        if b < 48u8 || b > 57u8 { return -1 }
+        acc = acc * 10 + (b - 48u8).to_i64()
+    }
+    acc
+}
+
+pub fn short_month_name(m: i64) -> str {
+    if m == 1 { return "Jan" }
+    if m == 2 { return "Feb" }
+    if m == 3 { return "Mar" }
+    if m == 4 { return "Apr" }
+    if m == 5 { return "May" }
+    if m == 6 { return "Jun" }
+    if m == 7 { return "Jul" }
+    if m == 8 { return "Aug" }
+    if m == 9 { return "Sep" }
+    if m == 10 { return "Oct" }
+    if m == 11 { return "Nov" }
+    "Dec"
+}
+
+pub fn weekday_short_mon0(wd: i64) -> str {
+    if wd == 0 { return "Mon" }
+    if wd == 1 { return "Tue" }
+    if wd == 2 { return "Wed" }
+    if wd == 3 { return "Thu" }
+    if wd == 4 { return "Fri" }
+    if wd == 5 { return "Sat" }
+    "Sun"
+}
+
+pub fn weekday_long_mon0(wd: i64) -> str {
+    if wd == 0 { return "Monday" }
+    if wd == 1 { return "Tuesday" }
+    if wd == 2 { return "Wednesday" }
+    if wd == 3 { return "Thursday" }
+    if wd == 4 { return "Friday" }
+    if wd == 5 { return "Saturday" }
+    "Sunday"
+}
+
+pub fn is_leap_year_cal(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+pub fn civil_from_days_cal(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    (year, m, d)
+}
+
+pub fn monday_wday_from_days(days: i64) -> i64 {
+    let wd = (days + 3) % 7
+    if wd < 0 { wd + 7 } else { wd }
+}
+
+pub fn iso_week_from_days_cal(days: i64) -> i64 {
+    let wd = monday_wday_from_days(days)
+    let thu = days + (3 - wd)
+    let (ty, _, _) = civil_from_days_cal(thu)
+    let jan4 = days_from_civil(ty, 1, 4)
+    let jan4_wd = monday_wday_from_days(jan4)
+    let week1_mon = jan4 - jan4_wd
+    ((thu - week1_mon) / 7) + 1
+}
+
+priv fn format_iso_short_date(iso: str) -> str {
+    if iso.len() < 10u64 { return iso.clone() }
+    let mon = parse_2d_at(iso, 5u64)
+    let day = parse_2d_at(iso, 8u64)
+    if mon < 1 || mon > 12 || day <= 0 { return iso.clone() }
+    "${short_month_name(mon)} ${day}"
+}
+
+priv fn format_iso_day_and_date(iso: str) -> str {
+    if iso.len() < 10u64 { return iso.clone() }
+    let y = parse_4d_at(iso, 0u64)
+    let m = parse_2d_at(iso, 5u64)
+    let d = parse_2d_at(iso, 8u64)
+    if y <= 0 || m < 1 || m > 12 || d <= 0 { return iso.clone() }
+    let wd = weekday_mon0(y, m, d)
+    "${weekday_short_mon0(wd)} ${short_month_name(m)} ${d}"
+}
+
+priv fn format_iso_checked_short(iso: str) -> str {
+    if iso.len() < 16u64 { return short_time(iso) }
+    let d = format_iso_short_date(iso)
+    let t = short_time(iso)
+    if d.len() > 0u64 && t.len() > 0u64 {
+        "${d} ${t}"
+    } else if t.len() > 0u64 {
+        t
+    } else {
+        d
+    }
+}
+
+priv fn format_usd_price(price: f64, is_btc: bool) -> str {
+    if price <= 0.0 { return "—" }
+    let dl = "$"
+    if is_btc || price >= 1000.0 {
+        return "${dl}${format_commas(info_round_i64(price))}"
+    }
+    let cents = info_round_i64(price * 100.0)
+    let whole = cents / 100
+    let frac = cents % 100
+    "${dl}${format_commas(whole)}.${pad2(frac)}"
+}
+
+priv fn format_usd_compact(price: f64, is_btc: bool) -> str {
+    if price <= 0.0 { return "—" }
+    let dl = "$"
+    if is_btc && price >= 10000.0 {
+        let tenths = info_round_i64(price / 100.0)
+        return "${dl}${tenths / 10}.${tenths % 10}k"
+    }
+    format_usd_price(price, is_btc)
+}
+
+priv fn format_gbp(val: f64) -> str {
+    if val <= 0.0 { return "—" }
+    "£${format_commas(info_round_i64(val))}"
+}
+
+priv fn format_signed_pct(pct: f64) -> str {
+    let neg = pct < 0.0
+    let mag = if neg { -pct } else { pct }
+    let h = info_round_i64(mag * 100.0)
+    let whole = h / 100
+    let frac = h % 100
+    let sign = if neg { "-" } else { "+" }
+    "${sign}${whole}.${pad2(frac)}%"
+}
+
+priv fn format_qty_fixed(v: f64, decimals: i64) -> str {
+    if v <= 0.0 { return "0" }
+    let scale: f64 = 1.0
+    let i: i64 = 0
+    while i < decimals {
+        scale = scale * 10.0
+        i += 1
+    }
+    let scaled = info_round_i64(v * scale)
+    let iscale = scale.to_i64()
+    let whole = scaled / iscale
+    let frac = scaled % iscale
+    let fs = "${frac}"
+    let pad = ""
+    let need = decimals.to_u64()
+    while pad.len() + fs.len() < need {
+        pad.push("0")
+    }
+    "${whole}.${pad}${fs}"
+}
+
+priv fn weather_condition_name(wmo: i64) -> str {
+    if wmo == 0 { return "Clear" }
+    if wmo == 1 { return "Mainly clear" }
+    if wmo == 2 { return "Partly cloudy" }
+    if wmo == 3 { return "Overcast" }
+    if wmo == 45 || wmo == 48 { return "Fog" }
+    if wmo >= 51 && wmo <= 55 { return "Drizzle" }
+    if wmo == 56 || wmo == 57 { return "Freezing drizzle" }
+    if wmo == 61 { return "Light rain" }
+    if wmo == 63 { return "Rain" }
+    if wmo == 65 { return "Heavy rain" }
+    if wmo == 66 || wmo == 67 { return "Freezing rain" }
+    if wmo >= 71 && wmo <= 77 { return "Snow" }
+    if wmo >= 80 && wmo <= 82 { return "Showers" }
+    if wmo == 85 || wmo == 86 { return "Snow showers" }
+    if wmo == 95 || wmo == 96 || wmo == 99 { return "Thunderstorm" }
+    "Cloudy"
+}
+
+priv fn weather_glyph(wmo: i64, is_day: bool) -> str {
+    if wmo == 0 { return if is_day { "" } else { "" } }
+    if wmo == 1 || wmo == 2 { return if is_day { "" } else { "" } }
+    if wmo == 3 { return "" }
+    if wmo == 45 || wmo == 48 { return if is_day { "" } else { "" } }
+    if (wmo >= 51 && wmo <= 67) || (wmo >= 80 && wmo <= 82) { return "" }
+    if (wmo >= 71 && wmo <= 77) || wmo == 85 || wmo == 86 { return "" }
+    if wmo == 95 || wmo == 96 || wmo == 99 { return "" }
+    ""
+}
+
+priv fn secmon_sev_rank(sev: str) -> i64 {
+    if sev == "critical" { return 4 }
+    if sev == "high" { return 3 }
+    if sev == "medium" { return 2 }
+    if sev == "low" { return 1 }
+    0
+}
+
+priv fn secmon_sev_badge(sev: str, open_n: i64) -> (str, u8, str) {
+    if open_n <= 0 && (sev == "info" || sev == "ok" || sev.len() == 0u64) {
+        return ("OK", TONE_GREEN, "󰄬")
+    }
+    if sev == "critical" { return ("CRIT", TONE_URGENT, "󰀪") }
+    if sev == "high" { return ("HIGH", TONE_URGENT, "󰀪") }
+    if sev == "medium" { return ("WARN", TONE_YELLOW, "󰀦") }
+    if sev == "low" { return ("LOW", TONE_BLUE, "󰋽") }
+    ("OK", TONE_GREEN, "󰄬")
+}
+
+priv fn spawn_secmon_agent(evoshell_root: str) needs { std.sys.Process } {
+    let script = "${evoshell_root}/modules/secmon/bin/secmon-baseline-agent"
+    proc.spawn_detached("/usr/bin/ghostty", [
+        "--gtk-single-instance=false",
+        "--class=TUI.float",
+        "-e",
+        "/usr/bin/bash",
+        script,
+    ])
+}
+
+priv fn spawn_market_refresh(evoshell_root: str, is_btc: bool) needs { std.sys.Process } {
+    let script = if is_btc { "btc-status" } else { "spcx-status" }
+    proc.spawn_detached("${evoshell_root}/modules/stocks/bin/${script}", [])
+}
+
+priv fn spawn_weather_hourly_refresh(cache_dir: str, lat: f64, lon: f64) needs { std.sys.Process } {
+    let url = "https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&hourly=temperature_2m,precipitation_probability,uv_index&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,uv_index_max,sunrise,sunset&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code,is_day&forecast_days=7&timezone=auto"
+    let dest = "${cache_dir}/weather/hourly.json"
+    proc.spawn_detached("/usr/bin/bash", [
+        "-c",
+        "mkdir -p \"$(dirname \"$2\")\" && curl -fsSL --max-time 6 \"$1\" -o \"$2.tmp\" && mv -f \"$2.tmp\" \"$2\"",
+        "_",
+        url,
+        dest,
+    ])
+}
+
+priv fn spawn_weather_radar_refresh(evoshell_root: str, lat: f64, lon: f64) needs { std.sys.Process } {
+    if evoshell_root.len() == 0u64 { return }
+    proc.spawn_detached("/usr/bin/python3", [
+        "-I",
+        "${evoshell_root}/modules/weather/bin/weather-radar",
+        "${lat}",
+        "${lon}",
+    ])
+}
+
+pub fn parse_radar_json(raw: str, fallback_lat: f64, fallback_lon: f64) -> RadarData {
+    let empty = RadarData {
+        ok: false,
+        time: 0,
+        grid: 64,
+        zoom: 7,
+        lat: fallback_lat,
+        lon: fallback_lon,
+        cells: [],
+    }
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return empty }
+    let d = try { std.json.Doc.parse(trimmed)? } catch { std.json.Bad { .. } => return empty }
+    let doc = d.root()
+    if !j_bool(doc, "ok") { return empty }
+    let grid = j_i64(doc, "grid")
+    if grid < 16 || grid > 64 { return empty }
+    let zoom = j_i64(doc, "zoom")
+    let z = if zoom >= 3 && zoom <= 8 { zoom } else { 7 }
+    let lat = match doc.get("lat") { .Some(v) => v.as_f64() ?? fallback_lat, .None => fallback_lat }
+    let lon = match doc.get("lon") { .Some(v) => v.as_f64() ?? fallback_lon, .None => fallback_lon }
+    let time = j_i64(doc, "time")
+    let expected = (grid * grid).to_u64()
+    let out: Vec<u32> = Vec.with_capacity<u32>(expected)
+    match doc.get("cells") {
+        .Some(arr) => {
+            if !arr.is_array() || arr.len() != expected { return empty }
+            let it = arr.elems()
+            while it.next(arr) is .Some(c) {
+                let packed: u32 = 0u32
+                if c.is_array() && c.len() >= 4u64 {
+                    let cit = c.elems()
+                    let r = match cit.next(c) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+                    let g = match cit.next(c) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+                    let b = match cit.next(c) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+                    let a = match cit.next(c) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+                    if a > 0 && r >= 0 && r <= 255 && g >= 0 && g <= 255 && b >= 0 && b <= 255 && a <= 255 {
+                        packed = (r.to_u32() << 24u32) | (g.to_u32() << 16u32) | (b.to_u32() << 8u32) | a.to_u32()
+                    }
+                }
+                out.push(packed)
+            }
+        },
+        .None => return empty,
+    }
+    RadarData { ok: true, time, grid, zoom: z, lat, lon, cells: out }
+}
+
+// ---- 1. Security (`PANEL_SECMON`) ----
+
+priv fn load_secmon(mut s: PanelState) needs { std.sys.Fs } {
+    clear_panel_slots(mut s)
+    s.chart_primary = []
+    s.chart_secondary = []
+    s.extra_str_a = ""
+    s.extra_str_b = ""
+
+    let raw = read_optional("${s.paths.cache_dir}/secmon/status.json")
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 {
+        s.subtitle = "No cache"
+        s.status = "o agent · r refresh · q quit"
+        s.actions.push(make_action("secmon-agent", "Open Agent", "o", false, TONE_URGENT, "agent"))
+        s.actions.push(make_action("secmon-refresh", "Refresh", "r", false, TONE_CYAN, "refresh"))
+        s.kpis.push(make_kpi("Severe", "—", TONE_MUTED))
+        s.kpis.push(make_kpi("Warn", "—", TONE_MUTED))
+        s.kpis.push(make_kpi("Hosts", "0", TONE_MUTED))
+        s.kpis.push(make_kpi("Status", "No cache", TONE_YELLOW))
+        return
+    }
+    let d = try { std.json.Doc.parse(trimmed)? } catch { std.json.Bad { .. } => {
+        s.subtitle = "Bad cache"
+        s.error = "Failed to parse secmon status.json"
+        return
+    } }
+    let doc = d.root()
+    let attacks = j_i64(doc, "attacks24h")
+    let gen_at = format_iso_checked_short(j_str(doc, "generatedAt"))
+    let report_url = config.sanitize_https_url(j_str(doc, "reportUrl"))
+    s.extra_str_a = report_url.clone()
+
+    let low_c: i64 = 0
+    let med_c: i64 = 0
+    let sev_c: i64 = 0
+    match doc.get("counts") {
+        .Some(c) => {
+            low_c = j_i64(c, "low")
+            med_c = j_i64(c, "medium")
+            sev_c = j_i64(c, "high") + j_i64(c, "critical")
+        },
+        .None => {},
+    }
+
+    let has_net = false
+    let net_on: i64 = 0
+    let net_tot: i64 = 0
+    let net_rad: i64 = 0
+    match doc.get("network") {
+        .Some(net) => match net.get("summary") {
+            .Some(sm) => {
+                has_net = true
+                net_on = j_i64(sm, "online")
+                net_tot = j_i64(sm, "total")
+                net_rad = j_i64(sm, "radioCount")
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+
+    let has_audit = false
+    let audit_ok = true
+    let audit_fc: i64 = 0
+    let audit_at = ""
+    match doc.get("audit") {
+        .Some(au) => {
+            has_audit = true
+            audit_ok = j_bool(au, "ok")
+            audit_fc = j_i64(au, "findingCount")
+            audit_at = format_iso_checked_short(j_str(au, "auditedAt"))
+        },
+        .None => {},
+    }
+
+    let target_rows: Vec<RowItem> = []
+    match doc.get("targets") {
+        .Some(arr) => {
+            if arr.is_array() {
+                let it = arr.elems()
+                while it.next(arr) is .Some(t) {
+                    let name = config.plain_text(j_str(t, "name"), 24u64)
+                    if name.len() == 0u64 { continue }
+                    let open_n = j_i64(t, "open")
+                    let worst = config.plain_text(j_str(t, "worst"), 12u64)
+                    let (bdg, btone, ic) = secmon_sev_badge(worst, open_n)
+                    let meta = if name == "network" && has_net {
+                        "${net_on}/${net_tot} online · ${net_rad} radios"
+                    } else if open_n > 0 {
+                        "${open_n} open"
+                    } else {
+                        "clean"
+                    }
+                    let target_url = if report_url.len() > 0u64 { "${report_url}#${name}" } else { "" }
+                    target_rows.push(make_row(
+                        target_url,
+                        ic,
+                        name,
+                        meta,
+                        bdg,
+                        btone,
+                        if target_url.len() > 0u64 { "url" } else { "none" },
+                        open_n > 0 && (worst == "critical" || worst == "high"),
+                        false,
+                    ))
+                }
+            }
+        },
+        .None => {},
+    }
+
+    let app_rows: Vec<RowItem> = []
+    match doc.get("apps") {
+        .Some(apps) => match apps.get("hosts") {
+            .Some(arr) => {
+                if arr.is_array() {
+                    let it = arr.elems()
+                    while it.next(arr) is .Some(h) {
+                        let name = config.plain_text(j_str(h, "name"), 32u64)
+                        if name.len() == 0u64 { continue }
+                        let open_n = j_i64(h, "open")
+                        let worst = config.plain_text(j_str(h, "worst"), 12u64)
+                        let (bdg, btone, ic) = secmon_sev_badge(worst, open_n)
+                        let meta = if open_n > 0 { "${open_n} open" } else { "clean" }
+                        let app_url = if report_url.len() > 0u64 { "${report_url}#apps" } else { "" }
+                        app_rows.push(make_row(
+                            app_url,
+                            ic,
+                            name,
+                            meta,
+                            bdg,
+                            btone,
+                            if app_url.len() > 0u64 { "url" } else { "none" },
+                            open_n > 0 && (worst == "critical" || worst == "high"),
+                            false,
+                        ))
+                    }
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+
+    // Collect findings sorted by severity (critical -> high -> medium -> low -> info)
+    let finding_crit: Vec<RowItem> = []
+    let finding_high: Vec<RowItem> = []
+    let finding_med: Vec<RowItem> = []
+    let finding_low: Vec<RowItem> = []
+    let finding_info: Vec<RowItem> = []
+    match doc.get("findings") {
+        .Some(arr) => {
+            if arr.is_array() {
+                let it = arr.elems()
+                while it.next(arr) is .Some(f) {
+                    let title = config.plain_text(j_str(f, "title"), 72u64)
+                    if title.len() == 0u64 { continue }
+                    let target = config.plain_text(j_str(f, "target"), 18u64)
+                    let sev = config.plain_text(j_str(f, "severity"), 12u64)
+                    let (bdg, btone, ic) = secmon_sev_badge(sev, 1)
+                    let furl = if report_url.len() > 0u64 && target.len() > 0u64 {
+                        "${report_url}#${target}"
+                    } else {
+                        report_url.clone()
+                    }
+                    let row = make_row(
+                        furl.clone(),
+                        ic,
+                        title,
+                        target,
+                        bdg,
+                        btone,
+                        if furl.len() > 0u64 { "url" } else { "none" },
+                        sev == "critical" || sev == "high",
+                        false,
+                    )
+                    let r = secmon_sev_rank(sev)
+                    if r == 4 { finding_crit.push(move row) }
+                    else if r == 3 { finding_high.push(move row) }
+                    else if r == 2 { finding_med.push(move row) }
+                    else if r == 1 { finding_low.push(move row) }
+                    else { finding_info.push(move row) }
+                }
+            }
+        },
+        .None => {},
+    }
+
+    let finding_rows: Vec<RowItem> = []
+    for i in 0u64..finding_crit.len() { finding_rows.push(finding_crit[i].clone()) }
+    for i in 0u64..finding_high.len() { finding_rows.push(finding_high[i].clone()) }
+    for i in 0u64..finding_med.len() { finding_rows.push(finding_med[i].clone()) }
+    for i in 0u64..finding_low.len() { finding_rows.push(finding_low[i].clone()) }
+    for i in 0u64..finding_info.len() { finding_rows.push(finding_info[i].clone()) }
+
+    let hosts_scanned = target_rows.len() + app_rows.len()
+    s.accent_hint = if sev_c > 0 { TONE_URGENT } else if med_c > 0 { TONE_YELLOW } else { TONE_GREEN }
+    s.subtitle = if attacks > 0 && gen_at.len() > 0u64 {
+        "${format_commas(attacks)} atk/24h · ${gen_at}"
+    } else if attacks > 0 {
+        "${format_commas(attacks)} attacks (24h)"
+    } else if gen_at.len() > 0u64 {
+        "Checked ${gen_at}"
+    } else {
+        "All clear"
+    }
+
+    s.kpis.push(make_kpi("Severe", "${sev_c}", if sev_c > 0 { TONE_URGENT } else { TONE_GREEN }))
+    s.kpis.push(make_kpi("Warn", "${med_c}", if med_c > 0 { TONE_YELLOW } else { TONE_GREEN }))
+    s.kpis.push(make_kpi("Hosts", "${hosts_scanned}", TONE_CYAN))
+    let (st_val, st_tone) = if sev_c > 0 {
+        ("ALERT", TONE_URGENT)
+    } else if !audit_ok {
+        ("AUDIT!", TONE_URGENT)
+    } else if med_c > 0 {
+        ("${low_c} low", TONE_BLUE)
+    } else {
+        ("OK", TONE_GREEN)
+    }
+    s.kpis.push(make_kpi("Status", st_val, st_tone))
+
+    // Concise fleet/audit subtitle line in header
+    let meta_line = ""
+    if has_net {
+        meta_line.push("Net ${net_on}/${net_tot} online")
+    }
+    if has_audit {
+        if meta_line.len() > 0u64 { meta_line.push(" · ") }
+        let au_s = if audit_ok { "Audit ${audit_fc} open" } else { "Audit failed" }
+        meta_line.push(au_s)
+        if audit_at.len() > 0u64 {
+            meta_line.push(" (${audit_at})")
+        }
+    }
+    s.extra_str_b = meta_line
+
+    // Action chips (`[o] Open Agent`, `[r] Refresh`, `[w] Report`)
+    s.actions.push(make_action("secmon-agent", "Open Agent", "o", false, TONE_URGENT, "agent"))
+    s.actions.push(make_action("secmon-refresh", "Refresh", "r", false, TONE_CYAN, "refresh"))
+    if report_url.len() > 0u64 {
+        s.actions.push(make_action("secmon-report", "Report", "w", false, TONE_BLUE, report_url.clone()))
+    }
+
+    if finding_rows.len() > 0u64 {
+        let f_hue = if sev_c > 0 { TONE_URGENT } else if med_c > 0 { TONE_YELLOW } else { TONE_BLUE }
+        s.sections.push(make_section("Findings", "${finding_rows.len()}", f_hue, move finding_rows))
+    }
+    if target_rows.len() > 0u64 {
+        s.sections.push(make_section("Fleet Targets", "${target_rows.len()}", TONE_CYAN, move target_rows))
+    }
+    if app_rows.len() > 0u64 {
+        s.sections.push(make_section("App Hosts", "${app_rows.len()}", TONE_BLUE, move app_rows))
+    }
+    s.status = "Enter report · o agent · r sync · q quit"
+}
+
+// ---- 2 & 3. BTC (`PANEL_BTC`) & SPCX (`PANEL_SPCX`) ----
+
+priv fn load_market(mut s: PanelState, is_btc: bool) needs { std.sys.Fs, std.sys.Process } {
+    let file = if is_btc { "btc-30.json" } else { "spcx-30.json" }
+    let hist_file = if is_btc { "btc-history.json" } else { "spcx-history.json" }
+    let news_file = if is_btc { "news-btc.json" } else { "news-spcx.json" }
+    let base_accent = if is_btc { TONE_ORANGE } else { TONE_GREEN }
+
+    clear_panel_slots(mut s)
+    s.accent_hint = base_accent
+    s.chart_primary = []
+    s.chart_secondary = []
+    s.chart_split = false
+    s.chart_min = 0.0
+    s.chart_max = 0.0
+    s.chart_tone = base_accent
+    s.extra_str_a = ""
+    s.extra_str_b = ""
+
+    let raw = read_optional("${s.paths.cache_dir}/stocks/bar/${file}")
+    let trimmed = raw.trim_view()
+
+    let source = if is_btc { "Kraken" } else { "Trading 212" }
+    let pair = if is_btc { "BTC/USD" } else { "SPCX/USD" }
+    let price: f64 = 0.0
+    let has_chg24 = false
+    let chg24: f64 = 0.0
+    let high24: f64 = 0.0
+    let low24: f64 = 0.0
+    let vol24: f64 = 0.0
+
+    let p_high: f64 = 0.0
+    let p_low: f64 = 0.0
+    let p_chg: f64 = 0.0
+    let has_p_chg = false
+    let p_days: i64 = 30
+
+    let has_pos = false
+    let pos_val: f64 = 0.0
+    let pos_qty: f64 = 0.0
+    let pos_upnl: f64 = 0.0
+    let pos_avg: f64 = 0.0
+    let pos_cost: f64 = 0.0
+    let pos_upnl_gbp: f64 = 0.0
+
+    let first_date = ""
+    let last_date = ""
+    let min_close: f64 = 0.0
+    let max_close: f64 = 0.0
+
+    if trimmed.len() > 0u64 {
+        let d_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
+        match d_opt {
+            .Some(d) => {
+                let doc = d.root()
+                let s_read = config.plain_text(j_str(doc, "source"), 24u64)
+                if s_read.len() > 0u64 { source = s_read }
+
+                match doc.get("quote") {
+                    .Some(q) => {
+                        price = j_f64(q, "price")
+                        let pr = config.plain_text(j_str(q, "pair"), 16u64)
+                        if pr.len() > 0u64 { pair = pr }
+                        match q.get("changePct") {
+                            .Some(cv) => {
+                                chg24 = cv.as_f64() ?? 0.0
+                                has_chg24 = true
+                            },
+                            .None => {},
+                        }
+                        high24 = j_f64(q, "high24h")
+                        low24 = j_f64(q, "low24h")
+                        vol24 = j_f64(q, "volume24h")
+                    },
+                    .None => {},
+                }
+
+                match doc.get("period") {
+                    .Some(per) => {
+                        let pd = j_i64(per, "days")
+                        if pd > 0 { p_days = pd }
+                        p_high = j_f64(per, "high")
+                        p_low = j_f64(per, "low")
+                        match per.get("changePct") {
+                            .Some(cv) => {
+                                p_chg = cv.as_f64() ?? 0.0
+                                has_p_chg = true
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+
+                match doc.get("position") {
+                    .Some(pos) => {
+                        pos_val = j_f64(pos, "value")
+                        let q1 = j_f64(pos, "quantity")
+                        let q2 = j_f64(pos, "balance")
+                        pos_qty = if q1 > 0.0 { q1 } else { q2 }
+                        pos_upnl = j_f64(pos, "upnlPct")
+                        pos_avg = j_f64(pos, "averagePrice")
+                        pos_cost = j_f64(pos, "totalCost")
+                        pos_upnl_gbp = j_f64(pos, "unrealizedPnl")
+                        has_pos = pos_val > 0.0 || pos_qty > 0.0
+                    },
+                    .None => {},
+                }
+
+                match doc.get("bars") {
+                    .Some(arr) => {
+                        if arr.is_array() {
+                            let n = arr.len()
+                            let start = if n > 30u64 { n - 30u64 } else { 0u64 }
+                            let it = arr.elems()
+                            let idx: u64 = 0u64
+                            while it.next(arr) is .Some(b) {
+                                if idx >= start {
+                                    let cl = j_f64(b, "close")
+                                    let dt = config.plain_text(j_str(b, "date"), 16u64)
+                                    if cl > 0.0 {
+                                        if s.chart_primary.len() == 0u64 {
+                                            first_date = dt.clone()
+                                            min_close = cl
+                                            max_close = cl
+                                        } else {
+                                            if cl < min_close { min_close = cl }
+                                            if cl > max_close { max_close = cl }
+                                        }
+                                        last_date = dt
+                                        s.chart_primary.push(cl)
+                                    }
+                                }
+                                idx += 1u64
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+
+    // Fallback to bar-history if 30d bars were missing
+    if s.chart_primary.len() == 0u64 {
+        let hraw = read_optional("${s.paths.cache_dir}/bar-history/${hist_file}")
+        let ht = hraw.trim_view()
+        if ht.len() > 0u64 {
+            let hd: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(ht)?) } catch { std.json.Bad { .. } => .None }
+            match hd {
+                .Some(doc_h) => {
+                    let root = doc_h.root()
+                    if root.is_array() {
+                        let n = root.len()
+                        let start = if n > 30u64 { n - 30u64 } else { 0u64 }
+                        let it = root.elems()
+                        let idx: u64 = 0u64
+                        while it.next(root) is .Some(b) {
+                            if idx >= start {
+                                let cl = j_f64(b, "close")
+                                let v_fb = if cl > 0.0 { cl } else { j_f64(b, "value") }
+                                let dt = config.plain_text(j_str(b, "date"), 16u64)
+                                if v_fb > 0.0 {
+                                    if s.chart_primary.len() == 0u64 {
+                                        first_date = dt.clone()
+                                        min_close = v_fb
+                                        max_close = v_fb
+                                    } else {
+                                        if v_fb < min_close { min_close = v_fb }
+                                        if v_fb > max_close { max_close = v_fb }
+                                    }
+                                    last_date = dt
+                                    s.chart_primary.push(v_fb)
+                                }
+                            }
+                            idx += 1u64
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+
+    if price <= 0.0 && s.chart_primary.len() > 0u64 {
+        price = s.chart_primary[s.chart_primary.len() - 1u64]
+    }
+
+    // Derive 24h/1d delta if quote.changePct was omitted
+    let eff_delta = chg24
+    let eff_delta_lbl = "24h"
+    if !has_chg24 {
+        let cn = s.chart_primary.len()
+        let derived = false
+        if cn >= 2u64 {
+            let cur = s.chart_primary[cn - 1u64]
+            let prev = s.chart_primary[cn - 2u64]
+            if prev > 0.0 && cur != prev {
+                eff_delta = ((cur - prev) / prev) * 100.0
+                eff_delta_lbl = "24h"
+                derived = true
+            }
+        }
+        if !derived && has_p_chg {
+            eff_delta = p_chg
+            eff_delta_lbl = "${p_days}d"
+        } else if !derived && cn >= 2u64 && s.chart_primary[0u64] > 0.0 {
+            eff_delta = ((s.chart_primary[cn - 1u64] - s.chart_primary[0u64]) / s.chart_primary[0u64]) * 100.0
+            eff_delta_lbl = "${p_days}d"
+        }
+    }
+
+    if !has_p_chg && s.chart_primary.len() >= 2u64 && s.chart_primary[0u64] > 0.0 {
+        p_chg = ((s.chart_primary[s.chart_primary.len() - 1u64] - s.chart_primary[0u64]) / s.chart_primary[0u64]) * 100.0
+        has_p_chg = true
+    }
+
+    // Chart color: green on positive delta, urgent red on negative delta
+    s.chart_tone = if eff_delta > 0.005 {
+        TONE_GREEN
+    } else if eff_delta < -0.005 {
+        TONE_URGENT
+    } else {
+        base_accent
+    }
+
+    if s.chart_primary.len() > 1u64 && max_close > 0.0 {
+        let span = max_close - min_close
+        let pad = if span > 0.0 { span * 0.06 } else { max_close * 0.02 }
+        s.chart_min = if min_close > pad { min_close - pad } else { 0.0 }
+        s.chart_max = max_close + pad
+    }
+
+    s.subtitle = "${source} · ${pair}"
+    s.extra_str_b = pair.clone()
+
+    if price > 0.0 {
+        let d_tone = if eff_delta > 0.005 { TONE_GREEN } else if eff_delta < -0.005 { TONE_URGENT } else { TONE_MUTED }
+        s.kpis.push(make_kpi("Price", format_usd_price(price, is_btc), base_accent))
+        s.kpis.push(make_kpi(eff_delta_lbl, format_signed_pct(eff_delta), d_tone))
+        if has_pos {
+            let pl_tone = if pos_upnl > 0.005 { TONE_GREEN } else if pos_upnl < -0.005 { TONE_URGENT } else { TONE_MUTED }
+            s.kpis.push(make_kpi("Holdings", format_gbp(pos_val), TONE_FG))
+            s.kpis.push(make_kpi("P/L", format_signed_pct(pos_upnl), pl_tone))
+        } else {
+            let hi_disp = if high24 > 0.0 { high24 } else { p_high }
+            let lo_disp = if low24 > 0.0 { low24 } else { p_low }
+            s.kpis.push(make_kpi("High", format_usd_compact(hi_disp, is_btc), TONE_CYAN))
+            s.kpis.push(make_kpi("Low", format_usd_compact(lo_disp, is_btc), TONE_MUTED))
+        }
+    } else {
+        s.subtitle = "No cache"
+        s.kpis.push(make_kpi("Price", "—", TONE_MUTED))
+    }
+
+    // Secondary holdings / 24h range detail line
+    let sub_meta = ""
+    if has_pos {
+        let qty_s = if is_btc {
+            "${format_qty_fixed(pos_qty, if pos_qty < 0.1 { 4 } else { 3 })} BTC"
+        } else {
+            "${format_qty_fixed(pos_qty, 2)} sh"
+        }
+        sub_meta.push(qty_s)
+        if pos_avg > 0.0 {
+            sub_meta.push(" · Avg ${format_usd_price(pos_avg, is_btc)}")
+        }
+        if high24 > 0.0 && low24 > 0.0 {
+            sub_meta.push(" · 24h ${format_usd_compact(low24, is_btc)}–${format_usd_compact(high24, is_btc)}")
+        } else if pos_cost > 0.0 {
+            sub_meta.push(" · Cost ${format_gbp(pos_cost)}")
+        }
+    } else if high24 > 0.0 && low24 > 0.0 {
+        sub_meta.push("24h ${format_usd_price(low24, is_btc)} – ${format_usd_price(high24, is_btc)}")
+        if vol24 > 0.0 {
+            sub_meta.push(" · Vol ${format_commas(info_round_i64(vol24))}")
+        }
+    }
+    s.extra_str_a = sub_meta
+
+    // Chart header labels (compact so they stay crisp even on narrow 42-col popouts)
+    if has_p_chg {
+        s.chart_label_l = "${p_days}d ${format_signed_pct(p_chg)}"
+    } else if first_date.len() > 0u64 && last_date.len() > 0u64 {
+        s.chart_label_l = "${format_iso_short_date(first_date)}–${format_iso_short_date(last_date)}"
+    } else {
+        s.chart_label_l = "${p_days}d Close"
+    }
+    if max_close > 0.0 {
+        s.chart_label_r = "${format_usd_compact(min_close, is_btc)}–${format_usd_compact(max_close, is_btc)}"
+    } else {
+        s.chart_label_r = source.clone()
+    }
+
+    // News headlines
+    let news_rows: Vec<RowItem> = []
+    let news = read_optional("${s.paths.cache_dir}/stocks/bar/${news_file}")
+    let nt = news.trim_view()
+    if nt.len() > 0u64 {
+        let nd: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(nt)?) } catch { std.json.Bad { .. } => .None }
+        match nd {
+            .Some(doc_n) => {
+                let root = doc_n.root()
+                let arr_opt = if root.is_array() { Option.Some(root) } else { root.get("items") }
+                match arr_opt {
+                    .Some(arr) => {
+                        if arr.is_array() {
+                            let it = arr.elems()
+                            while it.next(arr) is .Some(item) {
+                                if news_rows.len() >= 8u64 { break }
+                                let title = config.plain_text(j_str(item, "title"), 72u64)
+                                let url = config.sanitize_https_url(j_str(item, "url"))
+                                let nsrc = config.plain_text(j_str(item, "source"), 20u64)
+                                if title.len() > 0u64 {
+                                    news_rows.push(make_row(
+                                        url.clone(),
+                                        "󰎕",
+                                        title,
+                                        nsrc,
+                                        if url.len() > 0u64 { "Web" } else { "" },
+                                        TONE_BLUE,
+                                        if url.len() > 0u64 { "url" } else { "none" },
+                                        false,
+                                        false,
+                                    ))
+                                }
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+
+    // Stats / Position rows
+    let stat_rows: Vec<RowItem> = []
+    if has_pos {
+        let qty_lbl = if is_btc {
+            "${format_qty_fixed(pos_qty, if pos_qty < 0.1 { 4 } else { 3 })} BTC"
+        } else {
+            "${format_qty_fixed(pos_qty, 2)} shares"
+        }
+        let avg_meta = if pos_avg > 0.0 { "${qty_lbl} · avg ${format_usd_price(pos_avg, is_btc)}" } else { qty_lbl }
+        let pl_tone = if pos_upnl > 0.005 { TONE_GREEN } else if pos_upnl < -0.005 { TONE_URGENT } else { TONE_MUTED }
+        let val_bdg = if pos_upnl_gbp > 0.01 {
+            "${format_gbp(pos_val)} (+£${info_round_i64(pos_upnl_gbp)})"
+        } else if pos_upnl_gbp < -0.01 {
+            "${format_gbp(pos_val)} (-£${info_round_i64(-pos_upnl_gbp)})"
+        } else {
+            format_gbp(pos_val)
+        }
+        stat_rows.push(make_row("pos", if is_btc { "󰠓" } else { "󰘚" }, "Holdings", avg_meta, val_bdg, pl_tone, "none", false, false))
+    }
+    if high24 > 0.0 && low24 > 0.0 {
+        let vm = if vol24 > 0.0 { "Vol ${format_commas(info_round_i64(vol24))}" } else { "24h" }
+        stat_rows.push(make_row("r24", "󰄬", "24h Range", vm, "${format_usd_compact(low24, is_btc)}–${format_usd_compact(high24, is_btc)}", TONE_CYAN, "none", false, false))
+    }
+    if p_high > 0.0 && p_low > 0.0 {
+        let pt = if p_chg > 0.005 { TONE_GREEN } else if p_chg < -0.005 { TONE_URGENT } else { TONE_MUTED }
+        let pm = if has_p_chg { format_signed_pct(p_chg) } else { "${p_days}d" }
+        stat_rows.push(make_row("r30", "󰕮", "${p_days}d Range", pm, "${format_usd_compact(p_low, is_btc)}–${format_usd_compact(p_high, is_btc)}", pt, "none", false, false))
+    }
+
+    if news_rows.len() > 0u64 {
+        s.sections.push(make_section("News", "${news_rows.len()}", s.chart_tone, move news_rows))
+    }
+    if stat_rows.len() > 0u64 {
+        s.sections.push(make_section("Position & Stats", "${stat_rows.len()}", base_accent, move stat_rows))
+    }
+
+    s.actions.push(make_action("market-refresh", "Refresh", "r", false, TONE_CYAN, "refresh"))
+    if s.sections.len() > 0u64 && s.sections[0u64].title == "News" && s.sections[0u64].rows.len() > 0u64 {
+        s.actions.push(make_action("market-open", "Open Article", "o", false, TONE_BLUE, "open"))
+    }
+    s.status = "Enter open · r sync · q quit"
+
+    // Throttle background refresh script: run on initial load and every 6th poll (~30s)
+    if !s.loaded || (s.extra_u64_a % 6u64 == 0u64) {
+        spawn_market_refresh(s.paths.evoshell_root, is_btc)
+    }
+    s.extra_u64_a = s.extra_u64_a.wrapping_add(1u64)
+}
+
+// ---- 4. Weather (`PANEL_WEATHER`) ----
+
+priv fn load_weather(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
+    clear_panel_slots(mut s)
+    s.chart_primary = []
+    s.chart_secondary = []
+    s.chart_split = false
+    s.chart_min = 0.0
+    s.chart_max = 0.0
+    s.extra_str_a = ""
+    s.extra_str_b = ""
+
+    let loc_name = "Derby"
+    let lat: f64 = 52.92277
+    let lon: f64 = -1.47663
+    let loc_raw = read_optional("${s.paths.state_dir}/weather/location.json")
+    let lt = loc_raw.trim_view()
+    if lt.len() > 0u64 {
+        let ld: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(lt)?) } catch { std.json.Bad { .. } => .None }
+        match ld {
+            .Some(d) => {
+                let root = d.root()
+                let name = config.plain_text(j_str(root, "name"), 32u64)
+                if name.len() > 0u64 { loc_name = name }
+                let la = j_f64(root, "latitude")
+                let lo = j_f64(root, "longitude")
+                if la != 0.0 || lo != 0.0 {
+                    lat = la
+                    lon = lo
+                }
+            },
+            .None => {},
+        }
+    }
+    s.extra_str_c = loc_name.clone()
+
+    // Load cached RainViewer precipitation radar grid and refresh asynchronously when stale/missing
+    let radar_raw = read_optional("${s.paths.cache_dir}/weather/weather-radar.json")
+    s.radar = parse_radar_json(radar_raw, lat, lon)
+    if !s.loaded {
+        spawn_weather_radar_refresh(s.paths.evoshell_root, lat, lon)
+    }
+
+    let cur_raw = read_optional("${s.paths.cache_dir}/weather/current.json")
+    let hr_raw = read_optional("${s.paths.cache_dir}/weather/hourly.json")
+
+    let hr_t = hr_raw.trim_view()
+    let cur_t = cur_raw.trim_view()
+    let d_opt: Option<std.json.Doc> = if hr_t.len() > 0u64 {
+        let parsed_hr: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(hr_t)?) } catch { std.json.Bad { .. } => .None }
+        match move parsed_hr {
+            .Some(dh) => .Some(move dh),
+            .None => if cur_t.len() > 0u64 {
+                try { Option.Some(std.json.Doc.parse(cur_t)?) } catch { std.json.Bad { .. } => .None }
+            } else { .None },
+        }
+    } else if cur_t.len() > 0u64 {
+        try { Option.Some(std.json.Doc.parse(cur_t)?) } catch { std.json.Bad { .. } => .None }
+    } else {
+        .None
+    }
+
+    if hr_t.len() == 0u64 && cur_t.len() == 0u64 {
+        s.subtitle = loc_name.clone()
+        s.kpis.push(make_kpi("Temp", "—", TONE_YELLOW))
+        s.kpis.push(make_kpi("Feels", "—", TONE_ORANGE))
+        s.kpis.push(make_kpi("Wind", "—", TONE_CYAN))
+        s.kpis.push(make_kpi("Hum", "—", TONE_BLUE))
+        s.status = "r refresh · q quit"
+        if !s.loaded {
+            spawn_weather_hourly_refresh(s.paths.cache_dir, lat, lon)
+        }
+        return
+    }
+
+    let d = match move d_opt {
+        .Some(doc) => move doc,
+        .None => {
+            s.subtitle = loc_name.clone()
+            s.error = "Bad weather cache"
+            return
+        },
+    }
+    let doc = d.root()
+
+    let temp_c: i64 = 0
+    let feels_c: i64 = 0
+    let wind_kmh: i64 = 0
+    let humidity: i64 = 0
+    let wmo_code: i64 = 3
+    let is_day = true
+    let cur_time = ""
+    let has_cur = false
+    match doc.get("current") {
+        .Some(c) => {
+            temp_c = info_round_i64(j_f64(c, "temperature_2m"))
+            feels_c = info_round_i64(j_f64(c, "apparent_temperature"))
+            wind_kmh = info_round_i64(j_f64(c, "wind_speed_10m"))
+            humidity = j_i64(c, "relative_humidity_2m")
+            wmo_code = j_i64(c, "weather_code")
+            is_day = j_i64(c, "is_day") != 0
+            cur_time = j_str(c, "time")
+            has_cur = true
+        },
+        .None => {},
+    }
+
+    let cond = weather_condition_name(wmo_code)
+    let glyph = weather_glyph(wmo_code, is_day)
+    let temp_tone = if temp_c >= 24 { TONE_ORANGE } else if temp_c <= 5 { TONE_CYAN } else { TONE_YELLOW }
+
+    s.subtitle = "${loc_name} · ${cond}"
+    if has_cur {
+        s.kpis.push(make_kpi("Temp", "${temp_c}°C", temp_tone))
+        s.kpis.push(make_kpi("Feels", "${feels_c}°C", TONE_ORANGE))
+        s.kpis.push(make_kpi("Wind", "${wind_kmh} km/h", TONE_CYAN))
+        s.kpis.push(make_kpi("Hum", "${humidity}%", TONE_BLUE))
+    }
+
+    // Parse daily forecast & sun times
+    let sunrise = ""
+    let sunset = ""
+    let today_precip: i64 = -1
+    let today_uv: i64 = -1
+    let today_lo: f64 = temp_c.to_f64() - 3.0
+    let today_hi: f64 = temp_c.to_f64() + 3.0
+    let rows: Vec<RowItem> = []
+
+    match doc.get("daily") {
+        .Some(daily) => {
+            match daily.get("sunrise") {
+                .Some(arr) => match arr.at(0u64) {
+                    .Some(v) => { sunrise = short_time(v.as_str() ?? "") },
+                    .None => {},
+                },
+                .None => {},
+            }
+            match daily.get("sunset") {
+                .Some(arr) => match arr.at(0u64) {
+                    .Some(v) => { sunset = short_time(v.as_str() ?? "") },
+                    .None => {},
+                },
+                .None => {},
+            }
+            let times = daily.get("time")
+            let highs = daily.get("temperature_2m_max")
+            let lows = daily.get("temperature_2m_min")
+            let codes = daily.get("weather_code")
+            let precips = daily.get("precipitation_probability_max")
+            let uvs = daily.get("uv_index_max")
+
+            match (times, highs, lows) {
+                (.Some(tarr), .Some(harr), .Some(larr)) => {
+                    if tarr.is_array() {
+                        let n = tarr.len()
+                        let i: u64 = 0u64
+                        while i < n && i < 7u64 {
+                            let d_raw = match tarr.at(i) { .Some(v) => v.as_str() ?? "", .None => "" }
+                            let hi_f = match harr.at(i) { .Some(v) => v.as_f64() ?? (j_num_node(v).to_f64()), .None => 0.0 }
+                            let lo_f = match larr.at(i) { .Some(v) => v.as_f64() ?? (j_num_node(v).to_f64()), .None => 0.0 }
+                            let hi = info_round_i64(hi_f)
+                            let lo = info_round_i64(lo_f)
+                            let wc: i64 = match codes {
+                                .Some(carr) => match carr.at(i) { .Some(v) => j_num_node(v), .None => 3 },
+                                .None => 3,
+                            }
+                            let pp: i64 = match precips {
+                                .Some(parr) => match parr.at(i) { .Some(v) => j_num_node(v), .None => -1 },
+                                .None => -1,
+                            }
+                            if i == 0u64 {
+                                today_lo = lo_f
+                                today_hi = hi_f
+                                today_precip = pp
+                                today_uv = match uvs {
+                                    .Some(uarr) => match uarr.at(0u64) { .Some(v) => j_num_node(v), .None => -1 },
+                                    .None => -1,
+                                }
+                            }
+                            let day_lbl = if i == 0u64 {
+                                "Today · ${format_iso_short_date(d_raw)}"
+                            } else {
+                                format_iso_day_and_date(d_raw)
+                            }
+                            let d_cond = weather_condition_name(wc)
+                            let meta = if pp >= 0 { "${d_cond} · ☂ ${pp}%" } else { d_cond }
+                            let b_tone = if hi >= 24 { TONE_ORANGE } else if hi >= 12 { TONE_YELLOW } else { TONE_CYAN }
+                            rows.push(make_row(
+                                d_raw,
+                                weather_glyph(wc, true),
+                                day_lbl,
+                                meta,
+                                "${lo}° / ${hi}°",
+                                b_tone,
+                                "none",
+                                i == 0u64,
+                                false,
+                            ))
+                            i += 1u64
+                        }
+                    }
+                },
+                _ => {},
+            }
+        },
+        .None => {},
+    }
+
+    // Extract 24h hourly temperature series into `s.chart_primary`
+    let has_real_hourly = false
+    match doc.get("hourly") {
+        .Some(hr) => match hr.get("temperature_2m") {
+            .Some(tarr) => {
+                if tarr.is_array() && tarr.len() > 1u64 {
+                    let start_idx: u64 = 0u64
+                    if cur_time.len() >= 13u64 {
+                        let cur_hr: view str = cur_time[0u64..13u64]
+                        match hr.get("time") {
+                            .Some(htarr) => {
+                                if htarr.is_array() {
+                                    for hi in 0u64..htarr.len() {
+                                        let ts = match htarr.at(hi) { .Some(v) => v.as_str() ?? "", .None => "" }
+                                        if ts.starts_with(cur_hr) {
+                                            start_idx = hi
+                                            break
+                                        }
+                                    }
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                    let count: u64 = 0u64
+                    let idx = start_idx
+                    while idx < tarr.len() && count < 24u64 {
+                        let v = match tarr.at(idx) {
+                            .Some(n) => n.as_f64() ?? (j_num_node(n).to_f64()),
+                            .None => temp_c.to_f64(),
+                        }
+                        s.chart_primary.push(v)
+                        idx += 1u64
+                        count += 1u64
+                    }
+                    has_real_hourly = s.chart_primary.len() > 2u64
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+
+    // Instant diurnal curve fallback when hourly cache has not populated yet
+    if !has_real_hourly && has_cur {
+        let cur_h = if cur_time.len() >= 13u64 { parse_2d_at(cur_time, 11u64) } else { 12 }
+        let mid = (today_lo + today_hi) * 0.5
+        let amp = if today_hi > today_lo { (today_hi - today_lo) * 0.5 } else { 2.0 }
+        for step in 0u64..24u64 {
+            let h = (cur_h + step.to_i64()) % 24
+            // Peak around 15:00, trough around 03:00
+            let phase = ((h - 15).to_f64() / 24.0) * 6.28318530718
+            let est = mid + amp * std.f64.cos(phase)
+            s.chart_primary.push(if step == 0u64 { temp_c.to_f64() } else { est })
+        }
+    }
+
+    // Compute padded temperature chart bounds & labels
+    if s.chart_primary.len() > 1u64 {
+        let lo_c = s.chart_primary[0u64]
+        let hi_c = s.chart_primary[0u64]
+        for i in 1u64..s.chart_primary.len() {
+            let v = s.chart_primary[i]
+            if v < lo_c { lo_c = v }
+            if v > hi_c { hi_c = v }
+        }
+        s.chart_min = lo_c - 1.0
+        s.chart_max = hi_c + 1.0
+        s.chart_tone = if hi_c >= 24.0 { TONE_ORANGE } else if hi_c <= 6.0 { TONE_CYAN } else { TONE_YELLOW }
+        s.chart_label_l = if has_real_hourly { "24h Hourly Temp" } else { "24h Temp Curve" }
+        s.chart_label_r = "Lo ${info_round_i64(lo_c)}°C · Hi ${info_round_i64(hi_c)}°C"
+    }
+
+    // Condition + sun + precip/UV summary line
+    let info_line = "${glyph} ${cond}"
+    if sunrise.len() > 0u64 && sunset.len() > 0u64 {
+        info_line.push("  ·  ☀ ${sunrise}  ☾ ${sunset}")
+    }
+    if today_precip >= 0 {
+        info_line.push("  ·  ☂ ${today_precip}%")
+    }
+    if today_uv >= 0 {
+        info_line.push("  ·  UV ${today_uv}")
+    }
+    s.extra_str_a = info_line
+    s.extra_str_b = if sunrise.len() > 0u64 { "☀ ${sunrise} · ☾ ${sunset}" } else { "" }
+
+    s.sections.push(make_section("Forecast", "${rows.len()}d", TONE_CYAN, move rows))
+    s.actions.push(make_action("weather-refresh", "Refresh", "r", false, TONE_CYAN, "refresh"))
+    s.status = "r refresh · q quit"
+
+    // Fetch enriched hourly/7-day Open-Meteo cache once on open if missing
+    if !has_real_hourly && !s.loaded {
+        spawn_weather_hourly_refresh(s.paths.cache_dir, lat, lon)
+    }
+}
+
+// ---- 5. Calendar (`PANEL_CALENDAR`) ----
+
+priv fn load_calendar(mut s: PanelState) needs { std.sys.Clock } {
+    clear_panel_slots(mut s)
+    s.chart_primary = []
+    s.chart_secondary = []
+    let wall = std.sys.Clock.wall().ns
+    let secs = wall / 1_000_000_000
+    let local_secs = secs + zone_offset(wall)
+    let days = if local_secs >= 0 { local_secs / 86400 } else { (local_secs - 86399) / 86400 }
+    let (y, m, d) = civil_from_days_cal(days)
+
+    if s.today_year == 0 || s.cal_year == 0 {
+        s.cal_year = y
+        s.cal_month = m
+    }
+    s.today_year = y
+    s.today_month = m
+    s.today_day = d
+
+    let day_secs = ((local_secs % 86400) + 86400) % 86400
+    let hh = day_secs / 3600
+    let mm = (day_secs % 3600) / 60
+    let wday = monday_wday_from_days(days)
+    let jan1 = days_from_civil(y, 1, 1)
+    let doy: i64 = (days - jan1) + 1
+    let diy: i64 = if is_leap_year_cal(y) { 366 } else { 365 }
+
+    s.clock_text = "${pad2(hh)}:${pad2(mm)}"
+    s.date_text = "${short_month_name(m)} ${d}, ${y}"
+    s.subtitle = "${s.clock_text} · ${s.date_text}"
+    s.extra_str_a = "${weekday_long_mon0(wday)} · Day ${doy}/${diy}"
+    s.extra_str_b = "${month_name(s.cal_month)} ${s.cal_year}"
+    s.extra_i64_a = doy
+    s.extra_i64_b = diy
+
+    s.actions.push(make_action("cal-prev", "Prev", "h", false, TONE_BLUE, "prev"))
+    s.actions.push(make_action("cal-today", "Today", "t", s.cal_year == s.today_year && s.cal_month == s.today_month, TONE_ACCENT, "today"))
+    s.actions.push(make_action("cal-next", "Next", "l", false, TONE_BLUE, "next"))
+
+    s.status = "←/→ month · ↑/↓ year · t today · q quit"
+}
+
+pub fn step_calendar(mut s: PanelState, delta: i64) needs { std.sys.Clock } {
+    let m = s.cal_month + delta
+    let y = s.cal_year
+    while m < 1 {
+        m += 12
+        y -= 1
+    }
+    while m > 12 {
+        m -= 12
+        y += 1
+    }
+    s.cal_month = m
+    s.cal_year = y
+    load_calendar(mut s)
+}
+
+pub fn calendar_today(mut s: PanelState) needs { std.sys.Clock } {
+    if s.today_year > 0 {
+        s.cal_year = s.today_year
+        s.cal_month = s.today_month
+    }
+    load_calendar(mut s)
+}
+
+// ---- Info Domain Entrypoints ----
+
+pub fn refresh_info_panel(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if s.panel == PANEL_SECMON { load_secmon(mut s) }
+    else if s.panel == PANEL_BTC { load_market(mut s, true) }
+    else if s.panel == PANEL_SPCX { load_market(mut s, false) }
+    else if s.panel == PANEL_WEATHER { load_weather(mut s) }
+    else if s.panel == PANEL_CALENDAR { load_calendar(mut s) }
+}
+
+pub fn activate_info_row(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let item = match row_at_flat(s, s.selected) {
+        .Some(it) => it,
+        .None => return,
+    }
+    if item.action == "url" {
+        open_url(item.key)
+    } else if item.action == "secmon-agent" {
+        spawn_secmon_agent(s.paths.evoshell_root)
+    }
+}
+
+pub fn run_info_action(mut s: PanelState, id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if id == "secmon-agent" {
+        spawn_secmon_agent(s.paths.evoshell_root)
+    } else if id == "secmon-report" {
+        open_url(s.extra_str_a)
+    } else if id == "secmon-refresh" {
+        load_secmon(mut s)
+    } else if id == "market-refresh" {
+        let is_btc = s.panel == PANEL_BTC
+        spawn_market_refresh(s.paths.evoshell_root, is_btc)
+        load_market(mut s, is_btc)
+    } else if id == "market-open" {
+        activate_info_row(mut s)
+    } else if id == "weather-refresh" {
+        let loc_raw = read_optional("${s.paths.state_dir}/weather/location.json")
+        let lat: f64 = 52.92277
+        let lon: f64 = -1.47663
+        let lt = loc_raw.trim_view()
+        if lt.len() > 0u64 {
+            let ld: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(lt)?) } catch { std.json.Bad { .. } => .None }
+            match ld {
+                .Some(d) => {
+                    let la = j_f64(d.root(), "latitude")
+                    let lo = j_f64(d.root(), "longitude")
+                    if la != 0.0 || lo != 0.0 {
+                        lat = la
+                        lon = lo
+                    }
+                },
+                .None => {},
+            }
+        }
+        spawn_weather_hourly_refresh(s.paths.cache_dir, lat, lon)
+        spawn_weather_radar_refresh(s.paths.evoshell_root, lat, lon)
+        load_weather(mut s)
+    } else if id == "cal-prev" {
+        step_calendar(mut s, -1)
+    } else if id == "cal-next" {
+        step_calendar(mut s, 1)
+    } else if id == "cal-prev-yr" {
+        step_calendar(mut s, -12)
+    } else if id == "cal-next-yr" {
+        step_calendar(mut s, 12)
+    } else if id == "cal-today" {
+        calendar_today(mut s)
+    }
+}
+
+pub fn info_hotkey(mut s: PanelState, code: u32) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if s.panel == PANEL_SECMON {
+        if code == 111u32 || code == 79u32 {
+            spawn_secmon_agent(s.paths.evoshell_root)
+            return true
+        }
+        if code == 119u32 || code == 87u32 {
+            open_url(s.extra_str_a)
+            return true
+        }
+    }
+    if s.panel == PANEL_BTC || s.panel == PANEL_SPCX {
+        if code == 111u32 || code == 79u32 {
+            activate_info_row(mut s)
+            return true
+        }
+    }
+    false
+}
+
+pub fn info_back(mut s: PanelState) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let _ = s
+    false
+}
+
+pub fn info_adjust(mut s: PanelState, delta: i64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let _ = s
+    let _ = delta
+}
+
+pub fn info_set_meter(mut s: PanelState, pct: i64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let _ = s
+    let _ = pct
+}
+
+pub fn info_toggle_mute(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let _ = s
+}
+
+pub fn info_submit_input(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let _ = s
+}

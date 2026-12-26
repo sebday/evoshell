@@ -22,7 +22,7 @@ hl.on("hyprland.start", function()
 	hl.exec_cmd("systemctl --user set-environment XCURSOR_THEME=Vimix-cursors XCURSOR_SIZE=24")
 	hl.exec_cmd("systemctl --user start evoshell.service")
 	hl.exec_cmd("systemctl --user start evobar.service")
-	hl.exec_cmd("systemctl --user start evo-overlays.service")
+	hl.exec_cmd("systemctl --user start evodesk.service")
 	-- logind powers off on the power button unless the session holds this lock.
 	-- The XF86PowerOff bind then opens the evoshell power menu instead.
 	hl.exec_cmd("systemd-inhibit --what=handle-power-key --who=hyprland --why=power-menu --mode=block sleep infinity")

@@ -310,7 +310,7 @@ int main(void) {
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
-    /* Auto-exit when parent evo-overlays exits */
+    /* Auto-exit when parent evodesk exits */
     prctl(PR_SET_PDEATHSIG, SIGTERM);
 
     DBusError err;

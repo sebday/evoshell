@@ -1,5 +1,5 @@
 /*
- * evo-lock C shim: Wayland ext-session-lock-v1 + wl_shm + Cairo + xkbcommon + libpam.
+ * evolock C shim: Wayland ext-session-lock-v1 + wl_shm + Cairo + xkbcommon + libpam.
  * Locks all connected (and hotplugged) outputs simultaneously, authenticates via PAM
  * on a worker thread so rendering never stalls, explicit_bzero's all secret bytes
  * immediately after verification, and unlocks cleanly on PAM_SUCCESS.
@@ -102,7 +102,7 @@ static double ch_g(uint32_t rgb) { return ((rgb >> 8) & 0xFF) / 255.0; }
 static double ch_b(uint32_t rgb) { return (rgb & 0xFF) / 255.0; }
 
 static int create_shm_file(size_t size) {
-    int fd = memfd_create("evo-lock-shm", MFD_CLOEXEC);
+    int fd = memfd_create("evolock-shm", MFD_CLOEXEC);
     if (fd < 0) return -1;
     if (ftruncate(fd, (off_t)size) < 0) {
         close(fd);
@@ -166,7 +166,7 @@ static bool verify_pam_password(const char *user, const char *pam_dir, const cha
     int rc = PAM_AUTH_ERR;
 
     if (pam_dir && pam_dir[0]) {
-        rc = pam_start_confdir("evo-lock-password", user, &conv, pam_dir, &pamh);
+        rc = pam_start_confdir("evolock-password", user, &conv, pam_dir, &pamh);
     }
     if (rc != PAM_SUCCESS || !pamh) {
         if (pamh) { pam_end(pamh, rc); pamh = NULL; }
@@ -666,7 +666,7 @@ int32_t evo_lock_pam_ready(const uint8_t *pam_dir, uint64_t pam_dir_len) {
     if (pam_dir && pam_dir_len > 0 && pam_dir_len < 480) {
         char path[512];
         memcpy(path, pam_dir, (size_t)pam_dir_len);
-        snprintf(path + pam_dir_len, sizeof(path) - (size_t)pam_dir_len, "/evo-lock-password");
+        snprintf(path + pam_dir_len, sizeof(path) - (size_t)pam_dir_len, "/evolock-password");
         if (access(path, R_OK) == 0) return 1;
     }
     return access("/etc/pam.d/login", R_OK) == 0 ? 1 : 0;
@@ -751,7 +751,7 @@ int32_t evo_lock_run(
         if (app.outputs[i].in_use) active_outputs++;
     }
     if (!app.lock_mgr || !app.compositor || !app.shm || active_outputs == 0) {
-        fprintf(stderr, "evo-lock: missing Wayland lock manager or outputs\n");
+        fprintf(stderr, "evolock: missing Wayland lock manager or outputs\n");
         ret = -5;
         goto cleanup;
     }

@@ -1,0 +1,955 @@
+namespace evopanel
+
+// ---- System Views (`network`, `wifi`, `bluetooth`, `display`, `battery`) ----
+// Exclusively owned by Stage 2 worker `panel-system`.
+
+priv fn draw_empty_body(mut v: tui.View<Msg>, s: PanelState, fallback_msg: str) {
+    let pal = s.pal
+    let muted = evotui.muted_text(pal)
+    v.col(tui.Box {
+        background: pal.bg,
+        width: .Fill,
+        height: .Fill,
+        justify: .Center,
+        align: .Center,
+    }) { mut v =>
+        let msg = if s.loading && !s.loaded {
+            "${evotui.spinner_frame(s.spinner_tick)} Loading ${s.title}…"
+        } else if s.error.len() > 0u64 {
+            s.error.clone()
+        } else {
+            fallback_msg.clone()
+        }
+        let col = if s.error.len() > 0u64 { pal.urgent } else { muted }
+        v.text(msg, tui.TextOptions { foreground: col, background: pal.bg, width: .Fill, align: .Center })
+    }
+}
+
+// ---- 1. Network View (`¹Network` + Braille Chart + `²Interfaces`) ----
+
+priv fn draw_network_panel(s: PanelState, mut v: tui.View<Msg>) {
+    let cols = v.width()
+    let rows = v.height()
+    let pal = s.pal
+    let muted = evotui.muted_text(pal)
+    let hue = tone_color(pal, TONE_CYAN)
+    let inner_w: u16 = if cols > 4u16 { cols - 4u16 } else { 20u16 }
+    let scroll_w: u16 = if cols > 5u16 { cols - 5u16 } else { 20u16 }
+    let has_rows = total_row_count(s) > 0u64
+
+    v.col_keyed("panel_root", tui.Box {
+        background: pal.bg,
+        width: .Fill,
+        height: .Fill,
+    }) { mut v =>
+        let hdr_focused = s.focused_section == 0u8
+        v.col_keyed("panel_header", tui.Box {
+            background: pal.bg,
+            border: .Rounded,
+            border_color: evotui.border_color(pal, hue, hdr_focused),
+            padding: tui.Insets.x(1u8),
+            width: .Fill,
+            height: .Hug,
+        }) { mut v =>
+            if s.kpis.len() > 0u64 {
+                draw_kpi_strip(mut v, s, inner_w)
+            }
+            if s.extra_str_c.len() > 0u64 && rows >= 16u16 {
+                let info_s = evotui.truncate_width(s.extra_str_c, inner_w.to_u64())
+                v.text(info_s, tui.TextOptions { foreground: muted, background: pal.bg, width: .Fill })
+            }
+            if s.meter_show {
+                v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: pal.bg })
+                draw_meter_bar(mut v, s, inner_w)
+            }
+            if s.chart_primary.len() > 1u64 {
+                let ch: u16 = if rows >= 24u16 { 5u16 } else if rows >= 19u16 { 4u16 } else if rows >= 15u16 { 3u16 } else { 2u16 }
+                v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: pal.bg })
+                draw_braille_chart_canvas(mut v, s, ch)
+            }
+            if s.actions.len() > 0u64 {
+                v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: pal.bg })
+                draw_action_chips(mut v, s, inner_w)
+            }
+        }
+
+        let body_focused = s.focused_section == 1u8
+        v.col_keyed("panel_body", tui.Box {
+            background: pal.bg,
+            border: .Rounded,
+            border_color: evotui.border_color(pal, hue, body_focused),
+            padding: tui.Insets.x(1u8),
+            width: .Fill,
+            height: .Fill,
+        }) { mut v =>
+            if !has_rows {
+                draw_empty_body(mut v, s, "No network interfaces detected")
+                return
+            }
+            v.scroll("panel_scroll", tui.Scroll {
+                background: pal.bg,
+                offset_y: s.scroll,
+                width: .Fill,
+                height: .Fill,
+                scrollbar: true,
+            }) { mut v =>
+                v.col_keyed("panel_rows", tui.Box {
+                    background: pal.bg,
+                    width: .Fill,
+                    height: .Hug,
+                }) { mut v =>
+                    let n = total_row_count(s)
+                    for i in 0u64..n {
+                        if row_at_flat(s, i) is .Some(it) {
+                            draw_item_row(mut v, i, it, s, scroll_w)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- 2. Wi-Fi View (`¹Wi-Fi` + Inline Password Input + `²Networks`) ----
+
+priv fn draw_wifi_row(mut v: tui.View<Msg>, flat_idx: u64, item: RowItem, s: PanelState, scroll_w: u16) {
+    let pal = s.pal
+    let muted = evotui.muted_text(pal)
+    let hue = tone_color(pal, TONE_BLUE)
+    let is_sel = flat_idx == s.selected
+    let row_bg = if is_sel { pal.selection_bg } else { pal.bg }
+    let hbg = if is_sel { row_bg } else { evotui.hover_bg(pal) }
+    let cell_bg = tui.Color.default()
+
+    let (active, saved, secured, signal, ssid) = decode_wifi_row_key(item.key)
+    let bars = wifi_signal_bars(signal)
+    let bar_col = tone_color(pal, wifi_signal_tone(signal))
+    let badge_col = tone_color(pal, item.badge_tone)
+
+    let badge_txt = if item.badge.len() > 0u64 { " ${item.badge} " } else { "" }
+    let badge_w: u64 = if badge_txt.len() > 0u64 { std.text.str_width(badge_txt) } else { 0u64 }
+    let iw = scroll_w.to_u64()
+    let show_meta = item.meta.len() > 0u64 && iw > badge_w + 26u64
+    let meta_s = if show_meta {
+        let cap: u64 = if iw > badge_w + 34u64 { 16u64 } else { 10u64 }
+        evotui.truncate_width(item.meta, cap)
+    } else {
+        ""
+    }
+    let meta_w: u64 = if meta_s.len() > 0u64 { std.text.str_width(meta_s) + 1u64 } else { 0u64 }
+    // Prefix: "▸ " (2) + bars (4) + " " (1) + lock (2) = 9
+    let prefix_w: u64 = 9u64
+    let right_w = badge_w + meta_w + 1u64
+    let ssid_cap: u64 = if iw > prefix_w + right_w + 4u64 { iw - prefix_w - right_w } else { 6u64 }
+    let ssid_s = evotui.truncate_width(if ssid.len() > 0u64 { ssid.clone() } else { item.label.clone() }, ssid_cap)
+    let ssid_col = if active { pal.green } else if saved { pal.fg } else { pal.fg }
+    let lock_glyph = if secured { "󰌾 " } else { "  " }
+    let lock_col = if active { pal.green } else if secured { pal.yellow } else { muted }
+
+    v.row_keyed("row_${flat_idx}", tui.Box {
+        background: row_bg,
+        hover_background: hbg,
+        width: .Fill,
+        height: .Fixed { cells: 1u16 },
+        justify: .SpaceBetween,
+        gap: 1u8,
+    }) { mut v =>
+        v.on_hover(Msg.Hover { idx: flat_idx })
+        if secured && !saved && !active && is_sel {
+            v.on_click(Msg.StartInput { prompt: "Password for ${ssid}", masked: true, ctx: ssid.clone() })
+        } else {
+            v.on_click(Msg.Select { idx: flat_idx })
+        }
+
+        v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+            v.span(if is_sel { "▸ " } else { "  " }, tui.Style { foreground: hue, background: cell_bg, bold: true })
+            v.span("${bars} ", tui.Style { foreground: bar_col, background: cell_bg, bold: active })
+            v.span(lock_glyph, tui.Style { foreground: lock_col, background: cell_bg })
+            v.span(ssid_s, tui.Style { foreground: ssid_col, background: cell_bg, bold: is_sel || active })
+        }
+
+        if meta_s.len() > 0u64 || badge_w > 0u64 {
+            v.row(tui.Box { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 }, gap: 1u8 }) { mut v =>
+                if meta_s.len() > 0u64 {
+                    v.text(meta_s, tui.TextOptions { foreground: muted, background: cell_bg })
+                }
+                if badge_w > 0u64 {
+                    let bbg = chip_bg(pal, badge_col)
+                    v.box_keyed("bdg_${flat_idx}", tui.Box {
+                        background: bbg,
+                        width: .Fixed { cells: badge_w.to_u16() },
+                        height: .Fixed { cells: 1u16 },
+                    }) { mut v =>
+                        v.text(badge_txt, tui.TextOptions { foreground: badge_col, background: tui.Color.default(), width: .Fixed { cells: badge_w.to_u16() }, bold: true })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_wifi_panel(s: PanelState, mut v: tui.View<Msg>) {
+    let cols = v.width()
+    let pal = s.pal
+    let hue = tone_color(pal, TONE_BLUE)
+    let inner_w: u16 = if cols > 4u16 { cols - 4u16 } else { 20u16 }
+    let scroll_w: u16 = if cols > 5u16 { cols - 5u16 } else { 20u16 }
+    let has_rows = total_row_count(s) > 0u64
+
+    v.col_keyed("panel_root", tui.Box {
+        background: pal.bg,
+        width: .Fill,
+        height: .Fill,
+    }) { mut v =>
+        let hdr_focused = s.focused_section == 0u8 || s.input_active
+        v.col_keyed("panel_header", tui.Box {
+            background: pal.bg,
+            border: .Rounded,
+            border_color: evotui.border_color(pal, hue, hdr_focused),
+            padding: tui.Insets.x(1u8),
+            width: .Fill,
+            height: .Hug,
+        }) { mut v =>
+            if s.kpis.len() > 0u64 {
+                draw_kpi_strip(mut v, s, inner_w)
+            }
+            if s.actions.len() > 0u64 {
+                v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: pal.bg })
+                draw_action_chips(mut v, s, inner_w)
+            }
+            if s.input_active {
+                v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: pal.bg })
+                draw_input_bar(mut v, s, inner_w)
+            }
+        }
+
+        let body_focused = s.focused_section == 1u8 && !s.input_active
+        v.col_keyed("panel_body", tui.Box {
+            background: pal.bg,
+            border: .Rounded,
+            border_color: evotui.border_color(pal, hue, body_focused),
+            padding: tui.Insets.x(1u8),
+            width: .Fill,
+            height: .Fill,
+        }) { mut v =>
+            if !has_rows {
+                let empty_msg = if s.extra_i64_a == 0 {
+                    "No Wi-Fi adapter detected on this host"
+                } else if !s.extra_bool_a {
+                    "Wi-Fi radio is off — press t to enable"
+                } else {
+                    "No networks in range — press s to scan"
+                }
+                draw_empty_body(mut v, s, empty_msg)
+                return
+            }
+            v.scroll("panel_scroll", tui.Scroll {
+                background: pal.bg,
+                offset_y: s.scroll,
+                width: .Fill,
+                height: .Fill,
+                scrollbar: true,
+            }) { mut v =>
+                v.col_keyed("panel_rows", tui.Box {
+                    background: pal.bg,
+                    width: .Fill,
+                    height: .Hug,
+                }) { mut v =>
+                    let n = total_row_count(s)
+                    for i in 0u64..n {
+                        if row_at_flat(s, i) is .Some(it) {
+                            draw_wifi_row(mut v, i, it, s, scroll_w)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- 3. Bluetooth View (`¹Bluetooth` + `²Devices`) ----
+
+priv fn draw_bluetooth_panel(s: PanelState, mut v: tui.View<Msg>) {
+    let cols = v.width()
+    let pal = s.pal
+    let hue = tone_color(pal, TONE_BLUE)
+    let inner_w: u16 = if cols > 4u16 { cols - 4u16 } else { 20u16 }
+    let scroll_w: u16 = if cols > 5u16 { cols - 5u16 } else { 20u16 }
+    let has_rows = total_row_count(s) > 0u64
+
+    v.col_keyed("panel_root", tui.Box {
+        background: pal.bg,
+        width: .Fill,
+        height: .Fill,
+    }) { mut v =>
+        let hdr_focused = s.focused_section == 0u8
+        v.col_keyed("panel_header", tui.Box {
+            background: pal.bg,
+            border: .Rounded,
+            border_color: evotui.border_color(pal, hue, hdr_focused),
+            padding: tui.Insets.x(1u8),
+            width: .Fill,
+            height: .Hug,
+        }) { mut v =>
+            if s.kpis.len() > 0u64 {
+                draw_kpi_strip(mut v, s, inner_w)
+            }
+            if s.actions.len() > 0u64 {
+                v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: pal.bg })
+                draw_action_chips(mut v, s, inner_w)
+            }
+        }
+
+        let body_focused = s.focused_section == 1u8
+        v.col_keyed("panel_body", tui.Box {
+            background: pal.bg,
+            border: .Rounded,
+            border_color: evotui.border_color(pal, hue, body_focused),
+            padding: tui.Insets.x(1u8),
+            width: .Fill,
+            height: .Fill,
+        }) { mut v =>
+            if !has_rows {
+                let empty_msg = if !s.extra_bool_a {
+                    "Bluetooth is powered off — press p to turn on"
+                } else if s.extra_bool_b {
+                    "Scanning for nearby Bluetooth devices…"
+                } else {
+                    "No paired or discovered devices — press s to scan"
+                }
+                draw_empty_body(mut v, s, empty_msg)
+                return
+            }
+            v.scroll("panel_scroll", tui.Scroll {
+                background: pal.bg,
+                offset_y: s.scroll,
+                width: .Fill,
+                height: .Fill,
+                scrollbar: true,
+            }) { mut v =>
+                v.col_keyed("panel_rows", tui.Box {
+                    background: pal.bg,
+                    width: .Fill,
+                    height: .Hug,
+                }) { mut v =>
+                    let n = total_row_count(s)
+                    for i in 0u64..n {
+                        if row_at_flat(s, i) is .Some(it) {
+                            draw_item_row(mut v, i, it, s, scroll_w)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- 4. Displays View (`¹Displays` + `²Outputs` with Resolution/Hz/Scale Badges) ----
+
+priv fn draw_display_row(mut v: tui.View<Msg>, flat_idx: u64, item: RowItem, s: PanelState, scroll_w: u16, two_line: bool) {
+    let pal = s.pal
+    let muted = evotui.muted_text(pal)
+    let hue = tone_color(pal, TONE_MAGENTA)
+    let is_sel = flat_idx == s.selected
+    let row_bg = if is_sel { pal.selection_bg } else { pal.bg }
+    let hbg = if is_sel { row_bg } else { evotui.hover_bg(pal) }
+    let cell_bg = tui.Color.default()
+
+    let info = decode_display_row_key(item.key)
+    let badge_col = tone_color(pal, item.badge_tone)
+    let sc_txt = " ${format_scale_pct(info.scale_pct)}× "
+    let sc_w = std.text.str_width(sc_txt)
+    let st_txt = if item.badge.len() > 0u64 { " ${item.badge} " } else { "" }
+    let st_w = std.text.str_width(st_txt)
+    let mode_txt = if info.width > 0 && info.height > 0 {
+        "${info.width}×${info.height}@${info.hz}Hz"
+    } else {
+        ""
+    }
+    let iw = scroll_w.to_u64()
+    let ico_w = std.text.str_width(item.icon) + 1u64
+    let show_sc = iw > st_w + sc_w + 12u64
+    let eff_sc_w = if show_sc { sc_w } else { 0u64 }
+    let badges_w = eff_sc_w + (if st_w > 0u64 { if eff_sc_w > 0u64 { st_w + 1u64 } else { st_w } } else { 0u64 })
+    let show_mode = mode_txt.len() > 0u64 && iw > badges_w + std.text.str_width(mode_txt) + 14u64
+    let mode_w: u64 = if show_mode { std.text.str_width(mode_txt) + 1u64 } else { 0u64 }
+    let prefix_w = 2u64 + ico_w + 1u64
+    let name_cap: u64 = if iw > prefix_w + badges_w + mode_w + 2u64 { iw - prefix_w - badges_w - mode_w } else { 4u64 }
+    let name_s = evotui.truncate_width(item.label, name_cap)
+    let ico_col = if info.disabled { muted } else if info.focused { pal.magenta } else { pal.cyan }
+    let name_col = if info.disabled { muted } else { pal.fg }
+
+    if !two_line {
+        v.row_keyed("row_${flat_idx}", tui.Box {
+            background: row_bg,
+            hover_background: hbg,
+            width: .Fill,
+            height: .Fixed { cells: 1u16 },
+            justify: .SpaceBetween,
+            gap: 1u8,
+        }) { mut v =>
+            v.on_hover(Msg.Hover { idx: flat_idx })
+            v.on_click(Msg.Select { idx: flat_idx })
+            v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                v.span(if is_sel { "▸ " } else { "  " }, tui.Style { foreground: hue, background: cell_bg, bold: true })
+                v.span("${item.icon} ", tui.Style { foreground: ico_col, background: cell_bg, bold: info.focused })
+                v.span(name_s, tui.Style { foreground: name_col, background: cell_bg, bold: is_sel || info.focused })
+            }
+            v.row(tui.Box { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 }, gap: 1u8 }) { mut v =>
+                if show_mode {
+                    v.text(mode_txt, tui.TextOptions { foreground: muted, background: cell_bg })
+                }
+                if show_sc {
+                    v.box_keyed("sc_${flat_idx}", tui.Box {
+                        background: chip_bg(pal, pal.cyan),
+                        width: .Fixed { cells: sc_w.to_u16() },
+                        height: .Fixed { cells: 1u16 },
+                    }) { mut v =>
+                        v.text(sc_txt, tui.TextOptions { foreground: pal.cyan, background: tui.Color.default(), width: .Fixed { cells: sc_w.to_u16() }, bold: true })
+                    }
+                }
+                if st_w > 0u64 {
+                    v.box_keyed("bdg_${flat_idx}", tui.Box {
+                        background: chip_bg(pal, badge_col),
+                        width: .Fixed { cells: st_w.to_u16() },
+                        height: .Fixed { cells: 1u16 },
+                    }) { mut v =>
+                        v.text(st_txt, tui.TextOptions { foreground: badge_col, background: tui.Color.default(), width: .Fixed { cells: st_w.to_u16() }, bold: true })
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    // Rich 2-line monitor card row (`evogit` style)
+    let sub_parts = ""
+    if item.meta.len() > 0u64 {
+        sub_parts.push(item.meta.clone())
+    }
+    if !info.disabled {
+        if sub_parts.len() > 0u64 { sub_parts.push(" · ") }
+        sub_parts.push("(${info.x},${info.y})")
+        if info.ws_id > 0 {
+            sub_parts.push(" · WS ${info.ws_id}")
+        }
+    }
+    let bar_tag = if info.bar_pos.len() > 0u64 { " Bar ${info.bar_pos} " } else { "" }
+    let bar_w_raw = std.text.str_width(bar_tag)
+    let show_bar = bar_w_raw > 0u64 && iw > bar_w_raw + 14u64
+    let bar_w = if show_bar { bar_w_raw } else { 0u64 }
+    let sub_cap: u64 = if iw > 5u64 + bar_w + 4u64 { iw - 5u64 - bar_w } else { 8u64 }
+    let sub_s = evotui.truncate_width(sub_parts, sub_cap)
+
+    v.col_keyed("row_${flat_idx}", tui.Box {
+        background: row_bg,
+        hover_background: hbg,
+        width: .Fill,
+        height: .Fixed { cells: 2u16 },
+    }) { mut v =>
+        v.on_hover(Msg.Hover { idx: flat_idx })
+        v.on_click(Msg.Select { idx: flat_idx })
+
+        v.row(tui.Box {
+            background: cell_bg,
+            width: .Fill,
+            height: .Fixed { cells: 1u16 },
+            justify: .SpaceBetween,
+            gap: 1u8,
+        }) { mut v =>
+            v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                v.span(if is_sel { "▸ " } else { "  " }, tui.Style { foreground: hue, background: cell_bg, bold: true })
+                v.span("${item.icon} ", tui.Style { foreground: ico_col, background: cell_bg, bold: info.focused })
+                v.span(name_s, tui.Style { foreground: name_col, background: cell_bg, bold: true })
+            }
+            v.row(tui.Box { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 }, gap: 1u8 }) { mut v =>
+                if show_mode {
+                    v.text(mode_txt, tui.TextOptions { foreground: muted, background: cell_bg })
+                }
+                if show_sc {
+                    v.box_keyed("sc_${flat_idx}", tui.Box {
+                        background: chip_bg(pal, pal.cyan),
+                        width: .Fixed { cells: sc_w.to_u16() },
+                        height: .Fixed { cells: 1u16 },
+                    }) { mut v =>
+                        v.text(sc_txt, tui.TextOptions { foreground: pal.cyan, background: tui.Color.default(), width: .Fixed { cells: sc_w.to_u16() }, bold: true })
+                    }
+                }
+                if st_w > 0u64 {
+                    v.box_keyed("bdg_${flat_idx}", tui.Box {
+                        background: chip_bg(pal, badge_col),
+                        width: .Fixed { cells: st_w.to_u16() },
+                        height: .Fixed { cells: 1u16 },
+                    }) { mut v =>
+                        v.text(st_txt, tui.TextOptions { foreground: badge_col, background: tui.Color.default(), width: .Fixed { cells: st_w.to_u16() }, bold: true })
+                    }
+                }
+            }
+        }
+
+        v.row(tui.Box {
+            background: cell_bg,
+            width: .Fill,
+            height: .Fixed { cells: 1u16 },
+            justify: .SpaceBetween,
+            gap: 1u8,
+        }) { mut v =>
+            v.text("    ${sub_s}", tui.TextOptions { foreground: muted, background: cell_bg })
+            if show_bar {
+                v.box_keyed("bar_${flat_idx}", tui.Box {
+                    background: chip_bg(pal, pal.green),
+                    width: .Fixed { cells: bar_w.to_u16() },
+                    height: .Fixed { cells: 1u16 },
+                }) { mut v =>
+                    v.text(bar_tag, tui.TextOptions { foreground: pal.green, background: tui.Color.default(), width: .Fixed { cells: bar_w.to_u16() }, bold: true })
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_display_panel(s: PanelState, mut v: tui.View<Msg>) {
+    let cols = v.width()
+    let rows = v.height()
+    let pal = s.pal
+    let hue = tone_color(pal, TONE_MAGENTA)
+    let inner_w: u16 = if cols > 4u16 { cols - 4u16 } else { 20u16 }
+    let scroll_w: u16 = if cols > 5u16 { cols - 5u16 } else { 20u16 }
+    let n = total_row_count(s)
+    let two_line = rows >= 17u16 && n <= 4u64
+
+    v.col_keyed("panel_root", tui.Box {
+        background: pal.bg,
+        width: .Fill,
+        height: .Fill,
+    }) { mut v =>
+        let hdr_focused = s.focused_section == 0u8
+        v.col_keyed("panel_header", tui.Box {
+            background: pal.bg,
+            border: .Rounded,
+            border_color: evotui.border_color(pal, hue, hdr_focused),
+            padding: tui.Insets.x(1u8),
+            width: .Fill,
+            height: .Hug,
+        }) { mut v =>
+            if s.kpis.len() > 0u64 {
+                draw_kpi_strip(mut v, s, inner_w)
+            }
+            if s.actions.len() > 0u64 {
+                v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: pal.bg })
+                draw_action_chips(mut v, s, inner_w)
+            }
+        }
+
+        let body_focused = s.focused_section == 1u8
+        v.col_keyed("panel_body", tui.Box {
+            background: pal.bg,
+            border: .Rounded,
+            border_color: evotui.border_color(pal, hue, body_focused),
+            padding: tui.Insets.x(1u8),
+            width: .Fill,
+            height: .Fill,
+        }) { mut v =>
+            if n == 0u64 {
+                draw_empty_body(mut v, s, "No Hyprland outputs reported")
+                return
+            }
+            v.scroll("panel_scroll", tui.Scroll {
+                background: pal.bg,
+                offset_y: s.scroll,
+                width: .Fill,
+                height: .Fill,
+                scrollbar: true,
+            }) { mut v =>
+                v.col_keyed("panel_rows", tui.Box {
+                    background: pal.bg,
+                    width: .Fill,
+                    height: .Hug,
+                    gap: if two_line { 1u8 } else { 0u8 },
+                }) { mut v =>
+                    for i in 0u64..n {
+                        if row_at_flat(s, i) is .Some(it) {
+                            draw_display_row(mut v, i, it, s, scroll_w, two_line)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- 5. Battery View (`¹Battery` with Charge Meter + KPIs + `²Power Profile`) ----
+
+priv fn draw_profile_row(mut v: tui.View<Msg>, flat_idx: u64, item: RowItem, s: PanelState, scroll_w: u16) {
+    let pal = s.pal
+    let muted = evotui.muted_text(pal)
+    let hue = tone_color(pal, TONE_GREEN)
+    let is_sel = flat_idx == s.selected
+    let row_bg = if is_sel { pal.selection_bg } else { pal.bg }
+    let hbg = if is_sel { row_bg } else { evotui.hover_bg(pal) }
+    let cell_bg = tui.Color.default()
+    let badge_col = tone_color(pal, item.badge_tone)
+
+    let badge_txt = if item.badge.len() > 0u64 { " ${item.badge} " } else { "" }
+    let badge_w = std.text.str_width(badge_txt)
+    let iw = scroll_w.to_u64()
+    let show_meta = item.meta.len() > 0u64 && iw > badge_w + 22u64
+    let meta_s = if show_meta {
+        let cap: u64 = if iw > badge_w + 30u64 { (iw - badge_w) / 2u64 } else { 14u64 }
+        evotui.truncate_width(item.meta, cap)
+    } else {
+        ""
+    }
+    let meta_w: u64 = if meta_s.len() > 0u64 { std.text.str_width(meta_s) + 1u64 } else { 0u64 }
+    let lbl_cap: u64 = if iw > 5u64 + badge_w + meta_w + 2u64 { iw - 5u64 - badge_w - meta_w } else { 8u64 }
+    let lbl_s = evotui.truncate_width(item.label, lbl_cap)
+    let ic_col = if item.active { badge_col } else if item.dim { muted } else { pal.fg }
+    let lbl_col = if item.dim { muted } else if item.active { badge_col } else { pal.fg }
+
+    v.row_keyed("row_${flat_idx}", tui.Box {
+        background: row_bg,
+        hover_background: hbg,
+        width: .Fill,
+        height: .Fixed { cells: 1u16 },
+        justify: .SpaceBetween,
+        gap: 1u8,
+    }) { mut v =>
+        v.on_hover(Msg.Hover { idx: flat_idx })
+        v.on_click(Msg.RunAction { id: "profile:${item.key}" })
+
+        v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+            v.span(if is_sel { "▸ " } else { "  " }, tui.Style { foreground: hue, background: cell_bg, bold: true })
+            v.span("${item.icon} ", tui.Style { foreground: ic_col, background: cell_bg, bold: item.active })
+            v.span(lbl_s, tui.Style { foreground: lbl_col, background: cell_bg, bold: is_sel || item.active })
+        }
+
+        if meta_s.len() > 0u64 || badge_w > 0u64 {
+            v.row(tui.Box { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 }, gap: 1u8 }) { mut v =>
+                if meta_s.len() > 0u64 {
+                    v.text(meta_s, tui.TextOptions { foreground: muted, background: cell_bg })
+                }
+                if badge_w > 0u64 {
+                    v.box_keyed("bdg_${flat_idx}", tui.Box {
+                        background: chip_bg(pal, badge_col),
+                        width: .Fixed { cells: badge_w.to_u16() },
+                        height: .Fixed { cells: 1u16 },
+                    }) { mut v =>
+                        v.text(badge_txt, tui.TextOptions { foreground: badge_col, background: tui.Color.default(), width: .Fixed { cells: badge_w.to_u16() }, bold: true })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_battery_panel(s: PanelState, mut v: tui.View<Msg>) {
+    let cols = v.width()
+    let pal = s.pal
+    let muted = evotui.muted_text(pal)
+    let hdr_hue = tone_color(pal, s.accent_hint)
+    let body_hue = tone_color(pal, TONE_GREEN)
+    let inner_w: u16 = if cols > 4u16 { cols - 4u16 } else { 20u16 }
+    let scroll_w: u16 = if cols > 5u16 { cols - 5u16 } else { 20u16 }
+    let n = total_row_count(s)
+
+    v.col_keyed("panel_root", tui.Box {
+        background: pal.bg,
+        width: .Fill,
+        height: .Fill,
+    }) { mut v =>
+        let hdr_focused = s.focused_section == 0u8
+        v.col_keyed("panel_header", tui.Box {
+            background: pal.bg,
+            border: .Rounded,
+            border_color: evotui.border_color(pal, hdr_hue, hdr_focused),
+            padding: tui.Insets.x(1u8),
+            width: .Fill,
+            height: .Hug,
+        }) { mut v =>
+            if s.meter_show {
+                draw_meter_bar(mut v, s, inner_w)
+                if s.kpis.len() > 0u64 {
+                    v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: pal.bg })
+                }
+            }
+            if s.kpis.len() > 0u64 {
+                draw_kpi_strip(mut v, s, inner_w)
+            }
+            if !s.extra_bool_a && s.loaded {
+                let note = evotui.truncate_width("No battery detected — running on AC power", inner_w.to_u64())
+                v.text(note, tui.TextOptions { foreground: muted, background: pal.bg, width: .Fill })
+            }
+        }
+
+        let body_focused = s.focused_section == 1u8
+        v.col_keyed("panel_body", tui.Box {
+            background: pal.bg,
+            border: .Rounded,
+            border_color: evotui.border_color(pal, body_hue, body_focused),
+            padding: tui.Insets.x(1u8),
+            width: .Fill,
+            height: .Fill,
+        }) { mut v =>
+            if n == 0u64 {
+                draw_empty_body(mut v, s, "No power profiles available")
+                return
+            }
+            v.scroll("panel_scroll", tui.Scroll {
+                background: pal.bg,
+                offset_y: s.scroll,
+                width: .Fill,
+                height: .Fill,
+                scrollbar: true,
+            }) { mut v =>
+                v.col_keyed("panel_rows", tui.Box {
+                    background: pal.bg,
+                    width: .Fill,
+                    height: .Hug,
+                }) { mut v =>
+                    for i in 0u64..n {
+                        if row_at_flat(s, i) is .Some(it) {
+                            draw_profile_row(mut v, i, it, s, scroll_w)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- System View & Fieldset Dispatchers ----
+
+pub fn draw_system_panel(s: PanelState, mut v: tui.View<Msg>) {
+    if s.panel == PANEL_NETWORK {
+        draw_network_panel(s, mut v)
+    } else if s.panel == PANEL_WIFI {
+        draw_wifi_panel(s, mut v)
+    } else if s.panel == PANEL_BLUETOOTH {
+        draw_bluetooth_panel(s, mut v)
+    } else if s.panel == PANEL_DISPLAY {
+        draw_display_panel(s, mut v)
+    } else if s.panel == PANEL_BATTERY {
+        draw_battery_panel(s, mut v)
+    } else {
+        draw_default_panel(s, mut v)
+    }
+}
+
+pub fn paint_system_fieldsets(
+    decl: tui.engine.Decl,
+    laid: tui.engine.Laid,
+    mut grid: terminal.Grid,
+    s: PanelState,
+) {
+    let pal = s.pal
+    let hdr_hue = if s.panel == PANEL_BATTERY {
+        tone_color(pal, s.accent_hint)
+    } else {
+        panel_hue(pal, s.panel)
+    }
+    let body_hue = if s.sections.len() > 0u64 {
+        tone_color(pal, s.sections[0u64].hue_tone)
+    } else {
+        panel_hue(pal, s.panel)
+    }
+
+    let hdr_right = if s.refreshing && !s.loaded {
+        "${evotui.spinner_frame(s.spinner_tick)} syncing"
+    } else {
+        s.subtitle.clone()
+    }
+    let hdr_focused = s.focused_section == 0u8 || s.input_active
+    paint_section_fieldset(decl, laid, mut grid, "panel_header", 1u64, s.title.clone(), hdr_right, hdr_hue, hdr_focused, pal)
+
+    let default_body_title = if s.panel == PANEL_NETWORK {
+        "Interfaces"
+    } else if s.panel == PANEL_WIFI {
+        "Networks"
+    } else if s.panel == PANEL_BLUETOOTH {
+        "Devices"
+    } else if s.panel == PANEL_DISPLAY {
+        "Outputs"
+    } else if s.panel == PANEL_BATTERY {
+        "Power Profile"
+    } else {
+        "Items"
+    }
+    let body_title = if s.sections.len() > 0u64 && s.sections[0u64].title.len() > 0u64 {
+        s.sections[0u64].title.clone()
+    } else {
+        default_body_title
+    }
+    let body_right = if s.sections.len() > 0u64 && s.sections[0u64].subtitle.len() > 0u64 {
+        s.sections[0u64].subtitle.clone()
+    } else {
+        let cnt = total_row_count(s)
+        if cnt > 0u64 { "${cnt}" } else { "" }
+    }
+    let body_focused = s.focused_section == 1u8 && !s.input_active
+    paint_section_fieldset(decl, laid, mut grid, "panel_body", 2u64, body_title, body_right, body_hue, body_focused, pal)
+
+    let cues = if s.status.len() > 0u64 { s.status.clone() } else { "r sync · q quit" }
+    paint_footer_cues(decl, laid, mut grid, "panel_body", cues, body_hue, body_focused, pal)
+}
+
+// ---- System Panel Headless Layout & Audit Tests ----
+
+priv fn sys_test_paths() -> config.Paths {
+    config.Paths {
+        home: "/tmp",
+        evoshell_root: "/tmp",
+        config_dir: "/tmp",
+        state_dir: "/tmp",
+        cache_dir: "/tmp",
+        theme_dir: "/tmp",
+    }
+}
+
+priv fn render_and_audit_sys(s: PanelState, cols: u16, rows: u16) -> str {
+    let caps = terminal.caps_for("xterm-256color", "truecolor", .None, .Some("ghostty"))
+    let cfg = tui.RunConfig { alt_screen: true, mouse: true, kitty: true, probes: false, title: s.title.clone(), init_cap: 128u64 }
+    let rt = tui.Runtime.new<Msg>(cols, rows, ui.tokens.Theme.Dark, caps, cfg)
+    rt.set_theme(evotui.to_tui_theme(s.pal, caps.color))
+    let _ = rt.render_with_canvas(1000u64, { mut v =>
+        draw_panel(s, mut v)
+    }, { decl, laid, mut grid =>
+        paint_panel_canvases(decl, laid, mut grid, s)
+    })
+    let errs = tui.audit_frame(rt.view.decl, rt.laid, rt.grid)
+    assert errs.len() == 0u64
+    let full = ""
+    for r in 0u64..rt.grid.rows {
+        for c in 0u64..rt.grid.cols {
+            full.push(terminal.cell_text(rt.grid, c, r))
+        }
+        full.push("\n")
+    }
+    assert !full.contains("? help")
+    full
+}
+
+test "all 5 system panels render cleanly with zero audit errors and superscript fieldsets" {
+    let pal = evotui.default_palette()
+
+    // 1. Network
+    let net = empty_state(PANEL_NETWORK, sys_test_paths(), pal.clone())
+    net.loading = false
+    net.loaded = true
+    net.subtitle = "enp0s25 · 1G"
+    net.extra_str_c = "GW 192.0.2.1  ·  DNS 127.0.0.53"
+    net.kpis.push(make_kpi("Link", "enp0s25 1G", TONE_GREEN))
+    net.kpis.push(make_kpi("IP", "192.0.2.10", TONE_FG))
+    net.kpis.push(make_kpi("▼ Down", "2.4 MB/s", TONE_CYAN))
+    net.kpis.push(make_kpi("▲ Up", "420 KB/s", TONE_ORANGE))
+    net.actions.push(make_action("net-copy-ip", "Copy IP", "c", false, TONE_CYAN, "copy"))
+    net.actions.push(make_action("net-toggle", "Toggle", "t", false, TONE_ORANGE, "toggle"))
+    net.actions.push(make_action("net-refresh", "Refresh", "r", false, TONE_BLUE, "refresh"))
+    net.chart_split = true
+    net.chart_tone = TONE_CYAN
+    net.chart_secondary_tone = TONE_ORANGE
+    net.chart_label_l = "▼ Down 2.4 MB/s"
+    net.chart_label_r = "▲ Up 420 KB/s"
+    net.chart_primary = [120.0, 480.0, 1200.0, 2400.0, 900.0, 1800.0]
+    net.chart_secondary = [40.0, 120.0, 200.0, 420.0, 150.0, 310.0]
+    let net_rows: Vec<RowItem> = [
+        make_row("enp0s25|192.0.2.10|1", "󰈀", "enp0s25", "192.0.2.10 · 1 Gbps", "Default", TONE_GREEN, "net-iface", true, false),
+    ]
+    net.sections.push(make_section("Interfaces", "1/1 up", TONE_CYAN, move net_rows))
+    net.status = "Enter toggle · c copy IP · r sync"
+    let net_txt = render_and_audit_sys(net, 62u16, 24u16)
+    assert net_txt.contains("¹Network") && net_txt.contains("²Interfaces")
+
+    // 2. Wi-Fi (including inline masked password bar)
+    let wifi = empty_state(PANEL_WIFI, sys_test_paths(), pal.clone())
+    wifi.loading = false
+    wifi.loaded = true
+    wifi.extra_i64_a = 1
+    wifi.extra_bool_a = true
+    wifi.subtitle = "Studio5G · 5180 MHz"
+    wifi.kpis.push(make_kpi("Radio", "On", TONE_GREEN))
+    wifi.kpis.push(make_kpi("SSID", "Studio5G", TONE_CYAN))
+    wifi.kpis.push(make_kpi("Signal", "82% ▂▄▆█", TONE_GREEN))
+    wifi.actions.push(make_action("wifi-toggle", "Radio", "t", true, TONE_GREEN, "toggle"))
+    wifi.actions.push(make_action("wifi-scan", "Scan", "s", false, TONE_BLUE, "scan"))
+    wifi.actions.push(make_action("wifi-disconnect", "Disconnect", "d", false, TONE_ORANGE, "disconnect"))
+    wifi.input_active = true
+    wifi.input_prompt = "Password for GuestNet"
+    wifi.input_masked = true
+    wifi.input_text = "secret"
+    let wifi_rows: Vec<RowItem> = [
+        make_row("111|82|Studio5G", "▂▄▆█", "Studio5G", "82% · 5180 MHz", "Connected", TONE_GREEN, "wifi-net", true, false),
+        make_row("001|58|GuestNet", "▂▄▆·", "GuestNet", "58% · 2437 MHz", "WPA2", TONE_MUTED, "wifi-net", false, false),
+    ]
+    wifi.sections.push(make_section("Networks", "2 found", TONE_BLUE, move wifi_rows))
+    wifi.status = "t radio · s scan · d disconnect"
+    let wifi_txt = render_and_audit_sys(wifi, 62u16, 24u16)
+    assert wifi_txt.contains("¹Wi-Fi") && wifi_txt.contains("²Networks") && wifi_txt.contains("••••••")
+
+    // 3. Bluetooth
+    let bt = empty_state(PANEL_BLUETOOTH, sys_test_paths(), pal.clone())
+    bt.loading = false
+    bt.loaded = true
+    bt.extra_bool_a = true
+    bt.subtitle = "workstation · 1 active"
+    bt.kpis.push(make_kpi("Radio", "On", TONE_GREEN))
+    bt.kpis.push(make_kpi("Scan", "Idle", TONE_MUTED))
+    bt.kpis.push(make_kpi("Connected", "1", TONE_GREEN))
+    bt.kpis.push(make_kpi("Paired", "2", TONE_BLUE))
+    bt.actions.push(make_action("bt-power", "Power", "p", true, TONE_GREEN, "power"))
+    bt.actions.push(make_action("bt-scan", "Scan", "s", false, TONE_CYAN, "scan"))
+    bt.actions.push(make_action("bt-refresh", "Refresh", "r", false, TONE_BLUE, "refresh"))
+    let bt_rows: Vec<RowItem> = [
+        make_row("C|AA:BB:CC:DD:EE:01", "󰋋", "WH-1000XM5", "󰁹 85% · AA:BB:CC:DD:EE:01", "Connected", TONE_GREEN, "bt-device", true, false),
+        make_row("P|AA:BB:CC:DD:EE:02", "󰌌", "Keychron Q1", "AA:BB:CC:DD:EE:02", "Paired", TONE_BLUE, "bt-device", false, false),
+    ]
+    bt.sections.push(make_section("Devices", "2 devices", TONE_BLUE, move bt_rows))
+    bt.status = "p power · s scan · Enter connect"
+    let bt_txt = render_and_audit_sys(bt, 62u16, 24u16)
+    assert bt_txt.contains("¹Bluetooth") && bt_txt.contains("²Devices")
+
+    // 4. Displays (2-line and compact 1-line)
+    let dsp = empty_state(PANEL_DISPLAY, sys_test_paths(), pal.clone())
+    dsp.loading = false
+    dsp.loaded = true
+    dsp.subtitle = "2 active · HDMI-A-1"
+    dsp.kpis.push(make_kpi("Outputs", "2/2 active", TONE_MAGENTA))
+    dsp.kpis.push(make_kpi("Focused", "HDMI-A-1", TONE_CYAN))
+    dsp.kpis.push(make_kpi("Bar", "HDMI-A-1 bottom", TONE_GREEN))
+    dsp.actions.push(make_action("disp-scale", "Scale", "s", false, TONE_MAGENTA, "scale"))
+    dsp.actions.push(make_action("disp-toggle", "Toggle", "t", false, TONE_ORANGE, "toggle"))
+    dsp.actions.push(make_action("disp-bar", "Bar Edge", "b", false, TONE_CYAN, "bar"))
+    dsp.actions.push(make_action("disp-refresh", "Refresh", "r", false, TONE_BLUE, "refresh"))
+    let dsp_rows: Vec<RowItem> = [
+        make_row("HDMI-A-1|2560|1440|60|2560|-1440|100|0|1|10|bottom", "●", "HDMI-A-1", "BenQ GL2706PQ", "Focused", TONE_MAGENTA, "disp-scale", true, false),
+        make_row("DP-1|3840|2160|144|0|0|150|0|0|1|", "󰍹", "DP-1", "LG UltraGear", "Active", TONE_GREEN, "disp-scale", false, false),
+    ]
+    dsp.sections.push(make_section("Outputs", "2 displays", TONE_MAGENTA, move dsp_rows))
+    dsp.status = "Enter/s scale · t toggle · b bar"
+    let dsp_txt = render_and_audit_sys(dsp, 64u16, 24u16)
+    assert dsp_txt.contains("¹Displays") && dsp_txt.contains("²Outputs") && dsp_txt.contains("1.5×")
+
+    // 5. Battery (laptop with meter + desktop fallback)
+    let bat = empty_state(PANEL_BATTERY, sys_test_paths(), pal.clone())
+    bat.loading = false
+    bat.loaded = true
+    bat.extra_bool_a = true
+    bat.meter_show = true
+    bat.meter_pct = 78.0
+    bat.meter_max = 100.0
+    bat.meter_label = "78%"
+    bat.meter_tone = TONE_GREEN
+    bat.subtitle = "BAT0 · Health 94%"
+    bat.kpis.push(make_kpi("Charge", "78%", TONE_GREEN))
+    bat.kpis.push(make_kpi("Status", "Discharging", TONE_YELLOW))
+    bat.kpis.push(make_kpi("Draw", "11.4 W", TONE_CYAN))
+    bat.kpis.push(make_kpi("Est", "4h 15m", TONE_FG))
+    let bat_rows: Vec<RowItem> = [
+        make_row("performance", "○", "Performance", "Max CPU clock & boost", "", TONE_MUTED, "power-profile", false, false),
+        make_row("balanced", "●", "Balanced", "Adaptive performance & power", "● active", TONE_CYAN, "power-profile", true, false),
+        make_row("power-saver", "○", "Power Saver", "Lower clocks & extended runtime", "", TONE_MUTED, "power-profile", false, false),
+    ]
+    bat.sections.push(make_section("Power Profile", "balanced", TONE_GREEN, move bat_rows))
+    bat.status = "Enter switch profile · r sync"
+    let bat_txt = render_and_audit_sys(bat, 62u16, 24u16)
+    assert bat_txt.contains("¹Battery") && bat_txt.contains("²Power Profile") && bat_txt.contains("● active")
+}

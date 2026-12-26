@@ -132,8 +132,8 @@ hl.window_rule({
 })
 
 hl.window_rule({
-	name = "evogithub-tui-popout",
-	match = { class = "^(evo\\.github|evogithub)$" },
+	name = "evogit-tui-popout",
+	match = { class = "^(evo\\.git|evogit)$" },
 	float = true,
 	no_anim = true,
 	size = { 540, 520 },
@@ -143,7 +143,7 @@ hl.window_rule({
 -- Shared Ghostty instance (quake console) opens GitHub as a normal window.
 -- Class stays com.mitchellh.ghostty; the title is what marks the popout.
 hl.window_rule({
-	name = "evogithub-tui-popout-shared",
+	name = "evogit-tui-popout-shared",
 	match = {
 		class = "^com\\.mitchellh\\.ghostty$",
 		title = "^GitHub$",
@@ -153,6 +153,39 @@ hl.window_rule({
 	size = { 540, 520 },
 	move = { "min(max(cursor_x - window_w * 0.5, 12), monitor_w - window_w - 12)", "monitor_h - window_h - 44" },
 })
+
+local EVOPANEL_POPOUT_SPECS = {
+	{ slug = "steam", title = "Steam", size = { 560, 520 } },
+	{ slug = "evosync", title = "EvoSync", size = { 560, 520 } },
+	{ slug = "watch", title = "Watch", size = { 560, 520 } },
+	{ slug = "evotop", title = "Evotop", size = { 760, 540 } },
+	{ slug = "secmon", title = "Security", size = { 560, 520 } },
+	{ slug = "network", title = "Network", size = { 560, 480 } },
+	{ slug = "wifi", title = "Wi-Fi", size = { 560, 480 } },
+	{ slug = "bluetooth", title = "Bluetooth", size = { 520, 400 } },
+	{ slug = "display", title = "Displays", size = { 520, 400 } },
+	{ slug = "audio", title = "Volume", size = { 520, 360 } },
+	{ slug = "battery", title = "Battery", size = { 520, 380 } },
+	{ slug = "btc", title = "BTC", size = { 560, 500 } },
+	{ slug = "spcx", title = "SPCX", size = { 560, 500 } },
+	{ slug = "nowplaying", title = "Now Playing", size = { 520, 420 } },
+	{ slug = "weather", title = "Weather", size = { 560, 620 } },
+	{ slug = "calendar", title = "Calendar", size = { 520, 400 } },
+}
+
+for _, spec in ipairs(EVOPANEL_POPOUT_SPECS) do
+	hl.window_rule({
+		name = "evopanel-tui-popout-" .. spec.slug,
+		match = {
+			class = "^(com\\.mitchellh\\.ghostty|evo\\.panel)$",
+			title = "^" .. spec.title .. "$",
+		},
+		float = true,
+		no_anim = true,
+		size = spec.size,
+		move = { "min(max(cursor_x - window_w * 0.5, 12), monitor_w - window_w - 12)", "monitor_h - window_h - 44" },
+	})
+end
 
 hl.window_rule({
 	name = "opacity-media-players",
@@ -295,17 +328,17 @@ local function pin_dashboard(win)
 	end
 end
 
-local evogithub_popout_addr = nil
-local evogithub_generation = 0
-local evogithub_guard = false
-local evogithub_drag_origin = nil
+local evogit_popout_addr = nil
+local evogit_generation = 0
+local evogit_guard = false
+local evogit_drag_origin = nil
 
-local evogithub_dismiss_path = (function()
+local evogit_dismiss_path = (function()
 	local runtime = os.getenv("XDG_RUNTIME_DIR")
 	if runtime and runtime ~= "" then
-		return runtime .. "/evogithub-dismissed"
+		return runtime .. "/evogit-dismissed"
 	end
-	return "/tmp/evogithub-dismissed"
+	return "/tmp/evogit-dismissed"
 end)()
 
 local function monotonic_ms()
@@ -322,37 +355,81 @@ local function monotonic_ms()
 	return math.floor(sec * 1000 + 0.5)
 end
 
-local function record_evogithub_dismiss()
+local TUI_POPOUT_TITLES = {
+	GitHub = "github",
+	Steam = "steam",
+	EvoSync = "evosync",
+	Watch = "watch",
+	Evotop = "evotop",
+	Security = "secmon",
+	Network = "network",
+	["Wi-Fi"] = "wifi",
+	Bluetooth = "bluetooth",
+	Displays = "display",
+	Volume = "audio",
+	Battery = "battery",
+	BTC = "btc",
+	SPCX = "spcx",
+	["Now Playing"] = "nowplaying",
+	Weather = "weather",
+	Calendar = "calendar",
+}
+
+local function tui_popout_slug(win)
+	if not win then
+		return nil
+	end
+	local title = win.title or ""
+	local initial = win.initial_title or win.initialTitle or ""
+	return TUI_POPOUT_TITLES[title] or TUI_POPOUT_TITLES[initial]
+end
+
+local function is_evogit_window(win)
+	if not win then
+		return false
+	end
+	local class = win.class or win.initial_class or win.initialClass or ""
+	if class == "evo.git" or class == "evogit" then
+		return true
+	end
+	if class == "evo.panel" or class == "com.mitchellh.ghostty" then
+		return tui_popout_slug(win) ~= nil
+	end
+	return false
+end
+
+local evopanel_dismiss_path = (function()
+	local runtime = os.getenv("XDG_RUNTIME_DIR")
+	if runtime and runtime ~= "" then
+		return runtime .. "/evopanel-dismissed"
+	end
+	return "/tmp/evopanel-dismissed"
+end)()
+
+local function record_evogit_dismiss(win)
 	local now_ms = monotonic_ms()
 	if not now_ms then
 		return
 	end
-	local file = io.open(evogithub_dismiss_path, "w")
-	if not file then
+	local slug = tui_popout_slug(win) or "github"
+	if slug == "github" then
+		local file = io.open(evogit_dismiss_path, "w")
+		if file then
+			file:write(tostring(now_ms), "\n")
+			file:close()
+		end
+	end
+	local panel = io.open(evopanel_dismiss_path, "w")
+	if not panel then
 		return
 	end
-	file:write(tostring(now_ms), "\n")
-	file:close()
+	panel:write(slug, " ", tostring(now_ms), "\n")
+	panel:close()
 end
 
-local function clear_evogithub_dismiss()
-	os.remove(evogithub_dismiss_path)
-end
-
-local function is_evogithub_window(win)
-	if not win then
-		return false
-	end
-	local class = win.class or win.initial_class or ""
-	if class == "evo.github" or class == "evogithub" then
-		return true
-	end
-	if class ~= "com.mitchellh.ghostty" then
-		return false
-	end
-	local title = win.title or ""
-	local initial = win.initial_title or win.initialTitle or ""
-	return title == "GitHub" or initial == "GitHub"
+local function clear_evogit_dismiss()
+	os.remove(evogit_dismiss_path)
+	os.remove(evopanel_dismiss_path)
 end
 
 local function window_addr(win)
@@ -370,93 +447,101 @@ local function window_pos(win)
 	return at.x or at[1], at.y or at[2]
 end
 
-local function is_evogithub_drag_moved(win)
-	if not evogithub_drag_origin or not win then
+local function is_evogit_drag_moved(win)
+	if not evogit_drag_origin or not win then
 		return false
 	end
-	if window_addr(win) ~= evogithub_drag_origin.addr then
+	if window_addr(win) ~= evogit_drag_origin.addr then
 		return false
 	end
 	local nx, ny = window_pos(win)
 	if not nx or not ny then
 		return false
 	end
-	return math.abs(nx - evogithub_drag_origin.x) > 3
-		or math.abs(ny - evogithub_drag_origin.y) > 3
+	return math.abs(nx - evogit_drag_origin.x) > 3
+		or math.abs(ny - evogit_drag_origin.y) > 3
 end
 
-local function clear_evogithub_popout()
-	evogithub_popout_addr = nil
-	evogithub_guard = false
-	evogithub_drag_origin = nil
-	evogithub_generation = evogithub_generation + 1
+local function clear_evogit_popout()
+	evogit_popout_addr = nil
+	evogit_guard = false
+	evogit_drag_origin = nil
+	evogit_generation = evogit_generation + 1
 end
 
-local function track_evogithub_open(win)
-	if not is_evogithub_window(win) then
+local function track_evogit_open(win)
+	if not is_evogit_window(win) then
 		return false
 	end
 	local addr = window_addr(win)
 	if not addr or not win.floating then
 		return true
 	end
-	clear_evogithub_dismiss()
-	evogithub_popout_addr = addr
-	evogithub_generation = evogithub_generation + 1
-	evogithub_guard = true
-	local generation = evogithub_generation
+	local prev_addr = evogit_popout_addr
+	if prev_addr and prev_addr ~= addr then
+		local prev_win = hl.get_window("address:" .. prev_addr)
+		if prev_win and prev_win.mapped and prev_win.floating then
+			hl.dispatch(hl.dsp.window.close({ window = prev_win }))
+		end
+	end
+	clear_evogit_dismiss()
+	evogit_popout_addr = addr
+	evogit_drag_origin = nil
+	evogit_generation = evogit_generation + 1
+	evogit_guard = true
+	local generation = evogit_generation
 	hl.timer(function()
-		if generation ~= evogithub_generation then
+		if generation ~= evogit_generation then
 			return
 		end
-		evogithub_guard = false
+		evogit_guard = false
 	end, { timeout = 250, type = "oneshot" })
 	return true
 end
 
-local function dismiss_evogithub_if_blurred(active_win)
-	if not evogithub_popout_addr or evogithub_guard then
+local function dismiss_evogit_if_blurred(active_win)
+	if not evogit_popout_addr or evogit_guard then
 		return
 	end
 	local active_addr = window_addr(active_win)
-	if active_addr == evogithub_popout_addr then
+	if active_addr == evogit_popout_addr then
 		return
 	end
-	local win = hl.get_window("address:" .. evogithub_popout_addr)
+	local win = hl.get_window("address:" .. evogit_popout_addr)
 	if not win or not win.mapped then
-		clear_evogithub_popout()
+		clear_evogit_popout()
 		return
 	end
 	if not win.floating then
-		clear_evogithub_popout()
+		clear_evogit_popout()
 		return
 	end
-	if is_evogithub_drag_moved(win) then
+	if is_evogit_drag_moved(win) then
 		return
 	end
-	clear_evogithub_popout()
-	record_evogithub_dismiss()
+	clear_evogit_popout()
+	record_evogit_dismiss(win)
 	hl.dispatch(hl.dsp.window.close({ window = win }))
 end
 
-local function on_evogithub_closed(win)
-	if not evogithub_popout_addr or not win then
+local function on_evogit_closed(win)
+	if not evogit_popout_addr or not win then
 		return
 	end
-	if window_addr(win) == evogithub_popout_addr then
-		clear_evogithub_popout()
+	if window_addr(win) == evogit_popout_addr then
+		clear_evogit_popout()
 	end
 end
 
 for _, win in ipairs(hl.get_windows() or {}) do
-	if win and win.mapped and win.floating and is_evogithub_window(win) then
-		evogithub_popout_addr = window_addr(win)
+	if win and win.mapped and win.floating and is_evogit_window(win) then
+		evogit_popout_addr = window_addr(win)
 		break
 	end
 end
 
 hl.on("window.open", function(win)
-	if track_evogithub_open(win) then
+	if track_evogit_open(win) then
 		return
 	end
 	if window_mode then
@@ -469,59 +554,59 @@ hl.on("window.open", function(win)
 	pin_dashboard(win)
 end)
 
-hl.on("window.active", dismiss_evogithub_if_blurred)
+hl.on("window.active", dismiss_evogit_if_blurred)
 
 hl.on("window.update_state", function(win, changes)
-	if not evogithub_popout_addr or not win then
+	if not evogit_popout_addr or not win then
 		return
 	end
-	if window_addr(win) ~= evogithub_popout_addr then
+	if window_addr(win) ~= evogit_popout_addr then
 		return
 	end
 	if (changes and changes.float == false) or not win.floating then
-		clear_evogithub_popout()
+		clear_evogit_popout()
 	end
 end)
 
 hl.on("workspace.active", function(ws)
-	if not evogithub_popout_addr or evogithub_guard then
+	if not evogit_popout_addr or evogit_guard then
 		return
 	end
-	local win = hl.get_window("address:" .. evogithub_popout_addr)
+	local win = hl.get_window("address:" .. evogit_popout_addr)
 	if not win or not win.mapped or not win.floating then
-		clear_evogithub_popout()
+		clear_evogit_popout()
 		return
 	end
-	if win.pinned or is_evogithub_drag_moved(win) then
+	if win.pinned or is_evogit_drag_moved(win) then
 		return
 	end
 	if ws and win.workspace and win.workspace.id ~= ws.id then
-		clear_evogithub_popout()
-		record_evogithub_dismiss()
+		clear_evogit_popout()
+		record_evogit_dismiss(win)
 		hl.dispatch(hl.dsp.window.close({ window = win }))
 	end
 end)
 
-hl.on("window.close", on_evogithub_closed)
-hl.on("window.destroy", on_evogithub_closed)
+hl.on("window.close", on_evogit_closed)
+hl.on("window.destroy", on_evogit_closed)
 
 if not window_mode then
 	-- When a floating TUI bar popout is Super-dragged and released, detach it straight into tiling.
 	hl.bind("mouse:272", function()
-		if not evogithub_popout_addr then
-			evogithub_drag_origin = nil
+		if not evogit_popout_addr then
+			evogit_drag_origin = nil
 			return
 		end
-		local win = hl.get_window("address:" .. evogithub_popout_addr)
+		local win = hl.get_window("address:" .. evogit_popout_addr)
 		if not win or not win.mapped or not win.floating then
-			evogithub_drag_origin = nil
+			evogit_drag_origin = nil
 			return
 		end
 		local x, y = window_pos(win)
 		if x and y then
-			evogithub_drag_origin = { addr = evogithub_popout_addr, x = x, y = y }
+			evogit_drag_origin = { addr = evogit_popout_addr, x = x, y = y }
 		else
-			evogithub_drag_origin = nil
+			evogit_drag_origin = nil
 		end
 	end, {
 		non_consuming = true,
@@ -530,13 +615,13 @@ if not window_mode then
 	})
 
 	hl.bind("mouse:272", function()
-		local origin = evogithub_drag_origin
-		evogithub_drag_origin = nil
+		local origin = evogit_drag_origin
+		evogit_drag_origin = nil
 		if not origin then
 			return
 		end
 		hl.timer(function()
-			if evogithub_popout_addr ~= origin.addr then
+			if evogit_popout_addr ~= origin.addr then
 				return
 			end
 			local win = hl.get_window("address:" .. origin.addr)
@@ -545,7 +630,7 @@ if not window_mode then
 			end
 			local nx, ny = window_pos(win)
 			if nx and ny and (math.abs(nx - origin.x) > 3 or math.abs(ny - origin.y) > 3) then
-				clear_evogithub_popout()
+				clear_evogit_popout()
 				hl.dispatch(hl.dsp.window.float({ action = "unset", window = win }))
 			end
 		end, { timeout = 20, type = "oneshot" })

@@ -6,7 +6,7 @@ hl.layer_rule({ match = { namespace = "evo-popout-dismiss" }, no_anim = true, an
 hl.layer_rule({ match = { namespace = "evo-drop-preview" }, no_anim = true, animation = "none" })
 hl.layer_rule({
 	match = {
-		namespace = "^(evo-sys-menu|evo-sys-clipboard|evo-sys-runner|evo-sys-wallpaper|evo-panels-[a-z0-9-]+|evo-notifications|evo-osd|evo-polkit|evo-keyboard-panel|evo-keyboard-panel-dismiss|evo-lock-preview|evo-bar-drag|evo-bar-tooltip)$",
+		namespace = "^(evo-sys-menu|evo-sys-clipboard|evo-sys-runner|evo-sys-wallpaper|evo-panels-[a-z0-9-]+|evo-notifications|evo-osd|evo-polkit|evo-keyboard-panel|evo-keyboard-panel-dismiss|evolock-preview|evo-bar-drag|evo-bar-tooltip)$",
 	},
 	no_anim = true,
 	animation = "none",

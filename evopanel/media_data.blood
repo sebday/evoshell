@@ -1,0 +1,2140 @@
+namespace evopanel
+
+// ---- Media & App Panels (`audio`, `nowplaying`, `steam`, `watch`, `evosync`) ----
+// Owned by Stage 2 worker `panel-media`.
+
+// ============================================================================
+// Shared Media Helpers
+// ============================================================================
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn contains_icase(haystack: str, needle: str) -> bool {
+    let nlen = needle.len()
+    if nlen == 0u64 { return true }
+    let hlen = haystack.len()
+    if nlen > hlen { return false }
+    let lim = hlen - nlen + 1u64
+    for i in 0u64..lim {
+        let ok = true
+        for j in 0u64..nlen {
+            if ascii_lower_byte(haystack.byte(i + j)) != ascii_lower_byte(needle.byte(j)) {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn json_escape_str(s: str) -> str {
+    let b = std.text.Builder.with_capacity(s.len() + 8u64)
+    let seg_start: u64 = 0u64
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if ch == 34u8 || ch == 92u8 || ch == 10u8 || ch == 13u8 || ch == 9u8 {
+            if i > seg_start {
+                let seg: view str = s[seg_start..i]
+                b.push_str(seg)
+            }
+            if ch == 34u8 {
+                b.push_str("\\\"")
+            } else if ch == 92u8 {
+                b.push_str("\\\\")
+            } else if ch == 10u8 {
+                b.push_str("\\n")
+            } else if ch == 13u8 {
+                b.push_str("\\r")
+            } else {
+                b.push_str("\\t")
+            }
+            seg_start = i + 1u64
+        }
+    }
+    if seg_start < s.len() {
+        let tail: view str = s[seg_start..s.len()]
+        b.push_str(tail)
+    }
+    b.finish()
+}
+
+priv fn wall_now_sec() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+priv fn format_rel_ago(ts_sec: i64, now_sec: i64) -> str {
+    if ts_sec <= 0 { return "" }
+    let diff = now_sec - ts_sec
+    if diff < 0 { return "now" }
+    if diff < 60 { return "${diff}s ago" }
+    if diff < 3600 { return "${diff / 60}m ago" }
+    if diff < 86400 { return "${diff / 3600}h ago" }
+    if diff < 7 * 86400 { return "${diff / 86400}d ago" }
+    let z = (ts_sec / 86400) + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    "${d}/${m}"
+}
+
+priv fn format_mmss(sec_i: i64) -> str {
+    let s = if sec_i < 0 { 0 } else { sec_i }
+    let mins = s / 60
+    let rem = s % 60
+    if mins >= 60 {
+        let hrs = mins / 60
+        let mrem = mins % 60
+        "${hrs}:${pad2(mrem)}:${pad2(rem)}"
+    } else {
+        "${mins}:${pad2(rem)}"
+    }
+}
+
+priv fn format_bytes_human(n: i64) -> str {
+    if n >= 1_000_000_000_000 {
+        let whole = n / 1_000_000_000_000
+        let frac = (n % 1_000_000_000_000) / 100_000_000_000
+        return "${whole}.${frac} TB"
+    }
+    bytes_label(n)
+}
+
+priv fn shorten_path_home(path: str, home: str) -> str {
+    if home.len() > 0u64 && path.starts_with(home) {
+        let rest: view str = path[home.len()..path.len()]
+        "~${rest}"
+    } else {
+        path.clone()
+    }
+}
+
+priv fn open_inline_input(mut s: PanelState, prompt: str, masked: bool, ctx: str, initial: str) {
+    s.input_active = true
+    s.input_prompt = prompt.clone()
+    s.input_masked = masked
+    s.input_ctx = ctx.clone()
+    s.input_text = initial.clone()
+    s.input_cursor = initial.len()
+}
+
+// ============================================================================
+// 1. Volume / Audio (`PANEL_AUDIO`)
+// ============================================================================
+
+priv fn parse_wpctl_percent(raw: str) -> i64 {
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b >= 48u8 && b <= 57u8 { break }
+        i += 1u64
+    }
+    if i >= raw.len() { return 0 }
+    let whole = ""
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b < 48u8 || b > 57u8 { break }
+        whole.push_byte(b)
+        i += 1u64
+    }
+    let frac: i64 = 0
+    if i < raw.len() && raw.byte(i) == 46u8 {
+        i += 1u64
+        let digits: i64 = 0
+        while i < raw.len() && digits < 2 {
+            let b = raw.byte(i)
+            if b < 48u8 || b > 57u8 { break }
+            frac = frac * 10 + (b - 48u8).to_i64()
+            digits += 1
+            i += 1u64
+        }
+        if digits == 1 { frac = frac * 10 }
+    }
+    let w = parse_u64(whole).to_i64()
+    w * 100 + frac
+}
+
+priv fn pactl_node_volume_pct(node: std.json.DocNode) -> str {
+    match node.get("volume") {
+        .Some(vol_obj) => {
+            if vol_obj.is_object() {
+                let it = vol_obj.fields()
+                if it.next(vol_obj) is .Some(ch) {
+                    let vp = j_str(ch.value, "value_percent")
+                    if vp.len() > 0u64 {
+                        return vp
+                    }
+                }
+            }
+            ""
+        },
+        .None => "",
+    }
+}
+
+priv fn clean_audio_desc(desc: str, fallback: str) -> str {
+    let base = if desc.len() > 0u64 { desc } else { fallback }
+    config.plain_text(base, 48u64)
+}
+
+priv fn load_audio(mut s: PanelState) needs { std.sys.Process } {
+    let raw = capture("wpctl", ["get-volume", "@DEFAULT_AUDIO_SINK@"], 256u64, 1500u64)
+    let muted = raw.contains("MUTED")
+    let pct = parse_wpctl_percent(raw)
+
+    let src_raw = capture("wpctl", ["get-volume", "@DEFAULT_AUDIO_SOURCE@"], 256u64, 1500u64)
+    let mic_muted = src_raw.contains("MUTED")
+    let mic_pct = parse_wpctl_percent(src_raw)
+    let has_mic_wpctl = src_raw.trim_view().len() > 0u64
+
+    let def_sink = capture("pactl", ["get-default-sink"], 512u64, 1500u64).trim_view().to_owned()
+    let def_src = capture("pactl", ["get-default-source"], 512u64, 1500u64).trim_view().to_owned()
+    let sinks_raw = capture("pactl", ["-f", "json", "list", "sinks"], 65536u64, 2000u64)
+    let sources_raw = capture("pactl", ["-f", "json", "list", "sources"], 65536u64, 2000u64)
+
+    clear_panel_slots(mut s)
+    s.chart_primary = []
+    s.chart_secondary = []
+    s.extra_i64_a = pct
+    s.extra_i64_b = mic_pct
+    s.extra_bool_a = mic_muted
+    s.extra_bool_b = muted
+    s.extra_str_a = def_sink.clone()
+    s.extra_str_b = def_src.clone()
+    s.subview_depth = 0u8
+
+    s.meter_show = true
+    s.meter_pct = pct.to_f64()
+    s.meter_max = 150.0
+    s.meter_muted = muted
+    s.meter_label = if muted { "Muted" } else { "${pct}%" }
+    s.meter_tone = if muted { TONE_MUTED } else if pct > 100 { TONE_ORANGE } else { TONE_MAGENTA }
+    s.subtitle = if muted { "Muted · PipeWire" } else { "${pct}% · PipeWire" }
+
+    let sink_rows: Vec<RowItem> = []
+    let st = sinks_raw.trim_view()
+    if st.len() > 0u64 {
+        let sd_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(st)?) } catch { std.json.Bad { .. } => .None }
+        match sd_opt {
+            .Some(sd) => {
+                let arr = sd.root()
+                if arr.is_array() {
+                    let it = arr.elems()
+                    while it.next(arr) is .Some(sk) {
+                        let name = j_str(sk, "name")
+                        if name.len() == 0u64 { continue }
+                        let desc = clean_audio_desc(j_str(sk, "description"), name)
+                        let smuted = j_bool(sk, "mute")
+                        let svol = pactl_node_volume_pct(sk)
+                        let sstate = j_str(sk, "state")
+                        let is_def = name == def_sink
+                        let meta = if svol.len() > 0u64 {
+                            if sstate == "RUNNING" { "${svol} · live" } else { svol }
+                        } else if sstate == "RUNNING" {
+                            "live"
+                        } else {
+                            "PipeWire"
+                        }
+                        let bdg = if is_def {
+                            if smuted || muted { "Muted" } else { "Active" }
+                        } else if smuted {
+                            "Muted"
+                        } else {
+                            ""
+                        }
+                        let btone = if is_def {
+                            if smuted || muted { TONE_URGENT } else { TONE_GREEN }
+                        } else {
+                            TONE_MUTED
+                        }
+                        sink_rows.push(make_row(
+                            name,
+                            if is_def { "●" } else { "○" },
+                            desc,
+                            meta,
+                            bdg,
+                            btone,
+                            if is_def { "audio-mute" } else { "audio-set-sink" },
+                            is_def,
+                            !is_def && smuted,
+                        ))
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    if sink_rows.len() == 0u64 {
+        sink_rows.push(make_row(
+            "default-sink",
+            if muted { "󰖁" } else { "●" },
+            if muted { "Default Output (Muted)" } else { "Default Output" },
+            "PipeWire",
+            if muted { "Muted" } else { "${pct}%" },
+            s.meter_tone,
+            "audio-mute",
+            !muted,
+            muted,
+        ))
+    }
+
+    let mic_rows: Vec<RowItem> = []
+    let srct = sources_raw.trim_view()
+    if srct.len() > 0u64 {
+        let md_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(srct)?) } catch { std.json.Bad { .. } => .None }
+        match md_opt {
+            .Some(md) => {
+                let arr = md.root()
+                if arr.is_array() {
+                    let it = arr.elems()
+                    while it.next(arr) is .Some(src) {
+                        let name = j_str(src, "name")
+                        if name.len() == 0u64 { continue }
+                        let mon = j_str(src, "monitor_source")
+                        if mon.len() > 0u64 || name.ends_with(".monitor") {
+                            continue
+                        }
+                        let desc = clean_audio_desc(j_str(src, "description"), name)
+                        let is_def = name == def_src
+                        let src_m = j_bool(src, "mute")
+                        let svol = pactl_node_volume_pct(src)
+                        let bdg = if is_def {
+                            if src_m || mic_muted { "Mic Off" } else { "Mic On" }
+                        } else if src_m {
+                            "Muted"
+                        } else {
+                            ""
+                        }
+                        let btone = if is_def {
+                            if src_m || mic_muted { TONE_URGENT } else { TONE_CYAN }
+                        } else {
+                            TONE_MUTED
+                        }
+                        mic_rows.push(make_row(
+                            name,
+                            if is_def { if src_m || mic_muted { "󰍭" } else { "●" } } else { "○" },
+                            desc,
+                            if svol.len() > 0u64 { svol } else { "Input" },
+                            bdg,
+                            btone,
+                            if is_def { "audio-mic-mute" } else { "audio-set-source" },
+                            is_def && !(src_m || mic_muted),
+                            src_m || (is_def && mic_muted),
+                        ))
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    if mic_rows.len() == 0u64 && has_mic_wpctl {
+        mic_rows.push(make_row(
+            "default-mic",
+            if mic_muted { "󰍭" } else { "󰍬" },
+            if mic_muted { "Microphone (Muted)" } else { "Microphone" },
+            "${mic_pct}%",
+            if mic_muted { "Muted" } else { "Live" },
+            if mic_muted { TONE_URGENT } else { TONE_CYAN },
+            "audio-mic-mute",
+            !mic_muted,
+            mic_muted,
+        ))
+    }
+
+    s.kpis.push(make_kpi("Vol", if muted { "Muted" } else { "${pct}%" }, s.meter_tone))
+    s.kpis.push(make_kpi("State", if muted { "Muted" } else if pct > 100 { "Boost" } else { "Active" }, if muted { TONE_URGENT } else if pct > 100 { TONE_ORANGE } else { TONE_GREEN }))
+    if has_mic_wpctl || mic_rows.len() > 0u64 {
+        s.kpis.push(make_kpi("Mic", if mic_muted { "Off" } else { "${mic_pct}%" }, if mic_muted { TONE_URGENT } else { TONE_CYAN }))
+    }
+    s.kpis.push(make_kpi("Sinks", "${sink_rows.len()}", TONE_BLUE))
+
+    s.actions.push(make_action("audio-down", "-5%", "", false, TONE_MAGENTA, "down"))
+    s.actions.push(make_action("audio-up", "+5%", "", false, TONE_MAGENTA, "up"))
+    s.actions.push(make_action("audio-mute", if muted { "Unmute" } else { "Mute" }, "m", muted, if muted { TONE_URGENT } else { TONE_MAGENTA }, "mute"))
+    if has_mic_wpctl || mic_rows.len() > 0u64 {
+        s.actions.push(make_action("audio-mic-mute", if mic_muted { "Mic On" } else { "Mic" }, "i", mic_muted, if mic_muted { TONE_URGENT } else { TONE_CYAN }, "mic"))
+    }
+
+    let sink_sub = if sink_rows.len() == 1u64 { "1 sink" } else { "${sink_rows.len()} sinks" }
+    s.sections.push(make_section("Output Devices", sink_sub, TONE_MAGENTA, move sink_rows))
+    if mic_rows.len() > 0u64 {
+        let mic_sub = if mic_rows.len() == 1u64 { "1 input" } else { "${mic_rows.len()} inputs" }
+        s.sections.push(make_section("Input Sources", mic_sub, TONE_CYAN, move mic_rows))
+    }
+    s.status = "←/→ vol · m mute · i mic · Enter select · q quit"
+}
+
+// ============================================================================
+// 2. Now Playing (`PANEL_NOWPLAYING`)
+// ============================================================================
+
+priv const NP_FLAG_SHUFFLE: i64 = 1
+priv const NP_FLAG_REPEAT: i64 = 2
+priv const NP_FLAG_LIKED: i64 = 4
+
+priv fn player_sock() -> str needs { std.sys.Env } {
+    let rt = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run/user/1000"
+    "${rt}/evoplayer.sock"
+}
+
+priv fn player_rpc_raw(method: str, params_json: str) -> str needs { std.sys.Process, std.sys.Env } {
+    let payload = if params_json.len() > 0u64 {
+        "{\"id\":2,\"method\":\"${method}\",\"params\":${params_json}}\n"
+    } else {
+        "{\"id\":2,\"method\":\"${method}\"}\n"
+    }
+    unix_line_rpc(player_sock(), payload)
+}
+
+priv fn parse_waveform_peaks_node(arr: std.json.DocNode) -> Vec<f64> {
+    let raw: Vec<f64> = []
+    if !arr.is_array() { return raw }
+    let max_v: f64 = 1.0
+    let it = arr.elems()
+    while it.next(arr) is .Some(el) {
+        let v = j_num_node(el).to_f64()
+        let av = if v < 0.0 { -v } else { v }
+        if av > max_v { max_v = av }
+        raw.push(av)
+    }
+    if raw.len() == 0u64 { return raw }
+    let target: u64 = 96u64
+    let out: Vec<f64> = []
+    if raw.len() <= target {
+        for i in 0u64..raw.len() {
+            out.push((raw[i] / max_v) * 100.0)
+        }
+        return out
+    }
+    for k in 0u64..target {
+        let s0 = (k * raw.len()) / target
+        let s1_r = ((k + 1u64) * raw.len()) / target
+        let s1 = if s1_r <= s0 { s0 + 1u64 } else if s1_r > raw.len() { raw.len() } else { s1_r }
+        let peak: f64 = 0.0
+        for j in s0..s1 {
+            if raw[j] > peak { peak = raw[j] }
+        }
+        out.push((peak / max_v) * 100.0)
+    }
+    out
+}
+
+priv fn load_waveform_peaks(wave_path: str, track_path: str) -> Vec<f64> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if wave_path.len() > 0u64 {
+        let txt = read_optional(wave_path)
+        let wt = txt.trim_view()
+        if wt.len() > 0u64 {
+            let wd_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(wt)?) } catch { std.json.Bad { .. } => .None }
+            match wd_opt {
+                .Some(wd) => {
+                    let root = wd.root()
+                    match root.get("data") {
+                        .Some(arr) => {
+                            let peaks = parse_waveform_peaks_node(arr)
+                            if peaks.len() > 1u64 { return peaks }
+                        },
+                        .None => {},
+                    }
+                    match root.get("peaks") {
+                        .Some(arr) => {
+                            let peaks = parse_waveform_peaks_node(arr)
+                            if peaks.len() > 1u64 { return peaks }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    if track_path.len() > 0u64 {
+        let esc = json_escape_str(track_path)
+        let rpc_raw = player_rpc_raw("library.waveform.get", "{\"path\":\"${esc}\"}")
+        let rt = rpc_raw.trim_view()
+        if rt.len() > 0u64 {
+            let rd_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(rt)?) } catch { std.json.Bad { .. } => .None }
+            match rd_opt {
+                .Some(rd) => {
+                    let root = rd.root()
+                    let data = match root.get("data") { .Some(inner) => inner, .None => root }
+                    match data.get("peaks") {
+                        .Some(arr) => {
+                            let peaks = parse_waveform_peaks_node(arr)
+                            if peaks.len() > 1u64 { return peaks }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    []
+}
+
+priv fn split_tabs(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b = std.text.Builder.with_capacity(line.len())
+    let seg_start: u64 = 0u64
+    for i in 0u64..line.len() {
+        let ch = line.byte(i)
+        if ch == 9u8 || ch == 13u8 || ch == 10u8 {
+            if i > seg_start {
+                let seg: view str = line[seg_start..i]
+                b.push_str(seg)
+            }
+            if ch == 9u8 {
+                out.push(b.finish())
+                b = std.text.Builder.with_capacity(32u64)
+            }
+            seg_start = i + 1u64
+        }
+    }
+    if seg_start < line.len() {
+        let tail: view str = line[seg_start..line.len()]
+        b.push_str(tail)
+    }
+    out.push(b.finish())
+    out
+}
+
+priv fn load_nowplaying_playerctl_fallback(mut s: PanelState) -> bool needs { std.sys.Process } {
+    let raw = capture("playerctl", ["metadata", "--format", "{{status}}\t{{title}}\t{{artist}}\t{{album}}\t{{mpris:length}}\t{{position}}"], 2048u64, 1200u64)
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return false }
+    let cols = split_tabs(trimmed.to_owned())
+    if cols.len() < 2u64 { return false }
+    let st_raw = cols[0u64]
+    let title = config.plain_text(cols[1u64], 56u64)
+    let artist = if cols.len() > 2u64 { config.plain_text(cols[2u64], 40u64) } else { "" }
+    let album = if cols.len() > 3u64 { config.plain_text(cols[3u64], 40u64) } else { "" }
+    let len_us = if cols.len() > 4u64 { parse_i64(cols[4u64]) } else { 0 }
+    let pos_us = if cols.len() > 5u64 { parse_i64(cols[5u64]) } else { 0 }
+    if title.len() == 0u64 && artist.len() == 0u64 { return false }
+
+    let playing = st_raw == "Playing"
+    let dur_sec = len_us / 1_000_000
+    let pos_sec = pos_us / 1_000_000
+    let pos_lbl = format_mmss(pos_sec)
+    let dur_lbl = if dur_sec > 0 { format_mmss(dur_sec) } else { "--:--" }
+    let pct = if dur_sec > 0 { (pos_sec.to_f64() / dur_sec.to_f64()) * 100.0 } else { 0.0 }
+
+    s.extra_bool_a = playing
+    s.extra_bool_b = true
+    s.extra_i64_a = 0
+    s.extra_i64_b = 0
+    s.extra_u64_a = if dur_sec > 0 { (dur_sec * 1000).to_u64() } else { 0u64 }
+    s.extra_u64_b = if pos_sec > 0 { (pos_sec * 1000).to_u64() } else { 0u64 }
+    s.extra_str_a = ""
+    s.extra_str_b = title.clone()
+    s.extra_str_c = if artist.len() > 0u64 && album.len() > 0u64 {
+        "${artist} · ${album}"
+    } else if artist.len() > 0u64 {
+        artist.clone()
+    } else {
+        "MPRIS Player"
+    }
+    s.subtitle = if playing { "Playing · MPRIS" } else { "Paused · MPRIS" }
+
+    s.meter_show = true
+    s.meter_pct = pct
+    s.meter_max = 100.0
+    s.meter_muted = !playing
+    s.meter_label = "${pos_lbl} / ${dur_lbl}"
+    s.meter_tone = if playing { TONE_MAGENTA } else { TONE_YELLOW }
+    s.chart_primary = []
+    s.chart_label_l = pos_lbl
+    s.chart_label_r = dur_lbl
+
+    if artist.len() > 0u64 { s.kpis.push(make_kpi("Artist", artist, TONE_CYAN)) }
+    if album.len() > 0u64 { s.kpis.push(make_kpi("Album", album, TONE_FG)) }
+    s.kpis.push(make_kpi("Source", "MPRIS", TONE_BLUE))
+
+    s.actions.push(make_action("player-prev", "⏮", "", false, TONE_BLUE, "prev"))
+    s.actions.push(make_action("player-toggle", if playing { "❚❚" } else { "▶" }, "", playing, TONE_MAGENTA, "toggle"))
+    s.actions.push(make_action("player-next", "⏭", "", false, TONE_BLUE, "next"))
+    s.actions.push(make_action("player-open", "Player", "o", false, TONE_GREEN, "open"))
+    true
+}
+
+priv fn append_history_section(s: PanelState, mut rows_target: Vec<RowItem>, max_rows: u64) -> i64 needs { std.sys.Process } {
+    let hist = capture("/usr/bin/python3", ["-I", "${s.paths.evoshell_root}/modules/now-playing/bin/history-dash"], 131072u64, 3000u64)
+    let ht = hist.trim_view()
+    let scrobbles: i64 = 0
+    if ht.len() > 0u64 {
+        let hd_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(ht)?) } catch { std.json.Bad { .. } => .None }
+        match hd_opt {
+            .Some(doc_h) => {
+                let root = doc_h.root()
+                match root.get("totals") {
+                    .Some(tot) => { scrobbles = j_i64(tot, "scrobbles") },
+                    .None => {},
+                }
+                match root.get("recent") {
+                    .Some(arr) => {
+                        if arr.is_array() {
+                            let it = arr.elems()
+                            while it.next(arr) is .Some(r) {
+                                if rows_target.len() >= max_rows { break }
+                                let rt = config.plain_text(j_str(r, "title"), 42u64)
+                                let ra = config.plain_text(j_str(r, "artist"), 28u64)
+                                let ralb = config.plain_text(j_str(r, "album"), 26u64)
+                                let path = j_str(r, "path")
+                                let when_s = j_str(r, "when")
+                                let meta = if when_s.len() > 0u64 { when_s } else { ralb }
+                                if path.len() > 0u64 && (rt.len() > 0u64 || ra.len() > 0u64) {
+                                    let lbl = if ra.len() > 0u64 && rt.len() > 0u64 { "${ra} — ${rt}" } else if rt.len() > 0u64 { rt } else { ra }
+                                    rows_target.push(make_row(path, "♪", lbl, meta, "", TONE_MUTED, "player-play-hist", false, false))
+                                }
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    scrobbles
+}
+
+priv fn load_nowplaying(mut s: PanelState) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let raw = unix_line_rpc(player_sock(), "{\"id\":1,\"method\":\"state.get\"}\n")
+    clear_panel_slots(mut s)
+    s.subview_depth = 0u8
+    s.chart_secondary = []
+    let trimmed = raw.trim_view()
+
+    if trimmed.len() == 0u64 {
+        if load_nowplaying_playerctl_fallback(mut s) {
+            let hrows: Vec<RowItem> = []
+            let _ = append_history_section(s, mut hrows, 10u64)
+            if hrows.len() > 0u64 {
+                s.sections.push(make_section("Recent History", "${hrows.len()}", TONE_BLUE, move hrows))
+            } else {
+                let fallback_rows: Vec<RowItem> = [
+                    make_row("open", "󰎈", "Open Evoplayer TUI", "Full player", "Launch", TONE_MAGENTA, "player-open", false, false),
+                ]
+                s.sections.push(make_section("Controls", "MPRIS", TONE_MAGENTA, move fallback_rows))
+            }
+            s.status = "Space play · p/n track · o player · q quit"
+            return
+        }
+        s.extra_bool_a = false
+        s.extra_bool_b = false
+        s.extra_str_a = ""
+        s.extra_str_b = "Nothing playing"
+        s.extra_str_c = "Evoplayer offline"
+        s.meter_show = false
+        s.chart_primary = []
+        s.subtitle = "Offline"
+        s.kpis.push(make_kpi("Player", "Offline", TONE_MUTED))
+        s.actions.push(make_action("player-open", "Open Player", "o", false, TONE_MAGENTA, "open"))
+        let rows_with_h: Vec<RowItem> = [
+            make_row("player", "󰎈", "Open Evoplayer", "Launch music player", "Launch", TONE_MAGENTA, "player-open", false, false),
+        ]
+        let scrobbles = append_history_section(s, mut rows_with_h, 10u64)
+        if scrobbles > 0 {
+            s.kpis.push(make_kpi("Scrobbles", format_commas(scrobbles), TONE_CYAN))
+        }
+        s.sections.push(make_section("Player & History", "${rows_with_h.len()}", TONE_MAGENTA, move rows_with_h))
+        s.status = "o open player · Enter play track · q quit"
+        return
+    }
+
+    let d_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    let d = match d_opt {
+        .Some(doc_ok) => doc_ok,
+        .None => {
+            s.subtitle = "Offline"
+            s.error = "Invalid evoplayer response"
+            return
+        },
+    }
+    let root = d.root()
+    let data = match root.get("data") { .Some(inner) => inner, .None => root }
+    let st = j_str(data, "state")
+    let playing = st == "playing"
+    let path = j_str(data, "path")
+    let title = config.plain_text(j_str(data, "title"), 54u64)
+    let artist = config.plain_text(j_str(data, "artist"), 36u64)
+    let album = config.plain_text(j_str(data, "album"), 36u64)
+    let year = config.plain_text(j_str(data, "year"), 8u64)
+    let genre = config.plain_text(j_str(data, "genre"), 20u64)
+    let wave_path = j_str(data, "waveform")
+    let pos_sec = j_f64(data, "position")
+    let dur_sec = j_f64(data, "duration")
+    let pos_lbl_raw = j_str(data, "position_label")
+    let dur_lbl_raw = j_str(data, "duration_label")
+    let pos_lbl = if pos_lbl_raw.len() > 0u64 { pos_lbl_raw } else { format_mmss(pos_sec.to_i64()) }
+    let dur_lbl = if dur_lbl_raw.len() > 0u64 { dur_lbl_raw } else { format_mmss(dur_sec.to_i64()) }
+    let vol = j_i64(data, "volume")
+    let shuffle = j_bool(data, "shuffle")
+    let repeat = j_bool(data, "repeat")
+    let liked = j_bool(data, "liked")
+    let pl_pos = j_i64(data, "playlist_pos")
+    let pl_cnt = j_i64(data, "playlist_count")
+
+    let flags: i64 = (if shuffle { NP_FLAG_SHUFFLE } else { 0 })
+        | (if repeat { NP_FLAG_REPEAT } else { 0 })
+        | (if liked { NP_FLAG_LIKED } else { 0 })
+    let pct = if dur_sec > 0.1 {
+        let p = (pos_sec / dur_sec) * 100.0
+        if p < 0.0 { 0.0 } else if p > 100.0 { 100.0 } else { p }
+    } else {
+        0.0
+    }
+
+    s.extra_bool_a = playing
+    s.extra_bool_b = false
+    s.extra_i64_a = flags
+    s.extra_i64_b = vol
+    s.extra_u64_a = if dur_sec > 0.0 { (dur_sec * 1000.0).to_u64() } else { 0u64 }
+    s.extra_u64_b = if pos_sec > 0.0 { (pos_sec * 1000.0).to_u64() } else { 0u64 }
+    s.extra_str_a = path.clone()
+    s.extra_str_b = if title.len() > 0u64 { title.clone() } else { "Nothing playing" }
+
+    let meta_b = std.text.Builder.with_capacity(96u64)
+    if artist.len() > 0u64 { meta_b.push_str(artist) }
+    if album.len() > 0u64 {
+        if meta_b.len() > 0u64 { meta_b.push_str(" · ") }
+        meta_b.push_str(album)
+    }
+    if year.len() > 0u64 {
+        if meta_b.len() > 0u64 { meta_b.push_str(" · ") }
+        meta_b.push_str(year)
+    }
+    if meta_b.len() == 0u64 && genre.len() > 0u64 {
+        meta_b.push_str(genre)
+    }
+    s.extra_str_c = meta_b.finish()
+
+    s.subtitle = if playing { "Playing" } else if title.len() > 0u64 { "Paused" } else { "Idle" }
+    s.meter_show = dur_sec > 0.1
+    s.meter_pct = pct
+    s.meter_max = 100.0
+    s.meter_muted = !playing
+    s.meter_label = "${pos_lbl} / ${dur_lbl}"
+    s.meter_tone = if playing { TONE_MAGENTA } else { TONE_YELLOW }
+
+    let peaks = load_waveform_peaks(wave_path, path)
+    s.chart_primary = peaks
+    s.chart_min = 0.0
+    s.chart_max = 100.0
+    s.chart_tone = if playing { TONE_MAGENTA } else { TONE_YELLOW }
+    s.chart_label_l = pos_lbl
+    s.chart_label_r = dur_lbl
+
+    if artist.len() > 0u64 { s.kpis.push(make_kpi("Artist", artist, TONE_CYAN)) }
+    if year.len() > 0u64 { s.kpis.push(make_kpi("Year", year, TONE_FG)) }
+    else if genre.len() > 0u64 { s.kpis.push(make_kpi("Genre", genre, TONE_FG)) }
+    if pl_cnt > 0 { s.kpis.push(make_kpi("Queue", "${pl_pos + 1}/${pl_cnt}", TONE_BLUE)) }
+    s.kpis.push(make_kpi("Vol", "${vol}%", TONE_MAGENTA))
+
+    s.actions.push(make_action("player-prev", "⏮", "", false, TONE_BLUE, "prev"))
+    s.actions.push(make_action("player-toggle", if playing { "❚❚" } else { "▶" }, "", playing, TONE_MAGENTA, "toggle"))
+    s.actions.push(make_action("player-next", "⏭", "", false, TONE_BLUE, "next"))
+    s.actions.push(make_action("player-shuffle", "⇄", "", shuffle, if shuffle { TONE_CYAN } else { TONE_MUTED }, "shuffle"))
+    s.actions.push(make_action("player-repeat", "↻", "", repeat, if repeat { TONE_CYAN } else { TONE_MUTED }, "repeat"))
+    s.actions.push(make_action("player-like", if liked { "♥" } else { "♡" }, "", liked, if liked { TONE_URGENT } else { TONE_MUTED }, "like"))
+    s.actions.push(make_action("player-open", "Player", "o", false, TONE_GREEN, "open"))
+
+    // Upcoming queue tracks via `queue.up_next`
+    let up_rows: Vec<RowItem> = []
+    let q_raw = player_rpc_raw("queue.up_next", "{\"limit\":6}")
+    let qt = q_raw.trim_view()
+    if qt.len() > 0u64 {
+        let qd_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(qt)?) } catch { std.json.Bad { .. } => .None }
+        match qd_opt {
+            .Some(qd) => {
+                let qroot = qd.root()
+                let qdata = match qroot.get("data") { .Some(inner) => inner, .None => qroot }
+                let arr_opt: Option<std.json.DocNode> = if qdata.is_array() { .Some(qdata) } else { qdata.get("tracks") }
+                match arr_opt {
+                    .Some(arr) => {
+                        if arr.is_array() {
+                            let it = arr.elems()
+                            while it.next(arr) is .Some(tr) {
+                                if up_rows.len() >= 6u64 { break }
+                                let tp = j_str(tr, "path")
+                                let tt = config.plain_text(j_str(tr, "title"), 42u64)
+                                let ta = config.plain_text(j_str(tr, "artist"), 26u64)
+                                let tdur = j_f64(tr, "duration")
+                                let tliked = j_bool(tr, "liked")
+                                if tp.len() > 0u64 {
+                                    let lbl = if ta.len() > 0u64 && tt.len() > 0u64 {
+                                        "${ta} — ${tt}"
+                                    } else if tt.len() > 0u64 {
+                                        tt
+                                    } else {
+                                        tp.clone()
+                                    }
+                                    let dmeta = if tdur > 0.5 { format_mmss(tdur.to_i64()) } else { "" }
+                                    up_rows.push(make_row(
+                                        tp,
+                                        if tliked { "♥" } else { "▸" },
+                                        lbl,
+                                        dmeta,
+                                        "",
+                                        if tliked { TONE_URGENT } else { TONE_MAGENTA },
+                                        "player-queue-play",
+                                        false,
+                                        false,
+                                    ))
+                                }
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+
+    let hist_rows: Vec<RowItem> = []
+    let scrobbles = append_history_section(s, mut hist_rows, 8u64)
+    if scrobbles > 0 && s.kpis.len() < 4u64 {
+        s.kpis.push(make_kpi("Scrobbles", format_commas(scrobbles), TONE_CYAN))
+    }
+
+    if up_rows.len() > 0u64 {
+        s.sections.push(make_section("Up Next", "${up_rows.len()} queued", TONE_MAGENTA, move up_rows))
+    }
+    if hist_rows.len() > 0u64 {
+        s.sections.push(make_section("Recent History", "${hist_rows.len()}", TONE_BLUE, move hist_rows))
+    }
+    if s.sections.len() == 0u64 {
+        let ctl_rows: Vec<RowItem> = [
+            make_row("toggle", if playing { "❚❚" } else { "▶" }, if playing { "Pause Playback" } else { "Resume Playback" }, "", if playing { "Playing" } else { "Paused" }, TONE_MAGENTA, "player-toggle", playing, false),
+            make_row("open", "󰎈", "Open Evoplayer TUI", "Full library & EQ", "Open", TONE_GREEN, "player-open", false, false),
+        ]
+        s.sections.push(make_section("Controls", "Evoplayer", TONE_MAGENTA, move ctl_rows))
+    }
+    s.status = "Space play · ←/→ seek · s/e/f mode · o player · q quit"
+}
+
+// ============================================================================
+// 3. Steam (`PANEL_STEAM`)
+// ============================================================================
+
+priv struct SteamEntry {
+    appid: str,
+    name: str,
+    playtime_min: i64,
+    last_played: i64,
+    size_bytes: i64,
+    installed: bool,
+    running: bool,
+}
+
+priv fn parse_vdf_kv_line(line: view str) -> Option<(str, str)> {
+    let t = line.trim_view()
+    if t.len() < 5u64 || t.byte(0u64) != 34u8 { return .None }
+    let i: u64 = 1u64
+    let key_start = i
+    while i < t.len() && t.byte(i) != 34u8 {
+        i += 1u64
+    }
+    if i >= t.len() { return .None }
+    let key_v: view str = t[key_start..i]
+    let key = key_v.to_owned()
+    i += 1u64
+    while i < t.len() && (t.byte(i) == 32u8 || t.byte(i) == 9u8) {
+        i += 1u64
+    }
+    if i >= t.len() || t.byte(i) != 34u8 { return .None }
+    i += 1u64
+    let val_start = i
+    while i < t.len() && t.byte(i) != 34u8 {
+        i += 1u64
+    }
+    let val_v: view str = t[val_start..i]
+    let val = val_v.to_owned()
+    .Some((key, val))
+}
+
+priv fn is_steam_tool_app(appid: str, name: str) -> bool {
+    if appid == "228980" || appid == "1070560" || appid == "1391110" || appid == "1493710" || appid == "1628350" || appid == "2805730" {
+        return true
+    }
+    contains_icase(name, "Steam Linux Runtime")
+        || contains_icase(name, "Proton ")
+        || contains_icase(name, "Steamworks Common")
+}
+
+priv fn collect_steam_library_dirs(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let roots: Vec<str> = []
+    let candidates: Vec<str> = [
+        "${home}/.local/share/Steam/steamapps",
+        "${home}/.steam/steam/steamapps",
+    ]
+    let vdf_paths: Vec<str> = [
+        "${home}/.local/share/Steam/steamapps/libraryfolders.vdf",
+        "${home}/.steam/steam/steamapps/libraryfolders.vdf",
+    ]
+    for vi in 0u64..vdf_paths.len() {
+        let txt = read_optional(vdf_paths[vi])
+        if txt.len() == 0u64 { continue }
+        for line in txt.lines() {
+            if parse_vdf_kv_line(line) is .Some((k, v)) {
+                if k == "path" && v.len() > 0u64 {
+                    let sp = "${v}/steamapps"
+                    let seen = false
+                    for ri in 0u64..roots.len() {
+                        if roots[ri] == sp { seen = true; break }
+                    }
+                    if !seen { roots.push(sp) }
+                }
+            }
+        }
+        if roots.len() > 0u64 { break }
+    }
+    if roots.len() == 0u64 {
+        for ci in 0u64..candidates.len() {
+            if std.sys.Fs.exists(candidates[ci]) ?? false {
+                roots.push(candidates[ci].clone())
+                break
+            }
+        }
+    }
+    roots
+}
+
+priv fn scan_steam_acf_games(home: str) -> Vec<SteamEntry> needs { std.sys.Fs } {
+    let out: Vec<SteamEntry> = []
+    let dirs = collect_steam_library_dirs(home)
+    for di in 0u64..dirs.len() {
+        let dir = dirs[di]
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue }
+        for ei in 0u64..entries.len() {
+            let fn_name = entries[ei].name
+            if !fn_name.starts_with("appmanifest_") || !fn_name.ends_with(".acf") {
+                continue
+            }
+            let content = read_optional("${dir}/${fn_name}")
+            if content.len() == 0u64 { continue }
+            let appid = ""
+            let name = ""
+            let last_played: i64 = 0
+            let size_bytes: i64 = 0
+            for line in content.lines() {
+                if parse_vdf_kv_line(line) is .Some((k, v)) {
+                    if k == "appid" { appid = v }
+                    else if k == "name" { name = config.plain_text(v, 52u64) }
+                    else if k == "LastPlayed" { last_played = parse_i64(v) }
+                    else if k == "SizeOnDisk" { size_bytes = parse_i64(v) }
+                }
+            }
+            if appid.len() == 0u64 || name.len() == 0u64 || is_steam_tool_app(appid, name) {
+                continue
+            }
+            let dup = false
+            for oi in 0u64..out.len() {
+                if out[oi].appid == appid { dup = true; break }
+            }
+            if !dup {
+                out.push(SteamEntry {
+                    appid,
+                    name,
+                    playtime_min: 0,
+                    last_played,
+                    size_bytes,
+                    installed: true,
+                    running: false,
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn sort_steam_entries(mut list: Vec<SteamEntry>) {
+    let n = list.len()
+    if n <= 1u64 { return }
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 {
+            let swap = if list[j - 1u64].running != list[j].running {
+                list[j].running
+            } else if list[j - 1u64].last_played != list[j].last_played {
+                list[j].last_played > list[j - 1u64].last_played
+            } else if list[j - 1u64].playtime_min != list[j].playtime_min {
+                list[j].playtime_min > list[j - 1u64].playtime_min
+            } else {
+                list[j].size_bytes > list[j - 1u64].size_bytes
+            }
+            if !swap { break }
+            let a = list[j - 1u64].clone()
+            let b = list[j].clone()
+            list[j - 1u64] = b
+            list[j] = a
+            j -= 1u64
+        }
+    }
+}
+
+priv fn load_steam(mut s: PanelState) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let raw = capture("${s.paths.evoshell_root}/modules/steam/bin/steam-status", ["popup"], 65536u64, 2500u64)
+    let now_s = wall_now_sec()
+    clear_panel_slots(mut s)
+    s.meter_show = false
+    s.chart_primary = []
+    s.chart_secondary = []
+    s.subview_depth = if s.filter.len() > 0u64 { 1u8 } else { 0u8 }
+
+    let games = scan_steam_acf_games(s.paths.home)
+    let installed_count: i64 = games.len().to_i64()
+    let owned_count: i64 = installed_count
+    let total_hours: i64 = 0
+    let running = false
+    let dl_bps: u64 = 0u64
+    let status_ok = false
+
+    let trimmed = raw.trim_view()
+    if trimmed.len() > 0u64 {
+        let d_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
+        match d_opt {
+            .Some(d) => {
+                let doc = d.root()
+                if j_bool(doc, "ok") {
+                    status_ok = true
+                    let ic = j_i64(doc, "installed_count")
+                    if ic > 0 { installed_count = ic }
+                    let oc = j_i64(doc, "owned_count")
+                    if oc > 0 { owned_count = oc }
+                    total_hours = (j_i64(doc, "total_playtime_min") + 30) / 60
+                    running = j_bool(doc, "running")
+                    let dl = j_i64(doc, "download_bps")
+                    if dl > 0 { dl_bps = dl.to_u64() }
+
+                    match doc.get("running_games") {
+                        .Some(rarr) => {
+                            if rarr.is_array() {
+                                let rit = rarr.elems()
+                                while rit.next(rarr) is .Some(rg) {
+                                    let raid = config.plain_text(j_str(rg, "appid"), 24u64)
+                                    for gi in 0u64..games.len() {
+                                        if games[gi].appid == raid {
+                                            games[gi].running = true
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+
+                    match doc.get("played_games") {
+                        .Some(arr) => {
+                            if arr.is_array() {
+                                let it = arr.elems()
+                                while it.next(arr) is .Some(g) {
+                                    let aid = config.plain_text(j_str(g, "appid"), 24u64)
+                                    let nm = config.plain_text(j_str(g, "name"), 52u64)
+                                    let pmin = j_i64(g, "playtime_min")
+                                    let lp = j_i64(g, "last_played")
+                                    if aid.len() == 0u64 { continue }
+                                    let found = false
+                                    for gi in 0u64..games.len() {
+                                        if games[gi].appid == aid {
+                                            if pmin > games[gi].playtime_min { games[gi].playtime_min = pmin }
+                                            if lp > games[gi].last_played { games[gi].last_played = lp }
+                                            if nm.len() > 0u64 { games[gi].name = nm.clone() }
+                                            found = true
+                                            break
+                                        }
+                                    }
+                                    if !found && nm.len() > 0u64 {
+                                        games.push(SteamEntry {
+                                            appid: aid,
+                                            name: nm,
+                                            playtime_min: pmin,
+                                            last_played: lp,
+                                            size_bytes: 0,
+                                            installed: false,
+                                            running: false,
+                                        })
+                                    }
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+
+    sort_steam_entries(mut games)
+    s.extra_bool_a = running
+    s.extra_i64_a = installed_count
+
+    if !status_ok && games.len() == 0u64 {
+        s.subtitle = "Unavailable"
+        s.kpis.push(make_kpi("Steam", "Offline", TONE_MUTED))
+        s.actions.push(make_action("steam-open", "Open Steam", "o", false, TONE_BLUE, "open"))
+        s.status = "o open Steam · r refresh · q quit"
+        return
+    }
+
+    s.subtitle = if dl_bps > 0u64 {
+        "DL ${rate_label(dl_bps)}/s"
+    } else if running {
+        "Running"
+    } else {
+        "Library"
+    }
+
+    s.kpis.push(make_kpi("Installed", "${installed_count}", TONE_GREEN))
+    s.kpis.push(make_kpi("Owned", "${owned_count}", TONE_BLUE))
+    if total_hours > 0 {
+        s.kpis.push(make_kpi("Played", "${format_commas(total_hours)}h", TONE_CYAN))
+    }
+    s.kpis.push(make_kpi("State", if running { "Running" } else { "Idle" }, if running { TONE_GREEN } else { TONE_MUTED }))
+
+    s.actions.push(make_action("steam-filter", "Filter", "/", s.filter.len() > 0u64, TONE_CYAN, "filter"))
+    if s.filter.len() > 0u64 {
+        s.actions.push(make_action("steam-clear-filter", "Clear", "x", false, TONE_YELLOW, "clear"))
+    }
+    s.actions.push(make_action("steam-open", "Steam", "o", running, TONE_BLUE, "open"))
+    s.actions.push(make_action("steam-refresh", "Refresh", "r", false, TONE_MUTED, "refresh"))
+
+    let rows: Vec<RowItem> = []
+    for gi in 0u64..games.len() {
+        let g = games[gi]
+        if s.filter.len() > 0u64 && !contains_icase(g.name, s.filter) && !contains_icase(g.appid, s.filter) {
+            continue
+        }
+        let meta_parts = std.text.Builder.with_capacity(48u64)
+        if g.size_bytes > 0 {
+            meta_parts.push_str(format_bytes_human(g.size_bytes))
+        }
+        let ago = format_rel_ago(g.last_played, now_s)
+        if ago.len() > 0u64 {
+            if meta_parts.len() > 0u64 { meta_parts.push_str(" · ") }
+            meta_parts.push_str(ago)
+        }
+        let hrs = (g.playtime_min + 30) / 60
+        let bdg = if g.running {
+            "Running"
+        } else if hrs > 0 {
+            "${hrs}h"
+        } else if g.installed {
+            "Ready"
+        } else {
+            ""
+        }
+        let btone = if g.running {
+            TONE_GREEN
+        } else if hrs > 0 {
+            TONE_CYAN
+        } else {
+            TONE_BLUE
+        }
+        rows.push(make_row(
+            g.appid,
+            if g.running { "●" } else { "▶" },
+            g.name,
+            meta_parts.finish(),
+            bdg,
+            btone,
+            "steam-launch",
+            g.running,
+            !g.installed && !g.running,
+        ))
+    }
+
+    s.extra_i64_b = rows.len().to_i64()
+    let lib_sub = if s.filter.len() > 0u64 {
+        "${rows.len()} match \"${evotui.truncate_width(s.filter, 14u64)}\""
+    } else if rows.len() == 1u64 {
+        "1 game"
+    } else {
+        "${rows.len()} games"
+    }
+    s.sections.push(make_section("Library", lib_sub, TONE_BLUE, move rows))
+    s.status = if s.filter.len() > 0u64 {
+        "Enter launch · Esc clear filter · o Steam · q quit"
+    } else {
+        "Enter launch · / filter · o Steam · r refresh · q quit"
+    }
+}
+
+// ============================================================================
+// 4. EvoSync (`PANEL_EVOSYNC`)
+// ============================================================================
+
+priv fn load_evosync(mut s: PanelState) needs { std.sys.Clock, std.sys.Process } {
+    let now_s = wall_now_sec()
+    clear_panel_slots(mut s)
+    s.meter_show = false
+    s.chart_primary = []
+    s.chart_secondary = []
+
+    if s.extra_str_a.len() > 0u64 {
+        s.subview_depth = 1u8
+        let pair_id = s.extra_str_a.clone()
+        let pair_lbl = if s.extra_str_b.len() > 0u64 { s.extra_str_b.clone() } else { pair_id.clone() }
+        let raw = capture("${s.paths.evoshell_root}/modules/evosync/bin/evosync-status", ["folders", pair_id.clone()], 65536u64, 3000u64)
+        s.subtitle = "${pair_lbl} · Folders"
+
+        let rows: Vec<RowItem> = []
+        let synced_n: i64 = 0
+        let excl_n: i64 = 0
+        let trimmed = raw.trim_view()
+        if trimmed.len() > 0u64 {
+            let d_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
+            match d_opt {
+                .Some(d) => {
+                    let doc = d.root()
+                    let arr_opt: Option<std.json.DocNode> = if doc.is_array() { .Some(doc) } else { doc.get("folders") }
+                    match arr_opt {
+                        .Some(arr) => {
+                            if arr.is_array() {
+                                let it = arr.elems()
+                                while it.next(arr) is .Some(f) {
+                                    let name = config.plain_text(j_str(f, "name"), 44u64)
+                                    let fpath = shorten_path_home(j_str(f, "path"), s.paths.home)
+                                    let included = j_bool(f, "included")
+                                    if name.len() > 0u64 {
+                                        if included { synced_n += 1 } else { excl_n += 1 }
+                                        rows.push(make_row(
+                                            name,
+                                            if included { "✓" } else { "○" },
+                                            name,
+                                            fpath,
+                                            if included { "Synced" } else { "Excluded" },
+                                            if included { TONE_GREEN } else { TONE_MUTED },
+                                            "sync-folder",
+                                            included,
+                                            !included,
+                                        ))
+                                    }
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+        s.kpis.push(make_kpi("Pair", evotui.truncate_width(pair_lbl, 22u64), TONE_CYAN))
+        s.kpis.push(make_kpi("Synced", "${synced_n}", TONE_GREEN))
+        s.kpis.push(make_kpi("Excluded", "${excl_n}", TONE_MUTED))
+
+        s.actions.push(make_action("sync-back", "Back", "b", false, TONE_CYAN, "back"))
+        s.actions.push(make_action("sync-open-pair", "Open Dir", "o", false, TONE_BLUE, "open"))
+        s.actions.push(make_action("sync-now", "Sync Now", "s", false, TONE_GREEN, "sync"))
+
+        let sec_title = "${evotui.truncate_width(pair_lbl, 22u64)} Folders"
+        s.sections.push(make_section(sec_title, "${rows.len()} folders", TONE_CYAN, move rows))
+        s.status = "Enter toggle folder · o open · Esc/b back · q quit"
+        return
+    }
+
+    s.subview_depth = 0u8
+    let raw = capture("${s.paths.evoshell_root}/modules/evosync/bin/evosync-status", [], 65536u64, 2500u64)
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 {
+        s.subtitle = "Offline"
+        s.kpis.push(make_kpi("State", "Offline", TONE_URGENT))
+        s.actions.push(make_action("sync-now", "Start Sync", "s", false, TONE_CYAN, "sync"))
+        s.status = "EvoSync daemon did not answer · s start · r refresh"
+        return
+    }
+    let d_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    let d = match d_opt {
+        .Some(doc_ok) => doc_ok,
+        .None => {
+            s.subtitle = "Offline"
+            s.error = "Invalid EvoSync status JSON"
+            return
+        },
+    }
+    let doc = d.root()
+    if !j_bool(doc, "ok") {
+        s.subtitle = "Offline"
+        let err = j_str(doc, "error")
+        s.error = if err.len() > 0u64 { err } else { "EvoSync reported an error" }
+        s.actions.push(make_action("sync-now", "Start Sync", "s", false, TONE_CYAN, "sync"))
+        return
+    }
+
+    let paused = j_bool(doc, "paused")
+    let status_txt = config.plain_text(j_str(doc, "status"), 20u64)
+    let synced_files = j_i64(doc, "syncedFiles")
+    let synced_bytes = j_i64(doc, "syncedBytes")
+    let pending_n: i64 = match doc.get("files") {
+        .Some(farr) => {
+            if farr.is_array() {
+                let cnt: i64 = 0
+                let fit = farr.elems()
+                while fit.next(farr) is .Some(_) { cnt += 1 }
+                cnt
+            } else { 0 }
+        },
+        .None => 0,
+    }
+    let last_at: i64 = match doc.get("recent") {
+        .Some(rarr) => {
+            if rarr.is_array() {
+                let rit = rarr.elems()
+                match rit.next(rarr) {
+                    .Some(first) => j_i64(first, "at"),
+                    .None => j_i64(doc, "generatedAt"),
+                }
+            } else {
+                j_i64(doc, "generatedAt")
+            }
+        },
+        .None => j_i64(doc, "generatedAt"),
+    }
+    let last_lbl = format_rel_ago(last_at, now_s)
+
+    s.extra_bool_a = paused
+    let state_lbl = if paused { "Paused" } else if pending_n > 0 { "Syncing" } else if status_txt.len() > 0u64 { status_txt } else { "Idle" }
+    let state_tone = if paused { TONE_YELLOW } else if pending_n > 0 { TONE_CYAN } else { TONE_GREEN }
+    s.subtitle = if synced_bytes > 0 {
+        "${state_lbl} · ${format_bytes_human(synced_bytes)}"
+    } else {
+        state_lbl.clone()
+    }
+
+    let rows: Vec<RowItem> = []
+    match doc.get("accounts") {
+        .Some(arr) => {
+            if arr.is_array() {
+                let it = arr.elems()
+                while it.next(arr) is .Some(a) {
+                    let id = config.plain_text(j_str(a, "id"), 32u64)
+                    let email = config.plain_text(j_str(a, "email"), 40u64)
+                    let aname = config.plain_text(j_str(a, "name"), 32u64)
+                    let local_dir = shorten_path_home(j_str(a, "local"), s.paths.home)
+                    let ap = j_bool(a, "paused")
+                    let astate = config.plain_text(j_str(a, "state"), 20u64)
+                    let free_b = j_i64(a, "freeBytes")
+                    let lbl = if email.len() > 0u64 { email } else if aname.len() > 0u64 { aname } else { id.clone() }
+                    let meta_b = std.text.Builder.with_capacity(64u64)
+                    if local_dir.len() > 0u64 { meta_b.push_str(local_dir) }
+                    if free_b > 0 {
+                        if meta_b.len() > 0u64 { meta_b.push_str(" · ") }
+                        meta_b.push_str("${format_bytes_human(free_b)} free")
+                    }
+                    let bdg = if ap {
+                        "Paused"
+                    } else if astate == "syncing" {
+                        "Syncing"
+                    } else {
+                        "Synced"
+                    }
+                    let btone = if ap {
+                        TONE_YELLOW
+                    } else if astate == "syncing" {
+                        TONE_CYAN
+                    } else {
+                        TONE_GREEN
+                    }
+                    if id.len() > 0u64 {
+                        rows.push(make_row(
+                            id,
+                            if ap { "⏸" } else { "●" },
+                            lbl,
+                            meta_b.finish(),
+                            bdg,
+                            btone,
+                            "sync-account",
+                            !ap,
+                            ap,
+                        ))
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+
+    s.kpis.push(make_kpi("State", state_lbl, state_tone))
+    s.kpis.push(make_kpi("Pairs", "${rows.len()}", TONE_CYAN))
+    s.kpis.push(make_kpi("Pending", "${pending_n}", if pending_n > 0 { TONE_YELLOW } else { TONE_MUTED }))
+    if last_lbl.len() > 0u64 {
+        s.kpis.push(make_kpi("Last", last_lbl, TONE_FG))
+    } else if synced_files > 0 {
+        s.kpis.push(make_kpi("Files", format_commas(synced_files), TONE_BLUE))
+    }
+
+    s.actions.push(make_action("sync-now", "Sync Now", "s", false, TONE_GREEN, "sync"))
+    s.actions.push(make_action("sync-toggle-pause", if paused { "Resume" } else { "Pause" }, "p", paused, if paused { TONE_YELLOW } else { TONE_CYAN }, "pause"))
+    s.actions.push(make_action("sync-folders", "Folders", "f", false, TONE_BLUE, "folders"))
+    s.actions.push(make_action("sync-open", "Open", "o", false, TONE_MUTED, "open"))
+
+    let pairs_sub = if synced_files > 0 {
+        "${rows.len()} pairs · ${format_commas(synced_files)} files"
+    } else {
+        "${rows.len()} pairs"
+    }
+    s.sections.push(make_section("Sync Pairs", pairs_sub, TONE_CYAN, move rows))
+    s.status = "Enter folders · p pause · s sync · o open · d Drive · q quit"
+}
+
+// ============================================================================
+// 5. Watch (`PANEL_WATCH`) — real `/mnt/external/Videos` cache (`~/.cache/evo-watch/library.json`)
+// ============================================================================
+
+priv fn trigger_watch_cache_refresh(evoshell_root: str, home: str) needs { std.sys.Process } {
+    let cache_dir = "${home}/.cache/evo-watch"
+    let script = "${evoshell_root}/modules/watch/bin/watch-status"
+    proc.spawn_detached("/usr/bin/bash", [
+        "-c",
+        "mkdir -p \"$1\" && \"$2\" list > \"$1/library.json.tmp\" && mv -f \"$1/library.json.tmp\" \"$1/library.json\"",
+        "_",
+        cache_dir,
+        script,
+    ])
+}
+
+priv fn count_show_episodes(show_node: std.json.DocNode) -> (i64, i64) {
+    let seasons_n: i64 = 0
+    let eps_n: i64 = 0
+    let direct_eps: i64 = 0
+    match show_node.get("entries") {
+        .Some(earr) => {
+            if earr.is_array() {
+                let eit = earr.elems()
+                while eit.next(earr) is .Some(ent) {
+                    let kind = j_str(ent, "kind")
+                    if kind == "file" {
+                        direct_eps += 1
+                        eps_n += 1
+                    } else {
+                        seasons_n += 1
+                        match ent.get("entries") {
+                            .Some(eparr) => {
+                                if eparr.is_array() {
+                                    let epit = eparr.elems()
+                                    while epit.next(eparr) is .Some(_) { eps_n += 1 }
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    if direct_eps > 0 { seasons_n += 1 }
+    (seasons_n, eps_n)
+}
+
+priv fn load_watch(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
+    let cache_path = "${s.paths.home}/.cache/evo-watch/library.json"
+    let raw = read_optional(cache_path)
+    if raw.trim_view().len() == 0u64 {
+        raw = capture("${s.paths.evoshell_root}/modules/watch/bin/watch-status", ["list"], 524288u64, 4000u64)
+    }
+
+    clear_panel_slots(mut s)
+    s.meter_show = false
+    s.chart_primary = []
+    s.chart_secondary = []
+
+    let is_films = s.extra_str_a == "films"
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 {
+        s.subtitle = "Offline"
+        s.kpis.push(make_kpi("Library", "Unavailable", TONE_URGENT))
+        s.actions.push(make_action("watch-refresh", "Refresh", "r", false, TONE_ORANGE, "refresh"))
+        s.status = "Videos library not mounted · r refresh · q quit"
+        return
+    }
+
+    let d_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    let d = match d_opt {
+        .Some(doc_ok) => doc_ok,
+        .None => {
+            s.subtitle = "Error"
+            s.error = "Invalid Watch library cache"
+            s.actions.push(make_action("watch-refresh", "Refresh", "r", false, TONE_ORANGE, "refresh"))
+            return
+        },
+    }
+    let doc = d.root()
+    if !j_bool(doc, "ok") {
+        s.subtitle = "Unmounted"
+        let err = j_str(doc, "error")
+        s.error = if err.len() > 0u64 { err } else { "Videos folder not mounted" }
+        s.actions.push(make_action("watch-refresh", "Refresh", "r", false, TONE_ORANGE, "refresh"))
+        return
+    }
+
+    let tv_count: i64 = 0
+    let total_eps: i64 = 0
+    match doc.get("tv") {
+        .Some(tarr) => {
+            if tarr.is_array() {
+                let tit = tarr.elems()
+                while tit.next(tarr) is .Some(sh) {
+                    tv_count += 1
+                    let (_, ec) = count_show_episodes(sh)
+                    total_eps += ec
+                }
+            }
+        },
+        .None => {},
+    }
+    let films_arr_opt: Option<std.json.DocNode> = match doc.get("films") {
+        .Some(a) => .Some(a),
+        .None => doc.get("movies"),
+    }
+    let film_count: i64 = match films_arr_opt {
+        .Some(farr) => {
+            if farr.is_array() {
+                let fc: i64 = 0
+                let fit = farr.elems()
+                while fit.next(farr) is .Some(_) { fc += 1 }
+                fc
+            } else { 0 }
+        },
+        .None => 0,
+    }
+
+    s.extra_i64_a = tv_count
+    s.extra_i64_b = film_count
+
+    s.kpis.push(make_kpi("Shows", "${tv_count}", TONE_ORANGE))
+    s.kpis.push(make_kpi("Episodes", format_commas(total_eps), TONE_CYAN))
+    s.kpis.push(make_kpi("Films", "${film_count}", TONE_BLUE))
+
+    if !is_films && s.extra_str_b.len() > 0u64 {
+        // Drilled into a TV show (and optionally a season)
+        let target_show = s.extra_str_b.clone()
+        let target_season = s.extra_str_c.clone()
+        let show_path = ""
+        let rows: Vec<RowItem> = []
+        let matched_show = false
+
+        match doc.get("tv") {
+            .Some(tarr) => {
+                if tarr.is_array() {
+                    let tit = tarr.elems()
+                    while tit.next(tarr) is .Some(sh) {
+                        let sname = config.plain_text(j_str(sh, "name"), 48u64)
+                        if sname != target_show { continue }
+                        matched_show = true
+                        show_path = j_str(sh, "path")
+                        if target_season.len() > 0u64 {
+                            // Level 2: episodes inside selected season
+                            s.subview_depth = 2u8
+                            match sh.get("entries") {
+                                .Some(earr) => {
+                                    if earr.is_array() {
+                                        let eit = earr.elems()
+                                        while eit.next(earr) is .Some(ent) {
+                                            let kind = j_str(ent, "kind")
+                                            if kind == "file" && target_season == "Episodes" {
+                                                let en = config.plain_text(j_str(ent, "name"), 54u64)
+                                                let ep = j_str(ent, "path")
+                                                let esz = j_i64(ent, "size")
+                                                if s.filter.len() == 0u64 || contains_icase(en, s.filter) {
+                                                    rows.push(make_row(ep, "▶", en, if esz > 0 { format_bytes_human(esz) } else { "" }, "Play", TONE_ORANGE, "watch-play-file", false, false))
+                                                }
+                                            } else if kind != "file" {
+                                                let sename = config.plain_text(j_str(ent, "name"), 44u64)
+                                                if sename != target_season { continue }
+                                                match ent.get("entries") {
+                                                    .Some(eparr) => {
+                                                        if eparr.is_array() {
+                                                            let epit = eparr.elems()
+                                                            while epit.next(eparr) is .Some(ep) {
+                                                                let en = config.plain_text(j_str(ep, "name"), 54u64)
+                                                                let epath = j_str(ep, "path")
+                                                                let esz = j_i64(ep, "size")
+                                                                if s.filter.len() == 0u64 || contains_icase(en, s.filter) {
+                                                                    rows.push(make_row(epath, "▶", en, if esz > 0 { format_bytes_human(esz) } else { "" }, "Play", TONE_ORANGE, "watch-play-file", false, false))
+                                                                }
+                                                            }
+                                                        }
+                                                    },
+                                                    .None => {},
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                .None => {},
+                            }
+                        } else {
+                            // Level 1: seasons of selected show
+                            s.subview_depth = 1u8
+                            let direct_cnt: i64 = 0
+                            match sh.get("entries") {
+                                .Some(earr) => {
+                                    if earr.is_array() {
+                                        let eit = earr.elems()
+                                        while eit.next(earr) is .Some(ent) {
+                                            let kind = j_str(ent, "kind")
+                                            if kind == "file" {
+                                                direct_cnt += 1
+                                            } else {
+                                                let sename = config.plain_text(j_str(ent, "name"), 44u64)
+                                                let ep_c: i64 = 0
+                                                match ent.get("entries") {
+                                                    .Some(eparr) => {
+                                                        if eparr.is_array() {
+                                                            let epit = eparr.elems()
+                                                            while epit.next(eparr) is .Some(_) { ep_c += 1 }
+                                                        }
+                                                    },
+                                                    .None => {},
+                                                }
+                                                if sename.len() > 0u64 {
+                                                    rows.push(make_row(sename, "▸", sename, "${ep_c} episodes", "${ep_c} ep", TONE_CYAN, "watch-open-season", false, false))
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                .None => {},
+                            }
+                            if direct_cnt > 0 {
+                                rows.push(make_row("Episodes", "▸", "Episodes", "${direct_cnt} files", "${direct_cnt} ep", TONE_CYAN, "watch-open-season", false, false))
+                            }
+                        }
+                        break
+                    }
+                }
+            },
+            .None => {},
+        }
+
+        if matched_show {
+            s.subtitle = if target_season.len() > 0u64 {
+                "${evotui.truncate_width(target_show, 18u64)} · ${target_season}"
+            } else {
+                target_show.clone()
+            }
+            s.actions.push(make_action("watch-back", "Back", "b", false, TONE_CYAN, "back"))
+            if show_path.len() > 0u64 {
+                s.actions.push(make_action("watch-play-all", "Play All", "p", false, TONE_ORANGE, show_path))
+            }
+            s.actions.push(make_action("watch-filter", "Filter", "/", s.filter.len() > 0u64, TONE_BLUE, "filter"))
+            s.actions.push(make_action("watch-refresh", "Refresh", "r", false, TONE_MUTED, "refresh"))
+
+            let sec_t = if target_season.len() > 0u64 {
+                "${evotui.truncate_width(target_show, 18u64)} · ${target_season}"
+            } else {
+                target_show
+            }
+            s.sections.push(make_section(sec_t, "${rows.len()}", TONE_ORANGE, move rows))
+            s.status = if target_season.len() > 0u64 {
+                "Enter play episode · p play all · Esc/b back · q quit"
+            } else {
+                "Enter open season · p play show · Esc/b back · q quit"
+            }
+            return
+        }
+        s.extra_str_b = ""
+        s.extra_str_c = ""
+    }
+
+    s.subview_depth = if s.filter.len() > 0u64 { 1u8 } else { 0u8 }
+    s.subtitle = "${tv_count} shows · ${film_count} films"
+
+    s.actions.push(make_action("watch-tab-tv", "TV", "t", !is_films, TONE_ORANGE, "tv"))
+    s.actions.push(make_action("watch-tab-films", "Films", "m", is_films, TONE_BLUE, "films"))
+    s.actions.push(make_action("watch-filter", "Filter", "/", s.filter.len() > 0u64, TONE_CYAN, "filter"))
+    if s.filter.len() > 0u64 {
+        s.actions.push(make_action("watch-clear-filter", "Clear", "x", false, TONE_YELLOW, "clear"))
+    }
+    s.actions.push(make_action("watch-open-sel", "Play", "o", false, TONE_GREEN, "open"))
+    s.actions.push(make_action("watch-refresh", "Sync", "r", false, TONE_MUTED, "refresh"))
+
+    let rows: Vec<RowItem> = []
+    if is_films {
+        match films_arr_opt {
+            .Some(farr) => {
+                if farr.is_array() {
+                    let fit = farr.elems()
+                    while fit.next(farr) is .Some(f) {
+                        let fname = config.plain_text(j_str(f, "name"), 54u64)
+                        let fpath = j_str(f, "path")
+                        let fsz = j_i64(f, "size")
+                        if fname.len() == 0u64 { continue }
+                        if s.filter.len() > 0u64 && !contains_icase(fname, s.filter) { continue }
+                        rows.push(make_row(
+                            fpath,
+                            "▶",
+                            fname,
+                            if fsz > 0 { format_bytes_human(fsz) } else { "" },
+                            "Film",
+                            TONE_BLUE,
+                            "watch-play-file",
+                            false,
+                            false,
+                        ))
+                    }
+                }
+            },
+            .None => {},
+        }
+        let fsub = if s.filter.len() > 0u64 {
+            "${rows.len()} match"
+        } else {
+            "${rows.len()} films"
+        }
+        s.sections.push(make_section("Films", fsub, TONE_BLUE, move rows))
+        s.status = "Enter/o play · t TV · / filter · r refresh · q quit"
+    } else {
+        match doc.get("tv") {
+            .Some(tarr) => {
+                if tarr.is_array() {
+                    let tit = tarr.elems()
+                    while tit.next(tarr) is .Some(sh) {
+                        let sname = config.plain_text(j_str(sh, "name"), 48u64)
+                        if sname.len() == 0u64 { continue }
+                        if s.filter.len() > 0u64 && !contains_icase(sname, s.filter) { continue }
+                        let (scnt, ecnt) = count_show_episodes(sh)
+                        let stag = if scnt == 1 { "1s" } else { "${scnt}s" }
+                        rows.push(make_row(
+                            sname,
+                            "󰿎",
+                            sname,
+                            "${ecnt} eps",
+                            stag,
+                            TONE_ORANGE,
+                            "watch-open-show",
+                            false,
+                            false,
+                        ))
+                    }
+                }
+            },
+            .None => {},
+        }
+        let tsub = if s.filter.len() > 0u64 {
+            "${rows.len()} match"
+        } else {
+            "${rows.len()} shows"
+        }
+        s.sections.push(make_section("TV Shows", tsub, TONE_ORANGE, move rows))
+        s.status = "Enter open show · m Films · / filter · r refresh · q quit"
+    }
+}
+
+// ============================================================================
+// Media Domain Entrypoints
+// ============================================================================
+
+pub fn refresh_media_panel(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if s.panel == PANEL_AUDIO { load_audio(mut s) }
+    else if s.panel == PANEL_NOWPLAYING { load_nowplaying(mut s) }
+    else if s.panel == PANEL_STEAM { load_steam(mut s) }
+    else if s.panel == PANEL_WATCH { load_watch(mut s) }
+    else if s.panel == PANEL_EVOSYNC { load_evosync(mut s) }
+}
+
+priv fn launch_steam_appid(s: PanelState, appid: str) needs { std.sys.Fs, std.sys.Process } {
+    if appid.len() == 0u64 { return }
+    let helper = "${s.paths.evoshell_root}/modules/steam/bin/steam-status"
+    if std.sys.Fs.exists(helper) ?? false {
+        proc.spawn_detached(helper, ["launch", appid.clone()])
+    } else {
+        proc.spawn_detached("steam", ["steam://rungameid/${appid}"])
+    }
+}
+
+pub fn activate_media_row(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let item = match row_at_flat(s, s.selected) {
+        .Some(it) => it,
+        .None => return,
+    }
+    let action = item.action.clone()
+    let key = item.key.clone()
+
+    // Audio
+    if action == "audio-mute" {
+        media_toggle_mute(mut s)
+    } else if action == "audio-set-sink" {
+        let _ = capture("pactl", ["set-default-sink", key], 256u64, 1500u64)
+        load_audio(mut s)
+    } else if action == "audio-mic-mute" {
+        let _ = capture("wpctl", ["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"], 256u64, 1500u64)
+        load_audio(mut s)
+    } else if action == "audio-set-source" {
+        let _ = capture("pactl", ["set-default-source", key], 256u64, 1500u64)
+        load_audio(mut s)
+    }
+    // Now Playing
+    else if action == "player-toggle" {
+        run_media_action(mut s, "player-toggle")
+    } else if action == "player-open" {
+        run_media_action(mut s, "player-open")
+    } else if action == "player-queue-play" {
+        let esc = json_escape_str(key)
+        let _ = player_rpc_raw("queue.play", "{\"path\":\"${esc}\"}")
+        load_nowplaying(mut s)
+    } else if action == "player-play-hist" {
+        proc.spawn_detached("${s.paths.home}/.local/lib/evoplayer/evoplayer", ["queue", "play", key.clone(), key.clone()])
+        load_nowplaying(mut s)
+    }
+    // Steam
+    else if action == "steam-open" {
+        run_media_action(mut s, "steam-open")
+    } else if action == "steam-launch" {
+        launch_steam_appid(s, key)
+    }
+    // EvoSync
+    else if action == "sync-account" {
+        s.extra_str_a = key
+        s.extra_str_b = item.label.clone()
+        s.subview_depth = 1u8
+        s.selected = 0u64
+        s.scroll = 0u32
+        load_evosync(mut s)
+    } else if action == "sync-folder" {
+        let mode = if item.active { "exclude" } else { "include" }
+        let _ = capture("${s.paths.evoshell_root}/modules/evosync/bin/evosync-status", ["set-folder", s.extra_str_a.clone(), key, mode], 512u64, 2500u64)
+        load_evosync(mut s)
+    } else if action == "sync-back" {
+        let _ = media_back(mut s)
+    }
+    // Watch
+    else if action == "watch-open-show" {
+        s.extra_str_b = key
+        s.extra_str_c = ""
+        s.selected = 0u64
+        s.scroll = 0u32
+        load_watch(mut s)
+    } else if action == "watch-open-season" {
+        s.extra_str_c = key
+        s.selected = 0u64
+        s.scroll = 0u32
+        load_watch(mut s)
+    } else if action == "watch-play-file" {
+        proc.spawn_detached("${s.paths.evoshell_root}/modules/watch/bin/watch-status", ["play", key])
+    }
+}
+
+pub fn run_media_action(mut s: PanelState, id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    // Audio actions
+    if id == "audio-down" {
+        media_adjust(mut s, -5)
+    } else if id == "audio-up" {
+        media_adjust(mut s, 5)
+    } else if id == "audio-mute" {
+        media_toggle_mute(mut s)
+    } else if id == "audio-mic-mute" {
+        let _ = capture("wpctl", ["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"], 256u64, 1500u64)
+        load_audio(mut s)
+    }
+    // Now Playing actions
+    else if id == "player-prev" {
+        if s.extra_bool_b {
+            let _ = capture("playerctl", ["previous"], 256u64, 1000u64)
+        } else {
+            let _ = player_rpc_raw("playback.prev", "")
+        }
+        load_nowplaying(mut s)
+    } else if id == "player-toggle" {
+        if s.extra_bool_b {
+            let _ = capture("playerctl", ["play-pause"], 256u64, 1000u64)
+        } else {
+            let _ = player_rpc_raw("playback.toggle", "")
+        }
+        load_nowplaying(mut s)
+    } else if id == "player-next" {
+        if s.extra_bool_b {
+            let _ = capture("playerctl", ["next"], 256u64, 1000u64)
+        } else {
+            let _ = player_rpc_raw("playback.next", "")
+        }
+        load_nowplaying(mut s)
+    } else if id == "player-shuffle" {
+        let next_on = (s.extra_i64_a & NP_FLAG_SHUFFLE) == 0
+        let _ = player_rpc_raw("playback.shuffle.set", if next_on { "{\"on\":true}" } else { "{\"on\":false}" })
+        load_nowplaying(mut s)
+    } else if id == "player-repeat" {
+        let next_on = (s.extra_i64_a & NP_FLAG_REPEAT) == 0
+        let _ = player_rpc_raw("playback.repeat.set", if next_on { "{\"on\":true}" } else { "{\"on\":false}" })
+        load_nowplaying(mut s)
+    } else if id == "player-like" {
+        if s.extra_str_a.len() > 0u64 {
+            let esc = json_escape_str(s.extra_str_a)
+            let _ = player_rpc_raw("library.like.toggle", "{\"path\":\"${esc}\"}")
+            load_nowplaying(mut s)
+        }
+    } else if id == "player-open" {
+        proc.spawn_detached("${s.paths.home}/.local/lib/evoshell/bin/evoplayer", ["toggle"])
+    }
+    // Steam actions
+    else if id == "steam-filter" {
+        open_inline_input(mut s, "Filter games", false, "steam-filter", s.filter.clone())
+    } else if id == "steam-clear-filter" {
+        s.filter = ""
+        s.selected = 0u64
+        s.scroll = 0u32
+        load_steam(mut s)
+    } else if id == "steam-open" {
+        let helper = "${s.paths.evoshell_root}/modules/steam/bin/steam-status"
+        if std.sys.Fs.exists(helper) ?? false {
+            proc.spawn_detached(helper, ["open"])
+        } else {
+            proc.spawn_detached("steam", [])
+        }
+    } else if id == "steam-refresh" {
+        load_steam(mut s)
+    }
+    // EvoSync actions
+    else if id == "sync-now" {
+        proc.spawn_detached("${s.paths.evoshell_root}/modules/evosync/bin/evosync-status", ["sync"])
+        load_evosync(mut s)
+    } else if id == "sync-toggle-pause" {
+        let pair_id = ""
+        let is_p = s.extra_bool_a
+        if row_at_flat(s, s.selected) is .Some(it) {
+            if it.action == "sync-account" {
+                pair_id = it.key.clone()
+                is_p = it.badge == "Paused"
+            }
+        }
+        let verb = if is_p { "resume" } else { "pause" }
+        if pair_id.len() > 0u64 {
+            let _ = capture("${s.paths.evoshell_root}/modules/evosync/bin/evosync-status", [verb, pair_id], 512u64, 2000u64)
+        } else {
+            let _ = capture("${s.paths.evoshell_root}/modules/evosync/bin/evosync-status", [verb], 512u64, 2000u64)
+        }
+        load_evosync(mut s)
+    } else if id == "sync-folders" {
+        if row_at_flat(s, s.selected) is .Some(it) {
+            if it.action == "sync-account" {
+                s.extra_str_a = it.key.clone()
+                s.extra_str_b = it.label.clone()
+                s.subview_depth = 1u8
+                s.selected = 0u64
+                s.scroll = 0u32
+                load_evosync(mut s)
+            }
+        }
+    } else if id == "sync-open" {
+        let pair_id = ""
+        if row_at_flat(s, s.selected) is .Some(it) {
+            if it.action == "sync-account" { pair_id = it.key.clone() }
+        }
+        if pair_id.len() > 0u64 {
+            proc.spawn_detached("${s.paths.evoshell_root}/modules/evosync/bin/evosync-status", ["open", pair_id])
+        } else {
+            proc.spawn_detached("${s.paths.evoshell_root}/modules/evosync/bin/evosync-status", ["open"])
+        }
+    } else if id == "sync-open-pair" {
+        if s.extra_str_a.len() > 0u64 {
+            proc.spawn_detached("${s.paths.evoshell_root}/modules/evosync/bin/evosync-status", ["open", s.extra_str_a.clone()])
+        }
+    } else if id == "sync-back" {
+        let _ = media_back(mut s)
+    }
+    // Watch actions
+    else if id == "watch-tab-tv" {
+        s.extra_str_a = "tv"
+        s.extra_str_b = ""
+        s.extra_str_c = ""
+        s.selected = 0u64
+        s.scroll = 0u32
+        load_watch(mut s)
+    } else if id == "watch-tab-films" {
+        s.extra_str_a = "films"
+        s.extra_str_b = ""
+        s.extra_str_c = ""
+        s.selected = 0u64
+        s.scroll = 0u32
+        load_watch(mut s)
+    } else if id == "watch-filter" {
+        open_inline_input(mut s, "Filter library", false, "watch-filter", s.filter.clone())
+    } else if id == "watch-clear-filter" {
+        s.filter = ""
+        s.selected = 0u64
+        s.scroll = 0u32
+        load_watch(mut s)
+    } else if id == "watch-back" {
+        let _ = media_back(mut s)
+    } else if id == "watch-play-all" {
+        for i in 0u64..s.actions.len() {
+            if s.actions[i].id == "watch-play-all" && s.actions[i].cmd_key.len() > 0u64 {
+                proc.spawn_detached("${s.paths.evoshell_root}/modules/watch/bin/watch-status", ["play-folder", s.actions[i].cmd_key.clone()])
+                break
+            }
+        }
+    } else if id == "watch-open-sel" {
+        if row_at_flat(s, s.selected) is .Some(it) {
+            if it.action == "watch-play-file" {
+                proc.spawn_detached("${s.paths.evoshell_root}/modules/watch/bin/watch-status", ["play", it.key.clone()])
+            } else if it.action == "watch-open-show" {
+                proc.spawn_detached("${s.paths.evoshell_root}/modules/watch/bin/watch-status", ["play-folder", "Videos/TV/${it.key}"])
+            } else {
+                activate_media_row(mut s)
+            }
+        }
+    } else if id == "watch-refresh" {
+        trigger_watch_cache_refresh(s.paths.evoshell_root, s.paths.home)
+        load_watch(mut s)
+    }
+}
+
+pub fn media_hotkey(mut s: PanelState, code: u32) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if s.panel == PANEL_STEAM {
+        if code == 47u32 { // /
+            open_inline_input(mut s, "Filter games", false, "steam-filter", s.filter.clone())
+            return true
+        }
+    } else if s.panel == PANEL_WATCH {
+        if code == 47u32 { // /
+            open_inline_input(mut s, "Filter library", false, "watch-filter", s.filter.clone())
+            return true
+        }
+    } else if s.panel == PANEL_EVOSYNC {
+        if code == 100u32 { // d -> open Google Drive for selected account
+            let url = "https://drive.google.com/drive/my-drive"
+            if row_at_flat(s, s.selected) is .Some(it) {
+                if it.action == "sync-account" && it.label.contains("@") {
+                    url = "https://drive.google.com/drive/my-drive?authuser=${it.label}"
+                }
+            }
+            open_url(url)
+            return true
+        }
+    } else if s.panel == PANEL_NOWPLAYING {
+        if code == 32u32 { // Space -> play/pause
+            run_media_action(mut s, "player-toggle")
+            return true
+        } else if code == 112u32 { // p -> prev
+            run_media_action(mut s, "player-prev")
+            return true
+        } else if code == 110u32 { // n -> next
+            run_media_action(mut s, "player-next")
+            return true
+        } else if code == 115u32 { // s -> shuffle
+            run_media_action(mut s, "player-shuffle")
+            return true
+        } else if code == 101u32 { // e -> repeat
+            run_media_action(mut s, "player-repeat")
+            return true
+        } else if code == 102u32 { // f -> like/favorite
+            run_media_action(mut s, "player-like")
+            return true
+        }
+    }
+    false
+}
+
+pub fn media_back(mut s: PanelState) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if s.panel == PANEL_EVOSYNC && s.extra_str_a.len() > 0u64 {
+        s.extra_str_a = ""
+        s.extra_str_b = ""
+        s.subview_depth = 0u8
+        s.selected = 0u64
+        s.scroll = 0u32
+        load_evosync(mut s)
+        return true
+    }
+    if s.panel == PANEL_STEAM && s.filter.len() > 0u64 {
+        s.filter = ""
+        s.subview_depth = 0u8
+        s.selected = 0u64
+        s.scroll = 0u32
+        load_steam(mut s)
+        return true
+    }
+    if s.panel == PANEL_WATCH {
+        if s.extra_str_c.len() > 0u64 {
+            s.extra_str_c = ""
+            s.selected = 0u64
+            s.scroll = 0u32
+            load_watch(mut s)
+            return true
+        }
+        if s.extra_str_b.len() > 0u64 {
+            s.extra_str_b = ""
+            s.selected = 0u64
+            s.scroll = 0u32
+            load_watch(mut s)
+            return true
+        }
+        if s.filter.len() > 0u64 {
+            s.filter = ""
+            s.subview_depth = 0u8
+            s.selected = 0u64
+            s.scroll = 0u32
+            load_watch(mut s)
+            return true
+        }
+    }
+    false
+}
+
+pub fn media_adjust(mut s: PanelState, delta: i64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if s.panel == PANEL_AUDIO {
+        let next = s.extra_i64_a + delta
+        if next < 0 { next = 0 }
+        if next > 150 { next = 150 }
+        if delta > 0 && s.extra_bool_b {
+            let _ = capture("wpctl", ["set-mute", "@DEFAULT_AUDIO_SINK@", "0"], 256u64, 1500u64)
+        }
+        let _ = capture("wpctl", ["set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", "${next}%"], 256u64, 1500u64)
+        load_audio(mut s)
+    } else if s.panel == PANEL_NOWPLAYING && s.extra_u64_a > 0u64 && !s.extra_bool_b {
+        let cur_sec = s.extra_u64_b.to_f64() / 1000.0
+        let dur_sec = s.extra_u64_a.to_f64() / 1000.0
+        let next_s = cur_sec + delta.to_f64()
+        let cl = if next_s < 0.0 { 0.0 } else if next_s > dur_sec { dur_sec } else { next_s }
+        let _ = player_rpc_raw("playback.seek", "{\"seconds\":${cl}}")
+        load_nowplaying(mut s)
+    }
+}
+
+pub fn media_set_meter(mut s: PanelState, pct: i64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if s.panel == PANEL_AUDIO {
+        let cl = if pct < 0 { 0 } else if pct > 150 { 150 } else { pct }
+        if cl > 0 && s.extra_bool_b {
+            let _ = capture("wpctl", ["set-mute", "@DEFAULT_AUDIO_SINK@", "0"], 256u64, 1500u64)
+        }
+        let _ = capture("wpctl", ["set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", "${cl}%"], 256u64, 1500u64)
+        load_audio(mut s)
+    } else if s.panel == PANEL_NOWPLAYING && s.extra_u64_a > 0u64 && !s.extra_bool_b {
+        let cl = if pct < 0 { 0 } else if pct > 100 { 100 } else { pct }
+        let dur_sec = s.extra_u64_a.to_f64() / 1000.0
+        let target = (cl.to_f64() / 100.0) * dur_sec
+        let _ = player_rpc_raw("playback.seek", "{\"seconds\":${target}}")
+        load_nowplaying(mut s)
+    }
+}
+
+pub fn media_toggle_mute(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if s.panel == PANEL_AUDIO {
+        let _ = capture("wpctl", ["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], 256u64, 1500u64)
+        load_audio(mut s)
+    } else if s.panel == PANEL_NOWPLAYING {
+        run_media_action(mut s, "player-toggle")
+    }
+}
+
+pub fn media_submit_input(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if s.input_ctx == "steam-filter" {
+        s.filter = s.input_text.trim_view().to_owned()
+        s.selected = 0u64
+        s.scroll = 0u32
+        load_steam(mut s)
+    } else if s.input_ctx == "watch-filter" {
+        s.filter = s.input_text.trim_view().to_owned()
+        s.selected = 0u64
+        s.scroll = 0u32
+        load_watch(mut s)
+    }
+}

@@ -1,5 +1,126 @@
 namespace bar
 
+priv const CAL_GRID_ROW_H: f32 = 26.0
+priv const CAL_PILL_W: f32 = 28.0
+priv const CAL_PILL_H: f32 = 22.0
+
+priv fn month_short(m: i64) -> str {
+    if m == 1 { return "Jan" }
+    if m == 2 { return "Feb" }
+    if m == 3 { return "Mar" }
+    if m == 4 { return "Apr" }
+    if m == 5 { return "May" }
+    if m == 6 { return "Jun" }
+    if m == 7 { return "Jul" }
+    if m == 8 { return "Aug" }
+    if m == 9 { return "Sep" }
+    if m == 10 { return "Oct" }
+    if m == 11 { return "Nov" }
+    "Dec"
+}
+
+priv fn draw_calendar_panel(mut v: ui.View<Msg>, s: BarState) {
+    let pal = s.pal
+    let t = s.today
+    let viewing_cur = s.cal_year == t.year && s.cal_month == t.month
+    let yr_pct = if t.days_in_year > 0 { (t.doy * 100 + t.days_in_year / 2) / t.days_in_year } else { 0 }
+    let yr_frac = if t.days_in_year > 0 { t.doy.to_f32() / t.days_in_year.to_f32() } else { 0.0 }
+    let right_meta = "${t.hhmm} · ${month_short(t.month)} ${t.day}, ${t.year}"
+    let mon_label = "${month_name(s.cal_month)} ${s.cal_year}"
+
+    let muted_st = v.style(theme.muted_style(pal, theme.TYPE_BODY))
+    let pct_st = v.style(theme.text_style(pal.accent, theme.TYPE_BODY, true))
+    let wd_st = v.style(theme.text_style(pal.muted, theme.TYPE_BODY, true))
+    let wd_wknd_st = v.style(theme.text_style(ui.Color.mix_srgb(pal.accent, pal.muted, 0.45), theme.TYPE_BODY, true))
+    let wk_st = v.style(theme.text_style(ui.Color.over_srgb(pal.bg, pal.muted, 0.55), theme.TYPE_BODY, false))
+    let day_in_st = v.style(theme.text_style(pal.fg, theme.TYPE_BODY, false))
+    let day_wknd_st = v.style(theme.text_style(ui.Color.mix_srgb(pal.fg, pal.muted, 0.45), theme.TYPE_BODY, false))
+    let day_out_st = v.style(theme.text_style(ui.Color.over_srgb(pal.bg, pal.muted, 0.40), theme.TYPE_BODY, false))
+    let wknd_cell_st = v.style(ui.Style {
+        radius: theme.RADIUS_XS,
+        bg: .Some(ui.Color.over_srgb(pal.bg, pal.fg, 0.04)),
+    })
+    let today_pill_st = v.style(ui.Style { radius: theme.RADIUS_SM, bg: .Some(pal.accent) })
+    let today_txt_st = v.style(theme.text_style(theme.on_fill(pal.accent, pal), theme.TYPE_BODY, true))
+
+    let weeks = build_calendar_weeks(s.cal_year, s.cal_month, t.year, t.month, t.day)
+    let wds: Vec<str> = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+
+    v.key(ui.KeyIn.Left, ui.Mods {}, Msg.CalStepMonth { delta: -1 })
+    v.key(ui.KeyIn.Right, ui.Mods {}, Msg.CalStepMonth { delta: 1 })
+    v.key(ui.KeyIn.Up, ui.Mods {}, Msg.CalStepMonth { delta: -12 })
+    v.key(ui.KeyIn.Down, ui.Mods {}, Msg.CalStepMonth { delta: 12 })
+    v.key(ui.KeyIn.Char { ch: 't' }, ui.Mods {}, Msg.CalGoToday)
+
+    v.col("cal_pop", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        let g_cal = theme.open_fieldset_hue<Msg>(mut v, "cal_fs", theme.SPACE_SM, false, pal.accent, true, pal)
+
+        // Navigation chip bar: < Prev | Month YYYY | Today | Next >
+        v.row("mnav", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: theme.SPACE_XS }) { mut v =>
+            theme.tui_action_chip<Msg>(mut v, "prev", "", "< Prev", pal.accent, false, Msg.CalStepMonth { delta: -1 }, pal)
+            theme.tui_action_chip<Msg>(mut v, "mon", "", mon_label, pal.accent, viewing_cur, Msg.CalGoToday, pal)
+            theme.tui_action_chip<Msg>(mut v, "today", "", "Today", pal.cyan, !viewing_cur, Msg.CalGoToday, pal)
+            theme.tui_action_chip<Msg>(mut v, "next", "", "Next >", pal.accent, false, Msg.CalStepMonth { delta: 1 }, pal)
+        }
+
+        // Compact year progress & day-of-year strip
+        v.row("yr_bar", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: theme.SPACE_SM }) { mut v =>
+            v.text("doy", "${weekday_name_long(t.wday)} · Day ${t.doy}/${t.days_in_year}", muted_st)
+            v.row("ypr", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_SM, align: .Center }) { mut v =>
+                theme.progress_bar<Msg>(mut v, "tr", yr_frac, 68.0, theme.SPACE_XS, pal.accent, pal)
+                v.text("p", "${yr_pct}%", pct_st)
+            }
+        }
+
+        theme.tui_divider<Msg>(mut v, "cal_div", pal)
+
+        // 7-column Mon–Sun grid with ISO week column, today highlight pill, and muted weekend tint
+        v.col("grid", ui.Box { w: .Fill, h: .Hug, gap: theme.SPACE_XXS }) { mut v =>
+            v.row("wds", ui.Box { w: .Fill, h: .Fixed(20.0), gap: theme.SPACE_XXS, align: .Center }) { mut v =>
+                v.row("wh", ui.Box { w: .Fixed(22.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.text("w", "W", wk_st)
+                }
+                for wi in 0u64..wds.len() {
+                    let is_wknd = wi >= 5u64
+                    v.row_at("wd_", wi, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.text("d", wds[wi].clone(), if is_wknd { wd_wknd_st } else { wd_st })
+                    }
+                }
+            }
+
+            for r in 0u64..weeks.len() {
+                let wk = weeks[r]
+                v.row_at("wr_", r, ui.Box { w: .Fill, h: .Fixed(CAL_GRID_ROW_H), gap: theme.SPACE_XXS, align: .Center }) { mut v =>
+                    v.row("wn", ui.Box { w: .Fixed(22.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.text("n", "${wk.iso_week}", wk_st)
+                    }
+                    for c in 0u64..wk.days.len() {
+                        let cell = wk.days[c]
+                        let is_wknd = c >= 5u64
+                        if cell.is_today {
+                            v.row_at("cd_", c, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                v.row("tp", ui.Box { style: today_pill_st, w: .Fixed(CAL_PILL_W), h: .Fixed(CAL_PILL_H), align: .Center, justify: .Center }) { mut v =>
+                                    v.text("d", "${cell.day}", today_txt_st)
+                                }
+                            }
+                        } else if cell.in_month && is_wknd {
+                            v.row_at("cd_", c, ui.Box { style: wknd_cell_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                v.text("d", "${cell.day}", day_wknd_st)
+                            }
+                        } else {
+                            v.row_at("cd_", c, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                v.text("d", "${cell.day}", if cell.in_month { day_in_st } else { day_out_st })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        theme.close_fieldset_tui<Msg>(mut v, move g_cal, theme.superscript_digit(1u64), "Calendar", right_meta, pal.accent, true, pal)
+    }
+}
+
 /// Desired fallback `(width, height)` for each tray popout panel.
 @budget(max_heap_allocs: 0)
 pub fn popout_size(id: u8) -> (f32, f32) {
@@ -12,10 +133,10 @@ pub fn popout_size(id: u8) -> (f32, f32) {
     if id == POPOUT_BLUETOOTH { return (theme.POPOUT_W_MD, 130.0) }
     if id == POPOUT_DISPLAY { return (theme.POPOUT_W_LG, 298.0) }
     if id == POPOUT_AUDIO { return (theme.POPOUT_W_MD, 122.0) }
-    if id == POPOUT_WEATHER { return (theme.POPOUT_W_LG, 540.0) }
+    if id == POPOUT_WEATHER { return (theme.POPOUT_W_LG, 512.0) }
     if id == POPOUT_NOWPLAYING { return (theme.POPOUT_W_LG, 445.0) }
-    if id == POPOUT_BTC || id == POPOUT_SPCX { return (theme.POPOUT_W_LG, 456.0) }
-    if id == POPOUT_CALENDAR { return (theme.POPOUT_W_MD, 360.0) }
+    if id == POPOUT_BTC || id == POPOUT_SPCX { return (theme.POPOUT_W_LG, 420.0) }
+    if id == POPOUT_CALENDAR { return (theme.POPOUT_W_MD, 316.0) }
     if id == POPOUT_BATTERY { return (theme.POPOUT_W_MD, 290.0) }
     if id == POPOUT_WIFI { return (theme.POPOUT_W_MD, 260.0) }
     (theme.POPOUT_W_MD, 260.0)
@@ -80,8 +201,8 @@ pub fn popout_size_for(id: u8, s: BarState) -> (f32, f32) {
     if id == POPOUT_BTC || id == POPOUT_SPCX {
         let nn_raw = if id == POPOUT_BTC { s.btc_market.news.len() } else { s.spcx_market.news.len() }
         let nn = if nn_raw > 3u64 { 3u64 } else { nn_raw }
-        let news_h: f32 = if nn == 0u64 { 0.0 } else { 26.0 + nn.to_f32() * 24.0 }
-        return (theme.POPOUT_W_LG, 356.0 + news_h)
+        let news_h: f32 = if nn == 0u64 { 0.0 } else { 12.0 + nn.to_f32() * 26.0 }
+        return (theme.POPOUT_W_LG, 326.0 + news_h)
     }
     if id == POPOUT_DISPLAY && s.monitors.len() > 0u64 {
         let min_x: i64 = 1000000
@@ -104,11 +225,11 @@ pub fn popout_size_for(id: u8, s: BarState) -> (f32, f32) {
         let sh = if max_y > min_y { (max_y - min_y).to_f32() } else { 1440.0 }
         let min_mhf = if min_mh < 1000000 { min_mh.to_f32() } else { sh }
         let pw: f32 = theme.POPOUT_W_LG
-        let inner_w = pw - (theme.PANEL_PAD * 2.0) - (theme.SPACE_MD * 2.0) - 8.0
+        let inner_w = pw - (theme.SPACE_MD * 2.0) - (theme.SPACE_MD * 2.0) - 8.0
         let aspect_h = inner_w * (sh / sw)
         let min_diag_h = (sh / min_mhf) * 96.0
         let diag_h = if aspect_h > min_diag_h { aspect_h } else { min_diag_h }
-        let ph_raw = diag_h + (theme.PANEL_PAD * 2.0) + theme.HEADER_ICON_BOX + theme.SECTION_GAP + 42.0
+        let ph_raw = diag_h + (theme.SPACE_MD * 2.0) + theme.HEADER_ICON_BOX + theme.SECTION_GAP + 42.0
         let ph = if ph_raw < 220.0 { 220.0 } else if ph_raw > 420.0 { 420.0 } else { ph_raw }
         return (pw, ph)
     }
@@ -129,13 +250,13 @@ priv fn draw_popout_body(s: BarState, mut v: ui.View<Msg>, p: u8) {
     else if p == POPOUT_NOWPLAYING { draw_now_playing_popout(mut v, s) }
     else if p == POPOUT_BTC { draw_market_popout(mut v, s, true) }
     else if p == POPOUT_SPCX { draw_market_popout(mut v, s, false) }
-    else if p == POPOUT_CALENDAR { draw_calendar_popout(mut v, s) }
+    else if p == POPOUT_CALENDAR { draw_calendar_panel(mut v, s) }
     else if p == POPOUT_BATTERY { draw_battery_popout(mut v, s) }
     else if p == POPOUT_WIFI { draw_wifi_popout(mut v, s) }
 }
 
 pub fn draw_popout_measure(s: BarState, mut v: ui.View<Msg>) {
-    let card_st = v.style(theme.popout_card_style(s.pal))
+    let card_st = v.style(theme.tui_popout_card_style(s.pal))
     v.col("measure_vp", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.col("pop_measure_root", ui.Box { style: card_st, w: .Fill, h: .Hug }) { mut v =>
             draw_popout_body(s, mut v, s.ctrl.active_popout)
@@ -193,7 +314,7 @@ pub fn measure_popout_size_live(id: u8, s: BarState, host_text: ui.engine.HostTe
 }
 
 pub fn draw_popout(s: BarState, mut v: ui.View<Msg>) {
-    let base_card = theme.popout_card_style(s.pal)
+    let base_card = theme.tui_popout_card_style(s.pal)
     let card_st = if s.drag_ready {
         v.style(ui.Style {
             pad: base_card.pad,
@@ -271,11 +392,7 @@ pub fn draw_popout(s: BarState, mut v: ui.View<Msg>) {
 pub fn draw_detached_panel(s: BarState, mut v: ui.View<Msg>, pid: u8) {
     let _ = v.width()
     let _ = v.height()
-    let root_st = v.style(ui.Style {
-        pad: ui.Insets.all(theme.PANEL_PAD),
-        bg: .Some(s.pal.bg),
-        clip_children: true,
-    })
+    let root_st = v.style(theme.tui_popout_card_style(s.pal))
 
     let typing_wifi_pass = pid == POPOUT_WIFI && s.wifi_prompt_ssid.len() > 0u64
     if !typing_wifi_pass {

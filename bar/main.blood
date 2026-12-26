@@ -9,6 +9,7 @@ pub enum Msg {
     PlaybackPrev
     PlayTrack { path: str }
     SetVolume { percent: i64 }
+    StepVolume { delta: i64 }
     ToggleMute
     MoveBarPlacement { output: str, pos: str }
     MoveNotifPlacement { output: str, pos: str, align: str }
@@ -37,6 +38,7 @@ pub enum Msg {
     OpenUrl { url: str }
     TogglePlayer
     ToggleGithubTui
+    ToggleEvotopTui
     SetPowerProfile { profile: str }
     ToggleWifi
     WifiRescan
@@ -75,6 +77,7 @@ pub service BarFeed {
     fn load_taskbar_assets(home: str, config_dir: str, evoshell_root: str) -> (Vec<DesktopEntryLite>, Vec<TaskbarPin>, Map<str, str>)
     fn query_wpctl_volume() -> str
     fn wpctl_set_volume(percent: i64, unmute: bool)
+    fn step_volume(up: bool)
     fn wpctl_toggle_mute()
     fn query_steam(evoshell_root: str) -> str
     fn open_steam(evoshell_root: str)
@@ -112,6 +115,7 @@ pub service BarFeed {
     fn open_secmon_agent(evoshell_root: str)
     fn toggle_player()
     fn toggle_github_tui()
+    fn toggle_panel_tui(slug: str)
 }
 
 priv fn unix_send_all(fd: std.os.Fd, payload: str, timeout_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -648,6 +652,21 @@ pub layer LiveBarFeed: BarFeed needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
         proc.spawn_detached("wpctl", ["set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", "${clamped}%"])
     }
 
+    fn step_volume(up: bool) {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let action = if up { "stepUp" } else { "stepDown" }
+        if home.len() > 0u64 {
+            proc.spawn_detached("${home}/.local/bin/evoctl", ["audio", action])
+            return
+        }
+        if up {
+            proc.spawn_detached("wpctl", ["set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
+            proc.spawn_detached("wpctl", ["set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", "5%+"])
+        } else {
+            proc.spawn_detached("wpctl", ["set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", "5%-"])
+        }
+    }
+
     fn wpctl_toggle_mute() {
         let _ = capture_quick("wpctl", ["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], 256u64, 1500u64)
     }
@@ -1070,7 +1089,13 @@ pub layer LiveBarFeed: BarFeed needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
     fn toggle_github_tui() {
         let home = std.sys.Env.var("HOME") ?? ""
         if home.len() == 0u64 { return }
-        proc.spawn_detached("${home}/.local/bin/evogithub", ["toggle"])
+        proc.spawn_detached("${home}/.local/bin/evogit", ["toggle"])
+    }
+
+    fn toggle_panel_tui(slug: str) {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home.len() == 0u64 || slug.len() == 0u64 { return }
+        proc.spawn_detached("${home}/.local/bin/evopanel", ["toggle", slug.clone()])
     }
 }
 
@@ -1450,7 +1475,7 @@ pub fn refresh_popout_data(mut s: BarState, id: u8) needs { BarFeed } {
 }
 
 priv fn default_bar_order() -> Vec<str> {
-    ["steam", "evosync", "watch", "github", "secmon", "network", "wifi", "bluetooth", "display", "audio", "battery"]
+    ["steam", "evosync", "watch", "github", "evotop", "secmon", "network", "wifi", "bluetooth", "display", "audio", "battery"]
 }
 
 priv fn is_bar_item_hidden(hidden: Vec<str>, slug: str) -> bool {
@@ -1781,6 +1806,20 @@ pub fn apply_msg(mut s: BarState, msg: Msg) needs { BarFeed } {
             refresh_bar(mut s)
         },
         Msg.TogglePopout { id } => {
+            if id == POPOUT_GITHUB {
+                BarFeed.toggle_github_tui()
+                let _ = s.ctrl.dismiss_popout()
+                s.bar_rev = s.bar_rev.wrapping_add(1u64)
+                s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                return
+            }
+            if is_tui_panel(id) {
+                BarFeed.toggle_panel_tui(popout_slug(id))
+                let _ = s.ctrl.dismiss_popout()
+                s.bar_rev = s.bar_rev.wrapping_add(1u64)
+                s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                return
+            }
             let _ = s.ctrl.toggle_popout(id)
             if s.ctrl.active_popout != POPOUT_NONE {
                 // Anchor popout directly over the clicked pill/icon on the bar!
@@ -1839,6 +1878,18 @@ pub fn apply_msg(mut s: BarState, msg: Msg) needs { BarFeed } {
                 if was_muted { s.bar_rev = s.bar_rev.wrapping_add(1u64) }
                 s.ui_rev = s.ui_rev.wrapping_add(1u64)
             }
+        },
+        Msg.StepVolume { delta } => {
+            if delta == 0 { return }
+            let up = delta > 0
+            let next = s.volume.percent + delta
+            let clamped = if next < 0 { 0 } else if next > 150 { 150 } else { next }
+            let was_muted = s.volume.muted
+            s.volume.percent = clamped
+            if up { s.volume.muted = false }
+            BarFeed.step_volume(up)
+            if up && was_muted { s.bar_rev = s.bar_rev.wrapping_add(1u64) }
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
         },
         Msg.ToggleMute => {
             BarFeed.wpctl_toggle_mute()
@@ -2032,6 +2083,12 @@ pub fn apply_msg(mut s: BarState, msg: Msg) needs { BarFeed } {
             s.bar_rev = s.bar_rev.wrapping_add(1u64)
             s.ui_rev = s.ui_rev.wrapping_add(1u64)
         },
+        Msg.ToggleEvotopTui => {
+            BarFeed.toggle_panel_tui("evotop")
+            let _ = s.ctrl.dismiss_popout()
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
         Msg.SetPowerProfile { profile } => {
             BarFeed.set_power_profile(profile)
             s.battery = BarFeed.query_battery(true)
@@ -2197,9 +2254,9 @@ priv fn stock_tone_color(tone: i8, pal: theme.Palette) -> ui.Color {
 priv fn draw_stock_pill(mut v: ui.View<Msg>, key: str, q: StockQuote, popout_id: u8, active_popout: u8, pal: theme.Palette) {
     let is_open = active_popout == popout_id
     let pill_st = v.style(theme.bar_pill_style(pal, theme.BarPillFlags { active: is_open, window_mode: false }))
-    let sym_st = v.style(theme.text_style(if is_open { pal.accent } else { pal.muted }, theme.TYPE_BODY, true))
-    let val_st = v.style(theme.text_style(pal.fg, theme.TYPE_BODY, true))
-    let dlt_st = v.style(theme.text_style(stock_tone_color(q.tone, pal), theme.TYPE_BODY, true))
+    let sym_st = v.style(theme.text_style(if is_open { pal.accent } else { pal.muted }, theme.TYPE_SUB, true))
+    let val_st = v.style(theme.text_style(pal.fg, theme.TYPE_SUB, true))
+    let dlt_st = v.style(theme.text_style(stock_tone_color(q.tone, pal), theme.TYPE_SUB, true))
 
     v.row(key, ui.Box { style: pill_st, w: .Hug, h: .Hug, gap: theme.SPACE_XS, align: .Center }) { mut v =>
         v.on_click(Msg.TogglePopout { id: popout_id })
@@ -2222,8 +2279,8 @@ priv fn draw_tray_icon_msg(
 ) {
     let btn_st = v.style(theme.bar_tray_btn_style(pal, is_open))
     let fg_col = if is_open { pal.accent } else if alert { pal.urgent } else { pal.fg }
-    let txt_st = v.style(theme.icon_style(fg_col, theme.ICON_SM))
-    v.row(key, ui.Box { style: btn_st, w: .Fixed(30.0), h: .Fixed(22.0), align: .Center, justify: .Center }) { mut v =>
+    let txt_st = v.style(theme.icon_style(fg_col, theme.TYPE_TERM))
+    v.row(key, ui.Box { style: btn_st, w: .Fixed(32.0), h: .Fixed(26.0), align: .Center, justify: .Center }) { mut v =>
         v.on_click(move click_msg)
         v.text_box("g", glyph.clone(), .Fill, .Hug, txt_st)
     }
@@ -2251,7 +2308,7 @@ priv fn count_visible_tray_icons(s: BarState) -> u64 {
             } else if slug == "wifi" {
                 if s.wifi.has_device { n += 1u64 }
             } else if slug == "steam" || slug == "evosync" || slug == "watch" || slug == "github"
-                || slug == "secmon" || slug == "network" || slug == "bluetooth"
+                || slug == "evotop" || slug == "secmon" || slug == "network" || slug == "bluetooth"
                 || slug == "display" || slug == "audio" {
                 n += 1u64
             }
@@ -2273,6 +2330,8 @@ priv fn draw_tray_icons(mut v: ui.View<Msg>, s: BarState) {
                 draw_tray_icon(mut v, "tr_wt", "󰿎", POPOUT_WATCH, ap, false, s.pal)
             } else if slug == "github" {
                 draw_tray_icon_msg(mut v, "tr_gh", "", false, has_dirty_github_repo(s.github), Msg.ToggleGithubTui, s.pal)
+            } else if slug == "evotop" {
+                draw_tray_icon_msg(mut v, "tr_top", "󰓅", false, false, Msg.ToggleEvotopTui, s.pal)
             } else if slug == "secmon" {
                 draw_tray_icon(mut v, "tr_sec", "󰒃", POPOUT_SECMON, ap, s.secmon.severe_count > 0, s.pal)
             } else if slug == "network" {
@@ -2305,9 +2364,11 @@ pub fn draw_bar(s: BarState, mut v: ui.View<Msg>) {
     })
     let pill_st = v.style(theme.bar_pill_style(s.pal, theme.BarPillFlags { active: false, window_mode: s.window_mode }))
     let pill_act_st = v.style(theme.bar_pill_style(s.pal, theme.BarPillFlags { active: true, window_mode: s.window_mode }))
-    let fg_st = v.style(theme.text_style(s.pal.fg, theme.TYPE_BODY, true))
-    let muted_st = v.style(theme.muted_style(s.pal, theme.TYPE_BODY))
-    let green_st = v.style(theme.text_style(s.pal.green, theme.TYPE_BODY, true))
+    let fg_st = v.style(theme.text_style(s.pal.fg, theme.TYPE_SUB, true))
+    let muted_st = v.style(theme.muted_style(s.pal, theme.TYPE_SUB))
+    let green_st = v.style(theme.text_style(s.pal.green, theme.TYPE_SUB, true))
+    let np_play_ico_st = v.style(theme.icon_style(s.pal.green, theme.TYPE_TERM))
+    let np_pause_ico_st = v.style(theme.icon_style(s.pal.muted, theme.TYPE_TERM))
 
     if s.window_mode {
         let tray_count = count_visible_tray_icons(s)
@@ -2353,11 +2414,11 @@ pub fn draw_bar(s: BarState, mut v: ui.View<Msg>) {
                 // Right: Now Playing mini pill + Temp/Weather pill + Clock
                 v.row("bar_right", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_SM, align: .Center }) { mut v =>
                     if !is_bar_item_hidden(s.bar_hidden, "nowplaying") && s.now_playing.connected && s.now_playing.title.len() > 0u64 {
-                        let icon = if s.now_playing.playing { "▶" } else { "⏸" }
+                        let icon = if s.now_playing.playing { "󰐊" } else { "󰏤" }
                         let np_pill_st = if s.ctrl.active_popout == POPOUT_NOWPLAYING { pill_act_st } else { pill_st }
                         v.row("np_mini", ui.Box { style: np_pill_st, w: .Hug, h: .Hug, gap: theme.SPACE_XS, align: .Center }) { mut v =>
                             v.on_click(Msg.TogglePopout { id: POPOUT_NOWPLAYING })
-                            v.text("ic", icon, if s.now_playing.playing { green_st } else { muted_st })
+                            v.text("ic", icon, if s.now_playing.playing { np_play_ico_st } else { np_pause_ico_st })
                             v.text("tr", s.now_playing.title.clone(), fg_st)
                         }
                     }
@@ -2479,6 +2540,32 @@ priv fn open_drop_overlay_window(mw: f32, mh: f32, out_idx: Option<u32>) -> ui.W
     w
 }
 
+priv fn is_audio_icon_id(id: ui.Id) -> bool {
+    if id.is_none() { return false }
+    let bar_root = ui.Id.root().child("bar_root")
+    let norm_aud = bar_root.child("bar_stack").child("bar_center_wrap").child("bar_center").child("tr_aud")
+    let win_aud = bar_root.child("bar_win_right").child("tb_tray").child("tr_aud")
+    id == norm_aud || id == norm_aud.child("g") || id == win_aud || id == win_aud.child("g")
+}
+
+priv fn handle_bar_scroll_event(sc: ui.Scene<Msg>, mut s: BarState, ev: ui.engine.HostEvent) -> bool {
+    if ev.kind != ui.engine.EV_SCROLL { return false }
+    if !is_audio_icon_id(sc.hovered()) { return false }
+    match ev.input(0.0, 0.0) {
+        .Some(ui.Input.Wheel { dy, .. }) => {
+            if dy < 0.0 {
+                s.pending_msgs.push(Msg.StepVolume { delta: 5 })
+                return true
+            } else if dy > 0.0 {
+                s.pending_msgs.push(Msg.StepVolume { delta: -5 })
+                return true
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
 fn pump_bar(
     mut win: ui.Window,
     mut sc: ui.Scene<Msg>,
@@ -2497,6 +2584,10 @@ fn pump_bar(
         }
         if ev.kind == 901u32 {
             theme_dirty = true
+            i += 1u64
+            continue
+        }
+        if handle_bar_scroll_event(sc, mut s, ev) {
             i += 1u64
             continue
         }

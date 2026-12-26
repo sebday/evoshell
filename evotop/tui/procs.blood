@@ -10,9 +10,105 @@ priv fn proc_state_label(st: str) -> str {
     terminal.sanitize_visible(st)
 }
 
-priv fn sort_arrow(s: AppState, field: evotop_model.SortField) -> str {
-    if s.sort != field { return "" }
-    if s.reverse { " ▲" } else { " ▼" }
+/// Exact per-column geometry inside `procs_panel` (shared between process row rendering
+/// and top-border fieldset column header notches so headers align to the exact cell).
+pub struct ProcColLayout {
+    pub inner_w: u16,
+    pub pid_x: u16,
+    pub pid_w: u16,
+    pub prog_x: u16,
+    pub prog_w: u16,
+    pub show_cmd: bool,
+    pub cmd_x: u16,
+    pub cmd_w: u16,
+    pub show_user: bool,
+    pub user_x: u16,
+    pub usr_w: u16,
+    pub show_io: bool,
+    pub io_x: u16,
+    pub io_w: u16,
+    pub mem_x: u16,
+    pub mem_w: u16,
+    pub cpu_x: u16,
+    pub cpu_w: u16,
+}
+
+pub fn compute_proc_col_layout(
+    content_x: u16,
+    inner_w: u16,
+    sort: evotop_model.SortField,
+) -> ProcColLayout {
+    let show_io = sort == evotop_model.SortField.Io && inner_w >= 54u16
+    let show_cmd = inner_w >= (if show_io { 76u16 } else { 66u16 })
+    let show_user = inner_w >= (if show_io { 56u16 } else { 48u16 })
+
+    let pid_w: u16 = 7u16
+    let usr_w: u16 = if show_user { 8u16 } else { 0u16 }
+    let io_w: u16 = if show_io { 8u16 } else { 0u16 }
+    let mem_w: u16 = 8u16
+    let cpu_w: u16 = 9u16
+
+    // Number of 1-cell gaps between visible columns = visible_cols - 1
+    let gaps: u16 = 3u16
+        + (if show_cmd { 1u16 } else { 0u16 })
+        + (if show_user { 1u16 } else { 0u16 })
+        + (if show_io { 1u16 } else { 0u16 })
+
+    let prog_w: u16 = if show_cmd {
+        if inner_w >= 96u16 { 20u16 } else { 16u16 }
+    } else {
+        let used = pid_w + usr_w + io_w + mem_w + cpu_w + gaps
+        if inner_w > used + 8u16 { inner_w - used } else { 8u16 }
+    }
+
+    let cmd_w: u16 = if show_cmd {
+        let used = pid_w + prog_w + usr_w + io_w + mem_w + cpu_w + gaps
+        if inner_w > used + 4u16 { inner_w - used } else { 4u16 }
+    } else {
+        0u16
+    }
+
+    let cx = content_x
+    let pid_x = cx
+    cx += pid_w + 1u16
+    let prog_x = cx
+    cx += prog_w + 1u16
+    let cmd_x = cx
+    if show_cmd {
+        cx += cmd_w + 1u16
+    }
+    let user_x = cx
+    if show_user {
+        cx += usr_w + 1u16
+    }
+    let io_x = cx
+    if show_io {
+        cx += io_w + 1u16
+    }
+    let mem_x = cx
+    cx += mem_w + 1u16
+    let cpu_x = cx
+
+    ProcColLayout {
+        inner_w,
+        pid_x,
+        pid_w,
+        prog_x,
+        prog_w,
+        show_cmd,
+        cmd_x,
+        cmd_w,
+        show_user,
+        user_x,
+        usr_w,
+        show_io,
+        io_x,
+        io_w,
+        mem_x,
+        mem_w,
+        cpu_x,
+        cpu_w,
+    }
 }
 
 priv fn draw_proc_detail_card(
@@ -137,8 +233,8 @@ priv fn draw_proc_detail_card(
 pub fn compute_proc_page_size(s: AppState, has_selected: bool, pane_h: u16) -> u64 {
     let show_filter_bar = s.filter_focused || s.filter.len() > 0u64
     let show_detail = s.show_proc_detail && has_selected && pane_h >= 12u16
-    // Overhead: 2 (border) + 1 (column header) + 1 (divider) = 4 rows
-    let overhead: u16 = 4u16
+    // Overhead: 2 (top + bottom border; column headers live in the top fieldset border)
+    let overhead: u16 = 2u16
         + (if show_filter_bar { 1u16 } else { 0u16 })
         + (if show_detail { 6u16 } else { 0u16 })
     let vis_rows_u16: u16 = if pane_h > overhead { pane_h - overhead } else { 1u16 }
@@ -166,20 +262,17 @@ pub fn draw_procs_panel(
     let start = if s.proc_scroll < total_rows { s.proc_scroll } else { 0u64 }
     let end = if start + page < total_rows { start + page } else { total_rows }
 
-    let show_io = s.sort == evotop_model.SortField.Io && inner_w >= 46u16
-    let show_cmd = inner_w >= (if show_io { 70u16 } else { 62u16 })
-    let show_user = inner_w >= (if show_io { 52u16 } else { 44u16 })
-    let pid_w: u16 = 7u16
-    let io_w: u16 = if show_io { 7u16 } else { 0u16 }
-    let mem_w: u16 = 7u16
-    let cpu_w: u16 = 7u16
-    let usr_w: u16 = if show_user { 6u16 } else { 0u16 }
-    let prog_w: u16 = if show_cmd {
-        if inner_w >= 90u16 { 20u16 } else { 16u16 }
-    } else {
-        let used = pid_w + io_w + mem_w + cpu_w + usr_w + (if show_io { 6u16 } else { 5u16 })
-        if inner_w > used + 8u16 { inner_w - used } else { 12u16 }
-    }
+    let cols = compute_proc_col_layout(0u16, inner_w, s.sort)
+    let show_io = cols.show_io
+    let show_cmd = cols.show_cmd
+    let show_user = cols.show_user
+    let pid_w = cols.pid_w
+    let io_w = cols.io_w
+    let mem_w = cols.mem_w
+    let cpu_w = cols.cpu_w
+    let usr_w = cols.usr_w
+    let prog_w = cols.prog_w
+    let cmd_w = cols.cmd_w
 
     let border_c = proc_border_color(pal, s.filter_focused)
 
@@ -232,88 +325,7 @@ pub fn draw_procs_panel(
             }
         }
 
-        // Column header row (clickable to change sort column)
-        v.row(tui.Box {
-            background: pal.bg,
-            width: tui.Sizing.Fill,
-            height: tui.Sizing.Fixed { cells: 1u16 },
-            gap: 1u8,
-        }) { mut v =>
-            v.box_keyed("ch_pid", tui.Box { width: tui.Sizing.Fixed { cells: pid_w }, height: tui.Sizing.Fixed { cells: 1u16 } }) { mut v =>
-                v.on_click(Msg.SetSort { field: evotop_model.SortField.Pid })
-                v.text("Pid${sort_arrow(s, evotop_model.SortField.Pid)}", tui.TextOptions {
-                    foreground: if s.sort == evotop_model.SortField.Pid { pal.accent } else { pal.muted },
-                    background: pal.bg,
-                    width: tui.Sizing.Fill,
-                    align: tui.TextAlign.End,
-                    bold: true,
-                })
-            }
-            v.box_keyed("ch_nm", tui.Box { width: tui.Sizing.Fixed { cells: prog_w }, height: tui.Sizing.Fixed { cells: 1u16 } }) { mut v =>
-                v.on_click(Msg.SetSort { field: evotop_model.SortField.Name })
-                v.text("Program${sort_arrow(s, evotop_model.SortField.Name)}", tui.TextOptions {
-                    foreground: if s.sort == evotop_model.SortField.Name { pal.accent } else { pal.muted },
-                    background: pal.bg,
-                    width: tui.Sizing.Fill,
-                    bold: true,
-                })
-            }
-            if show_cmd {
-                v.text("Command", tui.TextOptions {
-                    foreground: pal.muted,
-                    background: pal.bg,
-                    width: tui.Sizing.Fill,
-                    bold: true,
-                })
-            }
-            if show_user {
-                v.box_keyed("ch_usr", tui.Box { width: tui.Sizing.Fixed { cells: usr_w }, height: tui.Sizing.Fixed { cells: 1u16 } }) { mut v =>
-                    v.on_click(Msg.SetSort { field: evotop_model.SortField.User })
-                    v.text("User${sort_arrow(s, evotop_model.SortField.User)}", tui.TextOptions {
-                        foreground: if s.sort == evotop_model.SortField.User { pal.accent } else { pal.muted },
-                        background: pal.bg,
-                        width: tui.Sizing.Fill,
-                        bold: true,
-                    })
-                }
-            }
-            if show_io {
-                v.box_keyed("ch_io", tui.Box { width: tui.Sizing.Fixed { cells: io_w }, height: tui.Sizing.Fixed { cells: 1u16 } }) { mut v =>
-                    v.on_click(Msg.SetSort { field: evotop_model.SortField.Io })
-                    v.text("IO${sort_arrow(s, evotop_model.SortField.Io)}", tui.TextOptions {
-                        foreground: pal.accent,
-                        background: pal.bg,
-                        width: tui.Sizing.Fill,
-                        align: tui.TextAlign.End,
-                        bold: true,
-                    })
-                }
-            }
-            v.box_keyed("ch_mem", tui.Box { width: tui.Sizing.Fixed { cells: mem_w }, height: tui.Sizing.Fixed { cells: 1u16 } }) { mut v =>
-                v.on_click(Msg.SetSort { field: evotop_model.SortField.Mem })
-                v.text("Mem${sort_arrow(s, evotop_model.SortField.Mem)}", tui.TextOptions {
-                    foreground: if s.sort == evotop_model.SortField.Mem { pal.accent } else { pal.muted },
-                    background: pal.bg,
-                    width: tui.Sizing.Fill,
-                    align: tui.TextAlign.End,
-                    bold: true,
-                })
-            }
-            v.box_keyed("ch_cpu", tui.Box { width: tui.Sizing.Fixed { cells: cpu_w }, height: tui.Sizing.Fixed { cells: 1u16 } }) { mut v =>
-                v.on_click(Msg.SetSort { field: evotop_model.SortField.Cpu })
-                v.text("Cpu%${sort_arrow(s, evotop_model.SortField.Cpu)}", tui.TextOptions {
-                    foreground: if s.sort == evotop_model.SortField.Cpu { pal.accent } else { pal.muted },
-                    background: pal.bg,
-                    width: tui.Sizing.Fill,
-                    align: tui.TextAlign.End,
-                    bold: true,
-                })
-            }
-        }
-
-        v.divider(tui.DividerOptions { foreground: pal.border, background: pal.bg })
-
-        // Visible process rows
+        // Visible process rows (column headers live in the top fieldset border)
         if total_rows == 0u64 {
             let empty_msg = if s.filter.len() > 0u64 {
                 "No processes match \"${s.filter}\""
@@ -324,10 +336,7 @@ pub fn draw_procs_panel(
             }
             v.text_untrusted(empty_msg, tui.TextOptions { foreground: pal.muted, background: pal.bg })
         } else {
-            let cmd_w_est: u64 = if show_cmd {
-                let fixed_sum = pid_w + prog_w + usr_w + io_w + mem_w + cpu_w + (if show_io { 6u16 } else { 5u16 })
-                if inner_w > fixed_sum + 4u16 { (inner_w - fixed_sum).to_u64() } else { 12u64 }
-            } else { 0u64 }
+            let cmd_w_est: u64 = cmd_w.to_u64()
 
             for i in start..end {
                 let dp = rows[i]
@@ -389,7 +398,7 @@ pub fn draw_procs_panel(
                         v.text_untrusted(truncate_utf8(r.cmd.clone(), cmd_w_est), tui.TextOptions {
                             foreground: fg_sub,
                             background: cell_bg,
-                            width: tui.Sizing.Fill,
+                            width: tui.Sizing.Fixed { cells: cmd_w },
                         })
                     }
 
@@ -402,7 +411,7 @@ pub fn draw_procs_panel(
                     }
 
                     if show_io {
-                        v.text("${evotop_model.format_rate_compact(r.io_bps)}", tui.TextOptions {
+                        v.text("${evotop_model.format_rate_compact(r.io_bps)}  ", tui.TextOptions {
                             foreground: if r.io_bps > 0.0 { pal.cyan } else { fg_sub },
                             background: cell_bg,
                             width: tui.Sizing.Fixed { cells: io_w },
@@ -410,14 +419,14 @@ pub fn draw_procs_panel(
                         })
                     }
 
-                    v.text(evotop_model.format_bytes_compact(r.mem_bytes), tui.TextOptions {
+                    v.text("${evotop_model.format_bytes_compact(r.mem_bytes)}  ", tui.TextOptions {
                         foreground: fg_main,
                         background: cell_bg,
                         width: tui.Sizing.Fixed { cells: mem_w },
                         align: tui.TextAlign.End,
                     })
 
-                    v.text(evotop_model.format_cpu_pct(dp.display_cpu_pct), tui.TextOptions {
+                    v.text("${evotop_model.format_cpu_pct(dp.display_cpu_pct)}  ", tui.TextOptions {
                         foreground: cpu_col,
                         background: cell_bg,
                         width: tui.Sizing.Fixed { cells: cpu_w },

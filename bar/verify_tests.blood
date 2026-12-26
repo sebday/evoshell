@@ -276,6 +276,15 @@ test "all 9 tray parsers decode realistic payloads and never panic on fuzz input
         assert sl.len() > 0u64 && parse_popout_slug(sl) == pid_chk && popout_title(pid_chk).len() > 0u64
         pid_chk += 1u8
     }
+    assert popout_slug(POPOUT_WATCH) == "watch" && popout_title(POPOUT_WATCH) == "Watch"
+    assert popout_slug(POPOUT_WIFI) == "wifi" && popout_title(POPOUT_WIFI) == "Wi-Fi"
+    assert popout_slug(POPOUT_BATTERY) == "battery" && popout_title(POPOUT_BATTERY) == "Battery"
+    assert parse_popout_slug("volume") == POPOUT_AUDIO
+    assert parse_popout_slug("clock") == POPOUT_CALENDAR
+    assert parse_popout_slug("cloudsync") == POPOUT_EVOSYNC
+    assert parse_popout_slug("security") == POPOUT_SECMON
+    assert parse_popout_slug("displays") == POPOUT_DISPLAY
+    assert parse_popout_slug("now-playing") == POPOUT_NOWPLAYING
 
     // DropPreview wireframe half-split geometry + preselect verification
     let mrects = parse_monitor_rects("[{\"name\":\"DP-1\",\"x\":2560,\"y\":0,\"width\":3840,\"height\":2160,\"scale\":1.5,\"activeWorkspace\":{\"id\":1}}]")
@@ -415,6 +424,7 @@ priv layer FakeBarFeed: BarFeed {
     }
     fn query_wpctl_volume() -> str { "Volume: 0.40" }
     fn wpctl_set_volume(_percent: i64, _unmute: bool) {}
+    fn step_volume(_up: bool) {}
     fn wpctl_toggle_mute() {}
     fn query_steam(_evoshell_root: str) -> str { "{\"ok\":true,\"running\":true,\"installed_count\":3,\"owned_count\":79,\"download_bps\":0,\"played_games\":[{\"appid\":\"1213210\",\"name\":\"C&C\",\"playtime_min\":600}]}" }
     fn open_steam(_evoshell_root: str) {}
@@ -475,6 +485,7 @@ priv layer FakeBarFeed: BarFeed {
     fn open_secmon_agent(_evoshell_root: str) {}
     fn toggle_player() {}
     fn toggle_github_tui() {}
+    fn toggle_panel_tui(slug: str) {}
 }
 
 test "TaskbarWindow parsing, stable reconciliation, and drag reorder" {
@@ -793,5 +804,46 @@ test "property-based layout audit: bar + all 16 popout panels pass lint_layout_f
         assert dsh.quads > 0u64 && dsh.runs > 0u64
         s.wifi_prompt_ssid = ""
         s.wifi_prompt_pass = ""
+
+        // Every bar icon/pill TogglePopout routes to its Blood TUI popout and leaves active_popout closed
+        let tid: u8 = 1u8
+        while tid <= POPOUT_MAX {
+            s.ctrl.active_popout = tid
+            apply_msg(mut s, Msg.TogglePopout { id: tid })
+            assert s.ctrl.active_popout == POPOUT_NONE
+            tid += 1u8
+        }
+
+        // Mouse wheel over bar audio icon (`tr_aud`) steps volume up/down and unmutes on up
+        s.window_mode = false
+        s.volume.percent = 40
+        s.volume.muted = true
+        let bsc = ui.Scene.open<Msg>(1024u64, 1920.0, theme.BAR_HEIGHT)
+        let bsh = ui.FakeShell {}
+        let _ = bsc.step_with(s, mut bsh, ui.OutlineText {}, draw_bar)
+        let aud_id = ui.Id.root().child("bar_root").child("bar_stack").child("bar_center_wrap").child("bar_center").child("tr_aud")
+        let aud_rect = match bsc.rect_of(aud_id) {
+            .Some(r) => r,
+            .None => { assert false; ui.Rect.new(0.0, 0.0, 0.0, 0.0) },
+        }
+        assert aud_rect.w > 0.0 && aud_rect.h > 0.0
+        let ax = aud_rect.x + aud_rect.w * 0.5
+        let ay = aud_rect.y + aud_rect.h * 0.5
+        bsc.input_with(
+            mut s,
+            ui.Input.Move { x: ax, y: ay },
+            draw_bar,
+            { mut st, move msg, move cmds => st.pending_msgs.push(move msg); move cmds },
+        )
+        assert is_audio_icon_id(bsc.hovered())
+        // Verify HostEvent EV_SCROLL decoding + handle_bar_scroll_event (scroll up = +5% & unmute, down = -5%)
+        let up_ev = ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0u32, a: 1500, b: 1500, t_ns: 2u64 }
+        let dn_ev = ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0u32, a: -1500, b: -1500, t_ns: 3u64 }
+        assert handle_bar_scroll_event(bsc, mut s, up_ev)
+        drain_pending_msgs(mut s)
+        assert s.volume.percent == 45 && !s.volume.muted
+        assert handle_bar_scroll_event(bsc, mut s, dn_ev)
+        drain_pending_msgs(mut s)
+        assert s.volume.percent == 40
     }
 }

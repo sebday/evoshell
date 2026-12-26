@@ -1,7 +1,7 @@
 /*
  * evo-polkit-bridge: native PolkitAgentListener bridge using libpolkit-agent-1.
  * Registers with polkitd for the active session, sends elevation requests to
- * evo-overlays over $XDG_RUNTIME_DIR/evoshell/ipc.sock, receives the user's
+ * evodesk over $XDG_RUNTIME_DIR/evoshell/ipc.sock, receives the user's
  * password over a private 0600 Unix socket ($XDG_RUNTIME_DIR/evoshell/polkit-reply.sock),
  * authenticates via PolkitAgentSession, and immediately explicit_bzero's all secret bytes.
  *
@@ -12,6 +12,7 @@
 #define _GNU_SOURCE
 #define POLKIT_AGENT_I_KNOW_API_IS_SUBJECT_TO_CHANGE
 #include <errno.h>
+#include <gio/gio.h>
 #include <glib.h>
 #include <glib-unix.h>
 #include <polkit/polkit.h>
@@ -253,7 +254,7 @@ static void start_polkit_session(AuthReq *req, const char *err_msg) {
     polkit_agent_session_initiate(req->session);
 }
 
-/* ---- Private reply socket from evo-overlays UI ---- */
+/* ---- Private reply socket from evodesk UI ---- */
 
 static gboolean on_reply_readable(gint fd, GIOCondition cond, gpointer user_data) {
     (void)cond; (void)user_data;
@@ -431,6 +432,73 @@ static gboolean on_unix_sig(gpointer user_data) {
     return G_SOURCE_REMOVE;
 }
 
+static gchar *lookup_display_session_id(void) {
+    const char *env_sid = getenv("XDG_SESSION_ID");
+    if (env_sid && env_sid[0]) {
+        return g_strdup(env_sid);
+    }
+    GError *err = NULL;
+    GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &err);
+    if (!bus) {
+        g_clear_error(&err);
+        return NULL;
+    }
+    GVariant *u_res = g_dbus_connection_call_sync(
+        bus,
+        "org.freedesktop.login1",
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+        "GetUser",
+        g_variant_new("(u)", (guint32)geteuid()),
+        G_VARIANT_TYPE("(o)"),
+        G_DBUS_CALL_FLAGS_NONE,
+        2000,
+        NULL,
+        &err
+    );
+    if (!u_res) {
+        g_clear_error(&err);
+        g_object_unref(bus);
+        return NULL;
+    }
+    const gchar *user_path = NULL;
+    g_variant_get(u_res, "(&o)", &user_path);
+
+    GVariant *p_res = g_dbus_connection_call_sync(
+        bus,
+        "org.freedesktop.login1",
+        user_path,
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        g_variant_new("(ss)", "org.freedesktop.login1.User", "Display"),
+        G_VARIANT_TYPE("(v)"),
+        G_DBUS_CALL_FLAGS_NONE,
+        2000,
+        NULL,
+        &err
+    );
+    g_variant_unref(u_res);
+    g_object_unref(bus);
+    if (!p_res) {
+        g_clear_error(&err);
+        return NULL;
+    }
+    GVariant *inner = NULL;
+    g_variant_get(p_res, "(v)", &inner);
+    gchar *sid_out = NULL;
+    if (inner && g_variant_is_of_type(inner, G_VARIANT_TYPE("(so)"))) {
+        const gchar *sid = NULL;
+        const gchar *spath = NULL;
+        g_variant_get(inner, "(&s&o)", &sid, &spath);
+        if (sid && sid[0]) {
+            sid_out = g_strdup(sid);
+        }
+    }
+    if (inner) g_variant_unref(inner);
+    g_variant_unref(p_res);
+    return sid_out;
+}
+
 int main(void) {
     prctl(PR_SET_PDEATHSIG, SIGTERM);
     signal(SIGPIPE, SIG_IGN);
@@ -470,7 +538,15 @@ int main(void) {
     }
 
     GError *err = NULL;
-    PolkitSubject *subject = polkit_unix_session_new_for_process_sync(getpid(), NULL, &err);
+    PolkitSubject *subject = NULL;
+    gchar *display_sid = lookup_display_session_id();
+    if (display_sid) {
+        subject = polkit_unix_session_new(display_sid);
+        g_free(display_sid);
+    }
+    if (!subject) {
+        subject = polkit_unix_session_new_for_process_sync(getpid(), NULL, &err);
+    }
     if (!subject) {
         fprintf(stderr, "evo-polkit-bridge: session lookup failed: %s\n", err ? err->message : "unknown");
         g_clear_error(&err);
