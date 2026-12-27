@@ -1,0 +1,221 @@
+namespace overlays
+
+// ---- System Helpers (Hyprland focus, wpctl audio, desktop scan, icons, IPC) ----
+
+priv fn hypr_sock1_path() -> str needs { std.sys.Env } {
+    let rt = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let sig = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? ""
+    if rt.len() == 0u64 || sig.len() == 0u64 { return "" }
+    "${rt}/hypr/${sig}/.socket.sock"
+}
+
+priv fn unix_roundtrip(sock_path: str, payload: str, max_bytes: u64) -> str needs { std.sys.Unix, std.sys.Net } {
+    if sock_path.len() == 0u64 { return "" }
+    let fd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Unix.connect(sock_path)?) } catch { std.sys.IoError { .. } => .None }
+    let fd = match move fd_opt { .Some(f) => move f, .None => return "" }
+    defer std.sys.Net.close_quiet(move fd)
+    let req: [u8] = payload
+    let ok = try { std.sys.Net.send(fd, req)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok { return "" }
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let chunk = std.bytes.Bytes.with_capacity(1024u64)
+    while out.len() < max_bytes {
+        chunk.clear()
+        let n = try { std.sys.Net.recv(fd, mut chunk)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+        let avail = max_bytes - out.len()
+        let take = if chunk.len() < avail { chunk.len() } else { avail }
+        out.push_bytes(chunk.view_of()[0u64..take])
+    }
+    let decoded: Option<str> = try { Option.Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+    decoded ?? ""
+}
+
+@derive(std.Json)
+priv struct HyprMonitor {
+    name: Option<str>,
+    width: Option<i64>,
+    height: Option<i64>,
+    scale: Option<f64>,
+    focused: Option<bool>,
+    disabled: Option<bool>,
+}
+
+priv fn resolve_wallpaper_path(home: str, state_dir: str) -> str needs { std.sys.Fs } {
+    let cur = (((try { Option.Some(std.sys.Fs.read_text("${state_dir}/wallpaper")?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")).trim()
+    if cur.len() > 0u64 && (std.sys.Fs.exists(cur) ?? false) {
+        return cur
+    }
+    let dir = "${home}/.themes/current/wallpapers"
+    let files: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+    for i in 0u64..files.len() {
+        let nm = files[i].name.clone()
+        if is_wallpaper_ext(nm) {
+            return "${dir}/${nm}"
+        }
+    }
+    ""
+}
+
+priv fn decode_wallpaper_img(path: str) -> Option<image.Image> needs { std.sys.Fs } {
+    if path.len() == 0u64 { return .None }
+    let raw: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    let img = try { image.decode(raw.view_of(), image.Caps.default())? } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None }
+    if img.w > 2560u32 || img.h > 1440u32 {
+        let resized: Option<image.Image> = try { Option.Some(image.resize(img, 2560u32, 1440u32)?) } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None }
+        match move resized {
+            .Some(r) => return .Some(move r),
+            .None => return .Some(move img),
+        }
+    }
+    .Some(move img)
+}
+
+priv fn read_notif_placement(config_dir: str, evoshell_root: str) -> (str, str, str) needs { std.sys.Fs } {
+    let u = ((try { Option.Some(std.sys.Fs.read_text("${config_dir}/shell.json")?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")
+    let b = ((try { Option.Some(std.sys.Fs.read_text("${evoshell_root}/shell.json")?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")
+    let src = if u.contains("\"notifications\"") { u } else { b }
+    let out = ""
+    let pos = "bottom"
+    let align = "center"
+    let doc = try { std.json.Doc.parse(src.trim_view())? } catch { std.json.Bad { .. } => return (out, pos, align) }
+    let root = doc.root()
+    if root.get("notifications") is .Some(n) {
+        if n.get("output") is .Some(v) {
+            let s = v.as_str() ?? ""
+            if s.len() > 0u64 { out = s }
+        }
+        if n.get("position") is .Some(v) {
+            let s = v.as_str() ?? ""
+            if s == "top" || s == "bottom" { pos = s }
+        }
+        if n.get("align") is .Some(v) {
+            let s = v.as_str() ?? ""
+            if s == "left" || s == "center" || s == "right" { align = s }
+        }
+    }
+    (out, pos, align)
+}
+
+priv fn read_idle_lock_secs(config_dir: str, evoshell_root: str) -> str needs { std.sys.Fs } {
+    let u = ((try { Option.Some(std.sys.Fs.read_text("${config_dir}/shell.json")?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")
+    let b = ((try { Option.Some(std.sys.Fs.read_text("${evoshell_root}/shell.json")?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")
+    let src = if u.contains("\"idle\"") { u } else { b }
+    let doc = try { std.json.Doc.parse(src.trim_view())? } catch { std.json.Bad { .. } => return "1200" }
+    if doc.root().get("idle") is .Some(idle_obj) {
+        if idle_obj.get("lock") is .Some(v) {
+            if v.as_i64() is .Some(secs) && secs > 0 {
+                return "${secs}"
+            }
+            if v.as_f64() is .Some(fsecs) && fsecs >= 1.0 {
+                return "${fsecs.to_i64()}"
+            }
+        }
+    }
+    "1200"
+}
+
+priv fn focused_monitor_info() -> (str, i64, i64) needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
+    let raw = unix_roundtrip(hypr_sock1_path(), "j/monitors", 32768u64)
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return ("DP-1", 2560, 1440) }
+    let mons: Vec<HyprMonitor> = try { std.json.decode<Vec<HyprMonitor>>(trimmed)? } catch { std.json.Bad { .. } => return ("DP-1", 2560, 1440) }
+    let fb_name = "DP-1"
+    let fb_w: i64 = 2560
+    let fb_h: i64 = 1440
+    let have_fb = false
+    for i in 0u64..mons.len() {
+        let m = mons[i]
+        if !(m.disabled ?? false) {
+            let name = match m.name { .Some(s) => s.clone(), .None => "" }
+            let w = m.width ?? 2560
+            let h = m.height ?? 1440
+            let scale = m.scale ?? 1.0
+            let lw = if scale > 0.1 { (w.to_f64() / scale + 0.5).to_i64() } else { w }
+            let lh = if scale > 0.1 { (h.to_f64() / scale + 0.5).to_i64() } else { h }
+            let foc = m.focused ?? false
+            if !have_fb && name.len() > 0u64 {
+                fb_name = name.clone()
+                fb_w = lw
+                fb_h = lh
+                have_fb = true
+            }
+            if foc && name.len() > 0u64 {
+                return (name, lw, lh)
+            }
+        }
+    }
+    (fb_name, fb_w, fb_h)
+}
+
+priv fn capture_quick(program: str, args: Vec<str>, limit: u64, timeout_ms: u64) -> str needs { std.sys.Process } {
+    let (ok, out, _) = try {
+        proc.capture_output(program, args, limit, timeout_ms * 1000000u64)?
+    } catch {
+        std.sys.IoError { .. } => (false, "", ""),
+    }
+    if ok { out } else { "" }
+}
+
+priv fn passwd_field(field_idx: u64) -> str needs { std.sys.Process } {
+    let uid = capture_quick("id", ["-u"], 64u64, 1000u64).trim()
+    if uid.len() == 0u64 { return "" }
+    let line = capture_quick("getent", ["passwd", uid], 512u64, 1000u64).trim()
+    let cur: u64 = 0u64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= line.len() {
+        if i == line.len() || line.byte(i) == 58u8 {
+            if cur == field_idx {
+                let seg: view str = line[start..i]
+                return seg.to_owned()
+            }
+            cur += 1u64
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn resolve_home_dir() -> str needs { std.sys.Env, std.sys.Process } {
+    let env_home = std.sys.Env.var("HOME") ?? ""
+    if env_home.len() > 0u64 { return env_home }
+    passwd_field(5u64)
+}
+
+priv fn resolve_username() -> str needs { std.sys.Env, std.sys.Process } {
+    let env_u = std.sys.Env.var("USER") ?? (std.sys.Env.var("LOGNAME") ?? "")
+    if env_u.len() > 0u64 { return env_u }
+    let pw_u = passwd_field(0u64)
+    if pw_u.len() > 0u64 { return pw_u }
+    "user"
+}
+
+priv fn parse_wpctl_volume(raw: str) -> (i64, bool) {
+    // e.g. "Volume: 0.65" or "Volume: 0.65 [MUTED]"
+    let muted = raw.contains("[MUTED]")
+    let trimmed = raw.trim_view()
+    let sp = try { trimmed.find(" ")? } catch { std.NotFound { .. } => return (0, muted) }
+    let rest_raw: view str = trimmed[sp + 1u64..trimmed.len()]
+    let rest = rest_raw.trim_view()
+    let end = try { rest.find(" ")? } catch { std.NotFound { .. } => rest.len() }
+    let num_raw: view str = rest[0u64..end]
+    let num_s = num_raw.trim_view()
+    let f_raw: f64 = try { std.num.parse_f64(num_s)? } catch { std.Malformed { .. } => 0.0 }
+    let f = if f_raw != f_raw || f_raw < 0.0 { 0.0 } else if f_raw > 2.0 { 2.0 } else { f_raw }
+    let pct = (f * 100.0 + 0.5).to_i64()
+    (if pct < 0 { 0 } else if pct > 150 { 150 } else { pct }, muted)
+}
+
+priv fn handle_audio_action(action: str) -> (i64, bool) needs { std.sys.Process } {
+    if action == "stepUp" || action == "up" {
+        let _ = capture_quick("wpctl", ["set-mute", "@DEFAULT_AUDIO_SINK@", "0"], 128u64, 1000u64)
+        let _ = capture_quick("wpctl", ["set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", "5%+"], 128u64, 1000u64)
+    } else if action == "stepDown" || action == "down" {
+        let _ = capture_quick("wpctl", ["set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", "5%-"], 128u64, 1000u64)
+    } else if action == "toggleMute" || action == "mute" {
+        let _ = capture_quick("wpctl", ["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], 128u64, 1000u64)
+    }
+    parse_wpctl_volume(capture_quick("wpctl", ["get-volume", "@DEFAULT_AUDIO_SINK@"], 256u64, 1000u64))
+}

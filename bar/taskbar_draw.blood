@@ -1,0 +1,139 @@
+namespace bar
+
+pub fn draw_taskbar_left(mut v: ui.View<Msg>, s: BarState, tray_count: u64) {
+    let pal = s.pal
+    let ctrl_h: f32 = 32.0
+    let rad = if pal.corner_radius < theme.RADIUS_SM { pal.corner_radius } else { theme.RADIUS_SM }
+
+    let start_st = v.style(ui.Style {
+        pad: ui.Insets.xy(theme.SPACE_MD, 0.0),
+        radius: rad,
+        bg: .Some(theme.hover_surface(pal.bg, pal)),
+        hover_bg: .Some(theme.active_surface(pal.bg, pal)),
+        pressed_bg: .Some(theme.pressed_surface(pal.bg, pal)),
+        border_w: theme.BORDER_THIN,
+        border: .Some(pal.divider),
+    })
+    let start_ico_st = v.style(theme.icon_style(pal.accent, theme.TYPE_TERM))
+    let start_lbl_st = v.style(theme.text_style(pal.fg, theme.TYPE_SUB, true))
+    let pin_st = v.style(ui.Style {
+        radius: rad,
+        hover_bg: .Some(theme.active_surface(pal.bg, pal)),
+        pressed_bg: .Some(theme.pressed_surface(pal.bg, pal)),
+    })
+    let pin_fb_st = v.style(theme.icon_style(pal.accent, theme.ICON_MD))
+    let div_st = v.style(ui.Style { bg: .Some(pal.divider) })
+    let ul_st = v.style(ui.Style { radius: theme.RADIUS_HAIRLINE, bg: .Some(pal.accent) })
+
+    let bar_w = if v.width() > 300.0 { v.width() } else { s.bar_mon_w.to_f32() }
+    let max_pins: u64 = if bar_w < 1400.0 && s.taskbar_pins.len() > 8u64 { 8u64 } else { s.taskbar_pins.len() }
+    let tab_w = compute_taskbar_tab_width(bar_w, max_pins, tray_count, s.taskbar_windows.len())
+    let avail_raw = bar_w - 82.0 - (if max_pins > 0u64 { max_pins.to_f32() * 36.0 + 18.0 } else { 0.0 }) - (tray_count.to_f32() * 34.0 + 195.0) - 40.0
+    let avail_tabs = if avail_raw > 120.0 { avail_raw } else { 120.0 }
+    let max_fit_tabs = ((avail_tabs + 4.0) / (tab_w + 4.0)).to_u64()
+    let show_wins = if s.taskbar_windows.len() < max_fit_tabs { s.taskbar_windows.len() } else { max_fit_tabs }
+    let max_chars_raw = ((tab_w - 38.0) / 10.5).to_i64()
+    let max_chars: u64 = if max_chars_raw < 4 { 4u64 } else if max_chars_raw > 26 { 26u64 } else { max_chars_raw.to_u64() }
+
+    v.row("tb_left", ui.Box { w: .Fill, h: .Fill, gap: theme.SPACE_SM, align: .Center }) { mut v =>
+        // [Start] button
+        v.row("tb_start", ui.Box { style: start_st, w: .Hug, h: .Fixed(ctrl_h), gap: theme.SPACE_SM, align: .Center, justify: .Center }) { mut v =>
+            v.on_click(Msg.TaskbarToggleStart)
+            v.text("ic", "󰣇", start_ico_st)
+            v.text("lb", "Start", start_lbl_st)
+        }
+
+        // Pinned dock app icons
+        if max_pins > 0u64 {
+            v.row("tb_pins", ui.Box { w: .Hug, h: .Fill, gap: theme.SPACE_XS, align: .Center }) { mut v =>
+                for pi in 0u64..max_pins {
+                    let pin = s.taskbar_pins[pi]
+                    let img_opt = lookup_taskbar_tex(s, pin.icon_path)
+                    let pidx = pi
+                    v.row_at("tbp_", pi, ui.Box { style: pin_st, w: .Fixed(ctrl_h), h: .Fixed(ctrl_h), align: .Center, justify: .Center }) { mut v =>
+                        v.on_click(Msg.TaskbarClickPin { idx: pidx })
+                        match img_opt {
+                            .Some(tid) => {
+                                v.image("im", ui.Size { w: 20.0, h: 20.0 }, tid)
+                            },
+                            .None => {
+                                v.text("fb", "󰣆", pin_fb_st)
+                            },
+                        }
+                    }
+                }
+            }
+        }
+
+        // Vertical 1px divider
+        if max_pins > 0u64 && show_wins > 0u64 {
+            v.rect("tb_div", ui.Box { style: div_st, w: .Fixed(theme.BORDER_THIN), h: .Fixed(20.0) })
+        }
+
+        // Open window tabs (drag-reorderable + click minimize/restore/focus)
+        if show_wins > 0u64 {
+            v.row("tb_tabs", ui.Box { w: .Fill, h: .Fill, gap: theme.SPACE_XS, align: .Center }) { mut v =>
+                for wi in 0u64..show_wins {
+                    let w = s.taskbar_windows[wi]
+                    let is_drag = s.taskbar_drag_moved && s.taskbar_drag_addr == w.address
+                    let bg_col = if w.focused {
+                        theme.active_surface(pal.bg, pal)
+                    } else if is_drag {
+                        ui.Color.over_srgb(pal.bg, pal.fg, theme.ALPHA_TRACK)
+                    } else if w.minimized {
+                        pal.bg
+                    } else {
+                        ui.Color.over_srgb(pal.bg, pal.fg, theme.ALPHA_SURFACE_SUBTLE)
+                    }
+                    let bdr_col = if w.focused || is_drag {
+                        ui.Color.with_alpha(pal.accent, theme.ALPHA_SCRIM_BORDER)
+                    } else {
+                        pal.divider
+                    }
+                    let tab_st = v.style(ui.Style {
+                        radius: rad,
+                        bg: .Some(bg_col),
+                        hover_bg: .Some(theme.hover_bar_surface(pal.bg, pal)),
+                        pressed_bg: .Some(theme.pressed_surface(pal.bg, pal)),
+                        border_w: theme.BORDER_THIN,
+                        border: .Some(bdr_col),
+                        clip_children: true,
+                    })
+                    let fg_col = if w.minimized { pal.muted } else { pal.fg }
+                    let ttl_st = v.style(theme.text_style(fg_col, theme.TYPE_SUB, w.focused))
+                    let ico_col = if w.focused { pal.accent } else if w.minimized { pal.muted } else { pal.fg }
+                    let fb_ico_st = v.style(theme.icon_style(ico_col, theme.TYPE_TERM))
+                    let img_opt = lookup_taskbar_tex(s, w.icon_path)
+                    let addr_drag = w.address.clone()
+
+                    v.stack("wt_${w.address}", ui.Box { style: tab_st, w: .Fixed(tab_w), h: .Fixed(ctrl_h) }) { mut v =>
+                        v.on_drag { ev: ui.DragEvent =>
+                            match ev.kind {
+                                .Start => .Some(Msg.TaskbarDragStart { address: addr_drag.clone() }),
+                                .Move => .Some(Msg.TaskbarDragMove { address: addr_drag.clone(), dx: ev.x - ev.start_x }),
+                                .End => .Some(Msg.TaskbarDragEnd { address: addr_drag.clone(), dx: ev.x - ev.start_x }),
+                                .Cancel => .Some(Msg.TaskbarDragCancel),
+                            }
+                        }
+                        v.row("c", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(theme.CARD_GAP, 0.0), gap: theme.SPACE_SM, align: .Center }) { mut v =>
+                            match img_opt {
+                                .Some(tid) => {
+                                    v.image("im", ui.Size { w: 16.0, h: 16.0 }, tid)
+                                },
+                                .None => {
+                                    v.text("fi", "󰖯", fb_ico_st)
+                                },
+                            }
+                            v.text("t", theme.truncate_utf8(w.title, max_chars), ttl_st)
+                        }
+                        if w.focused {
+                            v.col("uwrap", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets.xy(theme.SPACE_XS, 0.0) }) { mut v =>
+                                v.rect("ul", ui.Box { style: ul_st, w: .Fill, h: .Fixed(theme.SPACE_XXS) })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

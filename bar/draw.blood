@@ -1,0 +1,226 @@
+namespace bar
+
+priv fn stock_tone_color(tone: i8, pal: theme.Palette) -> ui.Color {
+    if tone > 0i8 { return pal.green }
+    if tone < 0i8 { return pal.urgent }
+    pal.muted
+}
+
+priv fn draw_stock_pill(mut v: ui.View<Msg>, key: str, q: StockQuote, popout_id: u8, active_popout: u8, pal: theme.Palette) {
+    let is_open = active_popout == popout_id
+    let pill_st = v.style(theme.bar_pill_style(pal, theme.BarPillFlags { active: is_open, window_mode: false }))
+    let sym_st = v.style(theme.text_style(if is_open { pal.accent } else { pal.muted }, theme.TYPE_SUB, true))
+    let val_st = v.style(theme.text_style(pal.fg, theme.TYPE_SUB, true))
+    let dlt_st = v.style(theme.text_style(stock_tone_color(q.tone, pal), theme.TYPE_SUB, true))
+
+    v.row(key, ui.Box { style: pill_st, w: .Hug, h: .Hug, gap: theme.SPACE_XS, align: .Center }) { mut v =>
+        v.on_click(Msg.TogglePopout { id: popout_id })
+        v.text("sym", q.symbol.clone(), sym_st)
+        v.text("px", q.price_text.clone(), val_st)
+        if q.delta_text.len() > 0u64 {
+            v.text("dlt", q.delta_text.clone(), dlt_st)
+        }
+    }
+}
+
+priv fn draw_tray_icon_msg(
+    mut v: ui.View<Msg>,
+    key: str,
+    glyph: str,
+    is_open: bool,
+    alert: bool,
+    move click_msg: Msg,
+    pal: theme.Palette,
+) {
+    let btn_st = v.style(theme.bar_tray_btn_style(pal, is_open))
+    let fg_col = if is_open { pal.accent } else if alert { pal.urgent } else { pal.fg }
+    let txt_st = v.style(theme.icon_style(fg_col, theme.TYPE_TERM))
+    v.row(key, ui.Box { style: btn_st, w: .Fixed(32.0), h: .Fixed(26.0), align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move click_msg)
+        v.text_box("g", glyph.clone(), .Fill, .Hug, txt_st)
+    }
+}
+
+priv fn draw_tray_icon(
+    mut v: ui.View<Msg>,
+    key: str,
+    glyph: str,
+    popout_id: u8,
+    active_popout: u8,
+    alert: bool,
+    pal: theme.Palette,
+) {
+    draw_tray_icon_msg(mut v, key, glyph, active_popout == popout_id, alert, Msg.TogglePopout { id: popout_id }, pal)
+}
+
+priv fn count_visible_tray_icons(s: BarState) -> u64 {
+    let n: u64 = 0u64
+    for bi in 0u64..s.bar_order.len() {
+        let slug = s.bar_order[bi]
+        if !is_bar_item_hidden(s.bar_hidden, slug) {
+            if slug == "battery" {
+                if s.battery.present { n += 1u64 }
+            } else if slug == "wifi" {
+                if s.wifi.has_device { n += 1u64 }
+            } else if slug == "evosync" || slug == "watch" || slug == "github"
+                || slug == "secmon" || slug == "bluetooth"
+                || slug == "display" || slug == "audio" {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
+priv fn draw_evosync_tray_icon(
+    mut v: ui.View<Msg>,
+    s: BarState,
+    active_popout: u8,
+) {
+    let pal = s.pal
+    let is_open = active_popout == POPOUT_EVOSYNC
+    let alert = evosync_is_alert(s.evosync)
+    let syncing = evosync_is_active(s.evosync) && !alert
+    let btn_st = v.style(theme.bar_tray_btn_style(pal, is_open))
+    let fg_col = if alert {
+        pal.urgent
+    } else if syncing {
+        ui.Color.mix_srgb(pal.muted, pal.accent, 0.25 + 0.75 * s.evosync_pulse)
+    } else if is_open {
+        pal.accent
+    } else {
+        pal.fg
+    }
+    let txt_st = v.style(theme.icon_style(fg_col, theme.TYPE_TERM))
+    v.row("tr_cs", ui.Box { style: btn_st, w: .Fixed(32.0), h: .Fixed(26.0), align: .Center, justify: .Center }) { mut v =>
+        v.on_click(Msg.TogglePopout { id: POPOUT_EVOSYNC })
+        v.text_box("g", "󰋼", .Fill, .Hug, txt_st)
+    }
+}
+
+priv fn draw_tray_icons(mut v: ui.View<Msg>, s: BarState) {
+    let ap = s.ctrl.active_popout
+    for bi in 0u64..s.bar_order.len() {
+        let slug = s.bar_order[bi]
+        if !is_bar_item_hidden(s.bar_hidden, slug) {
+            if slug == "evosync" {
+                draw_evosync_tray_icon(mut v, s, ap)
+            } else if slug == "watch" {
+                draw_tray_icon(mut v, "tr_wt", "󰿎", POPOUT_WATCH, ap, false, s.pal)
+            } else if slug == "github" {
+                draw_tray_icon_msg(mut v, "tr_gh", "", false, has_dirty_github_repo(s.github), Msg.ToggleGithubTui, s.pal)
+            } else if slug == "secmon" {
+                draw_tray_icon(mut v, "tr_sec", "󰒃", POPOUT_SECMON, ap, secmon_needs_attention(s.secmon), s.pal)
+            } else if slug == "wifi" {
+                if s.wifi.has_device {
+                    draw_tray_icon(mut v, "tr_wifi", wifi_icon(s.wifi), POPOUT_WIFI, ap, false, s.pal)
+                }
+            } else if slug == "bluetooth" {
+                draw_tray_icon(mut v, "tr_bt", "󰂯", POPOUT_BLUETOOTH, ap, false, s.pal)
+            } else if slug == "display" {
+                draw_tray_icon(mut v, "tr_dsp", "󰍹", POPOUT_DISPLAY, ap, false, s.pal)
+            } else if slug == "audio" {
+                let aud_glyph = if s.volume.muted { "󰖁" } else { "󰕾" }
+                draw_tray_icon(mut v, "tr_aud", aud_glyph, POPOUT_AUDIO, ap, s.volume.muted, s.pal)
+            } else if slug == "battery" {
+                if s.battery.present {
+                    draw_tray_icon(mut v, "tr_bat", battery_icon(s.battery), POPOUT_BATTERY, ap, battery_is_urgent(s.battery), s.pal)
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_bar(s: BarState, mut v: ui.View<Msg>) {
+    let pad_y: f32 = if s.window_mode { theme.SPACE_XS } else { theme.SPACE_XXS }
+    let bar_bg = v.style(ui.Style {
+        pad: ui.Insets.xy(theme.SPACE_MD, pad_y),
+        bg: .Some(ui.Color.with_alpha(s.pal.bg, s.pal.inactive_opacity)),
+    })
+    let pill_st = v.style(theme.bar_pill_style(s.pal, theme.BarPillFlags { active: false, window_mode: s.window_mode }))
+    let pill_act_st = v.style(theme.bar_pill_style(s.pal, theme.BarPillFlags { active: true, window_mode: s.window_mode }))
+    let fg_st = v.style(theme.text_style(s.pal.fg, theme.TYPE_SUB, true))
+    let np_play_ico_st = v.style(theme.icon_style(s.pal.green, theme.TYPE_SUB))
+    let np_pause_ico_st = v.style(theme.icon_style(s.pal.muted, theme.TYPE_SUB))
+
+    if s.window_mode {
+        let tray_count = count_visible_tray_icons(s)
+        v.row_rev("bar_root", s.bar_rev, ui.Box { style: bar_bg, w: .Fill, h: .Fill, gap: theme.CARD_GAP, align: .Center, justify: .SpaceBetween }) { mut v =>
+            draw_taskbar_left(mut v, s, tray_count)
+
+            // Right: Enabled tray icons + Weather + Clock
+            v.row("bar_win_right", ui.Box { w: .Hug, h: .Fill, gap: theme.SPACE_SM, align: .Center }) { mut v =>
+                v.row("tb_tray", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_XS, align: .Center }) { mut v =>
+                    draw_tray_icons(mut v, s)
+                }
+                if !is_bar_item_hidden(s.bar_hidden, "weather") {
+                    let w_txt = if s.weather.ok { "${s.weather.temp_c}°C" } else { "--°C" }
+                    let w_pill_st = if s.ctrl.active_popout == POPOUT_WEATHER { pill_act_st } else { pill_st }
+                    v.row("wx_pill", ui.Box { style: w_pill_st, w: .Hug, h: .Hug, gap: theme.SPACE_XS, align: .Center }) { mut v =>
+                        v.on_click(Msg.TogglePopout { id: POPOUT_WEATHER })
+                        v.text("wt", w_txt, fg_st)
+                    }
+                }
+                if !is_bar_item_hidden(s.bar_hidden, "clock") {
+                    let c_pill_st = if s.ctrl.active_popout == POPOUT_CALENDAR { pill_act_st } else { pill_st }
+                    v.row("clk_pill", ui.Box { style: c_pill_st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                        v.on_click(Msg.TogglePopout { id: POPOUT_CALENDAR })
+                        v.text("clk", s.clock_text.clone(), fg_st)
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    v.row_rev("bar_root", s.bar_rev, ui.Box { style: bar_bg, w: .Fill, h: .Fill }) { mut v =>
+        v.stack("bar_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            // Sides: Left (BTC + SPCX) and Right (Now Playing, Weather, Clock)
+            v.row("bar_sides", ui.Box { w: .Fill, h: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                // Left: BTC + SPCX (clickable -> opens candlestick + holdings + news popout!)
+                v.row("bar_left", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_SM, align: .Center }) { mut v =>
+                    let ap0 = s.ctrl.active_popout
+                    if s.btc.ok && !is_bar_item_hidden(s.bar_hidden, "btc") { draw_stock_pill(mut v, "stk_btc", s.btc, POPOUT_BTC, ap0, s.pal) }
+                    if s.spcx.ok && !is_bar_item_hidden(s.bar_hidden, "spcx") { draw_stock_pill(mut v, "stk_spcx", s.spcx, POPOUT_SPCX, ap0, s.pal) }
+                }
+
+                // Right: Now Playing mini pill + Temp/Weather pill + Clock
+                v.row("bar_right", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_SM, align: .Center }) { mut v =>
+                    if !is_bar_item_hidden(s.bar_hidden, "nowplaying") && s.now_playing.connected && s.now_playing.title.len() > 0u64 {
+                        let icon = if s.now_playing.playing { "󰐊" } else { "󰏤" }
+                        let np_pill_st = if s.ctrl.active_popout == POPOUT_NOWPLAYING { pill_act_st } else { pill_st }
+                        v.row("np_mini", ui.Box { style: np_pill_st, w: .Hug, h: .Hug, gap: theme.SPACE_XS, align: .Center }) { mut v =>
+                            v.on_click(Msg.TogglePlayback)
+                            v.text("ic", icon, if s.now_playing.playing { np_play_ico_st } else { np_pause_ico_st })
+                            let np_cap: u64 = if s.bar_mon_w < 1600 { 22u64 } else { 36u64 }
+                            v.text("tr", theme.truncate_utf8(s.now_playing.title, np_cap), fg_st)
+                        }
+                    }
+                    if !is_bar_item_hidden(s.bar_hidden, "weather") {
+                        let w_txt = if s.weather.ok { "${s.weather.temp_c}°C" } else { "--°C" }
+                        let w_pill_st = if s.ctrl.active_popout == POPOUT_WEATHER { pill_act_st } else { pill_st }
+                        v.row("wx_pill", ui.Box { style: w_pill_st, w: .Hug, h: .Hug, gap: theme.SPACE_XS, align: .Center }) { mut v =>
+                            v.on_click(Msg.TogglePopout { id: POPOUT_WEATHER })
+                            v.text("wt", w_txt, fg_st)
+                        }
+                    }
+                    if !is_bar_item_hidden(s.bar_hidden, "clock") {
+                        let c_pill_st = if s.ctrl.active_popout == POPOUT_CALENDAR { pill_act_st } else { pill_st }
+                        v.row("clk_pill", ui.Box { style: c_pill_st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                            v.on_click(Msg.TogglePopout { id: POPOUT_CALENDAR })
+                            v.text("clk", s.clock_text.clone(), fg_st)
+                        }
+                    }
+                }
+            }
+
+            // Center: Always pinned to the exact horizontal center of the screen
+            v.row("bar_center_wrap", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center }) { mut v =>
+                v.row("bar_center", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_SM, align: .Center }) { mut v =>
+                    draw_tray_icons(mut v, s)
+                }
+            }
+        }
+    }
+}
+

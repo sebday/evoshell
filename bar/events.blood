@@ -1,0 +1,592 @@
+namespace bar
+
+priv fn is_audio_icon_id(id: ui.Id) -> bool {
+    if id.is_none() { return false }
+    let bar_root = ui.Id.root().child("bar_root")
+    let norm_aud = bar_root.child("bar_stack").child("bar_center_wrap").child("bar_center").child("tr_aud")
+    let win_aud = bar_root.child("bar_win_right").child("tb_tray").child("tr_aud")
+    id == norm_aud || id == norm_aud.child("g") || id == win_aud || id == win_aud.child("g")
+}
+
+priv fn handle_bar_scroll_event(sc: ui.Scene<Msg>, mut s: BarState, ev: ui.engine.HostEvent) -> bool {
+    if ev.kind != ui.engine.EV_SCROLL { return false }
+    if !is_audio_icon_id(sc.hovered()) { return false }
+    match ev.input(0.0, 0.0) {
+        .Some(ui.Input.Wheel { dy, .. }) => {
+            if dy < 0.0 {
+                s.pending_msgs.push(Msg.StepVolume { delta: 5 })
+                return true
+            } else if dy > 0.0 {
+                s.pending_msgs.push(Msg.StepVolume { delta: -5 })
+                return true
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+fn pump_bar(
+    mut win: ui.Window,
+    mut sc: ui.Scene<Msg>,
+    mut s: BarState,
+    mut evs: Vec<ui.engine.HostEvent>,
+    wait_ms: u64,
+) -> (bool, bool) needs { ui.WindowHost, BarFeed } {
+    let n = win.poll(wait_ms, mut evs)
+    let theme_dirty = false
+    let i: u64 = 0u64
+    while i < n {
+        let ev = evs[i]
+        if ev.kind == ui.engine.EV_QUIT {
+            s.quit = true
+            return (false, theme_dirty)
+        }
+        if ev.kind == 901u32 {
+            theme_dirty = true
+            i += 1u64
+            continue
+        }
+        if handle_bar_scroll_event(sc, mut s, ev) {
+            i += 1u64
+            continue
+        }
+        let _ = ui.engine.dispatch_host_event_with(ev, mut sc, mut s, { st, mut v =>
+            draw_bar(st, mut v)
+        }, { mut st, move msg, move cmds =>
+            st.pending_msgs.push(move msg)
+            move cmds
+        })
+        i += 1u64
+    }
+    let prev_rev = s.bar_rev
+    drain_pending_msgs(mut s)
+    if s.bar_rev != prev_rev {
+        sc.invalidate()
+    }
+    let cur = if !sc.hovered().is_none() { ui.PointerCursor.Pointer } else { ui.PointerCursor.Default }
+    let _ = win.set_cursor(cur)
+    (true, theme_dirty)
+}
+
+priv fn pop_last_utf8_char(s: str) -> str {
+    if s.len() == 0u64 { return "" }
+    let cut = std.text.char_start_before(s, s.len())
+    let prefix: view str = s[0u64..cut]
+    prefix.to_owned()
+}
+
+priv fn append_codepoint(mut out: str, cp: i32) {
+    if cp < 32 { return }
+    match std.text.Char.check(cp.to_u32()) {
+        .Some(c) => std.text.push_char(mut out, c),
+        .None => {},
+    }
+}
+
+/// Shared inline Wi-Fi password input handler used by both `pump_popout` and `run_detached_panel`.
+priv fn handle_wifi_password_event(
+    mut win: ui.Window,
+    mut s: BarState,
+    pid: u8,
+    ev: ui.engine.HostEvent,
+) -> bool needs { ui.WindowHost } {
+    if pid != POPOUT_WIFI || s.wifi_prompt_ssid.len() == 0u64 {
+        return false
+    }
+    if ev.kind != ui.engine.EV_KEY && ev.kind != ui.engine.EV_COMMIT && ev.kind != ui.engine.EV_TEXT {
+        return false
+    }
+    if ev.kind == ui.engine.EV_KEY && ev.a == ui.engine.HOST_KEY_ESCAPE {
+        s.wifi_prompt_ssid = ""
+        s.wifi_prompt_pass = ""
+        s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        return true
+    }
+    match win.event_input(ev, 0.0, 0.0) {
+        .Some(inp) => match inp {
+            ui.Input.Commit { text, .. } => {
+                if text.len() > 0u64 && s.wifi_prompt_pass.len() < 128u64 {
+                    s.wifi_prompt_pass.push(text)
+                    s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                }
+            },
+            ui.Input.Key { key, mods } => match key {
+                ui.KeyIn.Escape => {
+                    s.wifi_prompt_ssid = ""
+                    s.wifi_prompt_pass = ""
+                    s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                },
+                ui.KeyIn.Backspace => {
+                    s.wifi_prompt_pass = pop_last_utf8_char(s.wifi_prompt_pass)
+                    s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                },
+                ui.KeyIn.Enter => {
+                    s.pending_msgs.push(Msg.WifiSubmitPassword)
+                },
+                ui.KeyIn.Space => {
+                    if !mods.ctrl && !mods.cmd && !mods.opt && s.wifi_prompt_pass.len() < 128u64 {
+                        s.wifi_prompt_pass.push(" ")
+                        s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                    }
+                },
+                ui.KeyIn.Char { ch } => {
+                    if mods.ctrl && (ch == 117u32 || ch == 85u32) {
+                        s.wifi_prompt_pass = ""
+                        s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                    } else if !mods.ctrl && !mods.cmd && !mods.opt && ch >= 32u32 && ch < 0x110000u32 && s.wifi_prompt_pass.len() < 128u64 {
+                        append_codepoint(mut s.wifi_prompt_pass, ch.to_i32())
+                        s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                    }
+                },
+                _ => {},
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    true
+}
+
+fn pump_popout(
+    mut win: ui.Window,
+    mut sc: ui.Scene<Msg>,
+    mut s: BarState,
+    mut evs: Vec<ui.engine.HostEvent>,
+    wait_ms: u64,
+) -> bool needs { ui.WindowHost, BarFeed } {
+    let n = win.poll(wait_ms, mut evs)
+    let i: u64 = 0u64
+    while i < n {
+        let ev = evs[i]
+        if ev.kind == ui.engine.EV_FOCUS {
+            s.pop_focused = true
+        } else if ev.kind == ui.engine.EV_BLUR && s.pop_focused && !s.drag_active && !s.drag_ready {
+            s.wifi_prompt_ssid = ""
+            s.wifi_prompt_pass = ""
+            let _ = s.ctrl.dismiss_popout()
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+            return false
+        }
+        if handle_wifi_password_event(mut win, mut s, s.ctrl.active_popout, ev) {
+            i += 1u64
+            continue
+        }
+        if ev.kind == ui.engine.EV_QUIT || (ev.kind == ui.engine.EV_KEY && ev.a == ui.engine.HOST_KEY_ESCAPE) {
+            s.drag_active = false
+            s.drag_ready = false
+            s.wifi_prompt_ssid = ""
+            s.wifi_prompt_pass = ""
+            s.drop_preview = empty_drop_preview()
+            s.drop_rev = s.drop_rev.wrapping_add(1u64)
+            let _ = s.ctrl.dismiss_popout()
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+            return false
+        }
+        // Super + drag wireframe drop-to-tile:
+        // - Super + EV_DOWN anywhere on the popout snapshots monitors/clients and records cursorpos.
+        // - EV_MOVE >= 40px opens a transparent GPU wireframe previewing the exact tile half (l/r/u/d).
+        // - EV_UP focuses the target window, preselects the exact split direction, and tiles in place!
+        if ev.kind == ui.engine.EV_DOWN {
+            let super_held = ui.engine.mac_mods(ev.mods).cmd || BarFeed.is_super_down()
+            if super_held {
+                let (cx, cy, ok) = BarFeed.cursor_pos()
+                if ok {
+                    s.drag_active = true
+                    s.drag_ready = false
+                    s.drag_start_x = cx
+                    s.drag_start_y = cy
+                    s.drag_mons = parse_monitor_rects(BarFeed.query_hypr_monitors())
+                    s.drag_clients = parse_tiled_clients(BarFeed.query_hypr_clients())
+                }
+                i += 1u64
+                continue
+            }
+        } else if ev.kind == ui.engine.EV_MOVE && s.drag_active {
+            let (cx, cy, ok) = BarFeed.cursor_pos()
+            if ok {
+                let dx = cx - s.drag_start_x
+                let dy = cy - s.drag_start_y
+                let armed = (dx * dx + dy * dy) >= 1600
+                if armed {
+                    let prev_mon = s.drop_preview.mon_name.clone()
+                    let prev_dir = s.drop_preview.split_dir.clone()
+                    let prev_addr = s.drop_preview.target_addr.clone()
+                    let next_dp = compute_drop_preview(s.drag_mons, s.drag_clients, cx, cy)
+                    let changed = !s.drag_ready
+                        || prev_mon != next_dp.mon_name
+                        || prev_dir != next_dp.split_dir
+                        || prev_addr != next_dp.target_addr
+                    s.drag_ready = true
+                    s.drop_preview = next_dp
+                    if changed {
+                        s.drop_rev = s.drop_rev.wrapping_add(1u64)
+                        s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                    }
+                } else if s.drag_ready {
+                    s.drag_ready = false
+                    s.drop_preview = empty_drop_preview()
+                    s.drop_rev = s.drop_rev.wrapping_add(1u64)
+                    s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                }
+            }
+            i += 1u64
+            continue
+        } else if ev.kind == ui.engine.EV_UP && s.drag_active {
+            let do_detach = s.drag_ready
+            let ws_id = s.drop_preview.ws_id
+            let target_addr = s.drop_preview.target_addr.clone()
+            let split_dir = s.drop_preview.split_dir.clone()
+            s.drag_active = false
+            s.drag_ready = false
+            s.drop_preview = empty_drop_preview()
+            s.drop_rev = s.drop_rev.wrapping_add(1u64)
+            if do_detach {
+                let pid = s.ctrl.active_popout
+                let slug = popout_slug(pid)
+                if slug.len() > 0u64 {
+                    BarFeed.detach_panel_into_target(slug, ws_id, target_addr, split_dir)
+                    let _ = s.ctrl.dismiss_popout()
+                    s.bar_rev = s.bar_rev.wrapping_add(1u64)
+                    s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                    return false
+                }
+            }
+            i += 1u64
+            continue
+        }
+        // Coalesce back-to-back EV_MOVE events in a single poll batch (keeps 150+ row scroll views instant!)
+        if ev.kind == ui.engine.EV_MOVE && !s.drag_active && (i + 1u64) < n && evs[i + 1u64].kind == ui.engine.EV_MOVE {
+            i += 1u64
+            continue
+        }
+        let _ = ui.engine.dispatch_host_event_with(ev, mut sc, mut s, { st, mut v =>
+            draw_popout(st, mut v)
+        }, { mut st, move msg, move cmds =>
+            st.pending_msgs.push(move msg)
+            move cmds
+        })
+        i += 1u64
+    }
+    let prev_rev = s.ui_rev
+    drain_pending_msgs(mut s)
+    if s.ui_rev != prev_rev {
+        sc.invalidate()
+    }
+    let cur = if s.drag_ready || !sc.hovered().is_none() { ui.PointerCursor.Pointer } else { ui.PointerCursor.Default }
+    let _ = win.set_cursor(cur)
+    true
+}
+
+priv fn sync_radar_texture(mut win: ui.Window, mut s: BarState, map_w: f32, map_h: f32) needs { ui.WindowHost } {
+    if !win.is_open() { return }
+    let aspect_key = if map_w > 1.0 { ((map_h / map_w) * 100.0).to_i64() } else { 75 }
+    if !s.radar_img.is_none() && s.radar_img_time == s.radar.time && s.radar_img_aspect == aspect_key { return }
+    let (rgba, rw, rh) = build_radar_rgba(s.radar, map_w, map_h)
+    let id = match s.radar_img {
+        .Some(prev) => win.replace_image(prev, rgba.view_of(), rw, rh),
+        .None => win.upload_image(rgba.view_of(), rw, rh),
+    }
+    s.radar_img = .Some(id)
+    s.radar_img_time = s.radar.time
+    s.radar_img_aspect = aspect_key
+    s.ui_rev = s.ui_rev.wrapping_add(1u64)
+}
+
+priv fn radar_box_dims(win_w: f32, win_h: f32) -> (f32, f32) {
+    let aw_raw = win_w - (theme.PANEL_PAD * 2.0) - 24.0
+    let ah_raw = win_h - (theme.PANEL_PAD * 2.0) - 116.0 - theme.STAT_BOX_H - (theme.SECTION_GAP * 2.0) - 32.0
+    let aw = if aw_raw > 180.0 { aw_raw } else { 180.0 }
+    let ah = if ah_raw > 135.0 { ah_raw } else { 135.0 }
+    let mh = if ah > aw { aw } else { ah }
+    (aw, mh)
+}
+
+priv fn sync_now_playing_textures(mut win: ui.Window, mut s: BarState) needs { ui.WindowHost, BarFeed } {
+    if !win.is_open() { return }
+    let changed = false
+    let want_cov = s.now_playing.art_path.clone()
+    if want_cov != s.np_cover_path {
+        s.np_cover_path = want_cov.clone()
+        let next_px: Option<Vec<u8>> = if want_cov.len() > 0u64 {
+            match BarFeed.read_bytes_optional(want_cov) {
+                .Some(raw) => decode_art_rgba(raw.view_of(), 96u32),
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        match next_px {
+            .Some(px) => {
+                let new_id = match s.np_cover_img {
+                    .Some(prev) => win.replace_image(prev, px.view_of(), 96u64, 96u64),
+                    .None => win.upload_image(px.view_of(), 96u64, 96u64),
+                }
+                s.np_cover_img = .Some(new_id)
+            },
+            .None => {
+                match s.np_cover_img {
+                    .Some(prev) => win.release_image(prev),
+                    .None => {},
+                }
+                s.np_cover_img = .None
+            },
+        }
+        changed = true
+    }
+
+    let lim = if s.history.rows.len() > 3u64 { 3u64 } else { s.history.rows.len() }
+    let paths_same = s.hist_img_paths.len() == lim
+    if paths_same {
+        for j in 0u64..lim {
+            if s.hist_img_paths[j] != s.history.rows[j].art_path {
+                paths_same = false
+                break
+            }
+        }
+    }
+    if !paths_same {
+        let next_imgs: Vec<Option<ui.ImageId>> = []
+        let next_paths: Vec<str> = []
+        for j in 0u64..lim {
+            let ap = s.history.rows[j].art_path.clone()
+            let old_opt: Option<ui.ImageId> = if j < s.hist_imgs.len() { s.hist_imgs[j] } else { .None }
+            let next_px: Option<Vec<u8>> = if ap.len() > 0u64 {
+                match BarFeed.read_bytes_optional(ap) {
+                    .Some(raw) => decode_art_rgba(raw.view_of(), 40u32),
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+            let img_id: Option<ui.ImageId> = match next_px {
+                .Some(px) => match old_opt {
+                    .Some(prev) => .Some(win.replace_image(prev, px.view_of(), 40u64, 40u64)),
+                    .None => .Some(win.upload_image(px.view_of(), 40u64, 40u64)),
+                },
+                .None => {
+                    match old_opt {
+                        .Some(prev) => win.release_image(prev),
+                        .None => {},
+                    }
+                    .None
+                },
+            }
+            next_imgs.push(img_id)
+            next_paths.push(ap)
+        }
+        for k in lim..s.hist_imgs.len() {
+            match s.hist_imgs[k] {
+                .Some(prev) => win.release_image(prev),
+                .None => {},
+            }
+        }
+        s.hist_imgs = next_imgs
+        s.hist_img_paths = next_paths
+        changed = true
+    }
+    if changed {
+        s.ui_rev = s.ui_rev.wrapping_add(1u64)
+    }
+}
+
+priv fn lookup_watch_tex(s: BarState, ap: str) -> Option<ui.ImageId> {
+    match s.watch_tex_map.get_view_str(ap) {
+        .Some(id_v) => .Some(id_v.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Pre-decodes up to `budget` TV show / Film thumbnails into RAM (`56x32` RGBA = 7 KB each) during idle ticks
+/// so opening Watch or switching TV/Films uploads textures instantaneously with zero JPEG decoding!
+priv fn prewarm_watch_rgba(mut s: BarState, budget: u64) needs { BarFeed } {
+    if !s.watch.ok { return }
+    let n_shows = s.watch.shows.len()
+    let n_films = s.watch.films.len()
+    let total = n_shows + n_films
+    if s.watch_prewarm_idx >= total { return }
+    let done: u64 = 0u64
+    while s.watch_prewarm_idx < total && done < budget {
+        let idx = s.watch_prewarm_idx
+        s.watch_prewarm_idx += 1u64
+        let ap = if idx < n_shows {
+            s.watch.shows[idx].thumb.clone()
+        } else {
+            s.watch.films[idx - n_shows].thumb.clone()
+        }
+        if ap.len() > 0u64 && !s.watch_rgba_map.contains_str(ap) {
+            match BarFeed.read_bytes_optional(ap) {
+                .Some(raw) => match decode_thumb_rgba(raw.view_of(), 56u32, 32u32) {
+                    .Some(px) => {
+                        s.watch_rgba_map.insert(ap, px)
+                    },
+                    .None => {},
+                },
+                .None => {},
+            }
+            done += 1u64
+        }
+    }
+}
+
+priv fn sync_watch_textures(mut win: ui.Window, mut s: BarState) needs { ui.WindowHost, BarFeed } {
+    s.watch_thumbs_pending = false
+    if !win.is_open() || !s.watch.ok { return }
+    let view_key = "${s.watch_tab}:${s.watch_show_idx}:${s.watch_season_idx}"
+    let want: Vec<str> = []
+    if s.watch_tab == 1u8 {
+        for i in 0u64..s.watch.films.len() {
+            want.push(s.watch.films[i].thumb.clone())
+        }
+    } else if s.watch_show_idx >= 0 && s.watch_show_idx.to_u64() < s.watch.shows.len() {
+        let sh = s.watch.shows[s.watch_show_idx.to_u64()]
+        if s.watch_season_idx >= 0 && s.watch_season_idx.to_u64() < sh.seasons.len() {
+            let se = sh.seasons[s.watch_season_idx.to_u64()]
+            for i in 0u64..se.episodes.len() {
+                want.push(se.episodes[i].thumb.clone())
+            }
+        } else {
+            for i in 0u64..sh.seasons.len() {
+                want.push(sh.seasons[i].thumb.clone())
+            }
+        }
+    } else {
+        for i in 0u64..s.watch.shows.len() {
+            want.push(s.watch.shows[i].thumb.clone())
+        }
+    }
+
+    if s.watch_img_view != view_key || s.watch_img_paths.len() != want.len() {
+        s.watch_img_view = view_key
+        s.watch_imgs = []
+        s.watch_img_paths = []
+        for k in 0u64..want.len() {
+            s.watch_imgs.push(.None)
+            s.watch_img_paths.push("")
+        }
+    }
+
+    // 1. Existing GPU textures resolve in O(1) via Map.
+    // 2. Pre-decoded RAM RGBA buffers upload directly to GPU (~0.05ms each, up to 24/frame!).
+    // 3. Cold JPEGs decode at most 3/frame into the persistent RAM cache so clicks never stall!
+    let changed = false
+    let decoded: u64 = 0u64
+    let uploaded: u64 = 0u64
+    for i in 0u64..want.len() {
+        let ap = want[i].clone()
+        if s.watch_img_paths[i] != ap {
+            if ap.len() == 0u64 {
+                s.watch_img_paths[i] = ""
+                s.watch_imgs[i] = .None
+            } else {
+                match lookup_watch_tex(s, ap) {
+                    .Some(tid) => {
+                        s.watch_img_paths[i] = ap
+                        s.watch_imgs[i] = .Some(tid)
+                        changed = true
+                    },
+                    .None => {
+                        match s.watch_rgba_map.get_view_str(ap) {
+                            .Some(px_v) => {
+                                if uploaded >= 24u64 {
+                                    s.watch_thumbs_pending = true
+                                    break
+                                }
+                                let tid = win.upload_image(px_v.view_of(), 56u64, 32u64)
+                                s.watch_tex_map.insert(ap.clone(), tid)
+                                s.watch_img_paths[i] = ap
+                                s.watch_imgs[i] = .Some(tid)
+                                uploaded += 1u64
+                                changed = true
+                            },
+                            .None => {
+                                if decoded >= 3u64 {
+                                    s.watch_thumbs_pending = true
+                                    break
+                                }
+                                s.watch_img_paths[i] = ap.clone()
+                                match BarFeed.read_bytes_optional(ap) {
+                                    .Some(raw) => match decode_thumb_rgba(raw.view_of(), 56u32, 32u32) {
+                                        .Some(px) => {
+                                            let tid = win.upload_image(px.view_of(), 56u64, 32u64)
+                                            s.watch_rgba_map.insert(ap.clone(), px)
+                                            s.watch_tex_map.insert(ap, tid)
+                                            s.watch_imgs[i] = .Some(tid)
+                                        },
+                                        .None => { s.watch_imgs[i] = .None },
+                                    },
+                                    .None => { s.watch_imgs[i] = .None },
+                                }
+                                decoded += 1u64
+                                changed = true
+                            },
+                        }
+                    },
+                }
+            }
+        }
+    }
+    if changed {
+        s.ui_rev = s.ui_rev.wrapping_add(1u64)
+    }
+}
+
+priv fn sync_taskbar_textures(mut win: ui.Window, mut s: BarState) needs { ui.WindowHost, BarFeed } {
+    if !win.is_open() || !s.window_mode { return }
+    let want: Vec<str> = []
+    let want_set: Set<str> = Set.new<str>()
+    for pi in 0u64..s.taskbar_pins.len() {
+        let ip = s.taskbar_pins[pi].icon_path.clone()
+        if ip.len() > 0u64 && want_set.insert(ip.clone()) {
+            want.push(ip)
+        }
+    }
+    for wi in 0u64..s.taskbar_windows.len() {
+        let ip = s.taskbar_windows[wi].icon_path.clone()
+        if ip.len() > 0u64 && want_set.insert(ip.clone()) {
+            want.push(ip)
+        }
+    }
+    if s.taskbar_tex_map.len() > 64u64 {
+        let stale: Vec<str> = []
+        s.taskbar_tex_map.for_each { k, _v =>
+            if !want_set.contains_str(k) {
+                stale.push(k.clone())
+            }
+        }
+        for si in 0u64..stale.len() {
+            match s.taskbar_tex_map.remove(stale[si]) {
+                .Some(old_id) => win.release_image(old_id),
+                .None => {},
+            }
+        }
+    }
+    let uploaded: u64 = 0u64
+    let changed = false
+    let i: u64 = 0u64
+    while i < want.len() && uploaded < 6u64 {
+        let ap = want[i].clone()
+        if !s.taskbar_tex_map.contains_str(ap) {
+            match BarFeed.read_bytes_optional(ap) {
+                .Some(raw) => match decode_icon_rgba(raw.view_of(), 32u32) {
+                    .Some(px) => {
+                        let tid = win.upload_image(px.view_of(), 32u64, 32u64)
+                        s.taskbar_tex_map.insert(ap, tid)
+                        uploaded += 1u64
+                        changed = true
+                    },
+                    .None => {},
+                },
+                .None => {},
+            }
+        }
+        i += 1u64
+    }
+    if changed {
+        s.bar_rev = s.bar_rev.wrapping_add(1u64)
+        s.ui_rev = s.ui_rev.wrapping_add(1u64)
+    }
+}
+

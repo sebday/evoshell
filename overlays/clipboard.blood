@@ -1,0 +1,170 @@
+namespace overlays
+
+priv fn draw_clipboard(s: OverlayUiState, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let card_st = v.style(theme.overlay_card_style(p, p.accent))
+    let wrap_both = ui.Insets { left: 0.0, top: theme.SPACE_SM, right: 0.0, bottom: theme.SPACE_SM, specified: true }
+    let wrap_top = theme.fieldset_wrap_pad()
+    let frame_pad = theme.fieldset_pad()
+    let clr_chip_st = v.style(ui.Style {
+        pad: ui.Insets.xy(theme.SPACE_XS, 0.0),
+        bg: .Some(p.bg),
+        hover_bg: .Some(theme.active_surface(p.bg, p)),
+        radius: theme.RADIUS_XS,
+    })
+    let bl_act_st = v.style(theme.text_style(p.accent, theme.TYPE_BODY, true))
+
+    v.col("clip_card", ui.Box { style: card_st, w: .Fill, h: .Fill, gap: theme.CARD_GAP }) { mut v =>
+        // Top tab bar
+        v.row("clip_top", ui.Box { w: .Fill, h: .Hug, gap: theme.CARD_GAP, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("clip_tabs", ui.Box { w: .Hug, h: .Hug, gap: theme.ROW_GAP }) { mut v =>
+                theme.tab_btn<Msg>(mut v, "tab_clip", "󰅍 Clipboard", s.clip_tab == 0u8, Msg.ClipSetTab { tab: 0u8 }, p)
+                theme.tab_btn<Msg>(mut v, "tab_emoji", "󰞅 Emoji", s.clip_tab == 1u8, Msg.ClipSetTab { tab: 1u8 }, p)
+            }
+        }
+        // Search box
+        let clip_q = if s.clip_query.len() > 0u64 { theme.truncate_utf8(s.clip_query, 42u64) } else { "" }
+        let clip_ph = if s.clip_tab == 1u8 { "Search emoji…" } else { "Search clipboard…" }
+        theme.text_input_box<Msg>(mut v, theme.TextInputText { key: "clip_sb", icon: "", text: clip_q, placeholder: clip_ph, error: "" }, 40.0, p.divider, p)
+
+        if s.clip_tab == 0u8 {
+            // Clipboard list with rich inline row previews (images + multi-line text) and bottom-right border hint + Clear
+            let idxs = filter_clip_indices(s.clip_items, s.clip_query)
+            let list_frame_st = v.style(theme.fieldset_frame_style(p, frame_pad, false))
+            v.stack("clip_fs", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.col("fwrap", ui.Box { w: .Fill, h: .Fill, pad: wrap_both }) { mut v =>
+                    v.col("frame", ui.Box { style: list_frame_st, w: .Fill, h: .Fill, gap: theme.SPACE_XS }) { mut v =>
+                        if idxs.len() == 0u64 {
+                            v.col("c_emp", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                v.text("t", "No clipboard entries", v.style(theme.muted_style(p, theme.TYPE_BODY)))
+                            }
+                        } else {
+                            let start: u64 = if s.clip_sel >= 5u64 { s.clip_sel - 4u64 } else { 0u64 }
+                            let shown: u64 = 0u64
+                            let row_i = start
+                            while row_i < idxs.len() && shown < 6u64 {
+                                let it = s.clip_items[idxs[row_i]]
+                                let hot = (row_i == s.clip_sel)
+                                let r_st = v.style(theme.selectable_row_style(p, p.bg, hot))
+                                let txt_st = v.style(theme.text_style(p.fg, theme.TYPE_UI, hot))
+                                let sub_st = v.style(theme.muted_style(p, theme.TYPE_SUB))
+                                let ic_glyph = if it.is_image { "󰋩" } else { "󰅍" }
+                                let ic_col = if hot { p.accent } else { p.muted }
+                                let cid = it.id.clone()
+                                let cid_del = it.id.clone()
+                                v.row("cl_${row_i}", ui.Box { style: r_st, w: .Fill, h: .Fixed(80.0), gap: theme.CARD_GAP, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                    v.row("cl_main", ui.Box { w: .Fill, h: .Fill, gap: theme.SPACE_MD, align: .Center }) { mut v =>
+                                        v.on_click(Msg.ClipCopy { id: cid })
+                                        v.text("ic", ic_glyph, v.style(theme.icon_style(ic_col, theme.ICON_MD)))
+                                        if it.is_image {
+                                            let (img_opt, tw, th) = clip_thumb_lookup(s, it.id)
+                                            match img_opt {
+                                                .Some(img_id) => {
+                                                    v.image("im", ui.Size { w: tw, h: th }, img_id)
+                                                    v.row("dim_r", ui.Box { w: .Fill, h: .Hug, justify: .End, align: .Center }) { mut v =>
+                                                        v.text("dim", it.preview.clone(), sub_st)
+                                                    }
+                                                },
+                                                .None => {
+                                                    v.text("pv", theme.truncate_utf8(it.preview, 32u64), txt_st)
+                                                },
+                                            }
+                                        } else {
+                                            let lines = wrap_preview_lines(it.raw_text, 44u64, 3u64)
+                                            v.col("pv_col", ui.Box { w: .Fill, h: .Hug, gap: theme.SPACE_XXS }) { mut v =>
+                                                if lines.len() == 0u64 {
+                                                    v.text("pv0", theme.truncate_utf8(it.preview, 36u64), txt_st)
+                                                } else {
+                                                    for li in 0u64..lines.len() {
+                                                        v.text("pvl_${li}", lines[li].clone(), if li == 0u64 { txt_st } else { sub_st })
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    theme.icon_btn<Msg>(mut v, "del", "󰆴", theme.ICON_BTN_SM, theme.ICON_XS, p.muted, p.mantle, Msg.ClipDelete { id: cid_del })
+                                }
+                                row_i += 1u64
+                                shown += 1u64
+                            }
+                        }
+                    }
+                }
+                theme.fieldset_legend<Msg>(mut v, "Clipboard (${idxs.len()})", p)
+                if s.clip_items.len() > 0u64 {
+                    v.col("cl_blcol", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+                        v.row("cl_blwrap", ui.Box { w: .Fill, h: .Hug, justify: .End, pad: ui.Insets { left: theme.SPACE_MD, top: 0.0, right: theme.SPACE_MD, bottom: 0.0, specified: true } }) { mut v =>
+                            v.row("cl_blclr", ui.Box { style: clr_chip_st, w: .Hug, h: .Hug }) { mut v =>
+                                v.on_click(Msg.ClipClear)
+                                v.text("c", "Clear", bl_act_st)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Emoji grid (8 columns x 8 visible rows)
+            let idxs = filter_emoji_indices(s.emoji_items, s.clip_query, 160u64)
+            let em_frame_st = v.style(theme.fieldset_frame_style(p, frame_pad, false))
+            v.stack("emoji_fs", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.col("ewrap", ui.Box { w: .Fill, h: .Fill, pad: wrap_top }) { mut v =>
+                    v.col("eframe", ui.Box { style: em_frame_st, w: .Fill, h: .Fill, gap: theme.ROW_GAP }) { mut v =>
+                        if idxs.len() == 0u64 {
+                            v.col("e_emp", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                v.text("t", "No matching emoji", v.style(theme.muted_style(p, theme.TYPE_BODY)))
+                            }
+                        } else {
+                            let cols: u64 = 8u64
+                            let sel_row = s.clip_sel / cols
+                            let start_row: u64 = if sel_row >= 8u64 { sel_row - 7u64 } else { 0u64 }
+                            for r in 0u64..8u64 {
+                                let row_start = (start_row + r) * cols
+                                if row_start >= idxs.len() { break }
+                                v.row("er_${r}", ui.Box { w: .Fill, h: .Fixed(50.0), gap: theme.ROW_GAP, align: .Center, justify: .Start }) { mut v =>
+                                    let c: u64 = 0u64
+                                    while c < cols && (row_start + c) < idxs.len() {
+                                        let flat = row_start + c
+                                        let em = s.emoji_items[idxs[flat]]
+                                        let hot = (flat == s.clip_sel)
+                                        let cell_st = v.style(ui.Style {
+                                            radius: theme.RADIUS_SM,
+                                            bg: if hot { .Some(theme.active_surface(p.mantle, p)) } else { .None },
+                                            hover_bg: .Some(theme.hover_surface(p.mantle, p)),
+                                            pressed_bg: .Some(theme.pressed_surface(p.mantle, p)),
+                                            border_w: if hot { theme.BORDER_THIN } else { 0.0 },
+                                            border: if hot { .Some(p.accent) } else { .None },
+                                        })
+                                        let g_copy = em.glyph.clone()
+                                        v.row("ec_${flat}", ui.Box { style: cell_st, w: .Fixed(58.0), h: .Fixed(46.0), align: .Center, justify: .Center }) { mut v =>
+                                            v.on_click(Msg.EmojiCopy { glyph: g_copy })
+                                            match emoji_img_lookup(s, em.glyph) {
+                                                .Some(img_id) => {
+                                                    v.image("g", ui.Size { w: 30.0, h: 28.0 }, img_id)
+                                                },
+                                                .None => {},
+                                            }
+                                        }
+                                        c += 1u64
+                                    }
+                                }
+                            }
+                            let safe = if s.clip_sel < idxs.len() { s.clip_sel } else { 0u64 }
+                            let active_em = s.emoji_items[idxs[safe]]
+                            v.row("e_lbl_r", ui.Box { w: .Fill, h: .Hug, gap: theme.ROW_GAP, align: .Center }) { mut v =>
+                                match emoji_img_lookup(s, active_em.glyph) {
+                                    .Some(img_id) => {
+                                        v.image("e_ic", ui.Size { w: 17.0, h: 16.0 }, img_id)
+                                    },
+                                    .None => {},
+                                }
+                                v.text("e_lbl", active_em.name.clone(), v.style(theme.muted_style(p, theme.TYPE_BODY)))
+                            }
+                        }
+                    }
+                }
+                theme.fieldset_legend<Msg>(mut v, "Emoji (${idxs.len()})", p)
+            }
+        }
+    }
+}
+

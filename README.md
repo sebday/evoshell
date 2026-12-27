@@ -1,6 +1,6 @@
 # EvoShell
 
-My Hyprland desktop shell, themes, personal Arch/Hyprland/terminal/editor dotfiles, machine bootstrapper (`.install/`), and native [Blood](https://github.com/anomalyco/blood) (`v0.0.22`) desktop apps.
+My Hyprland desktop shell, themes, personal Arch/Hyprland/terminal/editor dotfiles, machine bootstrapper (`.install/`), and native [Blood](https://github.com/anomalyco/blood) (`v0.0.25`) desktop apps.
 
 Massive thanks to [Vaxry](https://blog.vaxry.net/) for reigniting my long-time love for [tinkering](https://sebday.dev/2025/07/18-desktop-appreciation/) with my desktop.
 
@@ -56,11 +56,11 @@ The companion `webthemes` extension themes websites in Brave to the system colou
 
 ### Requirements
 
-- [Blood](https://github.com/anomalyco/blood) `v0.0.22+` on `PATH`
+- [Blood](https://github.com/anomalyco/blood) `v0.0.25` on `PATH`
 - Clang 19+, `jq`, `pass`, Hyprland
 - `mise` and `gh` (`gh` comes from mise; the GitHub panel uses it)
 - `wgpu-native` v29 installed in `/usr/local` and a Vulkan driver for GPU apps (`evobar`, `evodesk`)
-- `BLOOD_CC` wrapper (`~/.local/libexec/blood-cc`) when building `pkg/ui` targets
+- `package.lock` pins the Blood `pkg/*` commit used by this workspace
 
 Global dev tools (`python`, `node`, `ruby`, `go`, `deno`, `npm`, `@shopify/cli`, `wrangler`, `yt-dlp`, `gh`) live in [`.config/mise/config.toml`](.config/mise/config.toml). `.install/installer.sh` runs `mise install` from that config.
 
@@ -80,7 +80,6 @@ All native Blood terminal UIs (`evodash`, `evogit`, `evopanel`, `evoplayer`, and
 To build and test the Blood workspace:
 
 ```bash
-export BLOOD_CC="$HOME/.local/libexec/blood-cc"
 blood check
 blood test
 blood build --release --lto thin bar.main -o .build/evobar
@@ -114,7 +113,7 @@ Look settings in `evo.sys.menu` edit `hypr-looks.json`. Hyprland loads `~/.confi
 
 ```bash
 bash -n scripts/* evoshell/bin/*
-BLOOD_CC="$HOME/.local/libexec/blood-cc" blood test
+blood test
 evo system restart
 journalctl --user -t evoshell -f
 ```

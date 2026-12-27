@@ -50,27 +50,27 @@ Resolved in [`evoshell/bin/evo-paths-lib`](evoshell/bin/evo-paths-lib) and `conf
 
 ## Building, IPC, and reload
 
-All Blood binaries compile from the repo root with `BLOOD_CC`:
+All Blood binaries compile from the repo root with Blood `0.0.25`. `package.lock` pins the `pkg/*` commit.
 
 ```bash
-BLOOD_CC="$HOME/.local/libexec/blood-cc" blood check
-BLOOD_CC="$HOME/.local/libexec/blood-cc" blood test
-BLOOD_CC="$HOME/.local/libexec/blood-cc" blood build --release --lto thin bar.main -o .build/evobar
-BLOOD_CC="$HOME/.local/libexec/blood-cc" blood build --release --lto thin overlays.main -o .build/evodesk
-BLOOD_CC="$HOME/.local/libexec/blood-cc" blood build --release --lto thin evodash.main -o .build/evodash
-BLOOD_CC="$HOME/.local/libexec/blood-cc" blood build --release --lto thin evogit.main -o .build/evogit
-BLOOD_CC="$HOME/.local/libexec/blood-cc" blood build --release --lto thin evopanel.main -o .build/evopanel
-BLOOD_CC="$HOME/.local/libexec/blood-cc" blood build --release --lto thin evoplayer.main -o .build/evoplayer
-BLOOD_CC="$HOME/.local/libexec/blood-cc" blood build --release --lto thin evotop.main -o .build/evotop
-BLOOD_CC="$HOME/.local/libexec/blood-cc" blood build --release --lto thin evotop_tui.main -o .build/evotop-tui
-BLOOD_CC="$HOME/.local/libexec/blood-cc" blood build --release --lto thin lock.main -o .build/evolock
-BLOOD_CC="$HOME/.local/libexec/blood-cc" blood build --release --lto thin evoctl.main -o .build/evoctl
+blood check
+blood test
+blood build --release --lto thin bar.main -o .build/evobar
+blood build --release --lto thin overlays.main -o .build/evodesk
+blood build --release --lto thin evodash.main -o .build/evodash
+blood build --release --lto thin evogit.main -o .build/evogit
+blood build --release --lto thin evopanel.main -o .build/evopanel
+blood build --release --lto thin evoplayer.main -o .build/evoplayer
+blood build --release --lto thin evotop.main -o .build/evotop
+blood build --release --lto thin evotop_tui.main -o .build/evotop-tui
+blood build --release --lto thin lock.main -o .build/evolock
+blood build --release --lto thin evoctl.main -o .build/evoctl
 ```
 
 Runtime IPC & service management:
 
 ```bash
-evo ipc shell ping|status|reloadConfig|summon|hide|toggle <panel> [payloadJson]
+evo ipc shell ping|status|reloadConfig|screenshot <path.png> [bar|popout|overlay|osd|notify]|summon|hide|toggle <panel> [payloadJson]
 evo ipc evo.sys.media.audio stepUp|stepDown|toggleMute
 evo ipc evo.sys.polkit expect "<command>" "<reason>"
 evo system restart

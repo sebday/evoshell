@@ -1,0 +1,424 @@
+namespace overlays
+
+
+priv fn screenshot_overlay_headless(path: str, s: OverlayUiState, w: f32, h: f32, target: str) -> bool needs { ui.WindowHost, std.sys.Env, std.sys.Fs } {
+    if w < 1.0 || h < 1.0 { return false }
+    let win = ui.Window.open(w, h, "evo-shot", .Dark, ui.SurfaceMode.Headless {})
+    if !win.is_open() { return false }
+    theme.register_window_fonts(mut win)
+    let sc = ui.Scene.open<Msg>(4096u64, w, h)
+    let kind = if target == "osd" {
+        sc.step_host_with(s, mut win, draw_osd)
+    } else if target == "notify" {
+        sc.step_host_with(s, mut win, draw_notifications)
+    } else if s.ctrl.active == OV_POWER {
+        sc.step_host_with(s, mut win, draw_power)
+    } else if s.ctrl.active == OV_CLIPBOARD {
+        sc.step_host_with(s, mut win, draw_clipboard)
+    } else if s.ctrl.active == OV_RUNNER {
+        sc.step_host_with(s, mut win, draw_runner)
+    } else if s.ctrl.active == OV_POLKIT {
+        sc.step_host_with(s, mut win, draw_polkit)
+    } else {
+        sc.step_host_with(s, mut win, draw_menu)
+    }
+    let _ = ui.Window.present(mut win, mut sc, kind, false)
+    let ok = ui.Window.screenshot(win, path)
+    win.close()
+    ok
+}
+
+priv fn screenshot_window(win: ui.Window, path: str, target: str, s: OverlayUiState, w: f32, h: f32) -> str needs { ui.WindowHost, std.sys.Env, std.sys.Fs } {
+    if !win.is_open() {
+        return "{\"ok\":false,\"error\":\"${target}_closed\"}\n"
+    }
+    if ui.Window.screenshot(win, path) || screenshot_overlay_headless(path, s, w, h, target) {
+        return "{\"ok\":true,\"path\":\"${path}\",\"target\":\"${target}\"}\n"
+    }
+    "{\"ok\":false,\"error\":\"screenshot_failed\"}\n"
+}
+
+priv fn request_bar_screenshot(path: str, target: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let req_path = config.bar_shot_request_path()
+    let res_path = config.bar_shot_result_path()
+    if req_path.len() == 0u64 || res_path.len() == 0u64 {
+        return "{\"ok\":false,\"error\":\"runtime_dir_missing\"}\n"
+    }
+    let _ = try { std.sys.Fs.remove(res_path)?; true } catch { std.sys.IoError { .. } => false }
+    let body = "${target}\n${path}\n"
+    let bytes: [u8] = body
+    let wrote = try { std.sys.Fs.write_atomic(req_path, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        return "{\"ok\":false,\"error\":\"bar_shot_request_failed\"}\n"
+    }
+    let deadline = std.sys.Clock.now() + 2000000000u64
+    while std.sys.Clock.now() < deadline {
+        let raw = ((try { Option.Some(std.sys.Fs.read_text(res_path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")
+        let line = raw.trim()
+        if line.len() > 0u64 {
+            let _ = try { std.sys.Fs.remove(res_path)?; true } catch { std.sys.IoError { .. } => false }
+            let _ = try { std.sys.Fs.remove(req_path)?; true } catch { std.sys.IoError { .. } => false }
+            if line == "ok" {
+                return "{\"ok\":true,\"path\":\"${path}\",\"target\":\"${target}\"}\n"
+            }
+            return "{\"ok\":false,\"error\":\"${line}\"}\n"
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
+    }
+    let _ = try { std.sys.Fs.remove(req_path)?; true } catch { std.sys.IoError { .. } => false }
+    "{\"ok\":false,\"error\":\"bar_shot_timeout\"}\n"
+}
+
+priv fn handle_screenshot(
+    path: str,
+    target_in: str,
+    ov_win: ui.Window,
+    osd_win: ui.Window,
+    notif_win: ui.Window,
+    s: OverlayUiState,
+    ov_w: f32,
+    ov_h: f32,
+    osd_w: f32,
+    osd_h: f32,
+    notif_w: f32,
+    notif_h: f32,
+) -> str needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    if !config.screenshot_path_ok(path) {
+        return "{\"ok\":false,\"error\":\"bad_screenshot_path\"}\n"
+    }
+    let target = if target_in.len() == 0u64 { "bar" } else { target_in.clone() }
+    if target == "overlay" || target == "ov" {
+        return screenshot_window(ov_win, path, "overlay", s, ov_w, ov_h)
+    }
+    if target == "osd" {
+        return screenshot_window(osd_win, path, "osd", s, osd_w, osd_h)
+    }
+    if target == "notify" || target == "notif" {
+        return screenshot_window(notif_win, path, "notify", s, notif_w, notif_h)
+    }
+    if target == "bar" || target == "popout" {
+        return request_bar_screenshot(path, target)
+    }
+    "{\"ok\":false,\"error\":\"bad_screenshot_target\"}\n"
+}
+
+priv fn handle_ipc_clients(
+    listen_fd: i32,
+    mut s: OverlayUiState,
+    dirs: OverlayDirs,
+    now_ns: u64,
+    ov_win: ui.Window,
+    osd_win: ui.Window,
+    notif_win: ui.Window,
+    ov_w: f32,
+    ov_h: f32,
+    osd_w: f32,
+    osd_h: f32,
+    notif_w: f32,
+    notif_h: f32,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, ui.WindowHost } {
+    let home = dirs.home
+    let state_dir = dirs.state_dir
+    let handled: u64 = 0u64
+    while handled < 16u64 {
+        let l = std.os.from_raw(listen_fd)
+        let conn_opt: Option<std.os.Fd> = try {
+            .Some(std.sys.Unix.accept(l)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        let conn = match move conn_opt {
+            .Some(c) => move c,
+            .None => break,
+        }
+        handled += 1u64
+        if !sys.check_peercred(conn) {
+            std.sys.Net.close_quiet(move conn)
+            continue
+        }
+        let conn_raw = std.os.into_raw(move conn)
+        defer std.sys.Net.close_quiet(std.os.from_raw(conn_raw))
+
+        let line = recv_line_bounded(conn_raw, 16384u64, 100000000u64)
+        let reply = match parse_ipc_cmd(line) {
+            IpcRequest.Ping => "{\"ok\":true,\"pong\":true}\n",
+            IpcRequest.Status => {
+                let ov = overlay_name(s.ctrl.active)
+                let osd_s = if s.ctrl.osd_visible { "true" } else { "false" }
+                "{\"ok\":true,\"overlay\":\"${ov}\",\"osd\":${osd_s}}\n"
+            },
+            IpcRequest.Toggle { panel, payload } => {
+                let id = overlay_id_from_name(panel)
+                if is_supported_overlay(id) {
+                    let (mn, mw, mh) = focused_monitor_info()
+                    s.mon_name = mn
+                    s.mon_w = mw
+                    s.mon_h = mh
+                    let eff_payload = resolve_panel_payload(panel, payload)
+                    if id == OV_RUNNER && s.ctrl.active == OV_RUNNER {
+                        let want_tab = requested_runner_tab(panel, payload)
+                        if want_tab != s.runner_tab {
+                            s.runner_query = if want_tab == 1u8 { "theme " } else if want_tab == 2u8 { "wall " } else { "" }
+                            sync_runner_query_state(mut s, dirs)
+                            "{\"ok\":true,\"overlay\":\"${overlay_name(s.ctrl.active)}\"}\n"
+                        } else {
+                            if s.ctrl.toggle(id) {
+                                s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                            }
+                            "{\"ok\":true,\"overlay\":\"${overlay_name(s.ctrl.active)}\"}\n"
+                        }
+                    } else {
+                        let was_polkit = (s.ctrl.active == OV_POLKIT)
+                        if s.ctrl.toggle(id) {
+                            if was_polkit {
+                                cancel_polkit_if_active(mut s, home)
+                            }
+                            if s.ctrl.active != OV_NONE {
+                                prepare_overlay_open(mut s, s.ctrl.active, eff_payload, dirs)
+                            }
+                            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                        }
+                        "{\"ok\":true,\"overlay\":\"${overlay_name(s.ctrl.active)}\"}\n"
+                    }
+                } else {
+                    "{\"ok\":false,\"error\":\"unsupported_panel\"}\n"
+                }
+            },
+            IpcRequest.Summon { panel, payload } => {
+                if panel == "evo.osd" || panel == "osd" {
+                    let (mn, mw, mh) = focused_monitor_info()
+                    s.mon_name = mn; s.mon_w = mw; s.mon_h = mh
+                    s.osd = parse_osd_payload(payload, now_ns)
+                    let _ = s.ctrl.show_osd()
+                    s.osd_rev = s.osd_rev.wrapping_add(1u64)
+                    "{\"ok\":true,\"osd\":true}\n"
+                } else {
+                    let id = overlay_id_from_name(panel)
+                    if is_supported_overlay(id) {
+                        let (mn, mw, mh) = focused_monitor_info()
+                        s.mon_name = mn; s.mon_w = mw; s.mon_h = mh
+                        let was_polkit = (s.ctrl.active == OV_POLKIT)
+                        if s.ctrl.summon(id) {
+                            if was_polkit {
+                                cancel_polkit_if_active(mut s, home)
+                            }
+                            let eff_payload = resolve_panel_payload(panel, payload)
+                            prepare_overlay_open(mut s, id, eff_payload, dirs)
+                            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                        }
+                        "{\"ok\":true,\"overlay\":\"${overlay_name(s.ctrl.active)}\"}\n"
+                    } else {
+                        "{\"ok\":false,\"error\":\"unsupported_panel\"}\n"
+                    }
+                }
+            },
+            IpcRequest.Hide { panel } => {
+                if panel == "evo.osd" || panel == "osd" {
+                    let _ = s.ctrl.hide_osd()
+                    s.osd_rev = s.osd_rev.wrapping_add(1u64)
+                    "{\"ok\":true,\"overlay\":\"${overlay_name(s.ctrl.active)}\"}\n"
+                } else {
+                    let id = if panel.len() == 0u64 { OV_NONE } else { overlay_id_from_name(panel) }
+                    if panel.len() > 0u64 && id == OV_NONE {
+                        "{\"ok\":false,\"error\":\"unsupported_panel\"}\n"
+                    } else {
+                        let was_polkit = (s.ctrl.active == OV_POLKIT)
+                        if s.ctrl.dismiss(id) {
+                            if was_polkit {
+                                cancel_polkit_if_active(mut s, home)
+                            }
+                            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                        }
+                        "{\"ok\":true,\"overlay\":\"${overlay_name(s.ctrl.active)}\"}\n"
+                    }
+                }
+            },
+            IpcRequest.Osd { payload } => {
+                let (mn, mw, mh) = focused_monitor_info()
+                s.mon_name = mn; s.mon_w = mw; s.mon_h = mh
+                s.osd = parse_osd_payload(payload, now_ns)
+                let _ = s.ctrl.show_osd()
+                s.osd_rev = s.osd_rev.wrapping_add(1u64)
+                "{\"ok\":true,\"osd\":true}\n"
+            },
+            IpcRequest.Audio { action } => {
+                let (pct, muted) = handle_audio_action(action)
+                let (mn, mw, mh) = focused_monitor_info()
+                s.mon_name = mn; s.mon_w = mw; s.mon_h = mh
+                s.osd = osd_for_volume(pct, muted, now_ns)
+                let _ = s.ctrl.show_osd()
+                s.osd_rev = s.osd_rev.wrapping_add(1u64)
+                let m_s = if muted { "true" } else { "false" }
+                "{\"ok\":true,\"volume\":${pct},\"muted\":${m_s}}\n"
+            },
+            IpcRequest.Notify { raw_json } => {
+                let toast_opt = parse_notify_toast(raw_json, now_ns, 3500u64)
+                match move toast_opt {
+                    .Some(toast) => {
+                        let _ = s.notifs.push(move toast)
+                    },
+                    .None => {},
+                }
+                "{\"ok\":true,\"notifs\":${s.notifs.items.len()}}\n"
+            },
+            IpcRequest.NotifyClose { id } => {
+                let _ = s.notifs.dismiss(id)
+                "{\"ok\":true,\"notifs\":${s.notifs.items.len()}}\n"
+            },
+            IpcRequest.WallpaperSet { path } => {
+                let clean = path.trim()
+                if clean.len() > 0u64 && (std.sys.Fs.exists(clean) ?? false) {
+                    let _ = try { std.sys.Fs.make_dir_all(state_dir)?; true } catch { std.sys.IoError { .. } => false }
+                    let bs: [u8] = clean
+                    let _ = try { std.sys.Fs.write_atomic("${state_dir}/wallpaper", bs)?; true } catch { std.sys.IoError { .. } => false }
+                    if clean != s.wallpaper_path {
+                        s.wallpaper_path = clean
+                        s.wallpaper_rev = s.wallpaper_rev.wrapping_add(1u64)
+                    }
+                    "{\"ok\":true,\"wallpaper\":\"set\"}\n"
+                } else {
+                    "{\"ok\":false,\"error\":\"wallpaper_not_found\"}\n"
+                }
+            },
+            IpcRequest.PolkitPrompt { cookie, message, user, program, command_line, error } => {
+                if s.ctrl.locked || !s.ctrl.summon(OV_POLKIT) {
+                    if cookie.len() > 0u64 {
+                        send_polkit_reply("CANCEL\t${cookie}\n", home)
+                    }
+                    "{\"ok\":false,\"error\":\"locked\"}\n"
+                } else {
+                    if s.polkit.cookie.len() > 0u64 && s.polkit.cookie != cookie {
+                        cancel_polkit_if_active(mut s, home)
+                    }
+                    let (mn, mw, mh) = focused_monitor_info()
+                    s.mon_name = mn; s.mon_w = mw; s.mon_h = mh
+                    s.polkit.wipe_password()
+                    s.polkit.cookie = cookie
+                    s.polkit.message = message
+                    s.polkit.user = if user.len() > 0u64 { user } else { resolve_username() }
+                    s.polkit.program = program
+                    s.polkit.command_line = command_line
+                    s.polkit.error = error
+                    if s.polkit.expected_until_ns > 0u64 && now_ns > s.polkit.expected_until_ns {
+                        s.polkit.expected_label = ""
+                        s.polkit.expected_program = ""
+                        s.polkit.expected_until_ns = 0u64
+                    }
+                    s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                    "{\"ok\":true,\"polkit\":true}\n"
+                }
+            },
+            IpcRequest.PolkitClose { cookie } => {
+                if cookie.len() == 0u64 || s.polkit.cookie == cookie {
+                    s.polkit.wipe_password()
+                    s.polkit.cookie = ""
+                    s.polkit.program = ""
+                    s.polkit.command_line = ""
+                    s.polkit.error = ""
+                    s.polkit.expected_label = ""
+                    s.polkit.expected_program = ""
+                    s.polkit.expected_until_ns = 0u64
+                    let _ = s.ctrl.dismiss(OV_POLKIT)
+                    s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                }
+                "{\"ok\":true,\"polkit\":false}\n"
+            },
+            IpcRequest.PolkitExpect { program, label } => {
+                s.polkit.expected_program = program
+                s.polkit.expected_label = label
+                s.polkit.expected_until_ns = now_ns + 60000000000u64
+                "{\"ok\":true}\n"
+            },
+            IpcRequest.LockEngage => {
+                cancel_polkit_if_active(mut s, home)
+                let _ = s.ctrl.engage_lock()
+                s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                s.osd_rev = s.osd_rev.wrapping_add(1u64)
+                s.notifs.rev = s.notifs.rev.wrapping_add(1u64)
+                "{\"ok\":true,\"locked\":true}\n"
+            },
+            IpcRequest.LockRelease => {
+                let _ = s.ctrl.release_lock()
+                s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                s.notifs.rev = s.notifs.rev.wrapping_add(1u64)
+                "{\"ok\":true,\"locked\":false}\n"
+            },
+            IpcRequest.Screenshot { path, target } => handle_screenshot(path, target, ov_win, osd_win, notif_win, s, ov_w, ov_h, osd_w, osd_h, notif_w, notif_h),
+            IpcRequest.Shutdown => {
+                cancel_polkit_if_active(mut s, home)
+                s.quit = true
+                "{\"ok\":true,\"shutdown\":true}\n"
+            },
+            IpcRequest.Invalid { reason } => "{\"ok\":false,\"error\":\"${reason}\"}\n",
+        }
+        send_all_nonblocking(conn_raw, reply, 50000000u64)
+    }
+}
+
+priv fn reload_on_inotify(
+    theme_watcher: sys.DirWatcher,
+    mut cur_theme_target: str,
+    mut cur_theme_wd: i32,
+    mut s: OverlayUiState,
+    dirs: OverlayDirs,
+) needs { sys.SysHost, std.sys.Fs, std.sys.Process } {
+    let home = dirs.home
+    let theme_dir = dirs.theme_dir
+    let state_dir = dirs.state_dir
+    let config_dir = dirs.config_dir
+    let evoshell_root = dirs.evoshell_root
+    let _ = theme_watcher.drain()
+    // Re-attach watch if ~/.themes/current symlink target changed (unwatching previous wd to avoid leaks)
+    let new_target = ((try { Option.Some(std.sys.Fs.read_link(theme_dir)?) } catch { std.sys.IoError { .. } => .None }) ?? "")
+    if new_target.len() > 0u64 && new_target != cur_theme_target {
+        cur_theme_target = new_target
+        let new_wd = theme_watcher.watch_dir(theme_dir)
+        if cur_theme_wd >= 0 && cur_theme_wd != new_wd {
+            theme_watcher.unwatch(cur_theme_wd)
+            let _ = theme_watcher.drain()
+        }
+        if new_wd >= 0 {
+            cur_theme_wd = new_wd
+        }
+    }
+    let prev_bg = s.pal.bg
+    s.pal = theme.load_live_with_looks(theme_dir, state_dir, config_dir)
+    let (next_no, next_np, next_na) = read_notif_placement(config_dir, evoshell_root)
+    s.notif_output = next_no
+    s.notif_pos = next_np
+    s.notif_align = next_na
+    refresh_dock_apps(mut s, home, config_dir, evoshell_root)
+    let next_wp = resolve_wallpaper_path(home, state_dir)
+    if next_wp != s.wallpaper_path {
+        s.wallpaper_path = next_wp
+        s.wallpaper_rev = s.wallpaper_rev.wrapping_add(1u64)
+        s.menu_wallpapers.clear()
+    } else if s.pal.bg != prev_bg && s.wallpaper_path.len() == 0u64 {
+        s.wallpaper_rev = s.wallpaper_rev.wrapping_add(1u64)
+    }
+    s.ui_rev = s.ui_rev.wrapping_add(1u64)
+    s.osd_rev = s.osd_rev.wrapping_add(1u64)
+    s.notifs.rev = s.notifs.rev.wrapping_add(1u64)
+}
+
+priv fn compute_idle_wait_ms(now_ns: u64, osd_open: bool, osd_deadline_ns: u64, notif_open: bool, notifs: NotifQueue) -> u64 {
+    let min_ms: u64 = 2000u64
+    if osd_open && osd_deadline_ns > 0u64 {
+        let rem_ms = if osd_deadline_ns > now_ns { (osd_deadline_ns - now_ns) / 1000000u64 + 1u64 } else { 1u64 }
+        if rem_ms < min_ms { min_ms = rem_ms }
+    }
+    if notif_open {
+        // Keep notification click polling responsive while still respecting exact deadlines
+        if 80u64 < min_ms { min_ms = 80u64 }
+        for i in 0u64..notifs.items.len() {
+            let dl = notifs.items[i].deadline_ns
+            if dl > 0u64 {
+                let rem_ms = if dl > now_ns { (dl - now_ns) / 1000000u64 + 1u64 } else { 1u64 }
+                if rem_ms < min_ms { min_ms = rem_ms }
+            }
+        }
+    }
+    if min_ms < 16u64 { 16u64 } else { min_ms }
+}
+

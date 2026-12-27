@@ -1,0 +1,435 @@
+namespace bar
+
+pub fn apply_msg(mut s: BarState, msg: Msg) needs { BarFeed } {
+    match msg {
+        Msg.Tick => {
+            refresh_bar(mut s)
+        },
+        Msg.TogglePopout { id } => {
+            if id == POPOUT_NOWPLAYING {
+                let _ = s.ctrl.dismiss_popout()
+                s.bar_rev = s.bar_rev.wrapping_add(1u64)
+                s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                return
+            }
+            if id == POPOUT_GITHUB {
+                BarFeed.toggle_github_tui()
+                let _ = s.ctrl.dismiss_popout()
+                s.bar_rev = s.bar_rev.wrapping_add(1u64)
+                s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                return
+            }
+            if is_tui_panel(id) {
+                BarFeed.toggle_panel_tui(popout_slug(id))
+                let _ = s.ctrl.dismiss_popout()
+                s.bar_rev = s.bar_rev.wrapping_add(1u64)
+                s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                return
+            }
+            let _ = s.ctrl.toggle_popout(id)
+            if s.ctrl.active_popout != POPOUT_NONE {
+                // Anchor popout directly over the clicked pill/icon on the bar!
+                let (cx, _cy, ok) = BarFeed.cursor_pos()
+                if ok {
+                    let local_x = cx - s.bar_mon_x
+                    if local_x >= 0 && local_x <= s.bar_mon_w {
+                        s.popout_anchor_x = local_x
+                    }
+                }
+                // Re-dock: close any detached tiled instance of this panel so only one stays open
+                BarFeed.close_detached_panel(popout_slug(s.ctrl.active_popout))
+                refresh_popout_data(mut s, s.ctrl.active_popout)
+            }
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.DismissPopout => {
+            s.wifi_prompt_ssid = ""
+            s.wifi_prompt_pass = ""
+            let _ = s.ctrl.dismiss_popout()
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.TogglePlayback => {
+            BarFeed.evoplayer_rpc("playback.toggle")
+            s.now_playing = parse_evoplayer_state(BarFeed.query_evoplayer())
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.PlaybackNext => {
+            BarFeed.evoplayer_rpc("playback.next")
+            s.now_playing = parse_evoplayer_state(BarFeed.query_evoplayer())
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.PlaybackPrev => {
+            BarFeed.evoplayer_rpc("playback.prev")
+            s.now_playing = parse_evoplayer_state(BarFeed.query_evoplayer())
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.PlayTrack { path } => {
+            BarFeed.play_track(path)
+            s.now_playing = parse_evoplayer_state(BarFeed.query_evoplayer())
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.SetVolume { percent } => {
+            let clamped = if percent < 0 { 0 } else if percent > 100 { 100 } else { percent }
+            if clamped != s.volume.percent || s.volume.muted {
+                let was_muted = s.volume.muted
+                s.volume.percent = clamped
+                s.volume.muted = false
+                BarFeed.wpctl_set_volume(clamped, was_muted)
+                if was_muted { s.bar_rev = s.bar_rev.wrapping_add(1u64) }
+                s.ui_rev = s.ui_rev.wrapping_add(1u64)
+            }
+        },
+        Msg.StepVolume { delta } => {
+            if delta == 0 { return }
+            let up = delta > 0
+            let next = s.volume.percent + delta
+            let clamped = if next < 0 { 0 } else if next > 150 { 150 } else { next }
+            let was_muted = s.volume.muted
+            s.volume.percent = clamped
+            if up { s.volume.muted = false }
+            BarFeed.step_volume(up)
+            if up && was_muted { s.bar_rev = s.bar_rev.wrapping_add(1u64) }
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.ToggleMute => {
+            BarFeed.wpctl_toggle_mute()
+            s.volume = parse_wpctl_volume(BarFeed.query_wpctl_volume())
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.MoveBarPlacement { output, pos } => {
+            if output.len() > 0u64 {
+                s.bar_output = output.clone()
+                s.bar_pos = if pos == "top" { "top" } else { "bottom" }
+                BarFeed.save_shell_placement(s.paths.config_dir, s.bar_output, s.bar_pos, s.notif_output, s.notif_pos, s.notif_align)
+                let _ = s.ctrl.dismiss_popout()
+                s.bar_rev = s.bar_rev.wrapping_add(1u64)
+                s.ui_rev = s.ui_rev.wrapping_add(1u64)
+            }
+        },
+        Msg.MoveNotifPlacement { output, pos, align } => {
+            if output.len() > 0u64 {
+                s.notif_output = output.clone()
+                s.notif_pos = if pos == "top" { "top" } else { "bottom" }
+                s.notif_align = if align == "left" { "left" } else if align == "right" { "right" } else { "center" }
+                BarFeed.save_shell_placement(s.paths.config_dir, s.bar_output, s.bar_pos, s.notif_output, s.notif_pos, s.notif_align)
+                s.ui_rev = s.ui_rev.wrapping_add(1u64)
+            }
+        },
+        Msg.ToggleBluetooth => {
+            let next_on = !s.bt.powered
+            BarFeed.set_bluetooth_power(next_on)
+            let (p, c, sh, hints) = BarFeed.query_bluetooth(s.paths.evoshell_root)
+            s.bt = parse_bluetooth_devices(BluetoothRaw { paired: p, connected: c, show: sh, hints_json: hints })
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.ToggleBtDevice { mac, connected } => {
+            BarFeed.toggle_bt_device(mac, !connected)
+            let (p, c, sh, hints) = BarFeed.query_bluetooth(s.paths.evoshell_root)
+            s.bt = parse_bluetooth_devices(BluetoothRaw { paired: p, connected: c, show: sh, hints_json: hints })
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.OpenSecmonAgent => {
+            BarFeed.open_secmon_agent(s.paths.evoshell_root)
+            let _ = s.ctrl.dismiss_popout()
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.EvoSyncTogglePause { pair_id, paused } => {
+            BarFeed.evosync_toggle_pause(s.paths.evoshell_root, pair_id, !paused)
+            s.evosync = parse_evosync_snapshot(BarFeed.query_evosync(s.paths.evoshell_root))
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.EvoSyncOpenFolder { pair_id } => {
+            BarFeed.evosync_open(s.paths.evoshell_root, pair_id)
+            let _ = s.ctrl.dismiss_popout()
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.EvoSyncOpenFolders { pair_id } => {
+            s.evosync_cfg_pair = pair_id.clone()
+            s.evosync_folders = parse_evosync_folders(BarFeed.evosync_folders(s.paths.evoshell_root, pair_id))
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.EvoSyncCloseFolders => {
+            s.evosync_cfg_pair = ""
+            s.evosync_folders = []
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.EvoSyncToggleFolder { pair_id, folder, included } => {
+            BarFeed.evosync_set_folder(s.paths.evoshell_root, pair_id, folder, !included)
+            s.evosync_folders = parse_evosync_folders(BarFeed.evosync_folders(s.paths.evoshell_root, pair_id))
+            s.evosync = parse_evosync_snapshot(BarFeed.query_evosync(s.paths.evoshell_root))
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.WatchSetTab { tab } => {
+            s.watch_tab = tab
+            s.watch_show_idx = -1
+            s.watch_season_idx = -1
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.WatchSelectShow { idx } => {
+            s.watch_show_idx = idx
+            s.watch_season_idx = -1
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.WatchSelectSeason { idx } => {
+            s.watch_season_idx = idx
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.WatchPlayFile { path } => {
+            BarFeed.watch_play(s.paths.evoshell_root, path, false)
+            let _ = s.ctrl.dismiss_popout()
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.WatchPlayFolder { path } => {
+            BarFeed.watch_play(s.paths.evoshell_root, path, true)
+            let _ = s.ctrl.dismiss_popout()
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.WatchRefresh => {
+            BarFeed.trigger_watch_refresh(s.paths.evoshell_root, s.paths.home)
+            let w_raw = BarFeed.read_optional("${s.paths.home}/.cache/evo-watch/library.json") ?? ""
+            let w_parsed = parse_watch_snapshot(w_raw)
+            if w_parsed.ok {
+                s.watch = w_parsed
+                s.watch_prewarm_idx = 0u64
+            }
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.CalStepMonth { delta } => {
+            let (ny, nm) = step_cal_month(s.cal_year, s.cal_month, delta)
+            s.cal_year = ny
+            s.cal_month = nm
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.CalGoToday => {
+            s.cal_year = s.today.year
+            s.cal_month = s.today.month
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.GithubCommitRepo { path } => {
+            if path.len() > 0u64 && !str_vec_contains(s.github_committing, path) {
+                s.github_committing.push(path.clone())
+                s.github_commit_started_ns.push(BarFeed.wall_ns())
+                BarFeed.github_commit_repos(s.paths.evoshell_root, [path.clone()])
+                s.ui_rev = s.ui_rev.wrapping_add(1u64)
+            }
+        },
+        Msg.GithubPushRepo { path } => {
+            BarFeed.github_push_repos(s.paths.evoshell_root, [path.clone()])
+            let _ = s.ctrl.dismiss_popout()
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.GithubCommitAll => {
+            let paths: Vec<str> = []
+            let now = BarFeed.wall_ns()
+            for i in 0u64..s.github.dirty_repos.len() {
+                let p = s.github.dirty_repos[i].path
+                if s.github.dirty_repos[i].dirty_count > 0 && p.len() > 0u64 && !str_vec_contains(s.github_committing, p) {
+                    paths.push(p.clone())
+                    s.github_committing.push(p.clone())
+                    s.github_commit_started_ns.push(now)
+                }
+            }
+            if paths.len() > 0u64 {
+                BarFeed.github_commit_repos(s.paths.evoshell_root, paths)
+                s.ui_rev = s.ui_rev.wrapping_add(1u64)
+            }
+        },
+        Msg.GithubPushAll => {
+            let paths: Vec<str> = []
+            for i in 0u64..s.github.dirty_repos.len() {
+                if s.github.dirty_repos[i].unpushed > 0 && s.github.dirty_repos[i].path.len() > 0u64 {
+                    paths.push(s.github.dirty_repos[i].path.clone())
+                }
+            }
+            BarFeed.github_push_repos(s.paths.evoshell_root, paths)
+            let _ = s.ctrl.dismiss_popout()
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.OpenUrl { url } => {
+            BarFeed.open_url(url)
+            let _ = s.ctrl.dismiss_popout()
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.TogglePlayer => {
+            BarFeed.toggle_player()
+            let _ = s.ctrl.dismiss_popout()
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.ToggleGithubTui => {
+            BarFeed.toggle_github_tui()
+            let _ = s.ctrl.dismiss_popout()
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.SetPowerProfile { profile } => {
+            BarFeed.set_power_profile(profile)
+            s.battery = BarFeed.query_battery(true)
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.ToggleWifi => {
+            let next_on = !s.wifi.radio_on
+            s.wifi_prompt_ssid = ""
+            s.wifi_prompt_pass = ""
+            BarFeed.set_wifi_radio(next_on)
+            s.wifi = BarFeed.query_wifi(true)
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.WifiRescan => {
+            BarFeed.wifi_rescan()
+            s.wifi = BarFeed.query_wifi(true)
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.WifiDisconnect => {
+            s.wifi_prompt_ssid = ""
+            s.wifi_prompt_pass = ""
+            BarFeed.wifi_disconnect(s.wifi.device)
+            s.wifi = BarFeed.query_wifi(true)
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.WifiSelectNetwork { ssid, needs_pass } => {
+            if needs_pass {
+                s.wifi_prompt_ssid = ssid.clone()
+                s.wifi_prompt_pass = ""
+                s.ui_rev = s.ui_rev.wrapping_add(1u64)
+            } else {
+                s.wifi_prompt_ssid = ""
+                s.wifi_prompt_pass = ""
+                BarFeed.wifi_connect(ssid, "")
+                s.wifi = BarFeed.query_wifi(true)
+                s.bar_rev = s.bar_rev.wrapping_add(1u64)
+                s.ui_rev = s.ui_rev.wrapping_add(1u64)
+            }
+        },
+        Msg.WifiCancelPrompt => {
+            s.wifi_prompt_ssid = ""
+            s.wifi_prompt_pass = ""
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.WifiSubmitPassword => {
+            if s.wifi_prompt_ssid.len() > 0u64 && s.wifi_prompt_pass.len() > 0u64 {
+                let target_ssid = s.wifi_prompt_ssid.clone()
+                let pass = s.wifi_prompt_pass.clone()
+                s.wifi_prompt_ssid = ""
+                s.wifi_prompt_pass = ""
+                BarFeed.wifi_connect(target_ssid, pass)
+                s.wifi = BarFeed.query_wifi(true)
+                s.bar_rev = s.bar_rev.wrapping_add(1u64)
+                s.ui_rev = s.ui_rev.wrapping_add(1u64)
+            }
+        },
+        Msg.TaskbarToggleStart => {
+            BarFeed.taskbar_toggle_start(s.paths.home)
+        },
+        Msg.TaskbarClickPin { idx } => {
+            if idx < s.taskbar_pins.len() {
+                let pin = s.taskbar_pins[idx]
+                match find_matching_window_for_pin(s.taskbar_windows, pin) {
+                    .Some(addr) => {
+                        BarFeed.taskbar_focus_window(addr, s.ctrl.active_ws)
+                        refresh_taskbar_windows(mut s)
+                    },
+                    .None => {
+                        BarFeed.taskbar_launch_pin(pin.id, pin.exec_cmd, pin.terminal)
+                    },
+                }
+            }
+        },
+        Msg.TaskbarDragStart { address } => {
+            s.taskbar_drag_addr = address.clone()
+            s.taskbar_drag_moved = false
+            for i in 0u64..s.taskbar_windows.len() {
+                if s.taskbar_windows[i].address == address {
+                    s.taskbar_drag_origin = i
+                    break
+                }
+            }
+        },
+        Msg.TaskbarDragMove { address, dx } => {
+            if s.taskbar_drag_addr != address {
+                s.taskbar_drag_addr = address.clone()
+                s.taskbar_drag_moved = false
+                for i in 0u64..s.taskbar_windows.len() {
+                    if s.taskbar_windows[i].address == address {
+                        s.taskbar_drag_origin = i
+                        break
+                    }
+                }
+            }
+            if !s.taskbar_drag_moved && (dx >= 6.0 || dx <= -6.0) {
+                s.taskbar_drag_moved = true
+                s.bar_rev = s.bar_rev.wrapping_add(1u64)
+                s.ui_rev = s.ui_rev.wrapping_add(1u64)
+            }
+            if s.taskbar_drag_moved && s.taskbar_windows.len() > 1u64 {
+                let tray_n = count_visible_tray_icons(s)
+                let bar_w = s.bar_mon_w.to_f32()
+                let max_pins: u64 = if bar_w < 1400.0 && s.taskbar_pins.len() > 8u64 { 8u64 } else { s.taskbar_pins.len() }
+                let stride = compute_taskbar_tab_width(bar_w, max_pins, tray_n, s.taskbar_windows.len()) + 4.0
+                let shifted = dx / stride
+                let delta: i64 = if shifted >= 0.0 { (shifted + 0.5).to_i64() } else { (shifted - 0.5).to_i64() }
+                let raw_t = s.taskbar_drag_origin.to_i64() + delta
+                let max_i = (s.taskbar_windows.len() - 1u64).to_i64()
+                let clamped: u64 = if raw_t < 0 { 0u64 } else if raw_t > max_i { max_i.to_u64() } else { raw_t.to_u64() }
+                if reorder_taskbar_window(mut s.taskbar_windows, address, clamped) {
+                    s.bar_rev = s.bar_rev.wrapping_add(1u64)
+                    s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                }
+            }
+        },
+        Msg.TaskbarDragEnd { address, dx } => {
+            let was_click = !s.taskbar_drag_moved && dx > -6.0 && dx < 6.0
+            s.taskbar_drag_addr = ""
+            s.taskbar_drag_moved = false
+            if was_click {
+                for i in 0u64..s.taskbar_windows.len() {
+                    if s.taskbar_windows[i].address == address {
+                        let w = s.taskbar_windows[i]
+                        BarFeed.taskbar_click_window(w.address, w.focused, w.minimized, s.ctrl.active_ws)
+                        refresh_taskbar_windows(mut s)
+                        break
+                    }
+                }
+            }
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.TaskbarDragCancel => {
+            if s.taskbar_drag_addr.len() > 0u64 || s.taskbar_drag_moved {
+                s.taskbar_drag_addr = ""
+                s.taskbar_drag_moved = false
+                s.bar_rev = s.bar_rev.wrapping_add(1u64)
+                s.ui_rev = s.ui_rev.wrapping_add(1u64)
+            }
+        },
+        Msg.Quit => {
+            s.quit = true
+        },
+    }
+}
+
+priv fn drain_pending_msgs(mut s: BarState) needs { BarFeed } {
+    if s.pending_msgs.len() == 0u64 { return }
+    let batch = std.mem.replace(mut s.pending_msgs, [])
+    for m in batch {
+        apply_msg(mut s, m)
+    }
+}
+

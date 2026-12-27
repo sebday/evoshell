@@ -1,0 +1,653 @@
+namespace overlays
+
+
+priv fn scan_desktop_dir(dir: str, mut seen: Set<str>, mut apps: Vec<DesktopApp>) needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    for i in 0u64..entries.len() {
+        let name = entries[i].name.clone()
+        if name.ends_with(".desktop") {
+            let id = strip_desktop_suffix(name)
+            // Avoid duplicates (user overrides system) in O(1)
+            if !seen.contains_str(id) {
+                let full = "${dir}/${name}"
+                let txt: Option<str> = try { Option.Some(std.sys.Fs.read_text(full)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+                if txt is .Some(content) {
+                    let app_opt = parse_desktop_file(id, content)
+                    match move app_opt {
+                        .Some(app) => {
+                            let _ = seen.insert(id)
+                            apps.push(move app)
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn safe_icon_cache_name(name: str) -> str {
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(name.len() + 4u64)
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 46u8 || b == 95u8
+        bytes.push(if ok { b } else { 95u8 })
+    }
+    let s = try { std.bytes.to_str(bytes.view_of())? } catch { std.Malformed { .. } => "icon" }
+    if s.len() == 0u64 { "icon" } else { s }
+}
+
+priv fn rasterize_svg_cached(svg_path: str, icon_name: str, cache_dir: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let out = "${cache_dir}/${safe_icon_cache_name(icon_name)}.png"
+    if std.sys.Fs.exists(out) ?? false {
+        return out
+    }
+    let _ = try { std.sys.Fs.make_dir_all(cache_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = capture_quick("rsvg-convert", ["-w", "48", "-h", "48", "-o", out.clone(), svg_path.clone()], 256u64, 1500u64)
+    if std.sys.Fs.exists(out) ?? false { out } else { "" }
+}
+
+priv fn resolve_app_icon_png(home: str, icon_name: str, dock_idx_map: Map<str, str>, dock_cache: str, runner_cache: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let nm = icon_name.trim()
+    if nm.len() == 0u64 { return "" }
+    // 1. Absolute path
+    if nm.starts_with("/") {
+        if std.sys.Fs.exists(nm) ?? false {
+            let lo = ascii_lower(nm)
+            if lo.ends_with(".svg") {
+                return rasterize_svg_cached(nm, nm, runner_cache)
+            }
+            if lo.ends_with(".png") || lo.ends_with(".jpg") || lo.ends_with(".jpeg") || lo.ends_with(".webp") {
+                return nm
+            }
+        }
+        return ""
+    }
+
+    // 2. Dock icon cache fast path (O(1) map lookup before probing filesystem)
+    let from_dock = lookup_icon_in_map(dock_idx_map, dock_cache, nm)
+    if from_dock.len() > 0u64 && (std.sys.Fs.exists(from_dock) ?? false) {
+        return from_dock
+    }
+
+    // 3. Native PNG icons in hicolor / Adwaita / AdwaitaLegacy
+    let names: Vec<str> = [nm.clone()]
+    if nm == "text-editor" { names.push("accessories-text-editor") }
+    let roots: Vec<str> = [
+        "${home}/.local/share/icons/hicolor",
+        "/usr/share/icons/hicolor",
+        "/usr/share/icons/AdwaitaLegacy",
+        "/usr/share/icons/Adwaita",
+    ]
+    let sizes: Vec<str> = ["48x48", "64x64", "128x128", "256x256", "32x32", "96x96", "512x512", "24x24", "16x16"]
+    let cats: Vec<str> = ["apps", "devices", "legacy", "categories", "places", "actions"]
+    for ni in 0u64..names.len() {
+        let cand = names[ni]
+        for ri in 0u64..roots.len() {
+            for si in 0u64..sizes.len() {
+                for ci in 0u64..cats.len() {
+                    let p = "${roots[ri]}/${sizes[si]}/${cats[ci]}/${cand}.png"
+                    if std.sys.Fs.exists(p) ?? false { return p }
+                }
+            }
+        }
+        // 4. Pixmaps PNG
+        let px1 = "/usr/share/pixmaps/${cand}.png"
+        if std.sys.Fs.exists(px1) ?? false { return px1 }
+        let px2 = "${home}/.local/share/pixmaps/${cand}.png"
+        if std.sys.Fs.exists(px2) ?? false { return px2 }
+    }
+
+    // 5. Scalable SVG fallback (cached once to 48x48 PNG)
+    let svg_roots: Vec<str> = [
+        "${home}/.local/share/icons/hicolor/scalable",
+        "/usr/share/icons/hicolor/scalable",
+        "/usr/share/icons/Adwaita/scalable",
+        "${home}/.cache/evo-icons/evo-current/scalable",
+    ]
+    for sni in 0u64..names.len() {
+        let cand = names[sni]
+        for sri in 0u64..svg_roots.len() {
+            for sci in 0u64..cats.len() {
+                let sp = "${svg_roots[sri]}/${cats[sci]}/${cand}.svg"
+                if std.sys.Fs.exists(sp) ?? false {
+                    return rasterize_svg_cached(sp, cand, runner_cache)
+                }
+            }
+        }
+        let spx = "/usr/share/pixmaps/${cand}.svg"
+        if std.sys.Fs.exists(spx) ?? false {
+            return rasterize_svg_cached(spx, cand, runner_cache)
+        }
+    }
+    ""
+}
+
+priv fn load_dock_icon_index(home: str) -> Map<str, str> needs { std.sys.Fs } {
+    let idx_raw = ((try { Option.Some(std.sys.Fs.read_text("${home}/.cache/evo-icons/dock/index.json")?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")
+    parse_icon_index_map(idx_raw)
+}
+
+priv fn resolve_app_icon_png_cached(home: str, icon_name: str, dock_idx_map: Map<str, str>, mut path_cache: Map<str, str>) -> str needs { std.sys.Fs, std.sys.Process } {
+    if icon_name.len() == 0u64 { return "" }
+    if path_cache.get_view_str(icon_name) is .Some(cached) {
+        return cached.to_owned()
+    }
+    let dock_cache = "${home}/.cache/evo-icons/dock"
+    let runner_cache = "${home}/.cache/evo-icons/runner"
+    let resolved = resolve_app_icon_png(home, icon_name, dock_idx_map, dock_cache, runner_cache)
+    path_cache.insert(icon_name.clone(), resolved.clone())
+    resolved
+}
+
+priv fn load_all_desktop_apps(home: str) -> Vec<DesktopApp> needs { std.sys.Fs } {
+    let apps: Vec<DesktopApp> = []
+    let seen = Set.new<str>()
+    scan_desktop_dir("${home}/.local/share/applications", mut seen, mut apps)
+    scan_desktop_dir("/usr/share/applications", mut seen, mut apps)
+    scan_desktop_dir("${home}/.local/share/flatpak/exports/share/applications", mut seen, mut apps)
+    scan_desktop_dir("/var/lib/flatpak/exports/share/applications", mut seen, mut apps)
+    apps
+}
+
+priv fn ensure_apps_loaded(mut s: OverlayUiState, home: str) needs { std.sys.Fs } {
+    if !s.apps_loaded || s.apps_dirty {
+        s.all_apps = load_all_desktop_apps(home)
+        s.dock_icon_index = load_dock_icon_index(home)
+        s.icon_path_cache.clear()
+        s.apps_loaded = true
+        s.apps_dirty = false
+    }
+}
+
+priv fn load_pins_list(config_dir: str, evoshell_root: str) -> Vec<str> needs { std.sys.Fs } {
+    let user_path = "${config_dir}/pins.json"
+    let raw = if std.sys.Fs.exists(user_path) ?? false {
+        ((try { Option.Some(std.sys.Fs.read_text(user_path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")
+    } else {
+        ((try { Option.Some(std.sys.Fs.read_text("${evoshell_root}/modules/dock/pins.json")?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")
+    }
+    parse_pins_json(raw)
+}
+
+priv fn save_pins_disk(config_dir: str, pins: Vec<str>) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(config_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let body = serialize_pins_json(pins)
+    let bs: [u8] = body
+    let _ = try { std.sys.Fs.write_atomic("${config_dir}/pins.json", bs)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn refresh_dock_apps(mut s: OverlayUiState, home: str, config_dir: str, evoshell_root: str) needs { std.sys.Fs, std.sys.Process } {
+    ensure_apps_loaded(mut s, home)
+    s.pinned_ids = load_pins_list(config_dir, evoshell_root)
+    let cache_dir = "${home}/.cache/evo-icons/dock"
+    let resolved = resolve_dock_pins(s.pinned_ids, s.all_apps, s.dock_icon_index, cache_dir)
+    for i in 0u64..resolved.len() {
+        if resolved[i].icon_png_path.len() == 0u64 && resolved[i].icon.len() > 0u64 {
+            resolved[i].icon_png_path = resolve_app_icon_png_cached(home, resolved[i].icon, s.dock_icon_index, mut s.icon_path_cache)
+        }
+    }
+    s.dock_apps = resolved
+}
+
+priv fn load_themes_disk(home: str) -> Vec<ThemeItem> needs { std.sys.Fs } {
+    let out: Vec<ThemeItem> = []
+    let themes_dir = "${home}/.themes"
+    let cur_name = (((try { Option.Some(std.sys.Fs.read_text("${themes_dir}/current/.theme-name")?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")).trim()
+    if cur_name.len() == 0u64 {
+        let cur_link = ((try { Option.Some(std.sys.Fs.read_link("${themes_dir}/current")?) } catch { std.sys.IoError { .. } => .None }) ?? "")
+        let ls_idx: i64 = -1
+        for ci in 0u64..cur_link.len() {
+            if cur_link.byte(ci) == 47u8 { ls_idx = ci.to_i64() }
+        }
+        if ls_idx >= 0 && (ls_idx.to_u64() + 1u64) < cur_link.len() {
+            let tail: view str = cur_link[ls_idx.to_u64() + 1u64..cur_link.len()]
+            cur_name = tail.trim()
+        } else {
+            cur_name = cur_link.trim()
+        }
+    }
+
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(themes_dir)? } catch { std.sys.IoError { .. } => return out }
+    let names: Vec<str> = []
+    for i in 0u64..entries.len() {
+        let nm = entries[i].name.clone()
+        if nm != "current" && nm != "shared" && !nm.starts_with(".") {
+            if std.sys.Fs.exists("${themes_dir}/${nm}/colors.toml") ?? false {
+                names.push(nm)
+            }
+        }
+    }
+    names.sort()
+    for k in 0u64..names.len() {
+        let nm = names[k].clone()
+        let pal = theme.load_live("${themes_dir}/${nm}", "/nonexistent")
+        let prev_path = "${themes_dir}/${nm}/preview.png"
+        if !(std.sys.Fs.exists(prev_path) ?? false) {
+            prev_path = ""
+            let wp_dir = "${themes_dir}/${nm}/wallpapers"
+            let wfiles: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(wp_dir)? } catch { std.sys.IoError { .. } => [] }
+            for wfi in 0u64..wfiles.len() {
+                let wn = wfiles[wfi].name.clone()
+                if is_wallpaper_ext(wn) {
+                    prev_path = "${wp_dir}/${wn}"
+                    break
+                }
+            }
+        }
+        out.push(ThemeItem {
+            name: nm.clone(),
+            preview_path: prev_path,
+            bg: pal.bg,
+            fg: pal.fg,
+            accent: pal.accent,
+            green: pal.green,
+            blue: pal.blue,
+            yellow: pal.yellow,
+            active: (nm == cur_name),
+        })
+    }
+    out
+}
+
+priv fn is_wallpaper_ext(name: str) -> bool {
+    let lo = ascii_lower(name)
+    lo.ends_with(".png") || lo.ends_with(".jpg") || lo.ends_with(".jpeg") || lo.ends_with(".webp")
+}
+
+priv fn load_wallpapers_disk(home: str, state_dir: str, themes: Vec<ThemeItem>) -> Vec<WallpaperItem> needs { std.sys.Fs } {
+    let out: Vec<WallpaperItem> = []
+    let cur_wp = (((try { Option.Some(std.sys.Fs.read_text("${state_dir}/wallpaper")?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")).trim()
+    let themes_dir = "${home}/.themes"
+    // Active theme wallpapers first, then all others
+    let pass: u64 = 0u64
+    while pass < 2u64 {
+        for ti in 0u64..themes.len() {
+            let th = themes[ti]
+            let want = (pass == 0u64 && th.active) || (pass == 1u64 && !th.active)
+            if want {
+                let wp_dir = "${themes_dir}/${th.name}/wallpapers"
+                let files: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(wp_dir)? } catch { std.sys.IoError { .. } => [] }
+                for fi in 0u64..files.len() {
+                    let fnm = files[fi].name.clone()
+                    if is_wallpaper_ext(fnm) {
+                        let full = "${wp_dir}/${fnm}"
+                        let wp_suffix = "/${th.name}/wallpapers/${fnm}"
+                        out.push(WallpaperItem {
+                            path: full.clone(),
+                            filename: fnm,
+                            theme_name: th.name.clone(),
+                            active: (full == cur_wp || cur_wp.ends_with(wp_suffix)),
+                        })
+                    }
+                }
+            }
+        }
+        pass += 1u64
+    }
+    out
+}
+
+priv fn load_clip_items_live(evoshell_root: str) -> Vec<ClipItem> needs { std.sys.Process } {
+    parse_clip_list(capture_quick("${evoshell_root}/bin/evo-clipboard", ["list", "60"], 131072u64, 2500u64))
+}
+
+priv fn load_looks_live(config_dir: str) -> LooksState needs { std.sys.Fs } {
+    let raw = ((try { Option.Some(std.sys.Fs.read_text("${config_dir}/hypr-looks.json")?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")
+    parse_looks_json(raw)
+}
+
+priv fn load_bar_panels_live(config_dir: str) -> Vec<BarPanelEntry> needs { std.sys.Fs } {
+    let raw = ((try { Option.Some(std.sys.Fs.read_text("${config_dir}/shell.json")?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")
+    parse_bar_panels_json(raw)
+}
+
+priv fn load_bar_widgets_live(config_dir: str) -> Vec<BarPanelEntry> needs { std.sys.Fs } {
+    let raw = ((try { Option.Some(std.sys.Fs.read_text("${config_dir}/shell.json")?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")
+    parse_bar_widgets_json(raw)
+}
+
+priv fn save_bar_panels_disk(config_dir: str, panels: Vec<BarPanelEntry>, widgets: Vec<BarPanelEntry>) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(config_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let path = "${config_dir}/shell.json"
+    let existing = ((try { Option.Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")
+    let body = merge_bar_panels_shell_json(existing, panels, widgets)
+    let bs: [u8] = body
+    let _ = try { std.sys.Fs.write_atomic(path, bs)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn sync_dock_textures(mut win: ui.Window, mut s: OverlayUiState) needs { std.sys.Fs, ui.WindowHost } {
+    if !win.is_open() { return }
+    let n = s.dock_apps.len()
+    // Release any excess textures when pins are removed while window stays open
+    if s.dock_imgs.len() > n {
+        for j in n..s.dock_imgs.len() {
+            if s.dock_imgs[j] is .Some(old_id) {
+                win.release_image(old_id)
+            }
+        }
+        s.dock_imgs.truncate(n)
+    }
+    if s.dock_img_paths.len() > n {
+        s.dock_img_paths.truncate(n)
+    }
+    if s.dock_imgs.len() < n {
+        s.dock_imgs.reserve(n - s.dock_imgs.len())
+        while s.dock_imgs.len() < n { s.dock_imgs.push(.None) }
+    }
+    if s.dock_img_paths.len() < n {
+        s.dock_img_paths.reserve(n - s.dock_img_paths.len())
+        while s.dock_img_paths.len() < n { s.dock_img_paths.push("") }
+    }
+    for i in 0u64..n {
+        let p = s.dock_apps[i].icon_png_path.clone()
+        if s.dock_img_paths[i] != p {
+            s.dock_img_paths[i] = p.clone()
+            let old_opt = s.dock_imgs[i]
+            let uploaded: Option<ui.ImageId> = .None
+            if p.len() > 0u64 {
+                let bytes_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(p)?) } catch { std.sys.IoError { .. } => .None }
+                if bytes_opt is .Some(raw) {
+                    let dec: Option<image.Image> = try { Option.Some(image.decode(raw.view_of(), image.Caps.default())?) } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None }
+                    match move dec {
+                        .Some(img) => {
+                            let id = match old_opt {
+                                .Some(old_id) => win.replace_image(old_id, img.pixels.view_of(), img.w.to_u64(), img.h.to_u64()),
+                                .None => win.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64()),
+                            }
+                            uploaded = .Some(id)
+                        },
+                        .None => {},
+                    }
+                }
+            }
+            if uploaded is .None {
+                if old_opt is .Some(old_id) {
+                    win.release_image(old_id)
+                }
+                s.dock_imgs[i] = .None
+            } else {
+                s.dock_imgs[i] = uploaded
+            }
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        }
+    }
+}
+
+priv fn sync_runner_textures(mut win: ui.Window, mut s: OverlayUiState, home: str) needs { std.sys.Fs, std.sys.Process, ui.WindowHost } {
+    if !win.is_open() { return }
+    let start: u64 = if s.runner_sel >= 9u64 { s.runner_sel - 8u64 } else { 0u64 }
+    let shown: u64 = 0u64
+    let decoded_this_tick: u64 = 0u64
+    let ri = start
+    while ri < s.runner_results.len() && shown < 12u64 && decoded_this_tick < 4u64 {
+        if s.runner_results[ri].kind == "app" && s.runner_results[ri].icon_png_path.len() == 0u64 && s.runner_results[ri].icon.len() > 0u64 && s.runner_results[ri].icon != "󰀻" {
+            let resolved = resolve_app_icon_png_cached(home, s.runner_results[ri].icon, s.dock_icon_index, mut s.icon_path_cache)
+            if resolved.len() > 0u64 {
+                s.runner_results[ri].icon_png_path = resolved
+            } else {
+                s.runner_results[ri].icon = "󰀻"
+            }
+        }
+        let p = s.runner_results[ri].icon_png_path.clone()
+        if p.len() > 0u64 && !s.runner_icon_map.contains_str(p) {
+            decoded_this_tick += 1u64
+            let ok_img: Option<ui.ImageId> = .None
+            let bytes_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(p)?) } catch { std.sys.IoError { .. } => .None }
+            if bytes_opt is .Some(raw) {
+                let dec: Option<image.Image> = try { Option.Some(image.decode(raw.view_of(), image.Caps.default())?) } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None }
+                match move dec {
+                    .Some(img0) => {
+                        let img = if img0.w > 64u32 || img0.h > 64u32 {
+                            let rsz: Option<image.Image> = try { Option.Some(image.resize(img0, 48u32, 48u32)?) } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None }
+                            match move rsz {
+                                .Some(r) => move r,
+                                .None => move img0,
+                            }
+                        } else {
+                            move img0
+                        }
+                        let id = win.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+                        ok_img = .Some(id)
+                    },
+                    .None => {},
+                }
+            }
+            // Cache both .Some and .None to avoid 60 Hz retry loops on broken images
+            s.runner_icon_map.insert(p, CachedImg { img: ok_img })
+            if ok_img is .Some(_) {
+                s.ui_rev = s.ui_rev.wrapping_add(1u64)
+            }
+        }
+        ri += 1u64
+        shown += 1u64
+    }
+}
+
+priv fn sync_clip_thumbs(mut win: ui.Window, mut s: OverlayUiState, evoshell_root: str, state_dir: str) needs { std.sys.Fs, std.sys.Process, ui.WindowHost } {
+    if !win.is_open() || s.clip_tab != 0u8 { return }
+    let idxs = filter_clip_indices(s.clip_items, s.clip_query)
+    if idxs.len() == 0u64 { return }
+    let start: u64 = if s.clip_sel >= 5u64 { s.clip_sel - 4u64 } else { 0u64 }
+    let shown: u64 = 0u64
+    let row_i = start
+    let loaded_this_tick: u64 = 0u64
+    while row_i < idxs.len() && shown < 6u64 && loaded_this_tick < 3u64 {
+        let it = s.clip_items[idxs[row_i]]
+        if it.is_image && !s.clip_thumb_map.contains_str(it.id) {
+            loaded_this_tick += 1u64
+            let p = "${state_dir}/clipboard-previews/${it.id}.${it.image_ext}"
+            if !(std.sys.Fs.exists(p) ?? false) {
+                let got = capture_quick("${evoshell_root}/bin/evo-clipboard", ["preview", it.id.clone()], 512u64, 1500u64).trim()
+                if got.len() > 0u64 { p = got }
+            }
+            let ok_img: Option<ui.ImageId> = .None
+            let dw: f32 = 0.0
+            let dh: f32 = 0.0
+            if std.sys.Fs.exists(p) ?? false {
+                let raw_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(p)?) } catch { std.sys.IoError { .. } => .None }
+                if raw_opt is .Some(raw) {
+                    let dec_opt: Option<image.Image> = try { Option.Some(image.decode(raw.view_of(), image.Caps.default())?) } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None }
+                    match move dec_opt {
+                        .Some(img0) => {
+                            if img0.w > 0u32 && img0.h > 0u32 {
+                                let max_w: f32 = 340.0
+                                let max_h: f32 = 68.0
+                                let iw = img0.w.to_f32()
+                                let ih = img0.h.to_f32()
+                                let sc_w = max_w / iw
+                                let sc_h = max_h / ih
+                                let sc = if sc_w < sc_h { sc_w } else { sc_h }
+                                let sc2 = if sc > 1.0 { 1.0 } else { sc }
+                                dw = if iw * sc2 < 16.0 { 16.0 } else { iw * sc2 }
+                                dh = if ih * sc2 < 16.0 { 16.0 } else { ih * sc2 }
+                                let img = if img0.w > 360u32 || img0.h > 84u32 {
+                                    let rw = if (dw + 0.5).to_i64() < 16 { 16u32 } else { (dw + 0.5).to_i64().to_u32() }
+                                    let rh = if (dh + 0.5).to_i64() < 16 { 16u32 } else { (dh + 0.5).to_i64().to_u32() }
+                                    let rsz: Option<image.Image> = try { Option.Some(image.resize(img0, rw, rh)?) } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None }
+                                    match move rsz { .Some(r) => move r, .None => move img0 }
+                                } else {
+                                    move img0
+                                }
+                                let id = win.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+                                ok_img = .Some(id)
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+            s.clip_thumb_map.insert(it.id.clone(), ClipThumbEntry { img: ok_img, w: dw, h: dh })
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        }
+        row_i += 1u64
+        shown += 1u64
+    }
+}
+
+priv fn emoji_hex_key(glyph: str) -> str {
+    let out = ""
+    let bs: [u8] = glyph
+    std.enc.push_hex(mut out, bs, glyph.len())
+    out
+}
+
+priv fn sync_emoji_textures(mut win: ui.Window, mut s: OverlayUiState, evoshell_root: str, home: str) needs { std.sys.Fs, std.sys.Process, ui.WindowHost } {
+    if !win.is_open() || s.clip_tab != 1u8 { return }
+    if !s.emoji_sync_pending && s.emoji_sync_query == s.clip_query && s.emoji_sync_sel == s.clip_sel {
+        return
+    }
+    s.emoji_sync_query = s.clip_query.clone()
+    s.emoji_sync_sel = s.clip_sel
+    s.emoji_sync_pending = false
+
+    let idxs = filter_emoji_indices(s.emoji_items, s.clip_query, 160u64)
+    if idxs.len() == 0u64 { return }
+    let cols: u64 = 8u64
+    let safe_sel = if s.clip_sel < idxs.len() { s.clip_sel } else { 0u64 }
+    let sel_row = safe_sel / cols
+    let start_row: u64 = if sel_row >= 8u64 { sel_row - 7u64 } else { 0u64 }
+    let start_flat = start_row * cols
+    let end_flat = if start_flat + 64u64 < idxs.len() { start_flat + 64u64 } else { idxs.len() }
+    let cache_dir = "${home}/.cache/evoshell/emoji"
+
+    // Collect any visible glyphs missing from the disk PNG cache and extract them in one batch.
+    let batch_args: Vec<str> = [cache_dir.clone()]
+    for flat in start_flat..end_flat {
+        let g = s.emoji_items[idxs[flat]].glyph
+        if !s.emoji_img_map.contains_str(g) {
+            let hx = emoji_hex_key(g)
+            let p = "${cache_dir}/${hx}.png"
+            if !(std.sys.Fs.exists(p) ?? false) {
+                batch_args.push(hx)
+            }
+        }
+    }
+    if batch_args.len() > 1u64 {
+        let col_args: Vec<str> = ["emoji-cache"]
+        for bi in 0u64..batch_args.len() { col_args.push(batch_args[bi].clone()) }
+        let _ = capture_quick("${home}/.local/bin/evocollect", col_args, 256u64, 3000u64)
+    }
+
+    // Decode and upload up to 32 visible emoji PNGs per tick (2 ticks for a full 8x8 page).
+    let uploaded: u64 = 0u64
+    let changed = false
+    for flat in start_flat..end_flat {
+        let g = s.emoji_items[idxs[flat]].glyph
+        if !s.emoji_img_map.contains_str(g) {
+            if uploaded >= 32u64 {
+                s.emoji_sync_pending = true
+                break
+            }
+            uploaded += 1u64
+            let hx = emoji_hex_key(g)
+            let p = "${cache_dir}/${hx}.png"
+            let ok_img: Option<ui.ImageId> = .None
+            if std.sys.Fs.exists(p) ?? false {
+                let raw_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(p)?) } catch { std.sys.IoError { .. } => .None }
+                if raw_opt is .Some(raw) {
+                    let dec_opt: Option<image.Image> = try { Option.Some(image.decode(raw.view_of(), image.Caps.default())?) } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None }
+                    match move dec_opt {
+                        .Some(img) => {
+                            if img.w > 0u32 && img.h > 0u32 {
+                                let id = win.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+                                ok_img = .Some(id)
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+            s.emoji_img_map.insert(g.clone(), CachedImg { img: ok_img })
+            changed = true
+        }
+    }
+    if changed {
+        s.ui_rev = s.ui_rev.wrapping_add(1u64)
+    }
+}
+
+priv fn load_or_cache_thumb(src_path: str, home: str) -> Option<image.Image> needs { std.sys.Fs } {
+    if src_path.len() == 0u64 { return .None }
+    let cache_dir = "${home}/.cache/evo-icons/thumbs"
+    let cached = "${cache_dir}/${safe_icon_cache_name(src_path)}.png"
+    if std.sys.Fs.exists(cached) ?? false {
+        let cr: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(cached)?) } catch { std.sys.IoError { .. } => .None }
+        if cr is .Some(b) {
+            let dec: Option<image.Image> = try { Option.Some(image.decode(b.view_of(), image.Caps.default())?) } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None }
+            match move dec {
+                .Some(img) => return .Some(move img),
+                .None => {},
+            }
+        }
+    }
+    let raw: Vec<u8> = try { std.sys.Fs.read(src_path)? } catch { std.sys.IoError { .. } => return .None }
+    let img0 = try { image.decode(raw.view_of(), image.Caps.default())? } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None }
+    let thumb = try { image.resize(img0, 240u32, 118u32)? } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .Some(move img0) }
+    let _ = try { std.sys.Fs.make_dir_all(cache_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let enc: Option<Vec<u8>> = try { Option.Some(image.png_encode(thumb)?) } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None }
+    if enc is .Some(png_bytes) {
+        let _ = try { std.sys.Fs.write_atomic(cached, png_bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    }
+    .Some(move thumb)
+}
+
+priv fn sync_menu_thumbs(mut win: ui.Window, mut s: OverlayUiState, home: str) needs { std.sys.Fs, ui.WindowHost } {
+    if !win.is_open() || !s.menu_sync_pending { return }
+    let paths: Vec<str> = []
+    let cols: u64 = 3u64
+    let sel_row = s.menu_sel / cols
+    let start_row: u64 = if sel_row >= 3u64 { sel_row - 2u64 } else { 0u64 }
+    let start = start_row * cols
+    let (mode, sub_q) = runner_query_mode(s.runner_query)
+    if mode == 1u8 {
+        let idxs = filter_theme_indices(s.menu_themes, sub_q)
+        let i = start
+        while i < idxs.len() && i < start + 9u64 {
+            let p = s.menu_themes[idxs[i]].preview_path
+            if p.len() > 0u64 {
+                paths.push(p.clone())
+            }
+            i += 1u64
+        }
+    } else if mode == 2u8 {
+        let idxs = filter_wallpaper_indices(s.menu_wallpapers, sub_q)
+        let i = start
+        while i < idxs.len() && i < start + 9u64 {
+            let p = s.menu_wallpapers[idxs[i]].path
+            if p.len() > 0u64 {
+                paths.push(p.clone())
+            }
+            i += 1u64
+        }
+    } else {
+        s.menu_sync_pending = false
+        return
+    }
+    let decoded_this_tick: u64 = 0u64
+    s.menu_sync_pending = false
+    for pi in 0u64..paths.len() {
+        let p = paths[pi]
+        if !s.menu_thumb_map.contains_str(p) {
+            if decoded_this_tick >= 2u64 {
+                s.menu_sync_pending = true
+                break
+            }
+            decoded_this_tick += 1u64
+            let ok_img: Option<ui.ImageId> = match load_or_cache_thumb(p, home) {
+                .Some(img) => .Some(win.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())),
+                .None => .None,
+            }
+            // Cache both .Some and .None to prevent 60 Hz retry loops on bad paths
+            s.menu_thumb_map.insert(p.clone(), CachedImg { img: ok_img })
+            if ok_img is .Some(_) {
+                s.ui_rev = s.ui_rev.wrapping_add(1u64)
+            }
+        }
+    }
+}
+
