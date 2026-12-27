@@ -226,12 +226,11 @@ pub fn map_terminal_event(s: Model, ev: terminal.Event) -> Option<Msg> {
             if s.view == ViewTab.Settings && !is_search_active(s) {
                 return .None
             }
-            let scroll_step = if showing_index(s) { index_grid_cols(s.cols) } else { 3 }
             if kind == terminal.MOUSE_SCROLL_UP {
-                return .Some(Msg.StepSel { delta: -scroll_step })
+                return .Some(Msg.ScrollWheel { dir: -1 })
             }
             if kind == terminal.MOUSE_SCROLL_DOWN {
-                return .Some(Msg.StepSel { delta: scroll_step })
+                return .Some(Msg.ScrollWheel { dir: 1 })
             }
             .None
         },
@@ -460,6 +459,48 @@ pub fn apply_ui_msg(mut s: Model, move msg: Msg) -> Option<tui.Action> {
             }
         },
         .StepSel { delta } => {
+            s.wheel_rem = 0
+            let prev = s.sel
+            s.sel += delta
+            ensure_visible(mut s)
+            if s.sel != prev {
+                s.art_dirty = true
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .ScrollWheel { dir } => {
+            if dir == 0 {
+                return .Some(tui.Action.None)
+            }
+            let sign: i64 = if dir > 0 { 1 } else { -1 }
+            let delta: i64 = if showing_index(s) {
+                // Ghostty emits 3 wheel events per physical notch -> step 1 grid row per notch
+                if (sign > 0 && s.wheel_rem < 0) || (sign < 0 && s.wheel_rem > 0) {
+                    s.wheel_rem = 0
+                }
+                s.wheel_rem += sign
+                let abs_rem = if s.wheel_rem > 0 { s.wheel_rem } else { -s.wheel_rem }
+                if abs_rem >= 3 {
+                    s.wheel_rem = 0
+                    sign * index_grid_cols(s.cols)
+                } else {
+                    0
+                }
+            } else {
+                // Bresenham 5/3 rows per wheel event -> exactly 5 rows per Ghostty 3-event notch (1+2+2)
+                if (sign > 0 && s.wheel_rem < 0) || (sign < 0 && s.wheel_rem > 0) {
+                    s.wheel_rem = 0
+                }
+                let abs_acc = (if s.wheel_rem > 0 { s.wheel_rem } else { -s.wheel_rem }) + 5
+                let step = abs_acc / 3
+                s.wheel_rem = sign * (abs_acc % 3)
+                sign * step
+            }
+            if delta == 0 {
+                return .Some(tui.Action.None)
+            }
             let prev = s.sel
             s.sel += delta
             ensure_visible(mut s)
