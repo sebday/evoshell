@@ -4,20 +4,16 @@ pub enum Msg {
     Dismiss
     PowerSelect { idx: u64 }
     PowerRun { idx: u64 }
-    DockSelect { idx: u64 }
     DockLaunch { idx: u64 }
-    DockDragStart { id: str }
-    DockDragMove { id: str, dx: f32 }
-    DockDragEnd { id: str, launch: bool }
     ClipSetTab { tab: u8 }
     ClipCopy { id: str }
     ClipDelete { id: str }
     ClipClear
     EmojiCopy { glyph: str }
+    RunnerSetTab { tab: u8 }
     RunnerRun { idx: u64 }
     RunnerTogglePin { idx: u64 }
     StartAction { action: str }
-    MenuSetTab { tab: u8 }
     MenuApplyTheme { name: str }
     MenuApplyWallpaper { path: str }
     LooksToggle { key: str }
@@ -69,16 +65,11 @@ pub struct OverlayUiState {
     // Power overlay
     pub power_sel: u64,
 
-    // Dock overlay
+    // Pinned apps (used by Windows-mode Start Menu & taskbar icon cache)
     pub pinned_ids: Vec<str>,
     pub dock_apps: Vec<DesktopApp>,
-    pub dock_filter: str,
-    pub dock_sel: u64,
     pub dock_imgs: Vec<Option<ui.ImageId>>,
     pub dock_img_paths: Vec<str>,
-    pub dock_drag_id: str,
-    pub dock_drag_origin: u64,
-    pub dock_drag_moved: bool,
 
     // Clipboard & Emoji overlay
     pub clip_tab: u8,
@@ -93,7 +84,8 @@ pub struct OverlayUiState {
     pub emoji_sync_sel: u64,
     pub emoji_sync_pending: bool,
 
-    // Runner overlay
+    // Runner overlay (0 = Runner, 1 = Themes, 2 = Wallpapers)
+    pub runner_tab: u8,
     pub all_apps: Vec<DesktopApp>,
     pub apps_loaded: bool,
     pub apps_dirty: bool,
@@ -105,8 +97,7 @@ pub struct OverlayUiState {
     pub runner_runs_json: str,
     pub runner_icon_map: Map<str, CachedImg>,
 
-    // System Menu overlay (Themes / Wallpapers / Looks)
-    pub menu_tab: u8,
+    // Themes / Wallpapers data (used inside Runner) & Look Settings (evo.sys.menu)
     pub menu_sel: u64,
     pub menu_themes: Vec<ThemeItem>,
     pub menu_wallpapers: Vec<WallpaperItem>,
@@ -142,17 +133,6 @@ priv fn first_utf8_char(s: str) -> str {
     let d = std.text.decode_char(s, 0u64)
     let p: view str = s[0u64..d.len]
     p.to_owned()
-}
-
-priv fn filtered_dock_indices(s: OverlayUiState) -> Vec<u64> {
-    let out: Vec<u64> = []
-    let q = ascii_lower(s.dock_filter.trim())
-    for i in 0u64..s.dock_apps.len() {
-        if q.len() == 0u64 || ascii_lower(s.dock_apps[i].name).contains(q) || ascii_lower(s.dock_apps[i].id).contains(q) {
-            out.push(i)
-        }
-    }
-    out
 }
 
 priv fn draw_anchor(s: OverlayUiState, mut v: ui.View<Msg>) {
@@ -200,89 +180,7 @@ priv fn draw_power(s: OverlayUiState, mut v: ui.View<Msg>) {
     }
 }
 
-// ---- 2. Dock Overlay (centered, icon + 11pt text underneath) ----
-
-priv fn dock_window_size(s: OverlayUiState) -> (f32, f32) {
-    let shown = filtered_dock_indices(s)
-    let count = if shown.len() == 0u64 { 1u64 } else { shown.len() }
-    let w = (count.to_f32() * 98.0) + ((count - 1u64).to_f32() * theme.CARD_GAP) + 36.0
-    let clamped_w = if w < 260.0 { 260.0 } else if w > 1280.0 { 1280.0 } else { w }
-    let h: f32 = if s.dock_filter.len() > 0u64 { 154.0 } else { 126.0 }
-    (clamped_w, h)
-}
-
-priv fn draw_dock(s: OverlayUiState, mut v: ui.View<Msg>) {
-    let p = s.pal
-    let shown = filtered_dock_indices(s)
-    v.col("dock_card", ui.Box { style: v.style(theme.overlay_card_style(p, p.accent)), w: .Fill, h: .Fill, gap: theme.CARD_GAP, align: .Center, justify: .Center }) { mut v =>
-        if s.dock_filter.len() > 0u64 {
-            let f_st = v.style(theme.pill_style(p, p.accent, theme.ALPHA_TRACK))
-            let ft = v.style(theme.text_style(p.accent, theme.TYPE_BODY, true))
-            v.row("dock_f", ui.Box { style: f_st, w: .Hug, h: .Hug }) { mut v =>
-                v.text("ft", "Filter: ${s.dock_filter}", ft)
-            }
-        }
-        v.row("dock_icons", ui.Box { w: .Hug, h: .Hug, gap: theme.CARD_GAP, align: .Center, justify: .Center }) { mut v =>
-            if shown.len() == 0u64 {
-                v.text("dock_empty", "No matching apps", v.style(theme.muted_style(p, theme.TYPE_BODY)))
-            } else {
-                for si in 0u64..shown.len() {
-                    let app_idx = shown[si]
-                    let app = s.dock_apps[app_idx]
-                    let hot = (si == s.dock_sel)
-                    let dragging = s.dock_drag_id.len() > 0u64 && s.dock_drag_id == app.id
-                    let cell_st = v.style(ui.Style {
-                        pad: ui.Insets.xy(theme.SPACE_XS, theme.SPACE_SM),
-                        radius: theme.RADIUS_MD,
-                        bg: if dragging {
-                            .Some(theme.pressed_surface(p.bg, p))
-                        } else if hot {
-                            .Some(theme.active_surface(p.bg, p))
-                        } else {
-                            .None
-                        },
-                        hover_bg: .Some(theme.hover_surface(p.bg, p)),
-                        pressed_bg: .Some(theme.pressed_surface(p.bg, p)),
-                        border_w: if dragging { theme.BORDER_PANEL } else { 0.0 },
-                        border: if dragging { .Some(p.accent) } else { .None },
-                    })
-                    let lbl_st = v.style(theme.text_style(if hot || dragging { p.accent } else { p.fg }, theme.TYPE_UI, hot || dragging))
-                    let launch_i = app_idx
-                    let drag_id = app.id.clone()
-                    let can_drag = s.dock_filter.len() == 0u64
-                    v.col("dk_${app.id}", ui.Box { style: cell_st, w: .Fixed(98.0), h: .Fixed(94.0), gap: theme.ROW_GAP, align: .Center, justify: .Center }) { mut v =>
-                        if can_drag {
-                            v.on_drag({ ev: ui.DragEvent =>
-                                match ev.kind {
-                                    .Start => .Some(Msg.DockDragStart { id: drag_id.clone() }),
-                                    .Move => .Some(Msg.DockDragMove { id: drag_id.clone(), dx: ev.x - ev.start_x }),
-                                    .End => .Some(Msg.DockDragEnd { id: drag_id.clone(), launch: true }),
-                                    .Cancel => .Some(Msg.DockDragEnd { id: drag_id.clone(), launch: false }),
-                                }
-                            })
-                        } else {
-                            v.on_click(Msg.DockLaunch { idx: launch_i })
-                        }
-                        let img_opt = if app_idx < s.dock_imgs.len() { s.dock_imgs[app_idx] } else { Option<ui.ImageId>.None }
-                        match img_opt {
-                            .Some(img_id) => {
-                                v.image("im", ui.Size { w: 46.0, h: 46.0 }, img_id)
-                            },
-                            .None => {
-                                let fb_st = v.style(theme.text_style(if hot || dragging { p.accent } else { p.fg }, theme.ICON_LG, true))
-                                let letter = first_utf8_char(app.name)
-                                v.text("fb", letter, fb_st)
-                            },
-                        }
-                        v.text("nm", theme.truncate_utf8(app.name, 10u64), lbl_st)
-                    }
-                }
-            }
-        }
-    }
-}
-
-// ---- 4. OSD Overlay (matches Osd.qml) ----
+// ---- 2. OSD Overlay (matches Osd.qml) ----
 
 priv fn osd_window_size(s: OverlayUiState) -> (f32, f32) {
     if s.osd.has_progress {

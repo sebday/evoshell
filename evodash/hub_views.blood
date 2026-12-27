@@ -1,0 +1,1401 @@
+namespace evodash
+
+// ---- Ultrawide Right-Half Command Center Views & Canvas Painters ----
+// Col 3: BTC | SPCX (top), GitHub (middle), Watch (bottom)
+// Col 4: Clock | Weather (top), Security (middle), EvoSync | Bluetooth (bottom)
+
+priv const HUB_SECMON_AGENT_ICON: str = "󰚩"
+
+priv fn hub_chip_bg(pal: evotui.TuiPalette, hue: tui.Color) -> tui.Color {
+    tui.Color.tint(pal.bg, hue, 36u8)
+}
+
+priv fn hub_chip_hover(pal: evotui.TuiPalette, hue: tui.Color) -> tui.Color {
+    tui.Color.tint(pal.bg, hue, 72u8)
+}
+
+priv fn hub_gh_cell_color(level: u8, pal: evotui.TuiPalette) -> tui.Color {
+    match level {
+        0u8 => tui.Color.tint(pal.bg, pal.fg, 40u8),
+        1u8 => pal.blue,
+        2u8 => evotui.mix_color(pal.blue, pal.cyan, 0.55),
+        3u8 => pal.cyan,
+        _ => pal.magenta,
+    }
+}
+
+// ---- Col 3 Top: BTC & SPCX Market Cards ----
+
+priv fn draw_hub_market_card(
+    mut v: tui.View<Msg>,
+    key: str,
+    canvas_key: str,
+    canvas_tag: u32,
+    slug: str,
+    m: HubMarket,
+    hue: tui.Color,
+    pal: evotui.TuiPalette,
+    col_w: u16,
+    box_h: u16,
+    is_btc: bool,
+) {
+    let muted = muted_text_color(pal)
+    let cell_bg = tui.Color.default()
+    let d_col = if m.delta_pct > 0.005 { pal.green } else if m.delta_pct < -0.005 { pal.urgent } else { muted }
+    let pl_col = if m.pl_pct > 0.005 { pal.green } else if m.pl_pct < -0.005 { pal.urgent } else { muted }
+    let p_col = if m.period_pct > 0.005 { pal.green } else if m.period_pct < -0.005 { pal.urgent } else { muted }
+    let inner_h: u16 = if box_h > 2u16 { box_h - 2u16 } else { 2u16 }
+    let inner_w: u64 = if col_w > 4u16 { (col_w - 4u16).to_u64() } else { 18u64 }
+    let show_labels = inner_w >= 26u64
+    let has_news = m.news.len() > 0u64
+    let show_range = inner_h >= 6u16 && m.period_hi > 0.0
+    let hdr_rows: u16 = 2u16 + (if show_range { 1u16 } else { 0u16 })
+    let rem_after_hdr: u16 = if inner_h > hdr_rows { inner_h - hdr_rows } else { 0u16 }
+    // Keep chart compact (2-3 rows) so news headlines fit underneath cleanly.
+    let chart_h: u16 = if m.bars.len() < 2u64 || rem_after_hdr < 2u16 {
+        0u16
+    } else if has_news {
+        if rem_after_hdr >= 7u16 { 3u16 } else if rem_after_hdr >= 4u16 { 2u16 } else { rem_after_hdr }
+    } else {
+        if rem_after_hdr > 4u16 { 4u16 } else { rem_after_hdr }
+    }
+    let rem_for_news: u16 = if rem_after_hdr > chart_h + 1u16 { rem_after_hdr - chart_h - 1u16 } else { 0u16 }
+    let max_news: u64 = if rem_for_news > 3u16 { 3u64 } else { rem_for_news.to_u64() }
+
+    v.col_keyed(key, tui.Box {
+        background: pal.bg,
+        border: .Rounded,
+        border_color: evotui.border_color(pal, hue, false),
+        padding: tui.Insets.x(1u8),
+        width: .FillWeight { weight: 1u8 },
+        height: .Fixed { cells: box_h },
+    }) { mut v =>
+        v.on_click(Msg.OpenPopout { slug: slug.clone() })
+        if !m.ok {
+            v.text("No data", tui.TextOptions { foreground: muted, background: pal.bg, width: .Fill })
+            return
+        }
+        v.row(tui.Box {
+            background: pal.bg,
+            width: .Fill,
+            height: .Fixed { cells: 1u16 },
+            justify: .SpaceBetween,
+        }) { mut v =>
+            v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                if show_labels { v.span("Price ", tui.Style { foreground: muted, background: cell_bg }) }
+                v.span(hub_format_usd(m.price, is_btc), tui.Style { foreground: hue, background: cell_bg, bold: true })
+            }
+            v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                if show_labels { v.span("${m.delta_lbl} ", tui.Style { foreground: muted, background: cell_bg }) }
+                v.span(hub_format_signed_pct(m.delta_pct), tui.Style { foreground: d_col, background: cell_bg, bold: true })
+            }
+        }
+        v.row(tui.Box {
+            background: pal.bg,
+            width: .Fill,
+            height: .Fixed { cells: 1u16 },
+            justify: .SpaceBetween,
+        }) { mut v =>
+            if m.has_pos {
+                v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                    if show_labels { v.span("Hold ", tui.Style { foreground: muted, background: cell_bg }) }
+                    v.span(format_revenue(m.holdings_gbp, "£"), tui.Style { foreground: pal.fg, background: cell_bg, bold: true })
+                }
+                v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                    if show_labels { v.span("P/L ", tui.Style { foreground: muted, background: cell_bg }) }
+                    v.span(hub_format_signed_pct(m.pl_pct), tui.Style { foreground: pl_col, background: cell_bg, bold: true })
+                }
+            } else {
+                v.text(m.delta_lbl, tui.TextOptions { foreground: muted, background: cell_bg })
+                v.text(" ", tui.TextOptions { foreground: muted, background: cell_bg })
+            }
+        }
+        if show_range {
+            let rng = "${hub_format_usd_compact(m.period_lo, is_btc)}–${hub_format_usd_compact(m.period_hi, is_btc)}"
+            v.row(tui.Box {
+                background: pal.bg,
+                width: .Fill,
+                height: .Fixed { cells: 1u16 },
+                justify: .SpaceBetween,
+            }) { mut v =>
+                v.text("30d ${hub_format_signed_pct(m.period_pct)}", tui.TextOptions { foreground: p_col, background: cell_bg, bold: true })
+                v.text(rng, tui.TextOptions { foreground: muted, background: cell_bg })
+            }
+        }
+        if chart_h >= 2u16 {
+            v.canvas(canvas_key, tui.CanvasOptions {
+                background: pal.bg,
+                tag: canvas_tag,
+                width: .Fill,
+                height: .Fixed { cells: chart_h },
+            })
+        }
+        if has_news && max_news > 0u64 {
+            v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: pal.bg })
+            let show_n = if m.news.len() > max_news { max_news } else { m.news.len() }
+            let title_cap: u64 = if inner_w > 3u64 { inner_w - 3u64 } else { 14u64 }
+            for ni in 0u64..show_n {
+                let item = m.news[ni]
+                let nurl = item.url.clone()
+                v.row_keyed("${key}_n_${ni}", tui.Box {
+                    background: pal.bg,
+                    hover_background: hover_row_bg(pal),
+                    width: .Fill,
+                    height: .Fixed { cells: 1u16 },
+                }) { mut v =>
+                    if nurl.len() > 0u64 {
+                        v.on_click(Msg.OpenUrl { url: nurl })
+                    } else {
+                        v.on_click(Msg.OpenPopout { slug: slug.clone() })
+                    }
+                    v.rich(tui.TextOptions { background: cell_bg, width: .Fill, height: .Fixed { cells: 1u16 } }) { mut v =>
+                        v.span("󰎕 ", tui.Style { foreground: hue, background: cell_bg })
+                        v.span(evotui.truncate_width(item.title, title_cap), tui.Style { foreground: if ni == 0u64 { pal.fg } else { muted }, background: cell_bg })
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- Col 3 Middle: GitHub Card ----
+
+priv fn draw_hub_github_card(
+    mut v: tui.View<Msg>,
+    s: DashTuiState,
+    col_w: u16,
+    box_h: u16,
+) {
+    let pal = s.pal
+    let muted = muted_text_color(pal)
+    let gh = s.hub.github
+    let cell_bg = tui.Color.default()
+    let inner_w: u64 = if col_w > 4u16 { (col_w - 4u16).to_u64() } else { 20u64 }
+    let streak_col = if gh.streak > 0 { pal.green } else { muted }
+
+    v.col_keyed("hub_github", tui.Box {
+        background: pal.bg,
+        border: .Rounded,
+        border_color: evotui.border_color(pal, pal.magenta, false),
+        padding: tui.Insets.x(1u8),
+        width: .Fill,
+        height: .Fixed { cells: box_h },
+    }) { mut v =>
+        // KPI row: Today / 30d / Streak
+        v.row(tui.Box {
+            background: pal.bg,
+            width: .Fill,
+            height: .Fixed { cells: 1u16 },
+            justify: .SpaceBetween,
+        }) { mut v =>
+            v.on_click(Msg.OpenPopout { slug: "github" })
+            v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                v.span("Today ", tui.Style { foreground: muted, background: cell_bg })
+                v.span(format_commas(gh.today), tui.Style { foreground: pal.fg, background: cell_bg, bold: true })
+            }
+            v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                v.span("30d ", tui.Style { foreground: muted, background: cell_bg })
+                v.span(format_commas(gh.total_30), tui.Style { foreground: pal.cyan, background: cell_bg, bold: true })
+            }
+            v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                v.span("Streak ", tui.Style { foreground: muted, background: cell_bg })
+                v.span("${gh.streak}d", tui.Style { foreground: streak_col, background: cell_bg, bold: true })
+            }
+        }
+
+        // Contribution heatmap strip
+        let cn = gh.cells.len()
+        if cn > 0u64 {
+            let show_n = if cn > inner_w { inner_w } else { cn }
+            let start_i = cn - show_n
+            v.rich(tui.TextOptions { background: pal.bg, width: .Fill, height: .Fixed { cells: 1u16 } }) { mut v =>
+                let ci = start_i
+                while ci < cn {
+                    let c = gh.cells[ci]
+                    v.span("■", tui.Style { foreground: hub_gh_cell_color(c.level, pal), background: pal.bg })
+                    ci += 1u64
+                }
+            }
+        } else {
+            v.text("No contribution cache", tui.TextOptions { foreground: muted, background: pal.bg, width: .Fill })
+        }
+
+        v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: pal.bg })
+
+        // Local dirty/ahead repos
+        let avail_repo_rows: u64 = if box_h > 5u16 { (box_h - 5u16).to_u64() } else { 1u64 }
+        if gh.repos.len() == 0u64 {
+            v.row_keyed("hgh_clean", tui.Box {
+                background: pal.bg,
+                hover_background: hover_row_bg(pal),
+                width: .Fill,
+                height: .Fixed { cells: 1u16 },
+            }) { mut v =>
+                v.on_click(Msg.OpenPopout { slug: "github" })
+                v.text("✓ All local repositories clean", tui.TextOptions { foreground: pal.green, background: cell_bg, bold: true, width: .Fill })
+            }
+        } else {
+            let max_items = if avail_repo_rows >= 2u64 { avail_repo_rows / 2u64 } else { 1u64 }
+            let show_r = if gh.repos.len() > max_items { max_items } else { gh.repos.len() }
+            for ri in 0u64..show_r {
+                let rp = gh.repos[ri]
+                let dirty_s = if rp.dirty_count > 0 { "●${rp.dirty_count}" } else { "" }
+                let ahead_s = if rp.unpushed > 0 { "↑${rp.unpushed}" } else { "" }
+                let behind_s = if rp.behind > 0 { "↓${rp.behind}" } else { "" }
+                let short_p = hub_shorten_home(rp.path, s.paths.home)
+                let show_c = rp.dirty_count > 0 && rp.path.len() > 0u64
+                let show_p = rp.unpushed > 0 && rp.path.len() > 0u64
+                let name_s = evotui.truncate_width(rp.name, 16u64)
+                let br_s = evotui.truncate_width(rp.branch, 10u64)
+
+                v.col_keyed("hgh_r_${ri}", tui.Box {
+                    background: pal.bg,
+                    hover_background: hover_row_bg(pal),
+                    width: .Fill,
+                    height: .Fixed { cells: 2u16 },
+                }) { mut v =>
+                    v.on_click(Msg.OpenLazygit { path: rp.path.clone(), name: rp.name.clone() })
+                    v.row(tui.Box {
+                        background: cell_bg,
+                        width: .Fill,
+                        height: .Fixed { cells: 1u16 },
+                        justify: .SpaceBetween,
+                        gap: 1u8,
+                    }) { mut v =>
+                        v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                            v.span(name_s, tui.Style { foreground: pal.fg, background: cell_bg, bold: true })
+                            if br_s.len() > 0u64 {
+                                v.span("  ${br_s}", tui.Style { foreground: pal.cyan, background: cell_bg })
+                            }
+                        }
+                        if show_c || show_p {
+                            v.row(tui.Box { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 }, gap: 1u8 }) { mut v =>
+                                if show_c {
+                                    v.box_keyed("hgh_c_${ri}", tui.Box {
+                                        background: hub_chip_bg(pal, pal.urgent),
+                                        hover_background: hub_chip_hover(pal, pal.urgent),
+                                        width: .Fixed { cells: 8u16 },
+                                        height: .Fixed { cells: 1u16 },
+                                    }) { mut v =>
+                                        v.on_click(Msg.CommitRepo { path: rp.path.clone() })
+                                        v.text("[commit]", tui.TextOptions { foreground: pal.urgent, background: cell_bg, bold: true, width: .Fixed { cells: 8u16 } })
+                                    }
+                                }
+                                if show_p {
+                                    v.box_keyed("hgh_p_${ri}", tui.Box {
+                                        background: hub_chip_bg(pal, pal.blue),
+                                        hover_background: hub_chip_hover(pal, pal.blue),
+                                        width: .Fixed { cells: 6u16 },
+                                        height: .Fixed { cells: 1u16 },
+                                    }) { mut v =>
+                                        v.on_click(Msg.PushRepo { path: rp.path.clone() })
+                                        v.text("[push]", tui.TextOptions { foreground: pal.blue, background: cell_bg, bold: true, width: .Fixed { cells: 6u16 } })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    v.row(tui.Box {
+                        background: cell_bg,
+                        width: .Fill,
+                        height: .Fixed { cells: 1u16 },
+                        justify: .SpaceBetween,
+                        gap: 1u8,
+                    }) { mut v =>
+                        let p_cap: u64 = if inner_w > 12u64 { inner_w - 11u64 } else { 12u64 }
+                        v.text(evotui.truncate_width(short_p, p_cap), tui.TextOptions { foreground: muted, background: cell_bg })
+                        v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                            if dirty_s.len() > 0u64 {
+                                v.span(dirty_s, tui.Style { foreground: pal.urgent, background: cell_bg, bold: true })
+                            }
+                            if ahead_s.len() > 0u64 {
+                                let sp = if dirty_s.len() > 0u64 { " " } else { "" }
+                                v.span("${sp}${ahead_s}", tui.Style { foreground: pal.blue, background: cell_bg, bold: true })
+                            }
+                            if behind_s.len() > 0u64 {
+                                let sp = if dirty_s.len() > 0u64 || ahead_s.len() > 0u64 { " " } else { "" }
+                                v.span("${sp}${behind_s}", tui.Style { foreground: pal.yellow, background: cell_bg, bold: true })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- Col 3 Bottom: Watch Card ----
+
+priv fn draw_hub_watch_card(
+    mut v: tui.View<Msg>,
+    s: DashTuiState,
+    col_w: u16,
+    box_h: u16,
+) {
+    let pal = s.pal
+    let muted = muted_text_color(pal)
+    let w = s.hub.watch
+    let cell_bg = tui.Color.default()
+    let inner_w: u64 = if col_w > 4u16 { (col_w - 4u16).to_u64() } else { 20u64 }
+    let list_rows: u64 = if box_h > 4u16 { (box_h - 4u16).to_u64() } else { 1u64 }
+    let two_col = inner_w >= 46u64
+
+    let is_films = s.watch_mode == 1u8
+    let tv_bg = if !is_films { hub_chip_bg(pal, pal.orange) } else { pal.bg }
+    let fm_bg = if is_films { hub_chip_bg(pal, pal.blue) } else { pal.bg }
+    let per_page: u64 = if two_col { list_rows * 2u64 } else { list_rows }
+    let total_items: u64 = if is_films { w.films.len() } else { w.shows.len() }
+    let pages: u64 = if per_page > 0u64 && total_items > 0u64 { (total_items + per_page - 1u64) / per_page } else { 1u64 }
+    let cur_page: u64 = if s.watch_page >= pages { pages - 1u64 } else { s.watch_page }
+    let page_off: u64 = cur_page * per_page
+
+    v.col_keyed("hub_watch", tui.Box {
+        background: pal.bg,
+        border: .Rounded,
+        border_color: evotui.border_color(pal, if is_films { pal.blue } else { pal.orange }, false),
+        padding: tui.Insets.x(1u8),
+        width: .Fill,
+        height: .Fixed { cells: box_h },
+    }) { mut v =>
+        v.row_keyed("hw_stats", tui.Box {
+            background: pal.bg,
+            width: .Fill,
+            height: .Fixed { cells: 1u16 },
+            justify: .SpaceBetween,
+        }) { mut v =>
+            v.box_keyed("hw_tab_tv", tui.Box {
+                background: tv_bg,
+                hover_background: hub_chip_hover(pal, pal.orange),
+                width: .Hug,
+                height: .Fixed { cells: 1u16 },
+            }) { mut v =>
+                v.on_click(Msg.SetWatchMode { mode: 0u8 })
+                v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                    v.span(" Shows ", tui.Style { foreground: if !is_films { pal.fg } else { muted }, background: cell_bg, bold: !is_films })
+                    v.span("${w.show_count} ", tui.Style { foreground: pal.orange, background: cell_bg, bold: true })
+                }
+            }
+            if is_films && pages > 1u64 {
+                v.row_keyed("hw_pager", tui.Box { background: pal.bg, width: .Hug, height: .Fixed { cells: 1u16 }, gap: 1u8 }) { mut v =>
+                    v.box_keyed("hw_pg_prev", tui.Box {
+                        background: pal.bg,
+                        hover_background: hover_row_bg(pal),
+                        width: .Hug,
+                        height: .Fixed { cells: 1u16 },
+                    }) { mut v =>
+                        v.on_click(Msg.StepWatchPage { delta: -1i32 })
+                        v.text("◀", tui.TextOptions { foreground: if cur_page > 0u64 { pal.blue } else { muted }, background: cell_bg, bold: true })
+                    }
+                    v.text("${cur_page + 1u64}/${pages}", tui.TextOptions { foreground: muted, background: cell_bg })
+                    v.box_keyed("hw_pg_next", tui.Box {
+                        background: pal.bg,
+                        hover_background: hover_row_bg(pal),
+                        width: .Hug,
+                        height: .Fixed { cells: 1u16 },
+                    }) { mut v =>
+                        v.on_click(Msg.StepWatchPage { delta: 1i32 })
+                        v.text("▶", tui.TextOptions { foreground: if cur_page + 1u64 < pages { pal.blue } else { muted }, background: cell_bg, bold: true })
+                    }
+                }
+            } else {
+                v.box_keyed("hw_eps_open", tui.Box {
+                    background: pal.bg,
+                    hover_background: hover_row_bg(pal),
+                    width: .Hug,
+                    height: .Fixed { cells: 1u16 },
+                }) { mut v =>
+                    v.on_click(Msg.OpenPopout { slug: "watch" })
+                    v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                        v.span("Episodes ", tui.Style { foreground: muted, background: cell_bg })
+                        v.span(format_commas(w.ep_count), tui.Style { foreground: pal.cyan, background: cell_bg, bold: true })
+                    }
+                }
+            }
+            v.box_keyed("hw_tab_films", tui.Box {
+                background: fm_bg,
+                hover_background: hub_chip_hover(pal, pal.blue),
+                width: .Hug,
+                height: .Fixed { cells: 1u16 },
+            }) { mut v =>
+                v.on_click(Msg.SetWatchMode { mode: 1u8 })
+                v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                    v.span(" Films ", tui.Style { foreground: if is_films { pal.fg } else { muted }, background: cell_bg, bold: is_films })
+                    v.span("${w.film_count} ", tui.Style { foreground: pal.blue, background: cell_bg, bold: true })
+                }
+            }
+        }
+        v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: pal.bg })
+
+        if is_films {
+            let fn_cnt = w.films.len()
+            if fn_cnt == 0u64 {
+                v.text("No films cached", tui.TextOptions { foreground: muted, background: pal.bg, width: .Fill })
+                return
+            }
+            if two_col {
+                let half_cap: u64 = (inner_w - 2u64) / 2u64
+                let name_cap: u64 = if half_cap > 10u64 { half_cap - 10u64 } else { 8u64 }
+                for row_i in 0u64..list_rows {
+                    let li = page_off + row_i
+                    let ri = page_off + row_i + list_rows
+                    if li >= fn_cnt { break }
+                    v.row_keyed("hw_fr_${row_i}", tui.Box {
+                        background: pal.bg,
+                        width: .Fill,
+                        height: .Fixed { cells: 1u16 },
+                        gap: 2u8,
+                    }) { mut v =>
+                        let lf = w.films[li]
+                        v.row_keyed("hw_fl_${row_i}", tui.Box {
+                            background: pal.bg,
+                            hover_background: hover_row_bg(pal),
+                            width: .FillWeight { weight: 1u8 },
+                            height: .Fixed { cells: 1u16 },
+                            justify: .SpaceBetween,
+                        }) { mut v =>
+                            v.on_click(Msg.PlayWatchPath { path: lf.path.clone() })
+                            v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                                v.span("▶ ", tui.Style { foreground: pal.blue, background: cell_bg })
+                                v.span(evotui.truncate_width(lf.name, name_cap), tui.Style { foreground: pal.fg, background: cell_bg })
+                            }
+                            if lf.size_bytes > 0 {
+                                v.text(format_bytes(lf.size_bytes), tui.TextOptions { foreground: muted, background: cell_bg })
+                            }
+                        }
+                        if ri < fn_cnt {
+                            let rf = w.films[ri]
+                            v.row_keyed("hw_frt_${row_i}", tui.Box {
+                                background: pal.bg,
+                                hover_background: hover_row_bg(pal),
+                                width: .FillWeight { weight: 1u8 },
+                                height: .Fixed { cells: 1u16 },
+                                justify: .SpaceBetween,
+                            }) { mut v =>
+                                v.on_click(Msg.PlayWatchPath { path: rf.path.clone() })
+                                v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                                    v.span("▶ ", tui.Style { foreground: pal.blue, background: cell_bg })
+                                    v.span(evotui.truncate_width(rf.name, name_cap), tui.Style { foreground: pal.fg, background: cell_bg })
+                                }
+                                if rf.size_bytes > 0 {
+                                    v.text(format_bytes(rf.size_bytes), tui.TextOptions { foreground: muted, background: cell_bg })
+                                }
+                            }
+                        } else {
+                            v.box(tui.Box { background: pal.bg, width: .FillWeight { weight: 1u8 }, height: .Fixed { cells: 1u16 } }) { _ => {} }
+                        }
+                    }
+                }
+            } else {
+                let name_cap: u64 = if inner_w > 11u64 { inner_w - 11u64 } else { 10u64 }
+                for i in 0u64..list_rows {
+                    let fi = page_off + i
+                    if fi >= fn_cnt { break }
+                    let fm = w.films[fi]
+                    v.row_keyed("hw_fs_${i}", tui.Box {
+                        background: pal.bg,
+                        hover_background: hover_row_bg(pal),
+                        width: .Fill,
+                        height: .Fixed { cells: 1u16 },
+                        justify: .SpaceBetween,
+                    }) { mut v =>
+                        v.on_click(Msg.PlayWatchPath { path: fm.path.clone() })
+                        v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                            v.span("▶ ", tui.Style { foreground: pal.blue, background: cell_bg })
+                            v.span(evotui.truncate_width(fm.name, name_cap), tui.Style { foreground: pal.fg, background: cell_bg })
+                        }
+                        if fm.size_bytes > 0 {
+                            v.text(format_bytes(fm.size_bytes), tui.TextOptions { foreground: muted, background: cell_bg })
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        let sn = w.shows.len()
+        if sn == 0u64 {
+            v.text("No Watch library cached", tui.TextOptions { foreground: muted, background: pal.bg, width: .Fill })
+            return
+        }
+
+        if two_col {
+            let half_cap: u64 = (inner_w - 2u64) / 2u64
+            let name_cap: u64 = if half_cap > 9u64 { half_cap - 9u64 } else { 8u64 }
+            for row_i in 0u64..list_rows {
+                let li = row_i
+                let ri = row_i + list_rows
+                if li >= sn { break }
+                v.row_keyed("hw_r_${row_i}", tui.Box {
+                    background: pal.bg,
+                    width: .Fill,
+                    height: .Fixed { cells: 1u16 },
+                    gap: 2u8,
+                }) { mut v =>
+                    let ls = w.shows[li]
+                    v.row_keyed("hw_l_${li}", tui.Box {
+                        background: pal.bg,
+                        hover_background: hover_row_bg(pal),
+                        width: .FillWeight { weight: 1u8 },
+                        height: .Fixed { cells: 1u16 },
+                        justify: .SpaceBetween,
+                    }) { mut v =>
+                        v.on_click(Msg.OpenPopout { slug: "watch" })
+                        v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                            v.span("󰿎 ", tui.Style { foreground: pal.orange, background: cell_bg })
+                            v.span(evotui.truncate_width(ls.name, name_cap), tui.Style { foreground: pal.fg, background: cell_bg })
+                        }
+                        v.text("${ls.eps}", tui.TextOptions { foreground: muted, background: cell_bg })
+                    }
+                    if ri < sn {
+                        let rs = w.shows[ri]
+                        v.row_keyed("hw_rt_${ri}", tui.Box {
+                            background: pal.bg,
+                            hover_background: hover_row_bg(pal),
+                            width: .FillWeight { weight: 1u8 },
+                            height: .Fixed { cells: 1u16 },
+                            justify: .SpaceBetween,
+                        }) { mut v =>
+                            v.on_click(Msg.OpenPopout { slug: "watch" })
+                            v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                                v.span("󰿎 ", tui.Style { foreground: pal.orange, background: cell_bg })
+                                v.span(evotui.truncate_width(rs.name, name_cap), tui.Style { foreground: pal.fg, background: cell_bg })
+                            }
+                            v.text("${rs.eps}", tui.TextOptions { foreground: muted, background: cell_bg })
+                        }
+                    } else {
+                        v.box(tui.Box { background: pal.bg, width: .FillWeight { weight: 1u8 }, height: .Fixed { cells: 1u16 } }) { _ => {} }
+                    }
+                }
+            }
+        } else {
+            let show_n = if sn > list_rows { list_rows } else { sn }
+            let name_cap: u64 = if inner_w > 11u64 { inner_w - 11u64 } else { 10u64 }
+            for i in 0u64..show_n {
+                let sh = w.shows[i]
+                v.row_keyed("hw_s_${i}", tui.Box {
+                    background: pal.bg,
+                    hover_background: hover_row_bg(pal),
+                    width: .Fill,
+                    height: .Fixed { cells: 1u16 },
+                    justify: .SpaceBetween,
+                }) { mut v =>
+                    v.on_click(Msg.OpenPopout { slug: "watch" })
+                    v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                        v.span("󰿎 ", tui.Style { foreground: pal.orange, background: cell_bg })
+                        v.span(evotui.truncate_width(sh.name, name_cap), tui.Style { foreground: pal.fg, background: cell_bg })
+                    }
+                    v.text("${sh.eps} eps", tui.TextOptions { foreground: muted, background: cell_bg })
+                }
+            }
+        }
+    }
+}
+
+// ---- Col 4 Top-Right: Clock (Big Block Time + Calendar + Bottom Date) ----
+
+priv fn big_digit_row(ch: u8, row: u8) -> str {
+    if ch == 48u8 {
+        if row == 0u8 { "█▀█" } else if row == 1u8 { "█ █" } else { "▀▀▀" }
+    } else if ch == 49u8 {
+        if row == 0u8 { " ▀█" } else if row == 1u8 { "  █" } else { "  ▀" }
+    } else if ch == 50u8 {
+        if row == 0u8 { "▀▀█" } else if row == 1u8 { "█▀▀" } else { "▀▀▀" }
+    } else if ch == 51u8 {
+        if row == 0u8 { "▀▀█" } else if row == 1u8 { "▀▀█" } else { "▀▀▀" }
+    } else if ch == 52u8 {
+        if row == 0u8 { "█ █" } else if row == 1u8 { "▀▀█" } else { "  ▀" }
+    } else if ch == 53u8 {
+        if row == 0u8 { "█▀▀" } else if row == 1u8 { "▀▀█" } else { "▀▀▀" }
+    } else if ch == 54u8 {
+        if row == 0u8 { "█▀▀" } else if row == 1u8 { "█▀█" } else { "▀▀▀" }
+    } else if ch == 55u8 {
+        if row == 0u8 { "▀▀█" } else if row == 1u8 { "  █" } else { "  ▀" }
+    } else if ch == 56u8 {
+        if row == 0u8 { "█▀█" } else if row == 1u8 { "█▀█" } else { "▀▀▀" }
+    } else if ch == 57u8 {
+        if row == 0u8 { "█▀█" } else if row == 1u8 { "▀▀█" } else { "▀▀▀" }
+    } else if ch == 58u8 {
+        if row == 0u8 { "▄" } else if row == 1u8 { "▄" } else { " " }
+    } else {
+        if row == 1u8 { "▀▀▀" } else { "   " }
+    }
+}
+
+priv fn render_big_clock_row(time_str: str, row: u8) -> str {
+    let out = ""
+    for i in 0u64..time_str.len() {
+        if i > 0u64 { out.push(" ") }
+        out.push(big_digit_row(time_str.byte(i), row))
+    }
+    out
+}
+
+priv fn draw_hub_clock_card(
+    mut v: tui.View<Msg>,
+    s: DashTuiState,
+    box_h: u16,
+) {
+    let pal = s.pal
+    let muted = muted_text_color(pal)
+    let clk = s.hub.clock
+    let inner_h: u16 = if box_h > 2u16 { box_h - 2u16 } else { 4u16 }
+    let weeks_needed: u16 = if clk.days_in_month > 0 { ((clk.first_mon0 + clk.days_in_month + 6) / 7).to_u16() } else { 5u16 }
+    let use_big = inner_h >= 8u16
+    let time_rows: u16 = if use_big { 3u16 } else { 1u16 }
+    let show_date = inner_h >= time_rows + 2u16
+    let date_rows: u16 = if show_date { 1u16 } else { 0u16 }
+    let rem_for_cal: u16 = if inner_h > time_rows + date_rows { inner_h - time_rows - date_rows } else { 1u16 }
+    let show_wk_hdr = rem_for_cal >= weeks_needed + 1u16
+    let max_weeks: i64 = if show_wk_hdr && rem_for_cal > 1u16 { (rem_for_cal - 1u16).to_i64() } else { rem_for_cal.to_i64() }
+    let bottom_date = if clk.date_str.len() > 0u64 && clk.year > 0 {
+        "${clk.date_str} ${clk.year}"
+    } else if clk.date_str.len() > 0u64 {
+        clk.date_str.clone()
+    } else {
+        clk.month_title.clone()
+    }
+
+    v.col_keyed("hub_clock", tui.Box {
+        background: pal.bg,
+        border: .Rounded,
+        border_color: evotui.border_color(pal, pal.accent, false),
+        padding: tui.Insets.x(1u8),
+        width: .Fixed { cells: 24u16 },
+        height: .Fixed { cells: box_h },
+    }) { mut v =>
+        v.on_click(Msg.OpenPopout { slug: "calendar" })
+        if use_big {
+            for r in 0u8..3u8 {
+                v.text(render_big_clock_row(clk.time_str, r), tui.TextOptions {
+                    foreground: pal.accent,
+                    background: pal.bg,
+                    bold: true,
+                    width: .Fill,
+                    align: .Center,
+                })
+            }
+        } else {
+            v.text(clk.time_str, tui.TextOptions {
+                foreground: pal.accent,
+                background: pal.bg,
+                bold: true,
+                width: .Fill,
+                align: .Center,
+            })
+        }
+        if show_wk_hdr {
+            v.text("Mo Tu We Th Fr Sa Su", tui.TextOptions { foreground: muted, background: pal.bg, width: .Fill })
+        }
+
+        let cur_d: i64 = 1 - clk.first_mon0
+        let wk: i64 = 0
+        while wk < max_weeks && cur_d <= clk.days_in_month {
+            let row_start = cur_d
+            v.rich(tui.TextOptions { background: pal.bg, width: .Fill, height: .Fixed { cells: 1u16 } }) { mut v =>
+                for col_i in 0i64..7i64 {
+                    let day_n = row_start + col_i
+                    if col_i > 0 {
+                        v.span(" ", tui.Style { foreground: pal.bg, background: pal.bg })
+                    }
+                    if day_n < 1 || day_n > clk.days_in_month {
+                        v.span("  ", tui.Style { foreground: pal.bg, background: pal.bg })
+                    } else {
+                        let ds = if day_n < 10 { " ${day_n}" } else { "${day_n}" }
+                        if day_n == clk.day {
+                            v.span(ds, tui.Style { foreground: evotui.on_fill(pal, pal.accent), background: pal.accent, bold: true })
+                        } else if col_i >= 5 {
+                            v.span(ds, tui.Style { foreground: muted, background: pal.bg })
+                        } else {
+                            v.span(ds, tui.Style { foreground: pal.fg, background: pal.bg })
+                        }
+                    }
+                }
+            }
+            cur_d += 7
+            wk += 1
+        }
+        if show_date {
+            let used_rows = time_rows + (if show_wk_hdr { 1u16 } else { 0u16 }) + wk.to_u16() + 1u16
+            if inner_h > used_rows {
+                v.spacer(.Fill, .Fill)
+            }
+            v.text(bottom_date, tui.TextOptions {
+                foreground: pal.fg,
+                background: pal.bg,
+                bold: true,
+                width: .Fill,
+                align: .Center,
+            })
+        }
+    }
+}
+
+// ---- Col 4 Top-Left: Weather Card ----
+
+priv fn draw_hub_weather_card(
+    mut v: tui.View<Msg>,
+    s: DashTuiState,
+    col_w: u16,
+    box_h: u16,
+) {
+    let pal = s.pal
+    let muted = muted_text_color(pal)
+    let wx = s.hub.weather
+    let cell_bg = tui.Color.default()
+    let inner_w: u64 = if col_w > 4u16 { (col_w - 4u16).to_u64() } else { 20u64 }
+    let fc_n: u64 = if wx.days.len() > 3u64 { 3u64 } else { wx.days.len() }
+    let show_fc_div = box_h >= 11u16 && fc_n > 0u64
+    let used: u16 = 2u16 + 2u16 + (if show_fc_div { 1u16 } else { 0u16 }) + fc_n.to_u16()
+    let raw_ch: u16 = if box_h > used + 1u16 { box_h - used } else { 0u16 }
+    let chart_h: u16 = if raw_ch > 4u16 { 4u16 } else { raw_ch }
+
+    v.col_keyed("hub_weather", tui.Box {
+        background: pal.bg,
+        border: .Rounded,
+        border_color: evotui.border_color(pal, pal.yellow, false),
+        padding: tui.Insets.x(1u8),
+        width: .FillWeight { weight: 1u8 },
+        height: .Fixed { cells: box_h },
+    }) { mut v =>
+        v.on_click(Msg.OpenPopout { slug: "weather" })
+        if !wx.ok {
+            v.text("No weather cache", tui.TextOptions { foreground: muted, background: pal.bg, width: .Fill })
+            return
+        }
+        v.row(tui.Box {
+            background: pal.bg,
+            width: .Fill,
+            height: .Fixed { cells: 1u16 },
+            justify: .SpaceBetween,
+        }) { mut v =>
+            v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                v.span("${wx.cond_icon} ", tui.Style { foreground: pal.yellow, background: cell_bg })
+                v.span("${wx.temp_c}°C", tui.Style { foreground: pal.yellow, background: cell_bg, bold: true })
+                v.span(" Feels ", tui.Style { foreground: muted, background: cell_bg })
+                v.span("${wx.feels_c}°", tui.Style { foreground: pal.orange, background: cell_bg, bold: true })
+            }
+            v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                v.span("${wx.wind_kmh}km/h", tui.Style { foreground: pal.cyan, background: cell_bg })
+                if inner_w >= 34u64 && wx.hum_pct > 0 {
+                    v.span(" ${wx.hum_pct}%", tui.Style { foreground: pal.blue, background: cell_bg })
+                }
+            }
+        }
+        v.row(tui.Box {
+            background: pal.bg,
+            width: .Fill,
+            height: .Fixed { cells: 1u16 },
+            justify: .SpaceBetween,
+        }) { mut v =>
+            v.text(wx.cond, tui.TextOptions { foreground: muted, background: cell_bg })
+            if wx.sunrise.len() > 0u64 && wx.sunset.len() > 0u64 {
+                v.text("☀${wx.sunrise} ☾${wx.sunset}", tui.TextOptions { foreground: muted, background: cell_bg })
+            } else {
+                v.text("${wx.hum_pct}%", tui.TextOptions { foreground: pal.blue, background: cell_bg })
+            }
+        }
+        if wx.hourly.len() > 1u64 && chart_h >= 2u16 {
+            v.canvas("hub_wx_plot", tui.CanvasOptions {
+                background: pal.bg,
+                tag: CANVAS_WEATHER,
+                width: .Fill,
+                height: .Fixed { cells: chart_h },
+            })
+        }
+        if show_fc_div {
+            v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: pal.bg })
+        }
+        for di in 0u64..fc_n {
+            let d = wx.days[di]
+            v.row(tui.Box {
+                background: pal.bg,
+                width: .Fill,
+                height: .Fixed { cells: 1u16 },
+                justify: .SpaceBetween,
+            }) { mut v =>
+                v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                    v.span("${d.icon} ", tui.Style { foreground: pal.cyan, background: cell_bg })
+                    v.span(d.label, tui.Style { foreground: if di == 0u64 { pal.fg } else { muted }, background: cell_bg, bold: di == 0u64 })
+                    if inner_w >= 32u64 && d.cond.len() > 0u64 {
+                        v.span("  ${evotui.truncate_width(d.cond, 12u64)}", tui.Style { foreground: muted, background: cell_bg })
+                    }
+                }
+                v.text("${d.lo_c}° / ${d.hi_c}°", tui.TextOptions { foreground: if di == 0u64 { pal.yellow } else { pal.fg }, background: cell_bg, bold: di == 0u64 })
+            }
+        }
+    }
+}
+
+// ---- Col 4 Middle: Security Card ----
+
+priv fn draw_hub_security_card(
+    mut v: tui.View<Msg>,
+    s: DashTuiState,
+    col_w: u16,
+    box_h: u16,
+) {
+    let pal = s.pal
+    let muted = muted_text_color(pal)
+    let sec = s.hub.security
+    let cell_bg = tui.Color.default()
+    let inner_w: u64 = if col_w > 4u16 { (col_w - 4u16).to_u64() } else { 20u64 }
+    let hue = if sec.severe > 0 { pal.urgent } else if sec.warn > 0 { pal.yellow } else { pal.green }
+    let sev_col = if sec.severe > 0 { pal.urgent } else { pal.green }
+    let warn_col = if sec.warn > 0 { pal.yellow } else { muted }
+    let atk_col = if sec.attacks_24h > 0 { pal.orange } else { muted }
+    let net_col = if sec.net_total > 0 && sec.net_online < sec.net_total { pal.urgent } else { pal.green }
+    let aud_col = if sec.audit_open > 0 { pal.yellow } else { pal.green }
+
+    v.col_keyed("hub_security", tui.Box {
+        background: pal.bg,
+        border: .Rounded,
+        border_color: evotui.border_color(pal, hue, false),
+        padding: tui.Insets.x(1u8),
+        width: .Fill,
+        height: .Fixed { cells: box_h },
+    }) { mut v =>
+        // 2-row 4-column compact summary
+        v.row_keyed("hsec_sum_0", tui.Box {
+            background: pal.bg,
+            hover_background: hover_row_bg(pal),
+            width: .Fill,
+            height: .Fixed { cells: 1u16 },
+            justify: .SpaceBetween,
+        }) { mut v =>
+            v.on_click(Msg.OpenUrl { url: sec.report_url.clone() })
+            v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                v.span("Sev ", tui.Style { foreground: muted, background: cell_bg })
+                v.span("${sec.severe}", tui.Style { foreground: sev_col, background: cell_bg, bold: true })
+            }
+            v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                v.span("Warn ", tui.Style { foreground: muted, background: cell_bg })
+                v.span("${sec.warn}", tui.Style { foreground: warn_col, background: cell_bg, bold: true })
+            }
+            v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                v.span("Low ", tui.Style { foreground: muted, background: cell_bg })
+                v.span("${sec.low}", tui.Style { foreground: pal.blue, background: cell_bg, bold: true })
+            }
+            v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                v.span("Atk ", tui.Style { foreground: muted, background: cell_bg })
+                v.span("${sec.attacks_24h}/24h", tui.Style { foreground: atk_col, background: cell_bg, bold: true })
+            }
+        }
+        v.row_keyed("hsec_sum_1", tui.Box {
+            background: pal.bg,
+            hover_background: hover_row_bg(pal),
+            width: .Fill,
+            height: .Fixed { cells: 1u16 },
+            justify: .SpaceBetween,
+        }) { mut v =>
+            v.on_click(Msg.OpenUrl { url: sec.report_url.clone() })
+            v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                v.span("Hosts ", tui.Style { foreground: muted, background: cell_bg })
+                v.span("${sec.hosts}", tui.Style { foreground: pal.fg, background: cell_bg, bold: true })
+            }
+            v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                v.span("Net ", tui.Style { foreground: muted, background: cell_bg })
+                v.span("${sec.net_online}/${sec.net_total}", tui.Style { foreground: net_col, background: cell_bg, bold: true })
+            }
+            v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                v.span("Audit ", tui.Style { foreground: muted, background: cell_bg })
+                v.span("${sec.audit_open}", tui.Style { foreground: aud_col, background: cell_bg, bold: true })
+            }
+            v.text(sec.checked, tui.TextOptions { foreground: muted, background: cell_bg })
+        }
+
+        v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: pal.bg })
+
+        let max_f: u64 = if box_h > 5u16 { (box_h - 5u16).to_u64() } else { 1u64 }
+        if sec.findings.len() == 0u64 {
+            v.text("✓ No severe or warning findings", tui.TextOptions { foreground: pal.green, background: pal.bg, bold: true, width: .Fill })
+        } else {
+            let show_f = if sec.findings.len() > max_f { max_f } else { sec.findings.len() }
+            let t_cap: u64 = if inner_w > 18u64 { inner_w - 17u64 } else { 14u64 }
+            for fi in 0u64..show_f {
+                let f = sec.findings[fi]
+                let is_crit = f.severity == "critical" || f.severity == "high"
+                let scol = if is_crit { pal.urgent } else { pal.yellow }
+                let bdg = if is_crit { " CRIT " } else { " WARN " }
+                v.row_keyed("hsec_f_${fi}", tui.Box {
+                    background: pal.bg,
+                    hover_background: hover_row_bg(pal),
+                    width: .Fill,
+                    height: .Fixed { cells: 1u16 },
+                    justify: .SpaceBetween,
+                    gap: 1u8,
+                }) { mut v =>
+                    v.on_click(Msg.OpenUrl { url: f.url.clone() })
+                    v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                        v.span("󰀦 ", tui.Style { foreground: scol, background: cell_bg })
+                        v.span(evotui.truncate_width(f.title, t_cap), tui.Style { foreground: pal.fg, background: cell_bg })
+                    }
+                    v.row(tui.Box { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 }, gap: 1u8 }) { mut v =>
+                        v.text(evotui.truncate_width(f.target, 7u64), tui.TextOptions { foreground: muted, background: cell_bg })
+                        v.box(tui.Box { background: hub_chip_bg(pal, scol), width: .Fixed { cells: 6u16 }, height: .Fixed { cells: 1u16 } }) { mut v =>
+                            v.text(bdg, tui.TextOptions { foreground: scol, background: cell_bg, bold: true, width: .Fixed { cells: 6u16 } })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- Col 4 Bottom-Left: EvoSync Card ----
+
+priv fn draw_hub_evosync_card(
+    mut v: tui.View<Msg>,
+    s: DashTuiState,
+    box_h: u16,
+) {
+    let pal = s.pal
+    let muted = muted_text_color(pal)
+    let es = s.hub.evosync
+    let cell_bg = tui.Color.default()
+    let active = es.pending > 0 || es.status == "Syncing"
+    let st_col = if es.paused { pal.yellow } else if active { pal.cyan } else { pal.green }
+    let st_lbl = if es.paused { "Paused" } else if active { "Syncing" } else { "Synced" }
+    let max_ac: u64 = if box_h > 4u16 { (box_h - 4u16).to_u64() } else { 2u64 }
+
+    v.col_keyed("hub_evosync", tui.Box {
+        background: pal.bg,
+        border: .Rounded,
+        border_color: evotui.border_color(pal, pal.cyan, false),
+        padding: tui.Insets.x(1u8),
+        width: .FillWeight { weight: 3u8 },
+        height: .Fixed { cells: box_h },
+    }) { mut v =>
+        v.on_click(Msg.OpenPopout { slug: "evosync" })
+        v.row(tui.Box {
+            background: pal.bg,
+            width: .Fill,
+            height: .Fixed { cells: 1u16 },
+            justify: .SpaceBetween,
+        }) { mut v =>
+            v.text(st_lbl, tui.TextOptions { foreground: st_col, background: cell_bg, bold: true })
+            if es.synced_bytes > 0 {
+                v.text(format_bytes(es.synced_bytes), tui.TextOptions { foreground: pal.cyan, background: cell_bg, bold: true })
+            }
+            if es.synced_files > 0 {
+                v.text("${format_commas(es.synced_files)} files", tui.TextOptions { foreground: pal.blue, background: cell_bg })
+            } else if es.pending > 0 {
+                v.text("${es.pending} pending", tui.TextOptions { foreground: pal.yellow, background: cell_bg, bold: true })
+            }
+        }
+        v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: pal.bg })
+        if es.accounts.len() == 0u64 {
+            v.text(if es.ok { "No accounts" } else { "Syncing status…" }, tui.TextOptions { foreground: muted, background: pal.bg, width: .Fill })
+        } else {
+            let show_extra = box_h >= 8u16 && (es.active_file.len() > 0u64 || es.recent_file.len() > 0u64)
+            let ac_cap: u64 = if show_extra && max_ac > 1u64 { max_ac - 1u64 } else { max_ac }
+            let show_a = if es.accounts.len() > ac_cap { ac_cap } else { es.accounts.len() }
+            for ai in 0u64..show_a {
+                let ac = es.accounts[ai]
+                let tick = if ac.paused { "❚❚" } else { "✓" }
+                let tcol = if ac.paused { pal.yellow } else { pal.green }
+                v.row(tui.Box {
+                    background: pal.bg,
+                    width: .Fill,
+                    height: .Fixed { cells: 1u16 },
+                    justify: .SpaceBetween,
+                }) { mut v =>
+                    v.text(evotui.truncate_width(ac.email, 26u64), tui.TextOptions { foreground: pal.fg, background: cell_bg })
+                    v.text(tick, tui.TextOptions { foreground: tcol, background: cell_bg, bold: true })
+                }
+            }
+            if show_extra {
+                if es.active_file.len() > 0u64 {
+                    let arrow = if es.active_dir == "down" { "↓" } else { "↑" }
+                    let pct_c = if es.active_pct < 0 { 0 } else if es.active_pct > 100 { 100 } else { es.active_pct }
+                    v.row(tui.Box {
+                        background: pal.bg,
+                        width: .Fill,
+                        height: .Fixed { cells: 1u16 },
+                        justify: .SpaceBetween,
+                    }) { mut v =>
+                        v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                            v.span("${arrow} ", tui.Style { foreground: pal.cyan, background: cell_bg, bold: true })
+                            v.span(evotui.truncate_width(es.active_file, 22u64), tui.Style { foreground: pal.fg, background: cell_bg })
+                        }
+                        v.text("${pct_c}%", tui.TextOptions { foreground: pal.cyan, background: cell_bg, bold: true })
+                    }
+                } else if es.recent_file.len() > 0u64 {
+                    v.text("Last: ${evotui.truncate_width(es.recent_file, 24u64)}", tui.TextOptions { foreground: muted, background: pal.bg, width: .Fill })
+                }
+            }
+        }
+    }
+}
+
+// ---- Col 4 Bottom-Right: Bluetooth Card ----
+
+priv fn draw_hub_bluetooth_card(
+    mut v: tui.View<Msg>,
+    s: DashTuiState,
+    box_h: u16,
+) {
+    let pal = s.pal
+    let muted = muted_text_color(pal)
+    let bt = s.hub.bluetooth
+    let cell_bg = tui.Color.default()
+    let max_d: u64 = if box_h > 5u16 { (box_h - 5u16).to_u64() } else { 1u64 }
+
+    v.col_keyed("hub_bluetooth", tui.Box {
+        background: pal.bg,
+        border: .Rounded,
+        border_color: evotui.border_color(pal, pal.blue, false),
+        padding: tui.Insets.x(1u8),
+        width: .FillWeight { weight: 2u8 },
+        height: .Fixed { cells: box_h },
+    }) { mut v =>
+        v.row(tui.Box {
+            background: pal.bg,
+            width: .Fill,
+            height: .Fixed { cells: 1u16 },
+            justify: .SpaceBetween,
+        }) { mut v =>
+            v.box_keyed("hbt_pwr", tui.Box {
+                background: pal.bg,
+                hover_background: hover_row_bg(pal),
+                width: .Hug,
+                height: .Fixed { cells: 1u16 },
+            }) { mut v =>
+                v.on_click(Msg.ToggleBtPower)
+                v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                    v.span("Radio ", tui.Style { foreground: muted, background: cell_bg })
+                    v.span(if bt.powered { "On" } else { "Off" }, tui.Style { foreground: if bt.powered { pal.green } else { pal.urgent }, background: cell_bg, bold: true })
+                }
+            }
+            v.box_keyed("hbt_scn", tui.Box {
+                background: pal.bg,
+                hover_background: hover_row_bg(pal),
+                width: .Hug,
+                height: .Fixed { cells: 1u16 },
+            }) { mut v =>
+                v.on_click(Msg.ToggleBtScan)
+                v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                    v.span("Scan ", tui.Style { foreground: muted, background: cell_bg })
+                    v.span(if bt.scanning { "On" } else { "Idle" }, tui.Style { foreground: if bt.scanning { pal.cyan } else { muted }, background: cell_bg, bold: true })
+                }
+            }
+        }
+        v.row_keyed("hbt_counts", tui.Box {
+            background: pal.bg,
+            hover_background: hover_row_bg(pal),
+            width: .Fill,
+            height: .Fixed { cells: 1u16 },
+            justify: .SpaceBetween,
+        }) { mut v =>
+            v.on_click(Msg.OpenPopout { slug: "bluetooth" })
+            v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                v.span("Conn ", tui.Style { foreground: muted, background: cell_bg })
+                v.span("${bt.connected}", tui.Style { foreground: if bt.connected > 0 { pal.green } else { muted }, background: cell_bg, bold: true })
+            }
+            v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                v.span("Pair ", tui.Style { foreground: muted, background: cell_bg })
+                v.span("${bt.paired}", tui.Style { foreground: if bt.paired > 0 { pal.blue } else { muted }, background: cell_bg, bold: true })
+            }
+        }
+        if bt.devices.len() > 0u64 {
+            v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: pal.bg })
+            let show_d = if bt.devices.len() > max_d { max_d } else { bt.devices.len() }
+            for di in 0u64..show_d {
+                let d = bt.devices[di]
+                v.row_keyed("hbt_d_${di}", tui.Box {
+                    background: pal.bg,
+                    hover_background: hover_row_bg(pal),
+                    width: .Fill,
+                    height: .Fixed { cells: 1u16 },
+                    justify: .SpaceBetween,
+                }) { mut v =>
+                    v.on_click(Msg.OpenPopout { slug: "bluetooth" })
+                    v.text(evotui.truncate_width(d.name, 16u64), tui.TextOptions { foreground: if d.connected { pal.green } else { pal.fg }, background: cell_bg, bold: d.connected })
+                    v.text(if d.connected { "●" } else { "○" }, tui.TextOptions { foreground: if d.connected { pal.green } else { muted }, background: cell_bg })
+                }
+            }
+        }
+    }
+}
+
+// ---- Master Right-Half / Stacked-Below Composite ----
+
+pub fn draw_hub_section(
+    mut v: tui.View<Msg>,
+    s: DashTuiState,
+    hub_w: u16,
+    box_h: u16,
+    side_by_side: bool,
+) {
+    let pal = s.pal
+    let col3_w: u16 = if hub_w > 1u16 { (hub_w - 1u16) / 2u16 } else { 40u16 }
+    let col4_w: u16 = if hub_w > col3_w + 1u16 { hub_w - col3_w - 1u16 } else { col3_w }
+    let mkt_w: u16 = if col3_w > 1u16 { (col3_w - 1u16) / 2u16 } else { 20u16 }
+    let wx_w: u16 = if col4_w > 25u16 { col4_w - 25u16 } else { 24u16 }
+
+    let top_h: u16 = if box_h >= 30u16 { 12u16 } else if box_h >= 26u16 { 10u16 } else { 8u16 }
+    let gh_h: u16 = if box_h >= 32u16 { 10u16 } else if box_h >= 26u16 { 9u16 } else { 7u16 }
+    let watch_h: u16 = if box_h > top_h + gh_h { box_h - top_h - gh_h } else { 6u16 }
+    let sec_h: u16 = if box_h >= 32u16 { 12u16 } else if box_h >= 26u16 { 10u16 } else { 8u16 }
+    let bot_h: u16 = if box_h > top_h + sec_h { box_h - top_h - sec_h } else { 6u16 }
+
+    let root_w: tui.Sizing = if side_by_side { .FillWeight { weight: 1u8 } } else { .Fill }
+    let root_h: tui.Sizing = if side_by_side { .Fill } else { .Fixed { cells: box_h } }
+
+    v.row_keyed("hub_half", tui.Box {
+        background: pal.bg,
+        width: root_w,
+        height: root_h,
+        gap: 1u8,
+    }) { mut v =>
+        // Col 3: BTC | SPCX, GitHub, Watch
+        v.col_keyed("hub_col3", tui.Box {
+            background: pal.bg,
+            width: .FillWeight { weight: 1u8 },
+            height: .Fill,
+            gap: 0u8,
+        }) { mut v =>
+            v.row_keyed("hub_mkt_row", tui.Box {
+                background: pal.bg,
+                width: .Fill,
+                height: .Fixed { cells: top_h },
+                gap: 1u8,
+            }) { mut v =>
+                draw_hub_market_card(mut v, "hub_btc", "hub_btc_plot", CANVAS_BTC, "btc", s.hub.btc, pal.orange, pal, mkt_w, top_h, true)
+                draw_hub_market_card(mut v, "hub_spcx", "hub_spcx_plot", CANVAS_SPCX, "spcx", s.hub.spcx, pal.green, pal, mkt_w, top_h, false)
+            }
+            draw_hub_github_card(mut v, s, col3_w, gh_h)
+            draw_hub_watch_card(mut v, s, col3_w, watch_h)
+        }
+
+        // Col 4: Weather | Clock, Security, EvoSync | Bluetooth
+        v.col_keyed("hub_col4", tui.Box {
+            background: pal.bg,
+            width: .FillWeight { weight: 1u8 },
+            height: .Fill,
+            gap: 0u8,
+        }) { mut v =>
+            v.row_keyed("hub_cw_row", tui.Box {
+                background: pal.bg,
+                width: .Fill,
+                height: .Fixed { cells: top_h },
+                gap: 1u8,
+            }) { mut v =>
+                draw_hub_weather_card(mut v, s, wx_w, top_h)
+                draw_hub_clock_card(mut v, s, top_h)
+            }
+            draw_hub_security_card(mut v, s, col4_w, sec_h)
+            v.row_keyed("hub_sb_row", tui.Box {
+                background: pal.bg,
+                width: .Fill,
+                height: .Fixed { cells: bot_h },
+                gap: 1u8,
+            }) { mut v =>
+                draw_hub_evosync_card(mut v, s, bot_h)
+                draw_hub_bluetooth_card(mut v, s, bot_h)
+            }
+        }
+    }
+}
+
+/// Standalone root view for `evodashh` (`evodash --home`):
+/// - `cols >= 90`: 2-column Home Hub filling the viewport (or scrollable if `rows < 24`).
+///   Left: BTC | SPCX, GitHub, Watch.
+///   Right: Weather | Clock, Security, EvoSync | Bluetooth.
+/// - `cols < 90`: scrollable compact vertical stack.
+pub fn draw_hub_root(s: DashTuiState, mut v: tui.View<Msg>) {
+    let cols = v.width()
+    let rows = v.height()
+    let pal = s.pal
+
+    v.col_keyed("hub_root", tui.Box {
+        background: pal.bg,
+        width: .Fill,
+        height: .Fill,
+    }) { mut v =>
+        if cols >= 90u16 {
+            if rows >= 24u16 {
+                draw_hub_section(mut v, s, cols, rows, false)
+            } else {
+                let eff_cols: u16 = if cols > 2u16 { cols - 1u16 } else { cols }
+                v.scroll("hub_scroll", tui.Scroll {
+                    background: pal.bg,
+                    offset_y: s.scroll_y,
+                    width: .Fill,
+                    height: .Fill,
+                    scrollbar: true,
+                }) { mut v =>
+                    draw_hub_section(mut v, s, eff_cols, 30u16, false)
+                }
+            }
+        } else {
+            let eff_cols: u16 = if cols > 2u16 { cols - 1u16 } else { cols }
+            let cmp_wx_w: u16 = if eff_cols > 25u16 { eff_cols - 25u16 } else { eff_cols }
+            let cmp_mkt_w: u16 = if eff_cols > 1u16 { (eff_cols - 1u16) / 2u16 } else { eff_cols }
+            v.scroll("hub_compact_scroll", tui.Scroll {
+                background: pal.bg,
+                offset_y: s.scroll_y,
+                width: .Fill,
+                height: .Fill,
+                scrollbar: true,
+            }) { mut v =>
+                v.col_keyed("hub_compact_stack", tui.Box {
+                    background: pal.bg,
+                    width: .Fill,
+                    height: .Hug,
+                    gap: 0u8,
+                }) { mut v =>
+                    if eff_cols >= 52u16 {
+                        v.row_keyed("hub_cw_row", tui.Box {
+                            background: pal.bg,
+                            width: .Fill,
+                            height: .Fixed { cells: 12u16 },
+                            gap: 1u8,
+                        }) { mut v =>
+                            draw_hub_weather_card(mut v, s, cmp_wx_w, 12u16)
+                            draw_hub_clock_card(mut v, s, 12u16)
+                        }
+                    } else {
+                        v.row_keyed("hub_wx_wrap", tui.Box { background: pal.bg, width: .Fill, height: .Fixed { cells: 11u16 } }) { mut v =>
+                            draw_hub_weather_card(mut v, s, eff_cols, 11u16)
+                        }
+                        v.row_keyed("hub_clk_wrap", tui.Box { background: pal.bg, width: .Fill, height: .Fixed { cells: 10u16 } }) { mut v =>
+                            draw_hub_clock_card(mut v, s, 10u16)
+                        }
+                    }
+                    if eff_cols >= 46u16 {
+                        v.row_keyed("hub_mkt_row", tui.Box {
+                            background: pal.bg,
+                            width: .Fill,
+                            height: .Fixed { cells: 11u16 },
+                            gap: 1u8,
+                        }) { mut v =>
+                            draw_hub_market_card(mut v, "hub_btc", "hub_btc_plot", CANVAS_BTC, "btc", s.hub.btc, pal.orange, pal, cmp_mkt_w, 11u16, true)
+                            draw_hub_market_card(mut v, "hub_spcx", "hub_spcx_plot", CANVAS_SPCX, "spcx", s.hub.spcx, pal.green, pal, cmp_mkt_w, 11u16, false)
+                        }
+                    } else {
+                        v.row_keyed("hub_btc_wrap", tui.Box { background: pal.bg, width: .Fill, height: .Fixed { cells: 10u16 } }) { mut v =>
+                            draw_hub_market_card(mut v, "hub_btc", "hub_btc_plot", CANVAS_BTC, "btc", s.hub.btc, pal.orange, pal, eff_cols, 10u16, true)
+                        }
+                        v.row_keyed("hub_spcx_wrap", tui.Box { background: pal.bg, width: .Fill, height: .Fixed { cells: 10u16 } }) { mut v =>
+                            draw_hub_market_card(mut v, "hub_spcx", "hub_spcx_plot", CANVAS_SPCX, "spcx", s.hub.spcx, pal.green, pal, eff_cols, 10u16, false)
+                        }
+                    }
+                    draw_hub_github_card(mut v, s, eff_cols, 10u16)
+                    draw_hub_security_card(mut v, s, eff_cols, 11u16)
+                    draw_hub_watch_card(mut v, s, eff_cols, 10u16)
+                    if eff_cols >= 52u16 {
+                        v.row_keyed("hub_sb_row", tui.Box {
+                            background: pal.bg,
+                            width: .Fill,
+                            height: .Fixed { cells: 8u16 },
+                            gap: 1u8,
+                        }) { mut v =>
+                            draw_hub_evosync_card(mut v, s, 8u16)
+                            draw_hub_bluetooth_card(mut v, s, 8u16)
+                        }
+                    } else {
+                        v.row_keyed("hub_es_wrap", tui.Box { background: pal.bg, width: .Fill, height: .Fixed { cells: 7u16 } }) { mut v =>
+                            draw_hub_evosync_card(mut v, s, 7u16)
+                        }
+                        v.row_keyed("hub_bt_wrap", tui.Box { background: pal.bg, width: .Fill, height: .Fixed { cells: 7u16 } }) { mut v =>
+                            draw_hub_bluetooth_card(mut v, s, 7u16)
+                        }
+                    }
+                }
+            }
+        }
+
+        if s.help_open {
+            draw_help_modal(mut v, s, cols)
+        }
+    }
+}
+
+// ---- Hub Sparklines, Fieldsets & Border Hit-Testing ----
+
+pub fn paint_hub_sparkline(
+    mut grid: terminal.Grid,
+    area: ui.tokens.Area,
+    vals: [f64],
+    col_lo: tui.Color,
+    col_hi: tui.Color,
+    pal: evotui.TuiPalette,
+) {
+    let w = area.w.to_u64()
+    let h = area.h.to_u64()
+    if w < 4u64 || h < 1u64 || vals.len() < 2u64 || grid.cols == 0u64 || grid.rows == 0u64 {
+        return
+    }
+    let ax = area.x.to_u64()
+    let ay = area.y.to_u64()
+    if ax >= grid.cols || ay >= grid.rows { return }
+    let aw = if ax + w > grid.cols { grid.cols - ax } else { w }
+    let ah = if ay + h > grid.rows { grid.rows - ay } else { h }
+    let bg_t = pal.bg.to_term()
+    terminal.clear_rect(mut grid, ui.tokens.Area { x: ax.to_u16(), y: ay.to_u16(), w: aw.to_u16(), h: ah.to_u16() }, terminal.style_fg_bg(bg_t, bg_t))
+    paint_upright_spline_braille(mut grid, ax, ay, aw, ah, vals, false, col_lo, col_hi, pal)
+}
+
+pub fn paint_hub_fieldsets(
+    decl: tui.engine.Decl,
+    laid: tui.engine.Laid,
+    mut grid: terminal.Grid,
+    s: DashTuiState,
+) {
+    let pal = s.pal
+    let muted = evotui.muted_text(pal)
+    let _ = evotui.paint_top_notch(decl, laid, mut grid, evotui.NotchText { key: "hub_btc", hotkey: "", left: "BTC", right: "" }, evotui.border_color(pal, pal.orange, false), evotui.title_color(pal, pal.orange, false), pal.urgent, muted, pal.bg)
+    let _ = evotui.paint_top_notch(decl, laid, mut grid, evotui.NotchText { key: "hub_spcx", hotkey: "", left: "SPCX", right: "" }, evotui.border_color(pal, pal.green, false), evotui.title_color(pal, pal.green, false), pal.urgent, muted, pal.bg)
+    let gh_lbl = if s.hub.github.username.len() > 0u64 { "@${s.hub.github.username}" } else { "GitHub" }
+    let _ = evotui.paint_top_notch(decl, laid, mut grid, evotui.NotchText { key: "hub_github", hotkey: "", left: gh_lbl, right: "" }, evotui.border_color(pal, pal.magenta, false), evotui.title_color(pal, pal.magenta, false), pal.urgent, muted, pal.bg)
+    let _ = evotui.paint_top_notch(decl, laid, mut grid, evotui.NotchText { key: "hub_watch", hotkey: "", left: "Watch", right: "" }, evotui.border_color(pal, pal.orange, false), evotui.title_color(pal, pal.orange, false), pal.urgent, muted, pal.bg)
+    let _ = evotui.paint_top_notch(decl, laid, mut grid, evotui.NotchText { key: "hub_clock", hotkey: "", left: "Clock", right: "" }, evotui.border_color(pal, pal.accent, false), evotui.title_color(pal, pal.accent, false), pal.urgent, muted, pal.bg)
+    let wx_lbl = if s.hub.weather.location.len() > 0u64 { s.hub.weather.location.clone() } else { "Weather" }
+    let _ = evotui.paint_top_notch(decl, laid, mut grid, evotui.NotchText { key: "hub_weather", hotkey: "", left: wx_lbl, right: "" }, evotui.border_color(pal, pal.yellow, false), evotui.title_color(pal, pal.yellow, false), pal.urgent, muted, pal.bg)
+    let sec_hue = if s.hub.security.severe > 0 { pal.urgent } else if s.hub.security.warn > 0 { pal.yellow } else { pal.green }
+    let _ = evotui.paint_top_notch(decl, laid, mut grid, evotui.NotchText { key: "hub_security", hotkey: "", left: "Security", right: HUB_SECMON_AGENT_ICON }, evotui.border_color(pal, sec_hue, false), evotui.title_color(pal, sec_hue, false), pal.urgent, pal.urgent, pal.bg)
+    let _ = evotui.paint_top_notch(decl, laid, mut grid, evotui.NotchText { key: "hub_evosync", hotkey: "", left: "EvoSync", right: "" }, evotui.border_color(pal, pal.cyan, false), evotui.title_color(pal, pal.cyan, false), pal.urgent, muted, pal.bg)
+    let _ = evotui.paint_top_notch(decl, laid, mut grid, evotui.NotchText { key: "hub_bluetooth", hotkey: "", left: "Bluetooth", right: "" }, evotui.border_color(pal, pal.blue, false), evotui.title_color(pal, pal.blue, false), pal.urgent, muted, pal.bg)
+}
+
+pub fn hit_hub_fieldset_msg(
+    decl: tui.engine.Decl,
+    laid: tui.engine.Laid,
+    s: DashTuiState,
+    col: i16,
+    row: i16,
+) -> Option<Msg> {
+    if evotui.top_left_hit(decl, laid, evotui.NotchText { key: "hub_btc", hotkey: "", left: "BTC", right: "" }).contains_i16(col, row) {
+        return .Some(Msg.OpenPopout { slug: "btc" })
+    }
+    if evotui.top_left_hit(decl, laid, evotui.NotchText { key: "hub_spcx", hotkey: "", left: "SPCX", right: "" }).contains_i16(col, row) {
+        return .Some(Msg.OpenPopout { slug: "spcx" })
+    }
+    let gh_lbl = if s.hub.github.username.len() > 0u64 { "@${s.hub.github.username}" } else { "GitHub" }
+    if evotui.top_left_hit(decl, laid, evotui.NotchText { key: "hub_github", hotkey: "", left: gh_lbl, right: "" }).contains_i16(col, row) {
+        return .Some(Msg.OpenPopout { slug: "github" })
+    }
+    if evotui.top_left_hit(decl, laid, evotui.NotchText { key: "hub_watch", hotkey: "", left: "Watch", right: "" }).contains_i16(col, row) {
+        return .Some(Msg.OpenPopout { slug: "watch" })
+    }
+    if evotui.top_left_hit(decl, laid, evotui.NotchText { key: "hub_clock", hotkey: "", left: "Clock", right: "" }).contains_i16(col, row) {
+        return .Some(Msg.OpenPopout { slug: "calendar" })
+    }
+    let wx_lbl = if s.hub.weather.location.len() > 0u64 { s.hub.weather.location.clone() } else { "Weather" }
+    if evotui.top_left_hit(decl, laid, evotui.NotchText { key: "hub_weather", hotkey: "", left: wx_lbl, right: "" }).contains_i16(col, row) {
+        return .Some(Msg.OpenPopout { slug: "weather" })
+    }
+    if evotui.top_right_hit(decl, laid, evotui.NotchText { key: "hub_security", hotkey: "", left: "Security", right: HUB_SECMON_AGENT_ICON }).contains_i16(col, row) {
+        return .Some(Msg.LaunchSecmonAgent)
+    }
+    if evotui.top_left_hit(decl, laid, evotui.NotchText { key: "hub_security", hotkey: "", left: "Security", right: HUB_SECMON_AGENT_ICON }).contains_i16(col, row) {
+        return .Some(Msg.OpenUrl { url: s.hub.security.report_url.clone() })
+    }
+    if evotui.top_left_hit(decl, laid, evotui.NotchText { key: "hub_evosync", hotkey: "", left: "EvoSync", right: "" }).contains_i16(col, row) {
+        return .Some(Msg.OpenPopout { slug: "evosync" })
+    }
+    if evotui.top_left_hit(decl, laid, evotui.NotchText { key: "hub_bluetooth", hotkey: "", left: "Bluetooth", right: "" }).contains_i16(col, row) {
+        return .Some(Msg.OpenPopout { slug: "bluetooth" })
+    }
+    .None
+}

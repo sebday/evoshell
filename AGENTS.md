@@ -41,11 +41,11 @@ Resolved in [`evoshell/bin/evo-paths-lib`](evoshell/bin/evo-paths-lib) and `conf
 ### Keybindings & UI behavior
 
 - `Super+Space` opens Yazi; `Super+Return` opens Ghostty; `Super+Alt+Return` opens Antigravity (`agy`).
-- `Super+R` opens Runner (`evo.sys.runner`, with inline math).
+- `Super+R` opens Runner (`evo.sys.runner` — Runner with inline math, Themes, and Wallpapers).
 - `Super+V` opens Clipboard & Emoji (`evo.sys.clipboard`).
-- `Super+D` opens Dock (`evo.dock`); `Super+Escape` opens Power (`evo.power`); `Super+L` locks via `evolock`.
-- `Super+Home` opens Settings (`evo.sys.menu` — Themes, Wallpapers, and Looks).
-- `Super+Alt+D` toggles `evodash`; `Super+Alt+P` toggles `evoplayer`; `Super+Alt+T` toggles `evotop`.
+- `Super+Escape` opens Power (`evo.power`); `Super+L` locks via `evolock`.
+- `Super+Home` opens Theme picker (`evo.sys.runner` Themes tab); `evo.sys.menu` opens Look settings.
+- `Super+Alt+W` toggles `evodashw` (Work); `Super+Alt+H` toggles `evodashh` (Home); `Super+Alt+P` toggles `evoplayer`; `Super+Alt+T` toggles `evotop`.
 - `Super+F5` restarts `evobar.service` and `evodesk.service` (`evo system restart`).
 - Bar tray icons are always centered on screen. Visibility toggles for all 14 bar items and drag-to-reorder for the 9 center panels live in Settings → **Looks** (persisted to `~/.config/evoshell/shell.json` under `bar.order` / `bar.hidden` and picked up live by `evobar`).
 - Dragging dead space on an open bar popout (~64px) detaches it into a tiled window on the current workspace.

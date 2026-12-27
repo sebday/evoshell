@@ -6,7 +6,7 @@ priv fn subtle_divider_color(pal: evotui.TuiPalette) -> tui.Color {
     evotui.subtle_divider(pal)
 }
 
-priv fn muted_text_color(pal: evotui.TuiPalette) -> tui.Color {
+pub fn muted_text_color(pal: evotui.TuiPalette) -> tui.Color {
     evotui.muted_text(pal)
 }
 
@@ -14,7 +14,7 @@ priv fn faint_sep_color(pal: evotui.TuiPalette) -> tui.Color {
     tui.Color.tint(pal.bg, pal.fg, 76u8)
 }
 
-priv fn hover_row_bg(pal: evotui.TuiPalette) -> tui.Color {
+pub fn hover_row_bg(pal: evotui.TuiPalette) -> tui.Color {
     evotui.hover_bg(pal)
 }
 
@@ -1117,14 +1117,19 @@ priv const HELP_DESCS: [str; 8] = [
     "Quit evodash",
 ]
 
-priv fn draw_help_modal(mut v: tui.View<Msg>, s: DashTuiState, cols: u16) {
+pub fn draw_help_modal(mut v: tui.View<Msg>, s: DashTuiState, cols: u16) {
     let rows: Vec<evotui.HelpRow> = []
     for i in 0u64..8u64 {
         rows.push(evotui.HelpRow { key: HELP_KEYS[i], desc: HELP_DESCS[i] })
     }
+    let title = if s.hub_mode {
+        "evodashh TUI — Keyboard & Mouse Shortcuts"
+    } else {
+        "evodashw TUI — Keyboard & Mouse Shortcuts"
+    }
     evotui.draw_help_modal(
         mut v,
-        "evodash TUI — Keyboard & Mouse Shortcuts",
+        title,
         rows,
         cols,
         s.pal,
@@ -1157,12 +1162,15 @@ priv fn stores_column_height(
 // ---- Root Responsive Dashboard View ----
 
 /// Responsive Blood TUI view for `evodash` (pure `pal.bg` canvas, evotop-tui visual language):
+/// - When `s.hub_mode` is true (`evohub` / `evodash --hub`): renders standalone Hub panel.
 /// - Wide (`cols >= 152`): balanced 2-column layout (Left: TGS + IN with 4-across KPIs; Right: Apps|Scraping, AI, Cloudflare).
-/// - Medium / Square-Tall (`100 <= cols < 152`, e.g. `122x58`): 2-column layout
-///   Left: TGS stacked above IN
-///   Right: Apps, AI, Scraping, Cloudflare
+/// - Medium (`100 <= cols < 152`, e.g. `122x32`): 2-column layout (Left: TGS + IN; Right: Apps|Scraping, AI, Cloudflare).
 /// - Compact (`cols < 100`, e.g. `80x24`, `40x15`): clean scrollable vertical stack.
 pub fn draw_dash(s: DashTuiState, mut v: tui.View<Msg>) {
+    if s.hub_mode {
+        draw_hub_root(s, mut v)
+        return
+    }
     let cols = v.width()
     let rows = v.height()
     let pal = s.pal
@@ -1197,8 +1205,7 @@ pub fn draw_dash(s: DashTuiState, mut v: tui.View<Msg>) {
             } else {
                 10u16
             }
-            let ch0_noscr: u16 = if solo { store_ch } else if s1_opt.is_none() { store_ch } else { store_ch }
-            let left_h = stores_column_height(s, s0_opt, s1_opt, solo, left_w, ch0_noscr, store_ch)
+            let left_h = stores_column_height(s, s0_opt, s1_opt, solo, left_w, store_ch, store_ch)
             let right_h: u16 = right_fixed + cf_ch
             let need_h: u16 = if left_h > right_h { left_h } else { right_h }
 
@@ -1230,8 +1237,7 @@ pub fn draw_dash(s: DashTuiState, mut v: tui.View<Msg>) {
                             match s0_opt {
                                 .None => draw_empty_stores_panel(mut v, s),
                                 .Some(ix0) => {
-                                    let ch0 = store_ch
-                                    draw_store_panel(mut v, 0u8, ix0, s.shopify.stores[ix0], pal, s.focused_section == SECTION_STORE_0, solo, s_left_w, ch0)
+                                    draw_store_panel(mut v, 0u8, ix0, s.shopify.stores[ix0], pal, s.focused_section == SECTION_STORE_0, solo, s_left_w, store_ch)
                                     if s1_opt is .Some(ix1) {
                                         draw_store_panel(mut v, 1u8, ix1, s.shopify.stores[ix1], pal, s.focused_section == SECTION_STORE_1, false, s_left_w, store_ch)
                                     }
@@ -1269,7 +1275,7 @@ pub fn draw_dash(s: DashTuiState, mut v: tui.View<Msg>) {
                         match s0_opt {
                             .None => draw_empty_stores_panel(mut v, s),
                             .Some(ix0) => {
-                                draw_store_panel(mut v, 0u8, ix0, s.shopify.stores[ix0], pal, s.focused_section == SECTION_STORE_0, solo, left_w, ch0_noscr)
+                                draw_store_panel(mut v, 0u8, ix0, s.shopify.stores[ix0], pal, s.focused_section == SECTION_STORE_0, solo, left_w, store_ch)
                                 if s1_opt is .Some(ix1) {
                                     draw_store_panel(mut v, 1u8, ix1, s.shopify.stores[ix1], pal, s.focused_section == SECTION_STORE_1, false, left_w, store_ch)
                                 }
@@ -1292,8 +1298,7 @@ pub fn draw_dash(s: DashTuiState, mut v: tui.View<Msg>) {
                 }
             }
         } else if cols >= 100u16 {
-            // ---- MEDIUM / SQUARE-TALL LAYOUT (100 <= cols < 152, e.g. 122x32) ----
-            // Left: TGS above IN. Right: Apps|Scraping side-by-side, then AI and Cloudflare.
+            // ---- MEDIUM / HALF-SCREEN LAYOUT (100 <= cols < 152, e.g. 122x32) ----
             let half_w: u16 = (cols - 1u16) / 2u16
             let mon_each_w: u16 = if half_w > 1u16 { (half_w - 1u16) / 2u16 } else { half_w }
             let right_fixed: u16 = 19u16
@@ -1311,8 +1316,7 @@ pub fn draw_dash(s: DashTuiState, mut v: tui.View<Msg>) {
             } else {
                 10u16
             }
-            let ch0: u16 = store_ch
-            let left_h = stores_column_height(s, s0_opt, s1_opt, solo, half_w, ch0, store_ch)
+            let left_h = stores_column_height(s, s0_opt, s1_opt, solo, half_w, store_ch, store_ch)
             let right_h: u16 = right_fixed + cf_ch
             let need_h: u16 = if left_h > right_h { left_h } else { right_h }
 
@@ -1343,7 +1347,7 @@ pub fn draw_dash(s: DashTuiState, mut v: tui.View<Msg>) {
                             match s0_opt {
                                 .None => draw_empty_stores_panel(mut v, s),
                                 .Some(ix0) => {
-                                    draw_store_panel(mut v, 0u8, ix0, s.shopify.stores[ix0], pal, s.focused_section == SECTION_STORE_0, solo, s_half_w, ch0)
+                                    draw_store_panel(mut v, 0u8, ix0, s.shopify.stores[ix0], pal, s.focused_section == SECTION_STORE_0, solo, s_half_w, store_ch)
                                     if s1_opt is .Some(ix1) {
                                         draw_store_panel(mut v, 1u8, ix1, s.shopify.stores[ix1], pal, s.focused_section == SECTION_STORE_1, false, s_half_w, store_ch)
                                     }
@@ -1381,7 +1385,7 @@ pub fn draw_dash(s: DashTuiState, mut v: tui.View<Msg>) {
                         match s0_opt {
                             .None => draw_empty_stores_panel(mut v, s),
                             .Some(ix0) => {
-                                draw_store_panel(mut v, 0u8, ix0, s.shopify.stores[ix0], pal, s.focused_section == SECTION_STORE_0, solo, half_w, ch0)
+                                draw_store_panel(mut v, 0u8, ix0, s.shopify.stores[ix0], pal, s.focused_section == SECTION_STORE_0, solo, half_w, store_ch)
                                 if s1_opt is .Some(ix1) {
                                     draw_store_panel(mut v, 1u8, ix1, s.shopify.stores[ix1], pal, s.focused_section == SECTION_STORE_1, false, half_w, store_ch)
                                 }

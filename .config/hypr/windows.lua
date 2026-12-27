@@ -307,7 +307,10 @@ local function is_pinned_dashboard(win)
 	if class == "evo.player" and title == "Evoplayer" then
 		return true
 	end
-	if class == "evo.dash" and title == "Dashboard" then
+	if (class == "evo.dashw" and title == "Work") or (class == "evo.dash" and title == "Dashboard") then
+		return true
+	end
+	if (class == "evo.dashh" and title == "Home") or (class == "evo.hub" and title == "Hub") then
 		return true
 	end
 	if class == "evo.top" then

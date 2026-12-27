@@ -32,6 +32,16 @@ pub enum Msg {
     CloseHelp
     OpenFocused
     OpenUrl { url: str }
+    OpenPopout { slug: str }
+    CommitRepo { path: str }
+    PushRepo { path: str }
+    OpenLazygit { path: str, name: str }
+    ToggleBtPower
+    ToggleBtScan
+    LaunchSecmonAgent
+    SetWatchMode { mode: u8 }
+    StepWatchPage { delta: i32 }
+    PlayWatchPath { path: str }
     Quit
 }
 
@@ -182,6 +192,7 @@ pub struct DashTuiState {
     pub monitor: MonitorSnapshot,
     pub cloudflare: CloudflareSnapshot,
     pub usage: UsageSnapshot,
+    pub hub: HubData,
     pub raw_shop: str,
     pub raw_mon: str,
     pub raw_cf: str,
@@ -191,6 +202,9 @@ pub struct DashTuiState {
     pub prev_store_offset: u8,
     pub solo_store: u8,
     pub scroll_y: u32,
+    pub hub_mode: bool,
+    pub watch_mode: u8,
+    pub watch_page: u64,
     pub refreshing: bool,
     pub help_open: bool,
     pub status_text: str,
@@ -1556,6 +1570,7 @@ pub fn empty_state(move pal: evotui.TuiPalette) -> DashTuiState {
             daily_bars: [],
             daily_dates: [],
         },
+        hub: empty_hub_data(),
         raw_shop: "",
         raw_mon: "",
         raw_cf: "",
@@ -1565,6 +1580,9 @@ pub fn empty_state(move pal: evotui.TuiPalette) -> DashTuiState {
         prev_store_offset: 0u8,
         solo_store: UNFOCUSED_STORE,
         scroll_y: 0u32,
+        hub_mode: false,
+        watch_mode: 0u8,
+        watch_page: 0u64,
         refreshing: false,
         help_open: false,
         status_text: "cached",
@@ -1573,24 +1591,33 @@ pub fn empty_state(move pal: evotui.TuiPalette) -> DashTuiState {
     }
 }
 
-pub fn load_cached_state(move p: config.Paths, move cfg: config.ShopifyConfig) -> DashTuiState needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+pub fn load_cached_state(move p: config.Paths, move cfg: config.ShopifyConfig, hub_mode: bool) -> DashTuiState needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let pal = evotui.load_live_palette_dirs(p.theme_dir, p.state_dir)
+    let now_ns = std.sys.Clock.wall().ns
+    let s = empty_state(move pal)
+    s.paths = move p
+    s.cfg = move cfg
+    s.hub_mode = hub_mode
+    s.now_ns = now_ns
+
+    if hub_mode {
+        let loaded = reload_hub_caches(mut s)
+        s.status_text = if loaded { "live" } else { "loading…" }
+        return s
+    }
+
     let mon_url = config.load_monitor_url()
-    let shop_raw = read_optional(shopify_cache_path(p, cfg.api_url)) ?? ""
-    let mon_raw = read_optional("${p.cache_dir}/shopify/bar/monitor-status.json") ?? ""
-    let cf_raw = read_optional("${p.cache_dir}/cloudflare/status.json") ?? ""
-    let usage_raw = read_optional("${p.cache_dir}/cursor/panel.json") ?? ""
+    let shop_raw = read_optional(shopify_cache_path(s.paths, s.cfg.api_url)) ?? ""
+    let mon_raw = read_optional("${s.paths.cache_dir}/shopify/bar/monitor-status.json") ?? ""
+    let cf_raw = read_optional("${s.paths.cache_dir}/cloudflare/status.json") ?? ""
+    let usage_raw = read_optional("${s.paths.cache_dir}/cursor/panel.json") ?? ""
 
     let shop = parse_shopify_snapshot_with_url(shop_raw, mon_url)
     let mon = parse_monitor_snapshot_with_url(mon_raw, mon_url)
     let cf = parse_cloudflare_snapshot(cf_raw)
     let usage = parse_usage_snapshot(usage_raw)
-    let now_ns = std.sys.Clock.wall().ns
     let has_data = shop.stores.len() > 0u64 || mon.ok || cf.ok || usage.ok
 
-    let s = empty_state(move pal)
-    s.paths = move p
-    s.cfg = move cfg
     s.monitor_url = mon_url
     s.shopify = shop
     s.monitor = mon
@@ -1601,7 +1628,6 @@ pub fn load_cached_state(move p: config.Paths, move cfg: config.ShopifyConfig) -
     s.raw_cf = cf_raw
     s.raw_usage = usage_raw
     s.status_text = if has_data { "live" } else { "loading…" }
-    s.now_ns = now_ns
     s
 }
 
@@ -1616,6 +1642,14 @@ pub fn reload_theme(mut s: DashTuiState) -> bool needs { std.sys.Fs } {
 
 pub fn reload_caches(mut s: DashTuiState) -> bool needs { std.sys.Fs, std.sys.Clock } {
     s.now_ns = std.sys.Clock.wall().ns
+    if s.hub_mode {
+        let changed = reload_hub_caches(mut s)
+        if changed {
+            s.refreshing = false
+            s.status_text = "live"
+        }
+        return changed
+    }
     let changed = false
 
     let shop_raw = read_optional(shopify_cache_path(s.paths, s.cfg.api_url)) ?? ""

@@ -27,7 +27,7 @@ hl.on("hyprland.start", function()
 	-- The XF86PowerOff bind then opens the evoshell power menu instead.
 	hl.exec_cmd("systemd-inhibit --what=handle-power-key --who=hyprland --why=power-menu --mode=block sleep infinity")
 	if not window_mode then
-		hl.exec_cmd("bash -c 'sleep 3 && " .. evoshell_bin .. "/evodash open && " .. evoshell_bin .. "/evoplayer open'")
+		hl.exec_cmd("bash -c 'sleep 3 && " .. evoshell_bin .. "/evodashw open && " .. evoshell_bin .. "/evodashh open && " .. evoshell_bin .. "/evoplayer open'")
 	end
 	hl.exec_cmd("gnome-keyring-daemon --start --components=secrets")
 	hl.exec_cmd("gsettings set org.gnome.desktop.wm.keybindings switch-input-source \"['XF86Keyboard']\"")
