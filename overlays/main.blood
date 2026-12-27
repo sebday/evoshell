@@ -529,6 +529,25 @@ priv fn load_looks_live(config_dir: str) -> LooksState needs { std.sys.Fs } {
     parse_looks_json(raw)
 }
 
+priv fn load_bar_panels_live(config_dir: str) -> Vec<BarPanelEntry> needs { std.sys.Fs } {
+    let raw = ((try { Option.Some(std.sys.Fs.read_text("${config_dir}/shell.json")?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")
+    parse_bar_panels_json(raw)
+}
+
+priv fn load_bar_widgets_live(config_dir: str) -> Vec<BarPanelEntry> needs { std.sys.Fs } {
+    let raw = ((try { Option.Some(std.sys.Fs.read_text("${config_dir}/shell.json")?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")
+    parse_bar_widgets_json(raw)
+}
+
+priv fn save_bar_panels_disk(config_dir: str, panels: Vec<BarPanelEntry>, widgets: Vec<BarPanelEntry>) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(config_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let path = "${config_dir}/shell.json"
+    let existing = ((try { Option.Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")
+    let body = merge_bar_panels_shell_json(existing, panels, widgets)
+    let bs: [u8] = body
+    let _ = try { std.sys.Fs.write_atomic(path, bs)?; true } catch { std.sys.IoError { .. } => false }
+}
+
 priv fn sync_dock_textures(mut win: ui.Window, mut s: OverlayUiState) needs { std.sys.Fs, ui.WindowHost } {
     if !win.is_open() { return }
     let n = s.dock_apps.len()
@@ -1147,6 +1166,65 @@ priv fn apply_msg(mut s: OverlayUiState, msg: Msg, dirs: OverlayDirs, now_ns: u6
             s.looks = if raw.trim().len() > 0u64 { parse_looks_json(raw) } else { load_looks_live(config_dir) }
             s.ui_rev = s.ui_rev.wrapping_add(1u64)
         },
+        Msg.BarPanelToggle { id } => {
+            let panel_changed = for i in 0u64..s.bar_panels.len() {
+                if s.bar_panels[i].id == id {
+                    s.bar_panels[i].enabled = !s.bar_panels[i].enabled
+                    break true
+                }
+            } else { false }
+            let changed = if panel_changed {
+                true
+            } else {
+                for wi in 0u64..s.bar_widgets.len() {
+                    if s.bar_widgets[wi].id == id {
+                        s.bar_widgets[wi].enabled = !s.bar_widgets[wi].enabled
+                        break true
+                    }
+                } else { false }
+            }
+            if changed {
+                save_bar_panels_disk(config_dir, s.bar_panels, s.bar_widgets)
+                s.ui_rev = s.ui_rev.wrapping_add(1u64)
+            }
+        },
+        Msg.BarPanelDragStart { id } => {
+            s.bar_drag_id = id.clone()
+            for i in 0u64..s.bar_panels.len() {
+                if s.bar_panels[i].id == id {
+                    s.bar_drag_origin = i
+                    break
+                }
+            }
+            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        },
+        Msg.BarPanelDragMove { id, dy } => {
+            if s.bar_drag_id != id {
+                s.bar_drag_id = id.clone()
+                for i in 0u64..s.bar_panels.len() {
+                    if s.bar_panels[i].id == id {
+                        s.bar_drag_origin = i
+                        break
+                    }
+                }
+            }
+            let step: f32 = 33.0
+            let shifted = dy / step
+            let delta: i64 = if shifted >= 0.0 { (shifted + 0.5).to_i64() } else { (shifted - 0.5).to_i64() }
+            let raw_t = s.bar_drag_origin.to_i64() + delta
+            let max_i = if s.bar_panels.len() > 0u64 { (s.bar_panels.len() - 1u64).to_i64() } else { 0 }
+            let clamped: u64 = if raw_t < 0 { 0u64 } else if raw_t > max_i { max_i.to_u64() } else { raw_t.to_u64() }
+            if reorder_bar_panel(mut s.bar_panels, id, clamped) {
+                s.ui_rev = s.ui_rev.wrapping_add(1u64)
+            }
+        },
+        Msg.BarPanelDragEnd => {
+            if s.bar_drag_id.len() > 0u64 {
+                s.bar_drag_id = ""
+                save_bar_panels_disk(config_dir, s.bar_panels, s.bar_widgets)
+                s.ui_rev = s.ui_rev.wrapping_add(1u64)
+            }
+        },
         Msg.NotifClick { id } => {
             let run_prog = ""
             let run_args: Vec<str> = []
@@ -1730,6 +1808,9 @@ priv fn prepare_overlay_open(mut s: OverlayUiState, id: u8, payload: str, dirs: 
         s.runner_results = build_runner_results("", s.all_apps, s.menu_themes, home, s.runner_runs_json, s.pinned_ids)
     } else if id == OV_MENU {
         s.looks = load_looks_live(config_dir)
+        s.bar_panels = load_bar_panels_live(config_dir)
+        s.bar_widgets = load_bar_widgets_live(config_dir)
+        s.bar_drag_id = ""
     }
 }
 
@@ -2349,6 +2430,10 @@ pub fn main() -> u8 {
             menu_thumb_map: Map.new<str, CachedImg>(),
             menu_sync_pending: false,
             looks: LooksState.default(),
+            bar_panels: default_bar_panels(),
+            bar_widgets: default_bar_widgets(),
+            bar_drag_id: "",
+            bar_drag_origin: 0u64,
             osd: OsdData.empty(),
             notifs: NotifQueue.new(),
             notif_output: init_notif_out,
@@ -2500,7 +2585,7 @@ pub fn main() -> u8 {
                     } else if opened_ov == OV_MENU {
                         let (mw2, mh2) = menu_window_size()
                         ov_win = open_centered_overlay(mw2, mh2, "evo-menu", out_idx)
-                        ov_scene = ui.Scene.open<Msg>(512u64, mw2, mh2)
+                        ov_scene = ui.Scene.open<Msg>(1024u64, mw2, mh2)
                         ov_open_w = mw2; ov_open_h = mh2; ov_open_bottom_left = false
                     } else if opened_ov == OV_POLKIT {
                         let (pkw, pkh) = polkit_window_size()

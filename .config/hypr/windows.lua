@@ -168,7 +168,7 @@ hl.window_rule({
 local EVOPANEL_POPOUT_SPECS = {
 	{ slug = "evosync", title = "EvoSync", size = { TUI_POPOUT_W_40, 192 } },
 	{ slug = "watch", title = "Watch", size = { TUI_POPOUT_W_40, 352 } },
-	{ slug = "secmon", title = "Security", size = { TUI_POPOUT_W, 520 } },
+	{ slug = "secmon", title = "Security", size = { TUI_POPOUT_W, 620 } },
 	{ slug = "wifi", title = "Wi-Fi", size = { TUI_POPOUT_W, 480 } },
 	{ slug = "bluetooth", title = "Bluetooth", size = { TUI_POPOUT_W_40, 112 } },
 	{ slug = "display", title = "Displays", size = { TUI_POPOUT_W_40, 272 } },
@@ -177,7 +177,7 @@ local EVOPANEL_POPOUT_SPECS = {
 	{ slug = "btc", title = "BTC", size = { TUI_POPOUT_W, 440 } },
 	{ slug = "spcx", title = "SPCX", size = { TUI_POPOUT_W, 440 } },
 	{ slug = "weather", title = "Weather", size = { TUI_POPOUT_W, 620 } },
-	{ slug = "calendar", title = "Calendar", size = { TUI_POPOUT_W, 400 } },
+	{ slug = "calendar", title = "Calendar", size = { TUI_POPOUT_W, 440 } },
 }
 
 for _, spec in ipairs(EVOPANEL_POPOUT_SPECS) do

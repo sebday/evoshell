@@ -78,13 +78,61 @@ priv fn visual_row_for_selected(s: PanelState) -> u64 {
     vis_y
 }
 
+priv fn secmon_section_for_flat(s: PanelState, flat: u64) -> u8 {
+    let off: u64 = 0u64
+    for si in 0u64..s.sections.len() {
+        let n = s.sections[si].rows.len()
+        if flat < off + n {
+            let t = s.sections[si].title
+            if t == "Fleet Targets" { return 0u8 }
+            if t == "App Hosts" { return 1u8 }
+            return 2u8
+        }
+        off += n
+    }
+    0u8
+}
+
+priv fn secmon_first_flat_for_section(s: PanelState, sec_slot: u8) -> Option<u64> {
+    let want = if sec_slot == 0u8 { "Fleet Targets" } else if sec_slot == 1u8 { "App Hosts" } else { "Findings" }
+    let off: u64 = 0u64
+    for si in 0u64..s.sections.len() {
+        let n = s.sections[si].rows.len()
+        if s.sections[si].title == want {
+            return if n > 0u64 { .Some(off) } else { .None }
+        }
+        off += n
+    }
+    .None
+}
+
 priv fn ensure_selected_visible(mut s: PanelState, view_h: u64, max_y: u32) {
     let n = total_row_count(s)
     if n == 0u64 || view_h == 0u64 {
         return
     }
+    let target: u64 = 0u64
+    if s.panel == PANEL_SECMON {
+        let off: u64 = 0u64
+        let in_findings = false
+        for si in 0u64..s.sections.len() {
+            let cnt = s.sections[si].rows.len()
+            if s.sections[si].title == "Findings" {
+                if s.selected >= off && s.selected < off + cnt {
+                    target = s.selected - off
+                    in_findings = true
+                }
+                break
+            }
+            off += cnt
+        }
+        if !in_findings {
+            return
+        }
+    } else {
+        target = visual_row_for_selected(s)
+    }
     let cur = s.scroll.to_u64()
-    let target = visual_row_for_selected(s)
     let next = cur
     if target < cur {
         next = target
@@ -128,6 +176,9 @@ pub fn apply_ui_msg(mut s: PanelState, move msg: Msg) -> tui.Action {
             let next_u = next.to_u64()
             if next_u != s.selected {
                 s.selected = next_u
+                if s.panel == PANEL_SECMON {
+                    s.focused_section = secmon_section_for_flat(s, next_u)
+                }
                 tui.Action.Redraw
             } else {
                 tui.Action.None
@@ -135,9 +186,19 @@ pub fn apply_ui_msg(mut s: PanelState, move msg: Msg) -> tui.Action {
         },
         .Scroll { delta } => apply_scroll_by(mut s, delta, 2000u32),
         .FocusSection { idx } => {
-            let clamped = if idx > 1u8 { 1u8 } else { idx }
-            if s.focused_section != clamped {
-                s.focused_section = clamped
+            let max_sec: u8 = if s.panel == PANEL_SECMON { 2u8 } else { 1u8 }
+            let clamped = if idx > max_sec { max_sec } else { idx }
+            let changed = s.focused_section != clamped
+            s.focused_section = clamped
+            if s.panel == PANEL_SECMON {
+                if secmon_first_flat_for_section(s, clamped) is .Some(first_idx) {
+                    if s.selected != first_idx {
+                        s.selected = first_idx
+                        changed = true
+                    }
+                }
+            }
+            if changed {
                 tui.Action.Redraw
             } else {
                 tui.Action.None
@@ -189,19 +250,30 @@ pub fn apply_ui_msg(mut s: PanelState, move msg: Msg) -> tui.Action {
 pub fn apply_msg(mut s: PanelState, move msg: Msg) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     match msg {
         .Refresh => {
-            refresh_panel(mut s)
+            if s.panel == PANEL_WEATHER {
+                run_info_action(mut s, "weather-refresh")
+            } else {
+                refresh_panel(mut s)
+            }
             tui.Action.Redraw
         },
         .Select { idx } => {
             let n = total_row_count(s)
             if idx < n {
+                let open_now = s.panel == PANEL_SECMON || s.selected == idx
+                if !open_now && s.panel == PANEL_WATCH {
+                    if row_at_flat(s, idx) is .Some(it) {
+                        if it.action == "watch-open-show" || it.action == "watch-open-season" {
+                            open_now = true
+                        }
+                    }
+                }
+                s.selected = idx
                 if s.panel == PANEL_SECMON {
-                    s.selected = idx
+                    s.focused_section = secmon_section_for_flat(s, idx)
+                }
+                if open_now {
                     activate_selected(mut s)
-                } else if s.selected == idx {
-                    activate_selected(mut s)
-                } else {
-                    s.selected = idx
                 }
                 tui.Action.Redraw
             } else {
@@ -325,12 +397,19 @@ pub fn key_to_msg(code: u32, mods: u8, kind: u8, s: PanelState) -> Option<Msg> {
         if s.panel == PANEL_WATCH {
             return .Some(Msg.RunAction { id: "watch-tab-toggle" })
         }
-        let next: u8 = if s.focused_section == 0u8 { 1u8 } else { 0u8 }
+        let next: u8 = if s.panel == PANEL_SECMON {
+            (s.focused_section + 1u8) % 3u8
+        } else if s.focused_section == 0u8 {
+            1u8
+        } else {
+            0u8
+        }
         return .Some(Msg.FocusSection { idx: next })
     }
     if is_press && !has_ctrl && !has_alt && !has_shift {
         if code == 49u32 { return .Some(Msg.FocusSection { idx: 0u8 }) }
         if code == 50u32 { return .Some(Msg.FocusSection { idx: 1u8 }) }
+        if code == 51u32 && s.panel == PANEL_SECMON { return .Some(Msg.FocusSection { idx: 2u8 }) }
         if code == 114u32 || code == 82u32 { return .Some(Msg.Refresh) }
     }
 
@@ -348,6 +427,9 @@ pub fn key_to_msg(code: u32, mods: u8, kind: u8, s: PanelState) -> Option<Msg> {
             return .Some(Msg.Step { delta: 1i32 })
         }
         if code == terminal.KEY_LEFT || code == 104u32 || code == 45u32 {
+            if s.panel == PANEL_WATCH && (code == terminal.KEY_LEFT || code == 104u32) {
+                return if is_press && s.subview_depth > 0u8 { .Some(Msg.Back) } else { .None }
+            }
             if s.panel == PANEL_AUDIO || (s.meter_show && s.panel != PANEL_BATTERY) {
                 return .Some(Msg.AdjustDelta { delta: -5 })
             }
@@ -355,6 +437,16 @@ pub fn key_to_msg(code: u32, mods: u8, kind: u8, s: PanelState) -> Option<Msg> {
             return .Some(Msg.Step { delta: -1i32 })
         }
         if code == terminal.KEY_RIGHT || code == 108u32 || code == 43u32 || code == 61u32 {
+            if s.panel == PANEL_WATCH && (code == terminal.KEY_RIGHT || code == 108u32) {
+                if is_press {
+                    if row_at_flat(s, s.selected) is .Some(it) {
+                        if it.action == "watch-open-show" || it.action == "watch-open-season" {
+                            return .Some(Msg.Activate)
+                        }
+                    }
+                }
+                return .None
+            }
             if s.panel == PANEL_AUDIO || (s.meter_show && s.panel != PANEL_BATTERY) {
                 return .Some(Msg.AdjustDelta { delta: 5 })
             }

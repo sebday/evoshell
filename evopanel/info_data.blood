@@ -263,13 +263,11 @@ priv fn spawn_weather_hourly_refresh(cache_dir: str, lat: f64, lon: f64) needs {
     ])
 }
 
-priv fn spawn_weather_radar_refresh(home: str, lat: f64, lon: f64) needs { std.sys.Process } {
+priv fn spawn_weather_radar_refresh(home: str, lat: f64, lon: f64, force: bool) needs { std.sys.Process } {
     if home.len() == 0u64 { return }
-    proc.spawn_detached("${home}/.local/bin/evocollect", [
-        "weather-radar",
-        "${lat}",
-        "${lon}",
-    ])
+    let args: Vec<str> = ["weather-radar", "${lat}", "${lon}"]
+    if force { args.push("--force") }
+    proc.spawn_detached("${home}/.local/bin/evocollect", args)
 }
 
 pub fn parse_radar_json(raw: str, fallback_lat: f64, fallback_lon: f64) -> RadarData {
@@ -557,16 +555,10 @@ priv fn load_secmon(mut s: PanelState) needs { std.sys.Fs } {
     }
     s.kpis.push(make_kpi("Checked", checked_val, TONE_MUTED))
 
-    if finding_rows.len() > 0u64 {
-        let f_hue = if sev_c > 0 { TONE_URGENT } else if med_c > 0 { TONE_YELLOW } else { TONE_MUTED }
-        s.sections.push(make_section("Findings", "${finding_rows.len()}", f_hue, move finding_rows))
-    }
-    if target_rows.len() > 0u64 {
-        s.sections.push(make_section("Fleet Targets", "${target_rows.len()}", TONE_CYAN, move target_rows))
-    }
-    if app_rows.len() > 0u64 {
-        s.sections.push(make_section("App Hosts", "${app_rows.len()}", TONE_BLUE, move app_rows))
-    }
+    s.sections.push(make_section("Fleet Targets", "${target_rows.len()}", TONE_CYAN, move target_rows))
+    s.sections.push(make_section("App Hosts", "${app_rows.len()}", TONE_BLUE, move app_rows))
+    let f_hue = if sev_c > 0 { TONE_URGENT } else if med_c > 0 { TONE_YELLOW } else { TONE_GREEN }
+    s.sections.push(make_section("Findings", "${finding_rows.len()}", f_hue, move finding_rows))
     s.status = "Enter report · o agent · r sync"
 }
 
@@ -935,12 +927,14 @@ priv fn load_weather(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
     }
     s.extra_str_c = loc_name.clone()
 
-    // Load cached RainViewer precipitation radar grid + high-res PNG and refresh asynchronously when stale/missing
+    // Load cached RainViewer precipitation radar grid + high-res PNG and refresh asynchronously
+    // on open, when missing, or every 36 polls (~3 min while open, matching RainViewer cache TTL).
     let radar_raw = read_optional("${s.paths.cache_dir}/weather/weather-radar.json")
     s.radar = parse_radar_json(radar_raw, lat, lon)
     s.radar_png = std.sys.Fs.read("${s.paths.cache_dir}/weather/weather-radar.png") ?? []
-    if !s.loaded || s.radar_png.len() == 0u64 {
-        spawn_weather_radar_refresh(s.paths.home, lat, lon)
+    let wx_tick = s.extra_u64_a
+    if !s.loaded || s.radar_png.len() == 0u64 || (wx_tick > 0u64 && wx_tick % 36u64 == 0u64) {
+        spawn_weather_radar_refresh(s.paths.home, lat, lon, false)
     }
 
     let cur_raw = read_optional("${s.paths.cache_dir}/weather/current.json")
@@ -948,6 +942,11 @@ priv fn load_weather(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
 
     let hr_t = hr_raw.trim_view()
     let cur_t = cur_raw.trim_view()
+    // Refresh hourly Open-Meteo forecast on open, when missing, or every 60 polls (~5 min while open).
+    if !s.loaded || hr_t.len() == 0u64 || (wx_tick > 0u64 && wx_tick % 60u64 == 0u64) {
+        spawn_weather_hourly_refresh(s.paths.cache_dir, lat, lon)
+    }
+    s.extra_u64_a = wx_tick.wrapping_add(1u64)
     let d_opt: Option<std.json.Doc> = if hr_t.len() > 0u64 {
         let parsed_hr: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(hr_t)?) } catch { std.json.Bad { .. } => .None }
         match move parsed_hr {
@@ -1176,8 +1175,8 @@ priv fn load_weather(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
         s.chart_min = lo_c - 1.0
         s.chart_max = hi_c + 1.0
         s.chart_tone = if hi_c >= 24.0 { TONE_ORANGE } else if hi_c <= 6.0 { TONE_CYAN } else { TONE_YELLOW }
-        s.chart_label_l = if has_real_hourly { "24h Hourly Temp" } else { "24h Temp Curve" }
-        s.chart_label_r = "Lo ${info_round_i64(lo_c)}°C · Hi ${info_round_i64(hi_c)}°C"
+        s.chart_label_l = ""
+        s.chart_label_r = ""
     }
 
     // Condition + sun + precip/UV summary line
@@ -1332,7 +1331,7 @@ pub fn run_info_action(mut s: PanelState, id: str) needs { std.sys.Fs, std.sys.E
             }
         }
         spawn_weather_hourly_refresh(s.paths.cache_dir, lat, lon)
-        spawn_weather_radar_refresh(s.paths.home, lat, lon)
+        spawn_weather_radar_refresh(s.paths.home, lat, lon, true)
         load_weather(mut s)
     } else if id == "cal-prev" {
         step_calendar(mut s, -1)

@@ -744,24 +744,222 @@ priv fn draw_weather_panel(s: PanelState, mut v: tui.View<Msg>) {
     }
 }
 
-// ---- 4. Security Panel (`PANEL_SECMON`) — Findings, Fleet Targets & App Hosts ----
+// ---- 4. Security Panel (`PANEL_SECMON`) — ¹Fleet Targets, ²App Hosts, ³Findings ----
+
+priv fn secmon_section_slot(s: PanelState, title: str) -> (i64, u64) {
+    let off: u64 = 0u64
+    for si in 0u64..s.sections.len() {
+        if s.sections[si].title == title {
+            return (si.to_i64(), off)
+        }
+        off += s.sections[si].rows.len()
+    }
+    (-1, 0u64)
+}
+
+priv fn draw_secmon_static_section(
+    mut v: tui.View<Msg>,
+    key: str,
+    sec_idx: i64,
+    flat_off: u64,
+    s: PanelState,
+    hue: tui.Color,
+    focused: bool,
+    box_h: u16,
+    inner_w: u16,
+    empty_lbl: str,
+) {
+    let pal = s.pal
+    let muted = evotui.muted_text(pal)
+    let cap: u64 = if box_h > 2u16 { (box_h - 2u16).to_u64() } else { 1u64 }
+
+    v.col_keyed(key, tui.Box {
+        background: pal.bg,
+        border: .Rounded,
+        border_color: evotui.border_color(pal, hue, focused),
+        padding: tui.Insets.x(1u8),
+        width: .Fill,
+        height: .Fixed { cells: box_h },
+    }) { mut v =>
+        if sec_idx < 0 || s.sections[sec_idx.to_u64()].rows.len() == 0u64 {
+            let msg = if s.loading && !s.loaded {
+                "${evotui.spinner_frame(s.spinner_tick)} Loading…"
+            } else {
+                empty_lbl
+            }
+            v.text(msg, tui.TextOptions { foreground: muted, background: pal.bg, width: .Fill })
+        } else {
+            let sec = s.sections[sec_idx.to_u64()]
+            let lim = if sec.rows.len() < cap { sec.rows.len() } else { cap }
+            for ri in 0u64..lim {
+                draw_item_row(mut v, flat_off + ri, sec.rows[ri], s, inner_w)
+            }
+        }
+    }
+}
 
 priv fn draw_secmon_panel(s: PanelState, mut v: tui.View<Msg>) {
     let cols = v.width()
+    let rows = v.height()
     let pal = s.pal
-    let body_hue = if s.sections.len() > 0u64 { tone_color(pal, s.sections[0u64].hue_tone) } else { tone_color(pal, s.accent_hint) }
+    let muted = evotui.muted_text(pal)
+    let inner_w: u16 = if cols > 4u16 { cols - 4u16 } else { 20u16 }
     let scroll_w: u16 = if cols > 5u16 { cols - 5u16 } else { 20u16 }
+
+    let (fleet_si, fleet_off) = secmon_section_slot(s, "Fleet Targets")
+    let (apps_si, apps_off) = secmon_section_slot(s, "App Hosts")
+    let (find_si, find_off) = secmon_section_slot(s, "Findings")
+
+    let fleet_hue = if fleet_si >= 0 { tone_color(pal, s.sections[fleet_si.to_u64()].hue_tone) } else { pal.cyan }
+    let apps_hue = if apps_si >= 0 { tone_color(pal, s.sections[apps_si.to_u64()].hue_tone) } else { pal.blue }
+    let find_hue = if find_si >= 0 { tone_color(pal, s.sections[find_si.to_u64()].hue_tone) } else { tone_color(pal, s.accent_hint) }
+
+    let n_fleet: u64 = if fleet_si >= 0 { s.sections[fleet_si.to_u64()].rows.len() } else { 0u64 }
+    let n_apps: u64 = if apps_si >= 0 { s.sections[apps_si.to_u64()].rows.len() } else { 0u64 }
+    let n_find: u64 = if find_si >= 0 { s.sections[find_si.to_u64()].rows.len() } else { 0u64 }
+
+    let min_find_h: u16 = if rows >= 24u16 { 7u16 } else if rows >= 18u16 { 5u16 } else { 4u16 }
+    let avail_top: u16 = if rows > min_find_h { rows - min_find_h } else { 6u16 }
+    let want_fleet: u16 = if n_fleet == 0u64 { 3u16 } else { n_fleet.to_u16() + 2u16 }
+    let want_apps: u16 = if n_apps == 0u64 { 3u16 } else { n_apps.to_u16() + 2u16 }
+
+    let fleet_h: u16 = 3u16
+    let apps_h: u16 = 3u16
+    if want_fleet + want_apps <= avail_top {
+        fleet_h = want_fleet
+        apps_h = want_apps
+    } else {
+        let half = avail_top / 2u16
+        if want_fleet <= half {
+            fleet_h = want_fleet
+            apps_h = if avail_top > fleet_h + 3u16 { avail_top - fleet_h } else { 3u16 }
+        } else if want_apps <= avail_top - half {
+            apps_h = want_apps
+            fleet_h = if avail_top > apps_h + 3u16 { avail_top - apps_h } else { 3u16 }
+        } else {
+            fleet_h = if half >= 3u16 { half } else { 3u16 }
+            apps_h = if avail_top > fleet_h + 3u16 { avail_top - fleet_h } else { 3u16 }
+        }
+    }
 
     v.col_keyed("panel_root", tui.Box {
         background: pal.bg,
         width: .Fill,
         height: .Fill,
     }) { mut v =>
-        draw_info_sections_body(mut v, s, body_hue, scroll_w, true)
+        draw_secmon_static_section(
+            mut v,
+            "secmon_fleet",
+            fleet_si,
+            fleet_off,
+            s,
+            fleet_hue,
+            s.focused_section == 0u8,
+            fleet_h,
+            inner_w,
+            "No fleet targets",
+        )
+        draw_secmon_static_section(
+            mut v,
+            "secmon_apps",
+            apps_si,
+            apps_off,
+            s,
+            apps_hue,
+            s.focused_section == 1u8,
+            apps_h,
+            inner_w,
+            "No app hosts",
+        )
+
+        v.col_keyed("panel_body", tui.Box {
+            background: pal.bg,
+            border: .Rounded,
+            border_color: evotui.border_color(pal, find_hue, s.focused_section == 2u8),
+            padding: tui.Insets.x(1u8),
+            width: .Fill,
+            height: .Fill,
+        }) { mut v =>
+            if find_si < 0 || n_find == 0u64 {
+                v.col(tui.Box {
+                    background: pal.bg,
+                    width: .Fill,
+                    height: .Fill,
+                    justify: .Center,
+                    align: .Center,
+                }) { mut v =>
+                    let msg = if s.loading && !s.loaded {
+                        "${evotui.spinner_frame(s.spinner_tick)} Loading Findings…"
+                    } else if s.error.len() > 0u64 {
+                        s.error.clone()
+                    } else {
+                        "No findings"
+                    }
+                    let col = if s.error.len() > 0u64 { pal.urgent } else { muted }
+                    v.text(msg, tui.TextOptions { foreground: col, background: pal.bg, width: .Fill, align: .Center })
+                }
+            } else {
+                let fsec = s.sections[find_si.to_u64()]
+                v.scroll("panel_scroll", tui.Scroll {
+                    background: pal.bg,
+                    offset_y: s.scroll,
+                    width: .Fill,
+                    height: .Fill,
+                    scrollbar: true,
+                }) { mut v =>
+                    v.col_keyed("panel_rows", tui.Box {
+                        background: pal.bg,
+                        width: .Fill,
+                        height: .Hug,
+                    }) { mut v =>
+                        for ri in 0u64..fsec.rows.len() {
+                            draw_item_row(mut v, find_off + ri, fsec.rows[ri], s, scroll_w)
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
-// ---- 5. Calendar Panel (`PANEL_CALENDAR`) — Crisp 7-Column Mon–Sun Grid ----
+// ---- 5. Calendar Panel (`PANEL_CALENDAR`) — Large Block Clock + 7-Column Mon–Sun Grid ----
+
+priv fn cal_big_digit_row(ch: u8, row: u8) -> str {
+    if ch == 48u8 {
+        if row == 0u8 { "█▀█" } else if row == 1u8 { "█ █" } else { "▀▀▀" }
+    } else if ch == 49u8 {
+        if row == 0u8 { " ▀█" } else if row == 1u8 { "  █" } else { "  ▀" }
+    } else if ch == 50u8 {
+        if row == 0u8 { "▀▀█" } else if row == 1u8 { "█▀▀" } else { "▀▀▀" }
+    } else if ch == 51u8 {
+        if row == 0u8 { "▀▀█" } else if row == 1u8 { "▀▀█" } else { "▀▀▀" }
+    } else if ch == 52u8 {
+        if row == 0u8 { "█ █" } else if row == 1u8 { "▀▀█" } else { "  ▀" }
+    } else if ch == 53u8 {
+        if row == 0u8 { "█▀▀" } else if row == 1u8 { "▀▀█" } else { "▀▀▀" }
+    } else if ch == 54u8 {
+        if row == 0u8 { "█▀▀" } else if row == 1u8 { "█▀█" } else { "▀▀▀" }
+    } else if ch == 55u8 {
+        if row == 0u8 { "▀▀█" } else if row == 1u8 { "  █" } else { "  ▀" }
+    } else if ch == 56u8 {
+        if row == 0u8 { "█▀█" } else if row == 1u8 { "█▀█" } else { "▀▀▀" }
+    } else if ch == 57u8 {
+        if row == 0u8 { "█▀█" } else if row == 1u8 { "▀▀█" } else { "▀▀▀" }
+    } else if ch == 58u8 {
+        if row == 0u8 { "▄" } else if row == 1u8 { "▄" } else { " " }
+    } else {
+        if row == 1u8 { "▀▀▀" } else { "   " }
+    }
+}
+
+priv fn render_cal_big_clock_row(time_str: str, row: u8) -> str {
+    let out = ""
+    for i in 0u64..time_str.len() {
+        if i > 0u64 { out.push(" ") }
+        out.push(cal_big_digit_row(time_str.byte(i), row))
+    }
+    out
+}
 
 priv fn cal_pad_day(day: i64, cell_w: u16) -> str {
     let ds = if day < 10 { " ${day}" } else { "${day}" }
@@ -851,6 +1049,15 @@ priv fn draw_calendar_panel(s: PanelState, mut v: tui.View<Msg>) {
     let diy = if s.extra_i64_b > 0 { s.extra_i64_b } else { 365 }
     let yr_pct: i64 = if doy > 0 { (doy * 100 + diy / 2) / diy } else { 0 }
 
+    let clk_txt = if s.clock_text.len() > 0u64 { s.clock_text.clone() } else { "--:--" }
+    let use_big_clock = rows >= 18u16 && inner_w >= 20u16
+    let clock_box_h: u16 = if use_big_clock { 6u16 } else { 3u16 }
+    let cal_avail_h: u16 = if rows > clock_box_h { rows - clock_box_h } else { 10u16 }
+    let show_year_bar = cal_avail_h >= 13u16 && s.extra_str_a.len() > 0u64
+    let hdr_focused = s.focused_section == 0u8
+    let body_focused = s.focused_section == 1u8
+    let cal_hue = pal.cyan
+
     v.col_keyed("panel_root", tui.Box {
         background: pal.bg,
         width: .Fill,
@@ -859,7 +1066,37 @@ priv fn draw_calendar_panel(s: PanelState, mut v: tui.View<Msg>) {
         v.col_keyed("panel_header", tui.Box {
             background: pal.bg,
             border: .Rounded,
-            border_color: evotui.border_color(pal, hue, true),
+            border_color: evotui.border_color(pal, hue, hdr_focused),
+            padding: tui.Insets.x(1u8),
+            width: .Fill,
+            height: .Fixed { cells: clock_box_h },
+        }) { mut v =>
+            if use_big_clock {
+                v.spacer(.Fill, .Fixed { cells: 1u16 })
+                for r in 0u8..3u8 {
+                    v.text(render_cal_big_clock_row(clk_txt, r), tui.TextOptions {
+                        foreground: hue,
+                        background: pal.bg,
+                        width: .Fill,
+                        align: .Center,
+                        bold: true,
+                    })
+                }
+            } else {
+                v.text(clk_txt, tui.TextOptions {
+                    foreground: hue,
+                    background: pal.bg,
+                    width: .Fill,
+                    align: .Center,
+                    bold: true,
+                })
+            }
+        }
+
+        v.col_keyed("panel_body", tui.Box {
+            background: pal.bg,
+            border: .Rounded,
+            border_color: evotui.border_color(pal, cal_hue, body_focused),
             padding: tui.Insets.x(1u8),
             width: .Fill,
             height: .Fill,
@@ -905,7 +1142,7 @@ priv fn draw_calendar_panel(s: PanelState, mut v: tui.View<Msg>) {
             }
 
             // Optional Year progress & weekday strip when height permits
-            if rows >= 14u16 && s.extra_str_a.len() > 0u64 {
+            if show_year_bar {
                 v.spacer(.Fill, .Fixed { cells: 1u16 })
                 let bar_cells: u64 = if inner_w >= 46u16 { 10u64 } else { 6u64 }
                 let (b_fill, b_empty) = evotui.meter_bar(yr_pct.to_f64(), bar_cells)
@@ -942,7 +1179,7 @@ priv fn draw_calendar_panel(s: PanelState, mut v: tui.View<Msg>) {
                     background: pal.bg,
                     width: .Fixed { cells: grid_w },
                     height: .Hug,
-                    gap: if rows >= 22u16 { 1u8 } else { 0u8 },
+                    gap: if cal_avail_h >= 21u16 { 1u8 } else { 0u8 },
                 }) { mut v =>
                     // Weekday column headers
                     v.row_keyed("cal_dow_hdr", tui.Box {
@@ -1072,8 +1309,8 @@ pub fn paint_info_fieldsets(
     let pal = s.pal
 
     if s.panel == PANEL_CALENDAR {
-        let right = if s.subtitle.len() > 0u64 { s.subtitle.clone() } else { "${s.clock_text} · ${s.date_text}" }
-        paint_section_fieldset(decl, laid, mut grid, "panel_header", 1u64, "Calendar", right, pal.accent, true, pal)
+        paint_section_fieldset(decl, laid, mut grid, "panel_header", 1u64, "Clock", "", pal.accent, s.focused_section == 0u8, pal)
+        paint_section_fieldset(decl, laid, mut grid, "panel_body", 2u64, "Calendar", "", pal.cyan, s.focused_section == 1u8, pal)
         return
     }
 
@@ -1087,22 +1324,27 @@ pub fn paint_info_fieldsets(
     }
 
     if s.panel == PANEL_WEATHER {
-        paint_section_fieldset(decl, laid, mut grid, "panel_header", 1u64, "Weather", s.subtitle.clone(), pal.yellow, s.focused_section == 0u8, pal)
+        paint_section_fieldset(decl, laid, mut grid, "panel_header", 1u64, "Weather", "", pal.yellow, s.focused_section == 0u8, pal)
         let body_right = if s.sections.len() > 0u64 { s.sections[0u64].subtitle.clone() } else { "" }
         let body_title = panel_body_notch_title(decl, laid, "panel_body", 2u64, "Forecast", body_right.clone(), s.subview_depth)
         paint_section_fieldset(decl, laid, mut grid, "panel_body", 2u64, body_title, body_right, pal.cyan, s.focused_section == 1u8, pal)
         if grid.rows >= 18u64 {
-            let radar_right = if s.radar.ok { "Live · 25/50/100km" } else { "25/50/100km" }
-            paint_section_fieldset(decl, laid, mut grid, "panel_radar", 3u64, "Radar", radar_right, pal.blue, false, pal)
+            paint_section_fieldset(decl, laid, mut grid, "panel_radar", 3u64, "Radar", "", pal.blue, false, pal)
         }
         return
     }
 
     if s.panel == PANEL_SECMON {
-        let body_hue = if s.sections.len() > 0u64 { tone_color(pal, s.sections[0u64].hue_tone) } else { tone_color(pal, s.accent_hint) }
-        let raw_body_title = if s.sections.len() > 0u64 { s.sections[0u64].title.clone() } else { "Findings" }
-        let body_title = panel_body_notch_title(decl, laid, "panel_body", 1u64, raw_body_title, "", s.subview_depth)
-        paint_section_fieldset(decl, laid, mut grid, "panel_body", 1u64, body_title, "", body_hue, true, pal)
+        let (fleet_si, _) = secmon_section_slot(s, "Fleet Targets")
+        let (apps_si, _) = secmon_section_slot(s, "App Hosts")
+        let (find_si, _) = secmon_section_slot(s, "Findings")
+        let fleet_hue = if fleet_si >= 0 { tone_color(pal, s.sections[fleet_si.to_u64()].hue_tone) } else { pal.cyan }
+        let apps_hue = if apps_si >= 0 { tone_color(pal, s.sections[apps_si.to_u64()].hue_tone) } else { pal.blue }
+        let find_hue = if find_si >= 0 { tone_color(pal, s.sections[find_si.to_u64()].hue_tone) } else { tone_color(pal, s.accent_hint) }
+        paint_section_fieldset(decl, laid, mut grid, "secmon_fleet", 1u64, "Fleet Targets", "", fleet_hue, s.focused_section == 0u8, pal)
+        paint_section_fieldset(decl, laid, mut grid, "secmon_apps", 2u64, "App Hosts", "", apps_hue, s.focused_section == 1u8, pal)
+        let find_title = panel_body_notch_title(decl, laid, "panel_body", 3u64, "Findings", "", s.subview_depth)
+        paint_section_fieldset(decl, laid, mut grid, "panel_body", 3u64, find_title, "", find_hue, s.focused_section == 2u8, pal)
         return
     }
 
@@ -1223,12 +1465,16 @@ test "info panels BTC, SPCX, Weather, Calendar, Security audit cleanly at standa
     let (e_wx, f_wx) = render_info_frame(wx, 62u16, 24u16)
     assert e_wx == 0u64
     assert f_wx.contains("¹Weather")
+    assert !f_wx.contains("Derby · Overcast")
+    assert !f_wx.contains("24h Hourly Temp")
+    assert !f_wx.contains("Lo 5°C")
+    assert !f_wx.contains("25/50/100km")
     assert f_wx.contains("²Forecast")
     assert !f_wx.contains("? help")
     let (e_wx_n, _) = render_info_frame(wx, 42u16, 16u16)
     assert e_wx_n == 0u64
 
-    // 4. Calendar panel (7-column Mon-Sun grid with ISO weeks & today pill)
+    // 4. Calendar panel (large block clock + 7-column Mon-Sun grid with ISO weeks & today pill)
     let cal = empty_state(PANEL_CALENDAR, info_test_paths(), pal.clone())
     cal.loading = false
     cal.loaded = true
@@ -1245,7 +1491,10 @@ test "info panels BTC, SPCX, Weather, Calendar, Security audit cleanly at standa
     cal.extra_i64_b = 365
     let (e_cal, f_cal) = render_info_frame(cal, 60u16, 22u16)
     assert e_cal == 0u64
-    assert f_cal.contains("¹Calendar")
+    assert f_cal.contains("¹Clock")
+    assert f_cal.contains("²Calendar")
+    assert f_cal.contains("█▀█")
+    assert !f_cal.contains("05:15 · Dec 26, 2026")
     assert f_cal.contains("Mo")
     assert f_cal.contains("Su")
     assert f_cal.contains("December 2026")
@@ -1253,33 +1502,31 @@ test "info panels BTC, SPCX, Weather, Calendar, Security audit cleanly at standa
     let (e_cal_n, _) = render_info_frame(cal, 36u16, 14u16)
     assert e_cal_n == 0u64
 
-    // 5. Security panel (2x4 Cloudflare-style summary grid + action chips + severity badges)
+    // 5. Security panel (¹Fleet Targets, ²App Hosts, ³Findings)
     let sec = empty_state(PANEL_SECMON, info_test_paths(), pal.clone())
     sec.loading = false
     sec.loaded = true
     sec.accent_hint = TONE_YELLOW
     sec.subtitle = ""
-    sec.kpis.push(make_kpi("Severe", "0", TONE_GREEN))
-    sec.kpis.push(make_kpi("Warn", "31", TONE_YELLOW))
-    sec.kpis.push(make_kpi("Low", "20", TONE_BLUE))
-    sec.kpis.push(make_kpi("Attacks", "926/24h", TONE_ORANGE))
-    sec.kpis.push(make_kpi("Hosts", "14", TONE_FG))
-    sec.kpis.push(make_kpi("Net", "19/21", TONE_CYAN))
-    sec.kpis.push(make_kpi("Audit", "8 open", TONE_YELLOW))
-    sec.kpis.push(make_kpi("Checked", "Dec 24 19:50", TONE_MUTED))
+    let t_rows: Vec<RowItem> = [
+        make_row("https://secmon.example/security#network", "󰄬", "network", "19/21 online", "OK", TONE_GREEN, "url", false, false),
+    ]
+    let a_rows: Vec<RowItem> = [
+        make_row("https://secmon.example/security#apps", "󰄬", "ads-labels", "clean", "OK", TONE_GREEN, "url", false, false),
+    ]
     let f_rows: Vec<RowItem> = [
         make_row("https://secmon.example/security#audit", "󰀦", "Shared SSH key links fleet hosts", "audit", "WARN", TONE_YELLOW, "url", false, false),
         make_row("https://secmon.example/security#node-a", "󰀪", "Critical kernel alert", "node-a", "CRIT", TONE_URGENT, "url", true, false),
     ]
-    let t_rows: Vec<RowItem> = [
-        make_row("https://secmon.example/security#network", "󰄬", "network", "19/21 online", "OK", TONE_GREEN, "url", false, false),
-    ]
-    sec.sections.push(make_section("Findings", "2", TONE_YELLOW, move f_rows))
     sec.sections.push(make_section("Fleet Targets", "1", TONE_CYAN, move t_rows))
+    sec.sections.push(make_section("App Hosts", "1", TONE_BLUE, move a_rows))
+    sec.sections.push(make_section("Findings", "2", TONE_YELLOW, move f_rows))
     let (e_sec, f_sec) = render_info_frame(sec.clone(), 50u16, 24u16)
     assert e_sec == 0u64
     assert !f_sec.contains("¹Security")
-    assert f_sec.contains("¹Findings")
+    assert f_sec.contains("¹Fleet Targets")
+    assert f_sec.contains("²App Hosts")
+    assert f_sec.contains("³Findings")
     assert f_sec.contains("CRIT")
     assert f_sec.contains("WARN")
     assert !f_sec.contains("? help")
