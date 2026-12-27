@@ -1060,10 +1060,116 @@ priv fn draw_cloudflare_panel(mut v: tui.View<Msg>, s: DashTuiState, focused: bo
     }
 }
 
+// ---- Security Section (2x4 summary table matching Cloudflare) ----
+
+priv struct SecSummaryCell {
+    pub key: str,
+    pub label: str,
+    pub value: str,
+    pub col: tui.Color,
+    pub bold: bool,
+    pub url: str,
+}
+
+priv fn draw_sec_summary_cell(mut v: tui.View<Msg>, cell: SecSummaryCell, pal: evotui.TuiPalette) {
+    let muted = muted_text_color(pal)
+    let cell_bg = tui.Color.default()
+    v.row_keyed(cell.key, tui.Box {
+        background: pal.bg,
+        hover_background: hover_row_bg(pal),
+        width: .FillWeight { weight: 1u8 },
+        height: .Fixed { cells: 1u16 },
+        justify: .SpaceBetween,
+        gap: 1u8,
+    }) { mut v =>
+        if cell.url.len() > 0u64 {
+            v.on_click(Msg.OpenUrl { url: cell.url.clone() })
+        }
+        v.text(cell.label, tui.TextOptions { foreground: muted, background: cell_bg })
+        v.text(cell.value, tui.TextOptions { foreground: cell.col, background: cell_bg, bold: cell.bold })
+    }
+}
+
+priv fn draw_security_panel(mut v: tui.View<Msg>, s: DashTuiState, focused: bool, est_w: u16) {
+    let pal = s.pal
+    let muted = muted_text_color(pal)
+    let sec = s.security
+    let hue = sec_border_hue(sec, pal)
+    let inner_w: u16 = if est_w > 4u16 { est_w - 4u16 } else { 24u16 }
+    let two_col = inner_w >= 38u16
+    let base_url = sec_report_url(s)
+    let net_url = "${base_url}#network"
+    let audit_url = "${base_url}#audit"
+
+    v.col_keyed("sec_panel", tui.Box {
+        background: pal.bg,
+        border: .Rounded,
+        border_color: evotui.border_color(pal, hue, focused),
+        padding: tui.Insets.x(1u8),
+        width: .Fill,
+        height: .Hug,
+    }) { mut v =>
+        if !sec.ok {
+            v.text("Security cache unavailable", tui.TextOptions { foreground: muted, background: pal.bg, width: .Fill })
+            return
+        }
+
+        let sev_col = if sec.severe > 0 { pal.urgent } else { pal.green }
+        let warn_col = if sec.warn > 0 { pal.yellow } else { pal.green }
+        let low_col = if sec.low > 0 { pal.blue } else { muted }
+        let atk_col = if sec.attacks_24h > 0 { pal.orange } else { muted }
+        let net_val = if sec.has_net { "${sec.net_online}/${sec.net_total}" } else { "—" }
+        let net_col = if !sec.has_net { muted } else if sec.net_online == sec.net_total { pal.green } else { pal.cyan }
+        let (au_val, au_col, au_bold) = if !sec.has_audit {
+            ("—", muted, false)
+        } else if !sec.audit_ok {
+            ("failed", pal.urgent, true)
+        } else if sec.audit_findings > 0 {
+            ("${sec.audit_findings} open", pal.yellow, true)
+        } else {
+            ("clean", pal.green, true)
+        }
+        let chk_val = if sec.checked.len() > 0u64 { sec.checked.clone() } else { "—" }
+
+        let c_sev = SecSummaryCell { key: "sec_s_sev", label: "Severe", value: "${sec.severe}", col: sev_col, bold: true, url: base_url.clone() }
+        let c_warn = SecSummaryCell { key: "sec_s_warn", label: "Warn", value: "${sec.warn}", col: warn_col, bold: true, url: base_url.clone() }
+        let c_low = SecSummaryCell { key: "sec_s_low", label: "Low", value: "${sec.low}", col: low_col, bold: sec.low > 0, url: base_url.clone() }
+        let c_atk = SecSummaryCell { key: "sec_s_atk", label: "Attacks", value: "${format_commas(sec.attacks_24h)}/24h", col: atk_col, bold: sec.attacks_24h > 0, url: base_url.clone() }
+        let c_hosts = SecSummaryCell { key: "sec_s_hosts", label: "Hosts", value: "${sec.hosts}", col: pal.fg, bold: true, url: base_url.clone() }
+        let c_net = SecSummaryCell { key: "sec_s_net", label: "Net", value: net_val, col: net_col, bold: sec.has_net, url: net_url }
+        let c_audit = SecSummaryCell { key: "sec_s_audit", label: "Audit", value: au_val, col: au_col, bold: au_bold, url: audit_url }
+        let c_chk = SecSummaryCell { key: "sec_s_chk", label: "Checked", value: chk_val, col: muted, bold: false, url: base_url }
+
+        if two_col {
+            v.row_keyed("sec_sum_0", tui.Box { background: pal.bg, width: .Fill, height: .Fixed { cells: 1u16 }, gap: 3u8 }) { mut v =>
+                draw_sec_summary_cell(mut v, c_sev, pal)
+                draw_sec_summary_cell(mut v, c_warn, pal)
+            }
+            v.row_keyed("sec_sum_1", tui.Box { background: pal.bg, width: .Fill, height: .Fixed { cells: 1u16 }, gap: 3u8 }) { mut v =>
+                draw_sec_summary_cell(mut v, c_low, pal)
+                draw_sec_summary_cell(mut v, c_atk, pal)
+            }
+            v.row_keyed("sec_sum_2", tui.Box { background: pal.bg, width: .Fill, height: .Fixed { cells: 1u16 }, gap: 3u8 }) { mut v =>
+                draw_sec_summary_cell(mut v, c_hosts, pal)
+                draw_sec_summary_cell(mut v, c_net, pal)
+            }
+            v.row_keyed("sec_sum_3", tui.Box { background: pal.bg, width: .Fill, height: .Fixed { cells: 1u16 }, gap: 3u8 }) { mut v =>
+                draw_sec_summary_cell(mut v, c_audit, pal)
+                draw_sec_summary_cell(mut v, c_chk, pal)
+            }
+        } else {
+            draw_sec_summary_cell(mut v, c_sev, pal)
+            draw_sec_summary_cell(mut v, c_warn, pal)
+            draw_sec_summary_cell(mut v, c_atk, pal)
+            draw_sec_summary_cell(mut v, c_audit, pal)
+        }
+    }
+}
+
 // ---- Help Modal Overlay (`?`, matching evotop-tui) ----
 
 priv const HELP_KEYS: [str; 8] = [
-    "1-6 / Tab",
+    "1-7 / Tab",
     "Enter / o",
     "Click",
     "n / p",
@@ -1074,7 +1180,7 @@ priv const HELP_KEYS: [str; 8] = [
 ]
 
 priv const HELP_DESCS: [str; 8] = [
-    "Focus section (stores, apps, scraping, AI, CF)",
+    "Focus section (stores, apps, scraping, AI, CF, sec)",
     "Open focused section in Brave (--app)",
     "Open clicked metric or section link",
     "Step visible Shopify stores",
@@ -1146,7 +1252,7 @@ pub fn draw_dash(s: DashTuiState, mut v: tui.View<Msg>) {
             let left_w: u16 = cols / 2u16
             let right_w: u16 = if cols > left_w + 1u16 { cols - left_w - 1u16 } else { left_w }
             let mon_each_w: u16 = (right_w - 1u16) / 2u16
-            let right_fixed: u16 = 19u16
+            let right_fixed: u16 = 25u16
             let left_overhead = stores_column_height(s, s0_opt, s1_opt, solo, left_w, 0u16, 0u16)
             let store_cnt: u16 = if !solo && s1_opt.is_some() { 2u16 } else { 1u16 }
 
@@ -1215,6 +1321,7 @@ pub fn draw_dash(s: DashTuiState, mut v: tui.View<Msg>) {
                             }
                             draw_ai_panel(mut v, s, s.focused_section == SECTION_AI, s_right_w)
                             draw_cloudflare_panel(mut v, s, s.focused_section == SECTION_CLOUDFLARE, s_right_w, cf_ch)
+                            draw_security_panel(mut v, s, s.focused_section == SECTION_SECURITY, s_right_w)
                         }
                     }
                 }
@@ -1253,6 +1360,7 @@ pub fn draw_dash(s: DashTuiState, mut v: tui.View<Msg>) {
                         }
                         draw_ai_panel(mut v, s, s.focused_section == SECTION_AI, right_w)
                         draw_cloudflare_panel(mut v, s, s.focused_section == SECTION_CLOUDFLARE, right_w, cf_ch)
+                        draw_security_panel(mut v, s, s.focused_section == SECTION_SECURITY, right_w)
                     }
                 }
             }
@@ -1260,7 +1368,7 @@ pub fn draw_dash(s: DashTuiState, mut v: tui.View<Msg>) {
             // ---- MEDIUM / HALF-SCREEN LAYOUT (100 <= cols < 152, e.g. 122x32) ----
             let half_w: u16 = (cols - 1u16) / 2u16
             let mon_each_w: u16 = if half_w > 1u16 { (half_w - 1u16) / 2u16 } else { half_w }
-            let right_fixed: u16 = 19u16
+            let right_fixed: u16 = 25u16
             let left_overhead = stores_column_height(s, s0_opt, s1_opt, solo, half_w, 0u16, 0u16)
             let store_cnt: u16 = if !solo && s1_opt.is_some() { 2u16 } else { 1u16 }
             let store_ch: u16 = if avail_h > left_overhead + store_cnt * 8u16 {
@@ -1327,6 +1435,7 @@ pub fn draw_dash(s: DashTuiState, mut v: tui.View<Msg>) {
                             }
                             draw_ai_panel(mut v, s, s.focused_section == SECTION_AI, s_half_w)
                             draw_cloudflare_panel(mut v, s, s.focused_section == SECTION_CLOUDFLARE, s_half_w, cf_ch)
+                            draw_security_panel(mut v, s, s.focused_section == SECTION_SECURITY, s_half_w)
                         }
                     }
                 }
@@ -1365,6 +1474,7 @@ pub fn draw_dash(s: DashTuiState, mut v: tui.View<Msg>) {
                         }
                         draw_ai_panel(mut v, s, s.focused_section == SECTION_AI, half_w)
                         draw_cloudflare_panel(mut v, s, s.focused_section == SECTION_CLOUDFLARE, half_w, cf_ch)
+                        draw_security_panel(mut v, s, s.focused_section == SECTION_SECURITY, half_w)
                     }
                 }
             }
@@ -1400,6 +1510,7 @@ pub fn draw_dash(s: DashTuiState, mut v: tui.View<Msg>) {
                     draw_scraping_panel(mut v, s, s.focused_section == SECTION_SCRAPING, eff_w)
                     draw_ai_panel(mut v, s, s.focused_section == SECTION_AI, eff_w)
                     draw_cloudflare_panel(mut v, s, s.focused_section == SECTION_CLOUDFLARE, eff_w, cf_ch)
+                    draw_security_panel(mut v, s, s.focused_section == SECTION_SECURITY, eff_w)
                 }
             }
         }

@@ -229,6 +229,13 @@ pub struct Model {
     pub wave_path: str,
     pub wave_loaded_path: str,
     pub viz: Vec<f64>,
+    pub viz_smooth: Vec<f64> = [],
+    pub viz_ripples_r: Vec<f64> = [],
+    pub viz_ripples_a: Vec<f64> = [],
+    pub viz_bass_ema: f64 = 0.0,
+    pub viz_beat: f64 = 0.0,
+    pub viz_beat_cd: u8 = 0u8,
+    pub viz_gain: f64 = 1.0,
     pub arts: Vec<ArtImage>,
     pub evicted_ids: Vec<u32>,
     pub art_placed: bool,
@@ -1697,6 +1704,34 @@ pub fn sync_track_waveform(mut s: Model) needs { std.sys.Fs, std.sys.Unix, std.s
     }
 }
 
+@budget(max_heap_allocs: 0)
+pub fn shape_viz_bin(raw: f64, idx: u64, total: u64, gain: f64, beat: f64) -> f64 {
+    if raw != raw || raw <= 0.0 {
+        return 0.0
+    }
+    let ft = if total > 1u64 { idx.to_f64() / (total - 1u64).to_f64() } else { 0.0 }
+    // Gentle parabolic mid-boost so vocals/synths dance alongside bass & hi-hats
+    let mid_d = 2.0 * ft - 1.0
+    let tilt = 0.90 + 0.46 * (1.0 - mid_d * mid_d)
+    // Bass-weighted beat punch (strongest on kick/low-mids, subtle shimmer on highs)
+    let beat_lift = beat * (0.16 * (1.0 - ft * 0.65))
+    let scaled = raw * gain * tilt + beat_lift
+    let clamped = if scaled <= 0.0 { 0.0 } else if scaled >= 1.0 { 1.0 } else { scaled }
+    let curved = std.f64.pow(clamped, 0.84)
+    if curved < 0.025 { 0.0 } else if curved > 1.0 { 1.0 } else { curved }
+}
+
+pub fn reset_viz_state(mut s: Model) {
+    s.viz.clear()
+    s.viz_smooth.clear()
+    s.viz_ripples_r.clear()
+    s.viz_ripples_a.clear()
+    s.viz_bass_ema = 0.0
+    s.viz_beat = 0.0
+    s.viz_beat_cd = 0u8
+    s.viz_gain = 1.0
+}
+
 pub fn apply_viz(mut s: Model, data: std.json.Value) -> bool {
     let levels: Vec<f64> = []
     match data.get_view("levels") {
@@ -1716,10 +1751,11 @@ pub fn apply_viz(mut s: Model, data: std.json.Value) -> bool {
         },
         .None => {},
     }
-    let changed = levels.len() != s.viz.len()
+    let n = levels.len()
+    let changed = n != s.viz.len() || s.viz_beat > 0.01 || s.viz_ripples_r.len() > 0u64
     if !changed {
         loop (i: u64 = 0u64) {
-            if i >= levels.len() {
+            if i >= n {
                 break
             }
             if levels[i] != s.viz[i] {
@@ -1727,6 +1763,104 @@ pub fn apply_viz(mut s: Model, data: std.json.Value) -> bool {
                 break
             }
             continue(i + 1u64)
+        }
+    }
+
+    if n > 0u64 {
+        // 1. Beat onset detector on low-frequency kick/sub-bass bins
+        let bass_n = if n >= 6u64 { n / 6u64 } else { 1u64 }
+        let bass_sum = 0.0
+        let frame_peak = 0.0
+        for i in 0u64..n {
+            let v = levels[i]
+            if v == v && v > 0.0 {
+                if i < bass_n { bass_sum += v }
+                if v > frame_peak { frame_peak = v }
+            }
+        }
+        let bass_now = bass_sum / bass_n.to_f64()
+        if s.viz_bass_ema <= 0.0001 {
+            s.viz_bass_ema = bass_now
+        } else {
+            s.viz_bass_ema = s.viz_bass_ema * 0.84 + bass_now * 0.16
+        }
+        if s.viz_beat_cd > 0u8 {
+            s.viz_beat_cd = s.viz_beat_cd - 1u8
+        }
+        let flux = bass_now - s.viz_bass_ema * 1.12
+        let next_beat = s.viz_beat * 0.78
+        if flux > 0.025 && bass_now > 0.08 {
+            let hit = flux * 4.2
+            let hit_c = if hit > 1.0 { 1.0 } else { hit }
+            if hit_c > next_beat { next_beat = hit_c }
+            if s.viz_beat_cd == 0u8 && hit_c > 0.22 {
+                // Spawn a smooth expanding beat ripple from the playhead
+                if s.viz_ripples_r.len() >= 4u64 {
+                    let nr: Vec<f64> = []
+                    let na: Vec<f64> = []
+                    for ri in 1u64..s.viz_ripples_r.len() {
+                        nr.push(s.viz_ripples_r[ri])
+                        na.push(s.viz_ripples_a[ri])
+                    }
+                    s.viz_ripples_r = nr
+                    s.viz_ripples_a = na
+                }
+                s.viz_ripples_r.push(0.0)
+                s.viz_ripples_a.push(hit_c)
+                s.viz_beat_cd = 4u8
+                changed = true
+            }
+        }
+        s.viz_beat = if next_beat < 0.01 { 0.0 } else { next_beat }
+
+        // Advance active beat ripples smoothly outward
+        if s.viz_ripples_r.len() > 0u64 {
+            let nr: Vec<f64> = []
+            let na: Vec<f64> = []
+            for ri in 0u64..s.viz_ripples_r.len() {
+                let r2 = s.viz_ripples_r[ri] + 0.036
+                let a2 = s.viz_ripples_a[ri] * 0.91
+                if a2 >= 0.035 && r2 <= 1.15 {
+                    nr.push(r2)
+                    na.push(a2)
+                }
+            }
+            s.viz_ripples_r = nr
+            s.viz_ripples_a = na
+            changed = true
+        }
+
+        // 2. Gentle adaptive auto-gain so quiet intros and loud drops stay balanced
+        if frame_peak > 0.02 {
+            let want_raw = 0.76 / frame_peak
+            let want = if want_raw < 0.95 { 0.95 } else if want_raw > 2.25 { 2.25 } else { want_raw }
+            if want < s.viz_gain {
+                s.viz_gain = s.viz_gain * 0.75 + want * 0.25
+            } else {
+                s.viz_gain = s.viz_gain * 0.96 + want * 0.04
+            }
+        }
+
+        // 3. Temporal smoothing (snappy attack, liquid release) so dots flow instead of flickering
+        if s.viz_smooth.len() != n {
+            s.viz_smooth.clear()
+            for i in 0u64..n {
+                s.viz_smooth.push(shape_viz_bin(levels[i], i, n, s.viz_gain, s.viz_beat))
+            }
+        } else {
+            for i in 0u64..n {
+                let target = shape_viz_bin(levels[i], i, n, s.viz_gain, s.viz_beat)
+                let prev = s.viz_smooth[i]
+                let next = if target >= prev {
+                    prev * 0.42 + target * 0.58
+                } else {
+                    prev * 0.78 + target * 0.22
+                }
+                if (next - prev) > 0.004 || (prev - next) > 0.004 {
+                    changed = true
+                }
+                s.viz_smooth[i] = next
+            }
         }
     }
     s.viz = levels
