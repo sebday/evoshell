@@ -555,6 +555,228 @@ pub fn apply_grok_bot_css(theme_path: str, paths: config.Paths) needs { std.sys.
     let _ = atomic_write_text("${paths.state_dir}/grok-bot/theme.css", css, 420u32)
 }
 
+priv fn best_on_color(bg_hex: str) -> str {
+    let bg_rgb = parse_hex_rgb(bg_hex)
+    let cw = contrast_ratio(parse_hex_rgb("#ffffff"), bg_rgb)
+    let cb = contrast_ratio(parse_hex_rgb("#111111"), bg_rgb)
+    if cw >= cb { "#ffffff" } else { "#111111" }
+}
+
+priv fn canonical_hex6(hex: str) -> str {
+    rgb_to_hex(parse_hex_rgb(hex))
+}
+
+pub fn build_photocraft_theme_json(toml_txt: str, theme_name: str) -> str {
+    let c = parse_colors_toml(toml_txt)
+    let bg = canonical_hex6(color_need(c, "background", "#1e1e2e"))
+    let light = is_light_bg(bg.clone())
+    let mantle = canonical_hex6(color_need(c, "mantle", mix_hex(bg.clone(), "#000000", if light { 0.06 } else { 0.18 })))
+    let fg = canonical_hex6(color_need(c, "foreground", if light { "#242424" } else { "#cdd6f4" }))
+    let accent = canonical_hex6(color_need(c, "accent", color_need(c, "color4", "#78adf6")))
+    let red = canonical_hex6(color_need(c, "color1", "#f38ba8"))
+    let green = canonical_hex6(color_need(c, "color2", "#a6e3a1"))
+    let yellow = canonical_hex6(color_need(c, "color3", "#f9e2af"))
+    let info = canonical_hex6(color_need(c, "color4", color_need(c, "color6", accent.clone())))
+
+    let surface_bg = mantle.clone()
+    let surface_canvas = mantle.clone()
+    let surface_chrome = mantle.clone()
+    let surface_panel = bg.clone()
+    let surface_sunken = if light {
+        mix_hex(mantle.clone(), "#000000", 0.04)
+    } else {
+        mix_hex(mantle.clone(), "#000000", 0.18)
+    }
+    let surface_raised = if light {
+        mix_hex(bg.clone(), "#ffffff", 0.55)
+    } else {
+        mix_hex(bg.clone(), fg.clone(), 0.07)
+    }
+    let surface_control = if light {
+        mix_hex(bg.clone(), mantle.clone(), 0.35)
+    } else {
+        mix_hex(bg.clone(), fg.clone(), 0.09)
+    }
+
+    let line_border = mix_hex(bg.clone(), fg.clone(), if light { 0.16 } else { 0.14 })
+    let line_divider = mix_hex(bg.clone(), fg.clone(), if light { 0.12 } else { 0.10 })
+    let line_control_edge = mix_hex(bg.clone(), fg.clone(), if light { 0.28 } else { 0.24 })
+
+    let state_hover = mix_hex(bg.clone(), fg.clone(), if light { 0.08 } else { 0.10 })
+    let state_pressed = mix_hex(bg.clone(), fg.clone(), if light { 0.14 } else { 0.16 })
+
+    let text_muted = mix_hex(fg.clone(), bg.clone(), 0.22)
+    let text_faint = mix_hex(fg.clone(), bg.clone(), 0.42)
+    let text_on_accent = best_on_color(accent.clone())
+    let accent_text = if contrast_ratio(parse_hex_rgb(accent.clone()), parse_hex_rgb(bg.clone())) >= 3.5 {
+        accent.clone()
+    } else {
+        fill_for_label(bg.clone(), accent.clone(), fg.clone())
+    }
+    let close_text = best_on_color(red.clone())
+
+    let display_name = if theme_name.len() > 0u64 {
+        "Evoshell (${theme_name})"
+    } else {
+        "Evoshell"
+    }
+
+    let tokens = std.bytes.Bytes.with_capacity(1024u64)
+    tokens.push_byte(123u8)
+    let pairs: Vec<(str, str)> = [
+        ("accent.border", "${accent}78"),
+        ("accent.soft", "${accent}2e"),
+        ("accent.solid", accent.clone()),
+        ("accent.text", accent_text),
+        ("caption.close_hover", red.clone()),
+        ("caption.close_text", close_text),
+        ("data.scope", mantle.clone()),
+        ("line.border", line_border),
+        ("line.control_edge", line_control_edge),
+        ("line.divider", line_divider),
+        ("state.hover", state_hover),
+        ("state.pressed", state_pressed),
+        ("state.selected", "{accent.soft}"),
+        ("state.selected_hover", "{accent.soft}"),
+        ("surface.background", surface_bg),
+        ("surface.canvas", surface_canvas),
+        ("surface.chrome", surface_chrome),
+        ("surface.control", surface_control),
+        ("surface.panel", surface_panel),
+        ("surface.raised", surface_raised),
+        ("surface.sunken", surface_sunken),
+        ("text.faint", text_faint),
+        ("text.muted", text_muted),
+        ("text.normal", fg),
+        ("text.on_accent", text_on_accent),
+    ]
+    for i in 0u64..pairs.len() {
+        if i > 0u64 { tokens.push_byte(44u8) }
+        tokens.push_str(j_esc(pairs[i].0))
+        tokens.push_byte(58u8)
+        tokens.push_str(j_esc(pairs[i].1))
+    }
+    tokens.push_byte(125u8)
+    let map_json = try { tokens.to_str()? } catch { std.Malformed { .. } => "{}" }
+
+    let compact = "{\"schema\":\"craft-design-theme\",\"schema_version\":1,\"id\":\"evoshell.active\",\"name\":${j_esc(display_name)},\"version\":1,\"variants\":\"both\",\"contrast_intent\":\"standard\",\"seeds\":{\"accent\":${j_esc(accent)},\"neutral\":${j_esc(bg)},\"status\":{\"bad\":${j_esc(red)},\"good\":${j_esc(green)},\"info\":${j_esc(info)},\"warn\":${j_esc(yellow)}}},\"shape\":null,\"light\":${map_json},\"dark\":${map_json},\"apps\":{\"photocraft\":{\"light\":{\"overlay.cursor\":\"#ffffff\"},\"dark\":{\"overlay.cursor\":\"#ffffff\"}}}}"
+    let pretty_opt: Option<str> = try {
+        .Some(std.json.format_pretty(compact.clone())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match pretty_opt {
+        .Some(p) => "${p}\n",
+        .None => "${compact}\n",
+    }
+}
+
+pub fn toml_section_set_text(existing: str, section: str, updates: Vec<(str, str)>) -> str {
+    let header = "[${section}]"
+    let written = Set.new<str>()
+    let out = std.bytes.Bytes.with_capacity(existing.len() + 256u64)
+    let in_sec = false
+    let found_sec = false
+
+    for line in existing.lines() {
+        let trimmed = line.trim_view()
+        if trimmed.len() >= 2u64 && trimmed.byte(0u64) == 91u8 && trimmed.byte(trimmed.len() - 1u64) == 93u8 {
+            if in_sec {
+                for i in 0u64..updates.len() {
+                    if !written.contains(updates[i].0.clone()) {
+                        out.push_str("${updates[i].0} = ${updates[i].1}\n")
+                        let _ = written.insert(updates[i].0.clone())
+                    }
+                }
+            }
+            in_sec = trimmed == header
+            if in_sec { found_sec = true }
+            out.push_str(line)
+            out.push_byte(10u8)
+            continue
+        }
+        if in_sec {
+            let eq_opt: Option<u64> = try { .Some(trimmed.find("=")?) } catch { std.NotFound { .. } => .None }
+            if eq_opt is .Some(eq) {
+                let kv: view str = trimmed[0u64..eq]
+                let k = kv.trim_view().to_owned()
+                let replaced = false
+                for i in 0u64..updates.len() {
+                    if updates[i].0 == k {
+                        out.push_str("${k} = ${updates[i].1}\n")
+                        let _ = written.insert(k.clone())
+                        replaced = true
+                        break
+                    }
+                }
+                if replaced { continue }
+            }
+        }
+        out.push_str(line)
+        out.push_byte(10u8)
+    }
+
+    if in_sec {
+        for i in 0u64..updates.len() {
+            if !written.contains(updates[i].0.clone()) {
+                out.push_str("${updates[i].0} = ${updates[i].1}\n")
+                let _ = written.insert(updates[i].0.clone())
+            }
+        }
+    } else if !found_sec {
+        if existing.len() > 0u64 && !existing.ends_with("\n") {
+            out.push_byte(10u8)
+        }
+        out.push_str("${header}\n")
+        for i in 0u64..updates.len() {
+            out.push_str("${updates[i].0} = ${updates[i].1}\n")
+        }
+    }
+
+    try { out.to_str()? } catch { std.Malformed { .. } => existing.clone() }
+}
+
+pub fn apply_photocraft_theme(theme_path: str, theme_name: str, home: str) needs { std.sys.Fs, sys.SysHost } {
+    let cfg_dir = "${home}/.config/photocraft"
+    if !sys.is_regular_file(sys.stat_meta("/usr/bin/photocraft", true)) && !sys.is_dir(sys.stat_meta(cfg_dir, true)) {
+        return
+    }
+    let toml_txt = read_text_opt("${theme_path}/colors.toml") ?? ""
+    if toml_txt.len() == 0u64 { return }
+
+    let resolved_name = if theme_name.len() > 0u64 {
+        theme_name
+    } else {
+        (read_text_opt("${theme_path}/.theme-name") ?? "").trim_view().to_owned()
+    }
+
+    // 1. Write user theme to the Craft suite library (watched live by craft-theme-watch)
+    let lib_path = "${home}/.config/ArtCraft/themes/library/evoshell.active.json"
+    let theme_json = build_photocraft_theme_json(toml_txt.clone(), resolved_name)
+    let prev_json = read_text_opt(lib_path.clone()) ?? ""
+    if prev_json != theme_json {
+        let _ = atomic_write_text(lib_path, theme_json, 420u32)
+    }
+
+    // 2. Select evoshell.active for PhotoCraft only via its own config.toml
+    //    (leaving ~/.config/ArtCraft/themes/selection.json untouched so WordCraft/VectorCraft stay unaffected)
+    let cfg_path = "${cfg_dir}/config.toml"
+    if read_text_opt(cfg_path.clone()) is .Some(prev_cfg) {
+        let c = parse_colors_toml(toml_txt)
+        let bg = canonical_hex6(color_need(c, "background", "#1e1e2e"))
+        let mode_str = if is_light_bg(bg) { "\"light\"" } else { "\"dark\"" }
+        let updates: Vec<(str, str)> = [
+            ("appearanceMode", mode_str),
+            ("darkTheme", "\"evoshell.active\""),
+            ("lightTheme", "\"evoshell.active\""),
+        ]
+        let next_cfg = toml_section_set_text(prev_cfg.clone(), "interface", updates)
+        if next_cfg != prev_cfg {
+            let _ = atomic_write_text(cfg_path, next_cfg, 384u32)
+        }
+    }
+}
+
 pub fn activate_gtk_and_icons(theme_name: str, theme_dir: str, paths: config.Paths) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, sys.SysHost } {
     let home = paths.home
     // 1. Activate icons via existing evo-theme-icons (handles Adwaita cache build on miss)

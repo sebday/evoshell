@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
@@ -41,6 +42,20 @@ typedef struct {
 typedef struct LockApp LockApp;
 
 typedef struct {
+    struct wl_buffer *buf;
+    uint8_t *data;
+    size_t size;
+    uint32_t stride;
+    uint32_t buf_w;
+    uint32_t buf_h;
+    cairo_surface_t *surf;
+    cairo_t *cr;
+    bool busy;
+    bool has_backdrop;
+    bool retired;
+} LockShmBuf;
+
+typedef struct {
     LockApp *app;
     uint32_t reg_name;
     struct wl_output *wl_out;
@@ -52,6 +67,15 @@ typedef struct {
     bool in_use;
     bool configured;
     bool dirty;
+    bool committed_once;
+
+    /* Pre-rendered full-screen backdrop + persistent double-buffered wl_shm slots */
+    uint8_t *bg_cache;
+    uint32_t cache_w;
+    uint32_t cache_h;
+    uint32_t cache_stride;
+    int32_t cache_scale;
+    LockShmBuf *slots[2];
 } LockOutput;
 
 struct LockApp {
@@ -67,6 +91,13 @@ struct LockApp {
     struct xkb_context *xkb_ctx;
     struct xkb_keymap *xkb_keymap;
     struct xkb_state *xkb_state;
+
+    /* Compositor key repeat for BackSpace hold */
+    int32_t repeat_rate;
+    int32_t repeat_delay;
+    bool repeat_active;
+    uint32_t repeat_key;
+    int64_t repeat_next_ms;
 
     LockOutput outputs[MAX_OUTPUTS];
 
@@ -100,6 +131,12 @@ struct LockApp {
 static double ch_r(uint32_t rgb) { return ((rgb >> 16) & 0xFF) / 255.0; }
 static double ch_g(uint32_t rgb) { return ((rgb >> 8) & 0xFF) / 255.0; }
 static double ch_b(uint32_t rgb) { return (rgb & 0xFF) / 255.0; }
+
+static int64_t monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
 
 static int create_shm_file(size_t size) {
     int fd = memfd_create("evolock-shm", MFD_CLOEXEC);
@@ -271,32 +308,121 @@ static void mark_all_dirty(LockApp *app) {
     }
 }
 
-static void render_output(LockOutput *out) {
-    LockApp *app = out->app;
-    if (!out->in_use || !out->configured || out->width == 0 || out->height == 0 || !app->shm) return;
-    out->dirty = false;
+static bool any_output_dirty(const LockApp *app) {
+    for (int i = 0; i < MAX_OUTPUTS; i++) {
+        if (app->outputs[i].in_use && app->outputs[i].configured && app->outputs[i].dirty) {
+            return true;
+        }
+    }
+    return false;
+}
 
-    int32_t scale = out->scale > 0 ? out->scale : 1;
-    if (scale > 8) scale = 8;
-    bool can_scale = wl_proxy_get_version((struct wl_proxy *)out->surface) >= WL_SURFACE_SET_BUFFER_SCALE_SINCE_VERSION;
-    if (!can_scale) scale = 1;
+static void destroy_shm_buf(LockShmBuf *sb) {
+    if (!sb) return;
+    if (sb->cr) cairo_destroy(sb->cr);
+    if (sb->surf) cairo_surface_destroy(sb->surf);
+    if (sb->buf) wl_buffer_destroy(sb->buf);
+    if (sb->data && sb->data != MAP_FAILED && sb->size > 0) {
+        munmap(sb->data, sb->size);
+    }
+    free(sb);
+}
 
-    uint32_t w = out->width;
-    uint32_t h = out->height;
-    uint32_t buf_w = w * (uint32_t)scale;
-    uint32_t buf_h = h * (uint32_t)scale;
-    uint32_t stride = buf_w * 4;
+static void on_shm_buf_release(void *data, struct wl_buffer *buf) {
+    (void)buf;
+    LockShmBuf *sb = (LockShmBuf *)data;
+    if (!sb) return;
+    sb->busy = false;
+    if (sb->retired) {
+        destroy_shm_buf(sb);
+    }
+}
+
+static const struct wl_buffer_listener g_buf_listener = {
+    .release = on_shm_buf_release,
+};
+
+static LockShmBuf *create_shm_buf(struct wl_shm *shm, uint32_t buf_w, uint32_t buf_h) {
+    uint32_t stride = buf_w * 4u;
     size_t size = (size_t)stride * (size_t)buf_h;
-
     int fd = create_shm_file(size);
-    if (fd < 0) return;
+    if (fd < 0) return NULL;
+
     uint8_t *data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (data == MAP_FAILED) {
         close(fd);
-        return;
+        return NULL;
     }
 
-    cairo_surface_t *surf = cairo_image_surface_create_for_data(data, CAIRO_FORMAT_ARGB32, (int)buf_w, (int)buf_h, (int)stride);
+    LockShmBuf *sb = calloc(1, sizeof(LockShmBuf));
+    if (!sb) {
+        munmap(data, size);
+        close(fd);
+        return NULL;
+    }
+
+    struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, (int32_t)size);
+    close(fd);
+    if (!pool) {
+        munmap(data, size);
+        free(sb);
+        return NULL;
+    }
+    sb->buf = wl_shm_pool_create_buffer(pool, 0, (int32_t)buf_w, (int32_t)buf_h, (int32_t)stride, WL_SHM_FORMAT_ARGB8888);
+    wl_shm_pool_destroy(pool);
+    if (!sb->buf) {
+        munmap(data, size);
+        free(sb);
+        return NULL;
+    }
+
+    wl_buffer_add_listener(sb->buf, &g_buf_listener, sb);
+    sb->data = data;
+    sb->size = size;
+    sb->stride = stride;
+    sb->buf_w = buf_w;
+    sb->buf_h = buf_h;
+    sb->surf = cairo_image_surface_create_for_data(data, CAIRO_FORMAT_ARGB32, (int)buf_w, (int)buf_h, (int)stride);
+    sb->cr = cairo_create(sb->surf);
+    return sb;
+}
+
+static void reset_output_buffers(LockOutput *out, bool force_free) {
+    free(out->bg_cache);
+    out->bg_cache = NULL;
+    out->cache_w = 0;
+    out->cache_h = 0;
+    out->cache_stride = 0;
+    out->cache_scale = 0;
+    out->committed_once = false;
+    for (int i = 0; i < 2; i++) {
+        LockShmBuf *sb = out->slots[i];
+        out->slots[i] = NULL;
+        if (!sb) continue;
+        if (!force_free && sb->busy) {
+            sb->retired = true;
+        } else {
+            destroy_shm_buf(sb);
+        }
+    }
+}
+
+static bool ensure_backdrop_cache(LockOutput *out, uint32_t w, uint32_t h, int32_t scale) {
+    LockApp *app = out->app;
+    uint32_t buf_w = w * (uint32_t)scale;
+    uint32_t buf_h = h * (uint32_t)scale;
+    uint32_t stride = buf_w * 4u;
+    if (out->bg_cache && out->cache_w == buf_w && out->cache_h == buf_h && out->cache_scale == scale) {
+        return true;
+    }
+
+    reset_output_buffers(out, false);
+
+    size_t size = (size_t)stride * (size_t)buf_h;
+    uint8_t *cache = malloc(size);
+    if (!cache) return false;
+
+    cairo_surface_t *surf = cairo_image_surface_create_for_data(cache, CAIRO_FORMAT_ARGB32, (int)buf_w, (int)buf_h, (int)stride);
     cairo_t *cr = cairo_create(surf);
     if (scale > 1) {
         cairo_scale(cr, (double)scale, (double)scale);
@@ -327,12 +453,105 @@ static void render_output(LockOutput *out) {
         cairo_paint(cr);
     }
 
-    /* 3. Centered LockView input field (381x67, 3px border) */
+    cairo_surface_flush(surf);
+    cairo_destroy(cr);
+    cairo_surface_destroy(surf);
+
+    out->bg_cache = cache;
+    out->cache_w = buf_w;
+    out->cache_h = buf_h;
+    out->cache_stride = stride;
+    out->cache_scale = scale;
+    return true;
+}
+
+static void render_output(LockOutput *out) {
+    LockApp *app = out->app;
+    if (!out->in_use || !out->configured || out->width == 0 || out->height == 0 || !app->shm) return;
+    out->dirty = false;
+
+    int32_t scale = out->scale > 0 ? out->scale : 1;
+    if (scale > 8) scale = 8;
+    bool can_scale = wl_proxy_get_version((struct wl_proxy *)out->surface) >= WL_SURFACE_SET_BUFFER_SCALE_SINCE_VERSION;
+    if (!can_scale) scale = 1;
+
+    uint32_t w = out->width;
+    uint32_t h = out->height;
+    uint32_t buf_w = w * (uint32_t)scale;
+    uint32_t buf_h = h * (uint32_t)scale;
+
+    if (!ensure_backdrop_cache(out, w, h, scale)) return;
+
+    /* Pick a non-busy persistent SHM slot (fall back to a one-shot retired buffer if both are busy) */
+    LockShmBuf *sb = NULL;
+    for (int i = 0; i < 2; i++) {
+        if (out->slots[i] && !out->slots[i]->busy) {
+            sb = out->slots[i];
+            break;
+        }
+    }
+    if (!sb) {
+        for (int i = 0; i < 2; i++) {
+            if (!out->slots[i]) {
+                out->slots[i] = create_shm_buf(app->shm, buf_w, buf_h);
+                sb = out->slots[i];
+                break;
+            }
+        }
+    }
+    if (!sb) {
+        sb = create_shm_buf(app->shm, buf_w, buf_h);
+        if (!sb) return;
+        sb->retired = true;
+    }
+
+    /* Input box geometry (381x67, 3px border) and padded pixel damage rectangle */
     double fw = 381.0;
     double fh = 67.0;
     double fx = ((double)w - fw) * 0.5;
     double fy = ((double)h - fh) * 0.5;
     double rad = (double)app->pal.radius;
+
+    int32_t pad = 6;
+    int32_t lx0 = (int32_t)floor(fx) - pad;
+    int32_t ly0 = (int32_t)floor(fy) - pad;
+    int32_t lx1 = (int32_t)ceil(fx + fw) + pad;
+    int32_t ly1 = (int32_t)ceil(fy + fh) + pad;
+    if (lx0 < 0) lx0 = 0;
+    if (ly0 < 0) ly0 = 0;
+    if (lx1 > (int32_t)w) lx1 = (int32_t)w;
+    if (ly1 > (int32_t)h) ly1 = (int32_t)h;
+
+    int32_t bx = lx0 * scale;
+    int32_t by = ly0 * scale;
+    int32_t bw = (lx1 - lx0) * scale;
+    int32_t bh = (ly1 - ly0) * scale;
+    if (bw < 0) bw = 0;
+    if (bh < 0) bh = 0;
+    if (bx + bw > (int32_t)buf_w) bw = (int32_t)buf_w - bx;
+    if (by + bh > (int32_t)buf_h) bh = (int32_t)buf_h - by;
+
+    bool full_damage = !out->committed_once;
+    if (!sb->has_backdrop) {
+        memcpy(sb->data, out->bg_cache, sb->size);
+        cairo_surface_mark_dirty(sb->surf);
+        sb->has_backdrop = true;
+    } else if (bw > 0 && bh > 0) {
+        /* Restore only the ~400x80 box patch from the cached backdrop (sub-millisecond) */
+        size_t row_bytes = (size_t)bw * 4u;
+        size_t x_off = (size_t)bx * 4u;
+        for (int32_t y = by; y < by + bh; y++) {
+            size_t off = (size_t)y * (size_t)sb->stride + x_off;
+            memcpy(sb->data + off, out->bg_cache + off, row_bytes);
+        }
+        cairo_surface_mark_dirty_rectangle(sb->surf, bx, by, bw, bh);
+    }
+
+    cairo_t *cr = sb->cr;
+    cairo_save(cr);
+    if (scale > 1) {
+        cairo_scale(cr, (double)scale, (double)scale);
+    }
 
     pthread_mutex_lock(&app->mu);
     bool checking = app->auth_running;
@@ -389,22 +608,21 @@ static void render_output(LockOutput *out) {
         cairo_show_text(cr, label);
     }
 
-    cairo_destroy(cr);
-    cairo_surface_destroy(surf);
+    cairo_restore(cr);
+    cairo_surface_flush(sb->surf);
 
-    struct wl_shm_pool *pool = wl_shm_create_pool(app->shm, fd, (int32_t)size);
-    struct wl_buffer *buf = wl_shm_pool_create_buffer(pool, 0, (int32_t)buf_w, (int32_t)buf_h, (int32_t)stride, WL_SHM_FORMAT_ARGB8888);
-    wl_shm_pool_destroy(pool);
-    munmap(data, size);
-    close(fd);
-
+    sb->busy = true;
     if (can_scale) {
         wl_surface_set_buffer_scale(out->surface, scale);
     }
-    wl_surface_attach(out->surface, buf, 0, 0);
-    wl_surface_damage_buffer(out->surface, 0, 0, (int32_t)buf_w, (int32_t)buf_h);
+    wl_surface_attach(out->surface, sb->buf, 0, 0);
+    if (full_damage) {
+        wl_surface_damage_buffer(out->surface, 0, 0, (int32_t)buf_w, (int32_t)buf_h);
+    } else if (bw > 0 && bh > 0) {
+        wl_surface_damage_buffer(out->surface, bx, by, bw, bh);
+    }
     wl_surface_commit(out->surface);
-    wl_buffer_destroy(buf);
+    out->committed_once = true;
 }
 
 /* ---- Wayland Listeners ---- */
@@ -512,10 +730,26 @@ static void on_kbd_enter(void *d, struct wl_keyboard *k, uint32_t s, struct wl_s
     (void)d; (void)k; (void)s; (void)sf; (void)keys;
 }
 static void on_kbd_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf) {
-    (void)d; (void)k; (void)s; (void)sf;
+    (void)k; (void)s; (void)sf;
+    LockApp *app = (LockApp *)d;
+    if (app) app->repeat_active = false;
 }
 static void on_kbd_repeat(void *d, struct wl_keyboard *k, int32_t rate, int32_t delay) {
-    (void)d; (void)k; (void)rate; (void)delay;
+    (void)k;
+    LockApp *app = (LockApp *)d;
+    if (!app) return;
+    app->repeat_rate = rate;
+    app->repeat_delay = delay > 0 ? delay : 400;
+}
+
+static void delete_last_codepoint(LockApp *app) {
+    if (app->pw_len == 0) return;
+    size_t cut = app->pw_len - 1;
+    while (cut > 0 && (((unsigned char)app->password[cut]) & 0xC0) == 0x80) cut--;
+    explicit_bzero(app->password + cut, app->pw_len - cut);
+    app->pw_len = cut;
+    app->error_msg[0] = '\0';
+    mark_all_dirty(app);
 }
 
 static void on_kbd_modifiers(void *data, struct wl_keyboard *kbd, uint32_t serial,
@@ -530,7 +764,15 @@ static void on_kbd_modifiers(void *data, struct wl_keyboard *kbd, uint32_t seria
 static void on_kbd_key(void *data, struct wl_keyboard *kbd, uint32_t serial, uint32_t time, uint32_t key, uint32_t state) {
     (void)kbd; (void)serial; (void)time;
     LockApp *app = (LockApp *)data;
+    if (state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+        if (app->repeat_active && app->repeat_key == key) {
+            app->repeat_active = false;
+        }
+        return;
+    }
     if (state != WL_KEYBOARD_KEY_STATE_PRESSED || !app->xkb_state) return;
+
+    app->repeat_active = false;
 
     pthread_mutex_lock(&app->mu);
     bool busy = app->auth_running;
@@ -554,13 +796,11 @@ static void on_kbd_key(void *data, struct wl_keyboard *kbd, uint32_t serial, uin
         return;
     }
     if (sym == XKB_KEY_BackSpace) {
-        if (app->pw_len > 0) {
-            size_t cut = app->pw_len - 1;
-            while (cut > 0 && (((unsigned char)app->password[cut]) & 0xC0) == 0x80) cut--;
-            explicit_bzero(app->password + cut, app->pw_len - cut);
-            app->pw_len = cut;
-            app->error_msg[0] = '\0';
-            mark_all_dirty(app);
+        delete_last_codepoint(app);
+        if (app->repeat_rate > 0) {
+            app->repeat_active = true;
+            app->repeat_key = key;
+            app->repeat_next_ms = monotonic_ms() + (int64_t)(app->repeat_delay > 0 ? app->repeat_delay : 400);
         }
         return;
     }
@@ -649,6 +889,7 @@ static void on_reg_remove(void *data, struct wl_registry *reg, uint32_t name) {
             if (app->outputs[i].lock_surface) ext_session_lock_surface_v1_destroy(app->outputs[i].lock_surface);
             if (app->outputs[i].surface) wl_surface_destroy(app->outputs[i].surface);
             if (app->outputs[i].wl_out) wl_output_destroy(app->outputs[i].wl_out);
+            reset_output_buffers(&app->outputs[i], true);
             memset(&app->outputs[i], 0, sizeof(LockOutput));
             break;
         }
@@ -703,6 +944,8 @@ int32_t evo_lock_run(
     app.pal.error = err_rgb;
     app.pal.muted = muted_rgb;
     app.pal.radius = corner_radius;
+    app.repeat_rate = 25;
+    app.repeat_delay = 400;
 
     if (pipe2(app.wake_pipe, O_NONBLOCK | O_CLOEXEC) < 0) return -3;
     pthread_mutex_init(&app.mu, NULL);
@@ -790,25 +1033,60 @@ int32_t evo_lock_run(
             mark_all_dirty(&app);
         }
 
+        if (app.repeat_active && app.repeat_rate > 0) {
+            int64_t now = monotonic_ms();
+            if (now >= app.repeat_next_ms) {
+                pthread_mutex_lock(&app.mu);
+                bool busy = app.auth_running;
+                pthread_mutex_unlock(&app.mu);
+                if (!busy && app.pw_len > 0) {
+                    delete_last_codepoint(&app);
+                    int64_t step = 1000 / app.repeat_rate;
+                    if (step < 10) step = 10;
+                    app.repeat_next_ms = now + step;
+                } else {
+                    app.repeat_active = false;
+                }
+            }
+        }
+
         for (int i = 0; i < MAX_OUTPUTS; i++) {
             if (app.outputs[i].in_use && app.outputs[i].dirty && app.outputs[i].configured) {
                 render_output(&app.outputs[i]);
             }
         }
 
+        bool dispatched_more = false;
         while (wl_display_prepare_read(app.dpy) != 0) {
             if (wl_display_dispatch_pending(app.dpy) < 0) goto cleanup;
+            dispatched_more = true;
         }
-        if (wl_display_flush(app.dpy) < 0 && errno != EAGAIN) {
+        if (dispatched_more && (app.finished || app.unlocked || any_output_dirty(&app))) {
             wl_display_cancel_read(app.dpy);
-            goto cleanup;
+            continue;
+        }
+        bool flush_again = false;
+        if (wl_display_flush(app.dpy) < 0) {
+            if (errno == EAGAIN) {
+                flush_again = true;
+            } else {
+                wl_display_cancel_read(app.dpy);
+                goto cleanup;
+            }
+        }
+
+        int poll_ms = 250;
+        if (app.repeat_active && app.repeat_rate > 0) {
+            int64_t rem = app.repeat_next_ms - monotonic_ms();
+            if (rem < 0) rem = 0;
+            if (rem < poll_ms) poll_ms = (int)rem;
         }
 
         struct pollfd pfds[2] = {
-            { .fd = wl_fd, .events = POLLIN },
+            { .fd = wl_fd, .events = (short)(POLLIN | (flush_again ? POLLOUT : 0)) },
             { .fd = app.wake_pipe[0], .events = POLLIN },
         };
-        int r = poll(pfds, 2, 250);
+        int r = poll(pfds, 2, poll_ms);
         if (r > 0 && (pfds[0].revents & POLLIN)) {
             if (wl_display_read_events(app.dpy) < 0) goto cleanup;
             if (wl_display_dispatch_pending(app.dpy) < 0) goto cleanup;
@@ -833,6 +1111,7 @@ cleanup:
         if (app.outputs[i].lock_surface) ext_session_lock_surface_v1_destroy(app.outputs[i].lock_surface);
         if (app.outputs[i].surface) wl_surface_destroy(app.outputs[i].surface);
         if (app.outputs[i].wl_out) wl_output_destroy(app.outputs[i].wl_out);
+        reset_output_buffers(&app.outputs[i], true);
     }
     if (app.keyboard) wl_keyboard_destroy(app.keyboard);
     if (app.seat) wl_seat_destroy(app.seat);
