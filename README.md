@@ -59,7 +59,7 @@ The companion `webthemes` extension themes websites in Brave to the system colou
 - [Blood](https://github.com/anomalyco/blood) `v0.0.22+` on `PATH`
 - Clang 19+, `jq`, `pass`, Hyprland
 - `mise` and `gh` (`gh` comes from mise; the GitHub panel uses it)
-- `wgpu-native` v29 installed in `/usr/local` and a Vulkan driver for GPU apps (`evobar`, `evodesk`)
+- `wgpu-native` v29 installed in `/usr/local` and a Vulkan driver for GPU overlays (`evodesk`)
 - `BLOOD_CC` wrapper (`~/.local/libexec/blood-cc`) when building `pkg/ui` targets
 
 Global dev tools (`python`, `node`, `ruby`, `go`, `deno`, `npm`, `@shopify/cli`, `wrangler`, `yt-dlp`, `gh`) live in [`.config/mise/config.toml`](.config/mise/config.toml). `.install/installer.sh` runs `mise install` from that config.
@@ -73,9 +73,9 @@ bash scripts/link-dotfiles
 bash scripts/install
 ```
 
-`scripts/link-dotfiles` atomically symlinks `.bashrc` and shared `.config/` directories (`hypr`, `bash`, `ghostty`, `fastfetch`, `imv`, `lazygit`, `mise`, `nano`, browser/Electron flags) into `$HOME`. `scripts/install` links `evoshell/` runtime helpers, built `.build/*` binaries (`evobar`, `evodesk`, `evolock`, `evodash`, `evogit`, `evoplayer`, `evotop`, `evotop-tui`, `evoctl`, and C desktop bridges), `~/.themes`, systemd units, companion headless repos (`evoplayer`, `evosync`, `trading`), and seeds missing private machine configs from `pass` when unlocked (`scripts/restore-private-config`). Machine-specific overrides live in gitignored `hosts/<host>/` (applied via `bash scripts/apply-host <host>`) and untracked `~/.config/bash/local`.
+`scripts/link-dotfiles` atomically symlinks `.bashrc` and shared `.config/` directories (`hypr`, `bash`, `ghostty`, `fastfetch`, `imv`, `lazygit`, `mise`, `nano`, browser/Electron flags) into `$HOME`. `scripts/install` links `evoshell/` runtime helpers, built `.build/*` binaries (`evodesk`, `evolock`, `evodash`, `evoplayer`, `evotop`, `evotop-tui`, `evoctl`, and C desktop bridges), `~/.themes`, systemd units, companion headless repos (`evoplayer`, `evosync`), and seeds missing private machine configs from `pass` when unlocked (`scripts/restore-private-config`). Machine-specific overrides live in gitignored `hosts/<host>/` (applied via `bash scripts/apply-host <host>`) and untracked `~/.config/bash/local`.
 
-The previous Quickshell/QML implementation is preserved on the [`quickshell`](https://github.com/sebday/evoshell/tree/quickshell) branch, the archived GPU dashboard panel on `evodash-gui`, and the archived GPU music panel on `evoplayer-gui`. All four native Blood terminal UIs (`evodash`, `evogit`, `evoplayer`, and `evotop` daemon/CLI/TUI) live directly in this workspace and share `evotui/`, `ipc/`, and `sys/`. The headless music daemon and CLI remain in `~/Projects/evoplayer`.
+All three native Blood terminal UIs (`evodash` (`evodashw`/`evodashh`), `evoplayer`, and `evotop` daemon/CLI/TUI) live directly in this workspace and share `evotui/`, `ipc/`, and `sys/`. The headless music daemon and CLI remain in `~/Projects/evoplayer`.
 
 To build and test the Blood workspace:
 
@@ -83,12 +83,13 @@ To build and test the Blood workspace:
 export BLOOD_CC="$HOME/.local/libexec/blood-cc"
 blood check
 blood test
-blood build --release --lto thin bar.main -o .build/evobar
+blood build --release --lto thin overlays.main -o .build/evodesk
 blood build --release --lto thin evodash.main -o .build/evodash
-blood build --release --lto thin evogit.main -o .build/evogit
 blood build --release --lto thin evoplayer.main -o .build/evoplayer
 blood build --release --lto thin evotop.main -o .build/evotop
 blood build --release --lto thin evotop_tui.main -o .build/evotop-tui
+blood build --release --lto thin lock.main -o .build/evolock
+blood build --release --lto thin evoctl.main -o .build/evoctl
 ```
 
 ## Configuration
@@ -97,14 +98,14 @@ blood build --release --lto thin evotop_tui.main -o .build/evotop-tui
 
 | Layer | Path | Contents |
 |-------|------|----------|
-| Shell | `evoshell/shell.json` | Shared bar layout, notifications, idle, dashboards, Shopify, wallpaper |
-| Machine | `$EVOSHELL_CONFIG/shell.json` (`~/.config/evoshell/shell.json`) | Per-machine overlay for bar placement, output, hidden bar modules, and other local shell settings |
+| Shell | `evoshell/shell.json` | Shared notifications, idle, and Shopify defaults |
+| Machine | `$EVOSHELL_CONFIG/shell.json` (`~/.config/evoshell/shell.json`) | Per-machine overlay for notifications and local Shopify config |
 | Settings | `$EVOSHELL_CONFIG/` (`~/.config/evoshell`) | `ui.json`, `font.json`, `hypr-looks.json` |
 | State | `$EVOSHELL_STATE/` (`~/.local/state/evoshell`) | Session, `theme.json`, wallpaper, notification history, weather location |
-| Cache | `$EVOSHELL_CACHE/` (`~/.cache/evoshell`) | Bar poller cache, menu thumbnails, chart history |
+| Cache | `$EVOSHELL_CACHE/` (`~/.cache/evoshell`) | Dashboard data cache, theme/wallpaper thumbnails, chart history |
 | Secrets | `pass` | API tokens under `evoshell/` and `apps/` |
 
-`evo-layout` writes bar and notification placement to `~/.config/evoshell/shell.json`, and UI scale into `ui.json`. Settings in the launcher edit `hypr-looks.json` and `ui.json`, and bar module toggles write `bar.hidden` to the machine overlay. Hyprland loads `~/.config/hypr-local/monitors.lua` when that file exists. Do not put tokens in JSON.
+Look settings in `evo.sys.menu` edit `hypr-looks.json`. Hyprland loads `~/.config/hypr-local/monitors.lua` when that file exists. Do not put tokens in JSON.
 
 ## Dev
 

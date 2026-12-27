@@ -401,6 +401,69 @@ priv fn paint_col_notch_if_fits(
     if col_x > 0u64 { col_x - 1u64 } else { 0u64 }
 }
 
+priv struct ListTabNotch {
+    pub x: u64,
+    pub w: u64,
+    pub label: str,
+    pub active: bool,
+    pub hue: tui.Color,
+    pub kind: u8,
+}
+
+priv fn compute_list_tab_notches(
+    s: Model,
+    content_x: u64,
+    right_limit: u64,
+    title_c: tui.Color,
+) -> (Vec<ListTabNotch>, u64) {
+    let pal = s.pal
+    let out: Vec<ListTabNotch> = []
+    let cur_x = content_x
+    let search_on = s.search_focus || is_search_active(s)
+    let drilled = !search_on && (s.view == ViewTab.Settings || s.open_name.len() > 0u64)
+
+    if drilled {
+        let title = list_panel_title(s)
+        let budget = if right_limit > cur_x { right_limit - cur_x } else { 0u64 }
+        let fitted = fit_fieldset_title(title, "", budget)
+        let w = evotui.notch_width("", fitted)
+        if fitted.len() > 0u64 && cur_x + w <= right_limit {
+            out.push(ListTabNotch { x: cur_x, w, label: fitted, active: true, hue: title_c, kind: 0u8 })
+            cur_x = cur_x + w + 1u64
+        }
+    }
+
+    let on_queue = !search_on && !drilled && s.view == ViewTab.Queue
+    let on_lists = !search_on && !drilled && s.view == ViewTab.Playlists
+    let on_genres = !search_on && !drilled && s.view == ViewTab.Genres
+    let on_mixes = !search_on && !drilled && s.view == ViewTab.Mixes
+
+    let search_lbl = if s.search_focus {
+        "/${tail_fit_utf8(s.query, 14u64)}▎"
+    } else if s.query.len() > 0u64 {
+        "/${tail_fit_utf8(s.query, 14u64)} ×"
+    } else {
+        "Search"
+    }
+
+    let cands: Vec<ListTabNotch> = [
+        ListTabNotch { x: 0u64, w: 0u64, label: "Queue", active: on_queue, hue: pal.blue, kind: 1u8 },
+        ListTabNotch { x: 0u64, w: 0u64, label: "Playlists", active: on_lists, hue: pal.magenta, kind: 2u8 },
+        ListTabNotch { x: 0u64, w: 0u64, label: "Genres", active: on_genres, hue: pal.cyan, kind: 3u8 },
+        ListTabNotch { x: 0u64, w: 0u64, label: "Mixes", active: on_mixes, hue: pal.orange, kind: 4u8 },
+        ListTabNotch { x: 0u64, w: 0u64, label: search_lbl, active: search_on, hue: pal.accent, kind: 5u8 },
+    ]
+    for i in 0u64..cands.len() {
+        let c = cands[i]
+        let w = evotui.notch_width("", c.label)
+        if w > 0u64 && cur_x + w <= right_limit {
+            out.push(ListTabNotch { x: cur_x, w, label: c.label, active: c.active, hue: c.hue, kind: c.kind })
+            cur_x = cur_x + w + 1u64
+        }
+    }
+    (out, cur_x)
+}
+
 priv fn paint_list_panel_fieldset(
     decl: tui.engine.Decl,
     laid: tui.engine.Laid,
@@ -443,26 +506,18 @@ priv fn paint_list_panel_fieldset(
                         }
                     }
 
-                    // Left title notch
-                    let title = list_panel_title(s)
-                    let left_budget = if right_limit > content_x { right_limit - content_x } else { 0u64 }
-                    let fitted_left = fit_fieldset_title(title, "", left_budget)
-                    let left_w = evotui.notch_width("", fitted_left)
-                    let left_end = if fitted_left.len() > 0u64 && content_x + left_w <= right_limit {
-                        paint_inline_notch(mut g, content_x, row, 0x2510u32, 0x250Cu32, "", fitted_left, border_c, title_c, pal.urgent, bg)
-                    } else {
-                        content_x
+                    // Left section tabs (Queue, Playlists, Genres, Mixes, Search) directly in top border
+                    let (tabs, min_col_x) = compute_list_tab_notches(s, content_x, right_limit, title_c)
+                    for ti in 0u64..tabs.len() {
+                        let tab = tabs[ti]
+                        let tcol = if tab.active { evotui.title_color(pal, tab.hue, true) } else { pal.muted }
+                        let _ = paint_inline_notch(mut g, tab.x, row, 0x2510u32, 0x250Cu32, "", tab.label, border_c, tcol, pal.urgent, bg)
                     }
-                    let min_col_x = left_end + 1u64
 
                     // Paint column headers directly in the top border above each track column
-                    if s.view != ViewTab.Settings && !showing_index(s) && list_len(s) > 0 && inner_w >= 20u64 {
+                    if s.view != ViewTab.Settings && !showing_index(s) && list_len(s) > 0 && inner_w >= 62u64 {
                         let hdr_c = pal.muted
                         let cur_max = right_limit
-                        if max_right >= 5u64 {
-                            let heart_x = max_right - 5u64
-                            cur_max = paint_col_notch_if_fits(mut g, heart_x, row, min_col_x, cur_max, "\u{f004}", border_c, hdr_c, bg)
-                        }
                         let time_x = if max_right >= 14u64 { max_right - 14u64 } else { 0u64 }
                         cur_max = paint_col_notch_if_fits(mut g, time_x, row, min_col_x, cur_max, "time", border_c, hdr_c, bg)
                         let show_year = inner_w >= 64u64
@@ -540,24 +595,10 @@ priv fn list_panel_title(s: Model) -> str {
     }
 }
 
-priv fn nav_card_border(active: bool, hue: tui.Color, pal: evotui.TuiPalette) -> tui.Color {
-    evotui.border_color(pal, hue, active)
-}
-
 /// Stamps canonical `evotui` fieldset labels onto every keyed evoplayer panel after layout.
 pub fn paint_termui_fieldsets(decl: tui.engine.Decl, laid: tui.engine.Laid, mut grid: terminal.Grid, s: Model) {
     let pal = s.pal
     let search_on = s.search_focus || is_search_active(s)
-    let on_queue = !search_on && s.view == ViewTab.Queue
-    let on_lists = !search_on && s.view == ViewTab.Playlists
-    let on_genres = !search_on && s.view == ViewTab.Genres
-    let on_mixes = !search_on && s.view == ViewTab.Mixes
-
-    let _ = evotui.paint_top_notch(decl, laid, mut grid, evotui.NotchText { key: "nav_queue", hotkey: evotui.superscript_digit(1u64), left: "Queue", right: "" }, nav_card_border(on_queue, pal.blue, pal), evotui.title_color(pal, pal.blue, on_queue), pal.urgent, pal.muted, pal.bg)
-    let _ = evotui.paint_top_notch(decl, laid, mut grid, evotui.NotchText { key: "nav_playlists", hotkey: evotui.superscript_digit(2u64), left: "Playlists", right: "" }, nav_card_border(on_lists, pal.magenta, pal), evotui.title_color(pal, pal.magenta, on_lists), pal.urgent, pal.muted, pal.bg)
-    let _ = evotui.paint_top_notch(decl, laid, mut grid, evotui.NotchText { key: "nav_genres", hotkey: evotui.superscript_digit(3u64), left: "Genres", right: "" }, nav_card_border(on_genres, pal.cyan, pal), evotui.title_color(pal, pal.cyan, on_genres), pal.urgent, pal.muted, pal.bg)
-    let _ = evotui.paint_top_notch(decl, laid, mut grid, evotui.NotchText { key: "nav_mixes", hotkey: evotui.superscript_digit(4u64), left: "Mixes", right: "" }, nav_card_border(on_mixes, pal.orange, pal), evotui.title_color(pal, pal.orange, on_mixes), pal.urgent, pal.muted, pal.bg)
-    let _ = evotui.paint_top_notch(decl, laid, mut grid, evotui.NotchText { key: "nav_search", hotkey: evotui.superscript_digit(5u64), left: "Search", right: "" }, evotui.border_color(pal, pal.accent, search_on), evotui.title_color(pal, pal.accent, search_on), pal.urgent, pal.muted, pal.bg)
 
     let now_bc = now_panel_border(s.state, pal)
     let now_ic = now_state_color(s.state, pal)
@@ -751,26 +792,38 @@ pub fn hit_fieldset_msg(
     col: i16,
     row: i16,
 ) -> Option<Msg> {
-    if fieldset_top_notch_hit(decl, laid, "nav_queue", col, row) {
-        return .Some(Msg.ShowQueue)
-    }
-    if fieldset_top_notch_hit(decl, laid, "nav_playlists", col, row) {
-        return .Some(Msg.ShowPlaylists)
-    }
-    if fieldset_top_notch_hit(decl, laid, "nav_genres", col, row) {
-        return .Some(Msg.ShowGenres)
-    }
-    if fieldset_top_notch_hit(decl, laid, "nav_mixes", col, row) {
-        return .Some(Msg.ShowMixes)
-    }
-    if fieldset_top_notch_hit(decl, laid, "nav_search", col, row) {
-        return .Some(Msg.OpenSearch)
-    }
     if fieldset_top_notch_hit(decl, laid, "now_panel", col, row) {
         return .Some(Msg.Toggle)
     }
-    if (s.view == ViewTab.Settings || s.open_name.len() > 0u64 || is_search_active(s)) && fieldset_top_notch_hit(decl, laid, "list_panel", col, row) {
-        return .Some(Msg.Back)
+    if col >= 0i16 && row >= 0i16 {
+        if evotui.find_keyed_node(decl, "list_panel") is .Some(node) {
+            let area = tui.node_visible_rect(decl, laid, node)
+            if area.w >= 8u16 && area.h >= 2u16 && row.to_i64() == area.y.to_i64() {
+                let c = col.to_u64()
+                let content_x = area.x.to_u64() + 2u64
+                let max_right = area.x.to_u64() + area.w.to_u64() - 2u64
+                let pal = s.pal
+                let search_on = s.search_focus || is_search_active(s)
+                let title_c = if search_on { evotui.title_color(pal, pal.accent, true) } else { view_accent(s.view, pal) }
+                let (tabs, _) = compute_list_tab_notches(s, content_x, max_right, title_c)
+                for ti in 0u64..tabs.len() {
+                    let tab = tabs[ti]
+                    if c >= tab.x && c < tab.x + tab.w {
+                        if tab.kind == 0u8 { return .Some(Msg.Back) }
+                        if tab.kind == 1u8 { return .Some(Msg.ShowQueue) }
+                        if tab.kind == 2u8 { return .Some(Msg.ShowPlaylists) }
+                        if tab.kind == 3u8 { return .Some(Msg.ShowGenres) }
+                        if tab.kind == 4u8 { return .Some(Msg.ShowMixes) }
+                        if tab.kind == 5u8 {
+                            if !s.search_focus && s.query.len() > 0u64 && c + 3u64 >= tab.x + tab.w {
+                                return .Some(Msg.CloseSearch)
+                            }
+                            return .Some(Msg.OpenSearch)
+                        }
+                    }
+                }
+            }
+        }
     }
     .None
 }

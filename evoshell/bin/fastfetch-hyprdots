@@ -4,21 +4,26 @@
 set -euo pipefail
 
 monitors() {
-  if ! command -v hyprctl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+  if [[ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] || ! command -v hyprctl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
     fastfetch --structure display --logo none 2>/dev/null | paste -sd ', ' -
     return
   fi
 
-  hyprctl monitors -j | jq -r '
-    group_by("\(.width)x\(.height)@\(.scale)") |
-    map(
-      if length == 1 then
-        "\(.[0].width)x\(.[0].height)@\(.[0].scale)"
-      else
-        "\(.[0].width)x\(.[0].height)×\(length)@\(.[0].scale)"
-      end
-    ) | join(", ")
-  '
+  local out
+  if out="$(hyprctl monitors -j 2>/dev/null)" && [[ -n "$out" ]]; then
+    jq -r '
+      group_by("\(.width)x\(.height)@\(.scale)") |
+      map(
+        if length == 1 then
+          "\(.[0].width)x\(.[0].height)@\(.[0].scale)"
+        else
+          "\(.[0].width)x\(.[0].height)×\(length)@\(.[0].scale)"
+        end
+      ) | join(", ")
+    ' <<<"$out"
+  else
+    fastfetch --structure display --logo none 2>/dev/null | paste -sd ', ' -
+  fi
 }
 
 disk() {
@@ -35,10 +40,14 @@ disk() {
     ;;
   esac
 
+  if [[ "$mount" != "/" ]] && ! mountpoint -q "$mount" 2>/dev/null; then
+    return 0
+  fi
+
   df -h --output=used,size,pcent "$mount" 2>/dev/null | awk 'NR == 2 {
     gsub(/%/, "", $3)
     printf "%s / %s (%s%%)\n", $1, $2, $3
-  }'
+  }' || true
 }
 
 memswap() {
@@ -71,10 +80,10 @@ memswap() {
 
 packages() {
   local pacman mise
-  pacman=$(pacman -Qq 2>/dev/null | wc -l | tr -d " ")
+  pacman=$((pacman -Qq 2>/dev/null || true) | wc -l | tr -d " ")
   mise=0
   if command -v mise >/dev/null 2>&1; then
-    mise=$(mise list --installed 2>/dev/null | wc -l | tr -d " ")
+    mise=$((mise list --installed 2>/dev/null || true) | wc -l | tr -d " ")
   fi
 
   if (( mise > 0 )); then

@@ -1,209 +1,5 @@
 namespace evoplayer
 
-priv fn now_meta_inline(s: Model) -> str {
-    let line = sanitize_inline(s.artist)
-    let yr = sanitize_inline(s.year)
-    let gn = sanitize_inline(s.genre)
-    if yr.len() > 0u64 {
-        if line.len() > 0u64 { line.push(" · ") }
-        line.push(yr)
-    }
-    if gn.len() > 0u64 {
-        if line.len() > 0u64 { line.push(" · ") }
-        line.push(gn)
-    }
-    line
-}
-
-// ---- Top Navigation / View Strip ----
-
-priv fn draw_nav_card(
-    mut v: tui.View<Msg>,
-    key: str,
-    count_label: str,
-    active: bool,
-    hue: tui.Color,
-    pal: evotui.TuiPalette,
-    move msg: Msg,
-) {
-    let border_c = evotui.border_color(pal, hue, active)
-    let dot_c = if active { hue } else { pal.faint }
-    let txt_c = if active { pal.fg } else { pal.muted }
-
-    v.row_keyed(key, tui.Box {
-        background: pal.bg,
-        border: tui.Border.Rounded,
-        border_color: border_c,
-        padding: tui.Insets.x(1u8),
-        width: tui.Sizing.FillWeight { weight: 1u8 },
-        height: tui.Sizing.Fixed { cells: 3u16 },
-        justify: tui.Justify.SpaceBetween,
-        gap: 1u8,
-    }) { mut v =>
-        v.on_click(msg)
-        v.rich(tui.TextOptions { background: pal.bg, width: tui.Sizing.Fill }) { mut v =>
-            v.span(if active { "● " } else { "○ " }, tui.Style { foreground: dot_c, background: pal.bg })
-            v.span(count_label, tui.Style { foreground: txt_c, background: pal.bg, bold: active })
-        }
-    }
-}
-
-priv fn draw_compact_tab(
-    mut v: tui.View<Msg>,
-    key: str,
-    digit: str,
-    label: str,
-    count: i64,
-    active: bool,
-    hue: tui.Color,
-    pal: evotui.TuiPalette,
-    move msg: Msg,
-) {
-    let bg = if active { pal.selection_bg } else { pal.bg }
-    let hover_bg = if active { pal.selection_bg } else { evotui.hover_bg(pal) }
-    let fg = if active { pal.fg } else { pal.muted }
-
-    v.row_keyed(key, tui.Box {
-        background: bg,
-        hover_background: hover_bg,
-        padding: tui.Insets.x(1u8),
-        width: tui.Sizing.Hug,
-        height: tui.Sizing.Fixed { cells: 1u16 },
-    }) { mut v =>
-        v.on_click(msg)
-        v.rich(tui.TextOptions { background: tui.Color.default() }) { mut v =>
-            v.span(digit, tui.Style { foreground: if active { pal.accent } else { pal.urgent }, background: tui.Color.default(), bold: true })
-            v.span(label, tui.Style { foreground: if active { hue } else { fg }, background: tui.Color.default(), bold: active })
-            if count > 0 {
-                v.span(" ${count}", tui.Style { foreground: pal.muted, background: tui.Color.default() })
-            }
-        }
-    }
-}
-
-priv fn draw_nav_strip(mut v: tui.View<Msg>, s: Model, cols: u16, rows: u16) -> u16 {
-    let pal = s.pal
-    let search_on = s.search_focus || is_search_active(s)
-    let on_queue = !search_on && s.view == ViewTab.Queue
-    let on_lists = !search_on && s.view == ViewTab.Playlists
-    let on_genres = !search_on && s.view == ViewTab.Genres
-    let on_mixes = !search_on && s.view == ViewTab.Mixes
-    let q_cnt = if s.queue_count > 0 { s.queue_count } else { s.tracks.len().to_i64() }
-
-    if rows >= 28u16 && cols >= 68u16 {
-        let search_w: u16 = if cols >= 120u16 { 30u16 } else if cols >= 92u16 { 24u16 } else { 18u16 }
-        let wide_labels = cols >= 96u16
-        let q_lbl = if wide_labels { "${q_cnt} tracks" } else { "${q_cnt}" }
-        let p_lbl = if wide_labels { "${s.playlist_count} lists" } else { "${s.playlist_count}" }
-        let g_lbl = if wide_labels { "${s.genre_count} genres" } else { "${s.genre_count}" }
-        let m_lbl = if wide_labels { "${s.mix_count} mixes" } else { "${s.mix_count}" }
-        let q_cap: u64 = if search_w > 5u16 { (search_w - 5u16).to_u64() } else { 4u64 }
-
-        v.row_keyed("nav_strip", tui.Box {
-            background: pal.bg,
-            width: tui.Sizing.Fill,
-            height: tui.Sizing.Fixed { cells: 3u16 },
-            gap: 1u8,
-        }) { mut v =>
-            draw_nav_card(mut v, "nav_queue", q_lbl, on_queue, pal.blue, pal, Msg.ShowQueue)
-            draw_nav_card(mut v, "nav_playlists", p_lbl, on_lists, pal.magenta, pal, Msg.ShowPlaylists)
-            draw_nav_card(mut v, "nav_genres", g_lbl, on_genres, pal.cyan, pal, Msg.ShowGenres)
-            draw_nav_card(mut v, "nav_mixes", m_lbl, on_mixes, pal.orange, pal, Msg.ShowMixes)
-
-            let s_border = evotui.border_color(pal, pal.accent, search_on)
-            v.row_keyed("nav_search", tui.Box {
-                background: pal.bg,
-                border: tui.Border.Rounded,
-                border_color: s_border,
-                padding: tui.Insets.x(1u8),
-                width: tui.Sizing.Fixed { cells: search_w },
-                height: tui.Sizing.Fixed { cells: 3u16 },
-                justify: tui.Justify.SpaceBetween,
-            }) { mut v =>
-                v.on_click(Msg.OpenSearch)
-                if s.search_focus {
-                    let q_display = "${tail_fit_utf8(s.query, q_cap)}▎"
-                    v.text_untrusted(q_display, tui.TextOptions {
-                        foreground: pal.fg,
-                        background: pal.bg,
-                        bold: true,
-                        width: tui.Sizing.Fill,
-                    })
-                } else if s.query.len() > 0u64 {
-                    v.text_untrusted(tail_fit_utf8(s.query, if q_cap > 2u64 { q_cap - 2u64 } else { 2u64 }), tui.TextOptions {
-                        foreground: pal.accent,
-                        background: pal.bg,
-                        bold: true,
-                        width: tui.Sizing.Fill,
-                    })
-                    v.box_keyed("nav_search_clear", tui.Box {
-                        background: pal.bg,
-                        width: tui.Sizing.Fixed { cells: 2u16 },
-                        height: tui.Sizing.Fixed { cells: 1u16 },
-                    }) { mut v =>
-                        v.on_click(Msg.CloseSearch)
-                        v.text(" ×", tui.TextOptions { foreground: pal.muted, background: pal.bg })
-                    }
-                } else {
-                    v.text("filter tracks…", tui.TextOptions {
-                        foreground: pal.faint,
-                        background: pal.bg,
-                        width: tui.Sizing.Fill,
-                    })
-                }
-            }
-        }
-        return 3u16
-    }
-
-    // Compact 1-row bar for short or narrow terminals (e.g. 80x24)
-    v.row_keyed("nav_strip_compact", tui.Box {
-        background: pal.bg,
-        width: tui.Sizing.Fill,
-        height: tui.Sizing.Fixed { cells: 1u16 },
-        gap: 1u8,
-    }) { mut v =>
-        draw_compact_tab(mut v, "ctab_queue", "¹", "Queue", q_cnt, on_queue, pal.blue, pal, Msg.ShowQueue)
-        draw_compact_tab(mut v, "ctab_lists", "²", "Lists", s.playlist_count, on_lists, pal.magenta, pal, Msg.ShowPlaylists)
-        if cols >= 66u16 {
-            draw_compact_tab(mut v, "ctab_genres", "³", "Genres", s.genre_count, on_genres, pal.cyan, pal, Msg.ShowGenres)
-            draw_compact_tab(mut v, "ctab_mixes", "⁴", "Mixes", s.mix_count, on_mixes, pal.orange, pal, Msg.ShowMixes)
-        }
-        v.spacer(tui.Sizing.Fill, tui.Sizing.Fixed { cells: 1u16 })
-        let s_bg = if search_on { pal.selection_bg } else { pal.surface }
-        let s_w: u16 = if cols >= 78u16 { 18u16 } else { 12u16 }
-        let inner_cap: u64 = if s_w > 5u16 { (s_w - 5u16).to_u64() } else { 4u64 }
-        v.row_keyed("csearch", tui.Box {
-            background: s_bg,
-            padding: tui.Insets.x(1u8),
-            width: tui.Sizing.Fixed { cells: s_w },
-            height: tui.Sizing.Fixed { cells: 1u16 },
-        }) { mut v =>
-            v.on_click(Msg.OpenSearch)
-            if s.search_focus {
-                v.text_untrusted("/ ${tail_fit_utf8(s.query, inner_cap)}▎", tui.TextOptions {
-                    foreground: pal.fg,
-                    background: s_bg,
-                    bold: true,
-                    width: tui.Sizing.Fill,
-                })
-            } else if s.query.len() > 0u64 {
-                v.text_untrusted("/ ${tail_fit_utf8(s.query, inner_cap)}", tui.TextOptions {
-                    foreground: pal.accent,
-                    background: s_bg,
-                    width: tui.Sizing.Fill,
-                })
-            } else {
-                v.rich(tui.TextOptions { background: s_bg, width: tui.Sizing.Fill }) { mut v =>
-                    v.span("⁵", tui.Style { foreground: pal.urgent, background: s_bg, bold: true })
-                    v.span("Search", tui.Style { foreground: pal.muted, background: s_bg })
-                }
-            }
-        }
-    }
-    1u16
-}
-
 // ---- Now Playing Fieldset Panel ----
 
 priv fn draw_ctrl_btn(
@@ -235,11 +31,12 @@ priv fn draw_now_panel(mut v: tui.View<Msg>, s: Model, cols: u16, rows: u16) -> 
     let pal = s.pal
     let panel_h = now_panel_height(rows)
     let inner_h: u16 = if panel_h > 2u16 { panel_h - 2u16 } else { 1u16 }
-    let show_cover = cols >= 74u16 && inner_h >= 4u16 && s.art.len() > 0u64
-    let cover_rows: u16 = inner_h
+    let show_cover = cols >= 48u16 && inner_h >= 4u16 && s.art.len() > 0u64
+    let cover_rows: u16 = if cols < 54u16 && inner_h > 6u16 { 6u16 } else { inner_h }
     let cover_cols: u16 = cover_rows * 2u16
     let inner_w: u16 = if cols > 4u16 { cols - 4u16 } else { 20u16 }
-    let left_w: u16 = if show_cover && inner_w > cover_cols + 4u16 { inner_w - cover_cols - 2u16 } else { inner_w }
+    let now_gap: u8 = if cols < 64u16 { 1u8 } else { 2u8 }
+    let left_w: u16 = if show_cover && inner_w > cover_cols + now_gap.to_u16() + 4u16 { inner_w - cover_cols - now_gap.to_u16() } else { inner_w }
 
     let border_c = now_panel_border(s.state, pal)
     // Material Design Nerd Font play/pause pair: both exact 1-cell symmetric glyphs
@@ -259,7 +56,7 @@ priv fn draw_now_panel(mut v: tui.View<Msg>, s: Model, cols: u16, rows: u16) -> 
         padding: tui.Insets.x(1u8),
         width: tui.Sizing.Fill,
         height: tui.Sizing.Fixed { cells: panel_h },
-        gap: 2u8,
+        gap: now_gap,
     }) { mut v =>
         // Left: single compact controls + inline metadata row, Braille waveform canvas
         // (track title lives in the top-left fieldset border notch)
@@ -405,7 +202,7 @@ priv fn draw_now_panel(mut v: tui.View<Msg>, s: Model, cols: u16, rows: u16) -> 
 
 // ---- Main Browser / List Fieldset Panel ----
 
-priv fn track_sub_line(row: TrackRow, show_artist: bool, show_year: bool) -> str {
+priv fn track_sub_line(row: TrackRow, show_artist: bool) -> str {
     let out = ""
     if !show_artist && row.artist.len() > 0u64 {
         out.push(row.artist)
@@ -417,10 +214,6 @@ priv fn track_sub_line(row: TrackRow, show_artist: bool, show_year: bool) -> str
     if row.label.len() > 0u64 {
         if out.len() > 0u64 { out.push(" · ") }
         out.push(row.label)
-    }
-    if !show_year && row.year.len() > 0u64 {
-        if out.len() > 0u64 { out.push(" · ") }
-        out.push(row.year)
     }
     out
 }
@@ -446,6 +239,7 @@ priv fn draw_track_row(mut v: tui.View<Msg>, s: Model, index: i64, inner_w: u16)
     }
     let meta_fg = if selected { pal.fg } else { pal.muted }
     let show_year = inner_w >= 64u16
+    let show_time = inner_w >= 62u16
     let key = "tr_${index}"
     let art_key = "tr_art_${index}"
     let like_key = "tr_${index}_like"
@@ -536,13 +330,15 @@ priv fn draw_track_row(mut v: tui.View<Msg>, s: Model, index: i64, inner_w: u16)
                     })
                 }
 
-                // Duration (2-col trailing pad aligns right edge directly beneath `┐ time ┌`)
-                v.text_untrusted("${s.tracks[ix].duration}  ", tui.TextOptions {
-                    foreground: if playing { title_fg } else { meta_fg },
-                    background: cell_bg,
-                    width: tui.Sizing.Fixed { cells: 8u16 },
-                    align: tui.TextAlign.End,
-                })
+                // Duration (hidden when narrow; 2-col trailing pad aligns right edge beneath `┐ time ┌`)
+                if show_time {
+                    v.text_untrusted("${s.tracks[ix].duration}  ", tui.TextOptions {
+                        foreground: if playing { title_fg } else { meta_fg },
+                        background: cell_bg,
+                        width: tui.Sizing.Fixed { cells: 8u16 },
+                        align: tui.TextAlign.End,
+                    })
+                }
 
                 // Clickable Heart (width 5 centered aligns `♥` directly beneath `┐ ♥ ┌`)
                 let liked = s.tracks[ix].liked
@@ -561,7 +357,7 @@ priv fn draw_track_row(mut v: tui.View<Msg>, s: Model, index: i64, inner_w: u16)
                 }
             }
 
-            let sub = track_sub_line(s.tracks[ix], false, show_year)
+            let sub = track_sub_line(s.tracks[ix], false)
             if sub.len() > 0u64 {
                 v.text_untrusted(sub, tui.TextOptions {
                     foreground: pal.muted,
@@ -1014,8 +810,7 @@ pub fn draw_tui(s: Model, mut v: tui.View<Msg>) {
         height: tui.Sizing.Fill,
     }) { mut v =>
         let now_h = draw_now_panel(mut v, s, cols, rows)
-        let nav_h = draw_nav_strip(mut v, s, cols, rows)
-        let list_h: u16 = if rows > nav_h + now_h { rows - nav_h - now_h } else { 3u16 }
+        let list_h: u16 = if rows > now_h { rows - now_h } else { 3u16 }
         draw_list_panel(mut v, s, cols, list_h)
 
         if s.tag_open {

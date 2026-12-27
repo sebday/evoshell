@@ -7,10 +7,6 @@ priv const CACHE_POLL_WATCH_NS: u64 = 45_000_000_000u64
 priv const COUNTDOWN_TICK_NS: u64 = 1_000_000_000u64
 priv const REFRESH_COOLDOWN_NS: i64 = 15_000_000_000
 
-pub fn is_help_open(s: DashTuiState) -> bool {
-    s.help_open
-}
-
 /// Shortest remaining active 5h quota countdown in seconds (`0` when no countdown is active).
 pub fn min_active_countdown_secs(s: DashTuiState) -> i64 {
     if !s.usage.ok {
@@ -238,10 +234,6 @@ pub fn apply_msg(mut s: DashTuiState, move msg: Msg) -> tui.Action needs { std.s
             }
             tui.Action.None
         },
-        Msg.OpenPopout { slug } => {
-            open_hub_popout(s.paths, slug)
-            tui.Action.None
-        },
         Msg.CommitRepo { path } => {
             hub_commit_repo(s.paths, path)
             tui.Action.None
@@ -265,7 +257,7 @@ pub fn apply_msg(mut s: DashTuiState, move msg: Msg) -> tui.Action needs { std.s
             tui.Action.Redraw
         },
         Msg.LaunchSecmonAgent => {
-            hub_launch_secmon_agent()
+            hub_launch_secmon_agent(s.paths)
             tui.Action.None
         },
         Msg.SetWatchMode { mode } => {
@@ -278,8 +270,10 @@ pub fn apply_msg(mut s: DashTuiState, move msg: Msg) -> tui.Action needs { std.s
             }
         },
         Msg.StepWatchPage { delta } => {
+            let total_items: u64 = if s.watch_mode == 1u8 { s.hub.watch.films.len() } else { s.hub.watch.shows.len() }
+            let max_p: u64 = if total_items > 0u64 { total_items - 1u64 } else { 0u64 }
             let cur = s.watch_page.to_i64() + delta.to_i64()
-            let next: u64 = if cur < 0 { 0u64 } else { cur.to_u64() }
+            let next: u64 = if cur < 0 { 0u64 } else if cur.to_u64() > max_p { max_p } else { cur.to_u64() }
             if next != s.watch_page {
                 s.watch_page = next
                 tui.Action.Redraw
@@ -336,7 +330,7 @@ pub fn key_to_msg(code: u32, mods: u8, kind: u8, s: DashTuiState) -> Option<Msg>
     }
 
     // Navigation keys that support key-repeat
-    if code == terminal.KEY_TAB && !has_ctrl && !has_alt {
+    if !s.hub_mode && code == terminal.KEY_TAB && !has_ctrl && !has_alt {
         return .Some(if has_shift { Msg.FocusPrev } else { Msg.FocusNext })
     }
     if !has_ctrl && !has_alt {
@@ -384,26 +378,29 @@ pub fn key_to_msg(code: u32, mods: u8, kind: u8, s: DashTuiState) -> Option<Msg>
     if code == 114u32 || code == 82u32 {
         return .Some(Msg.ManualRefresh)
     }
-    if code >= 49u32 && code <= 54u32 {
-        return .Some(Msg.FocusSection { idx: (code - 49u32).to_u8() })
-    }
-    if code == terminal.KEY_ENTER || code == 111u32 || code == 79u32 {
-        return .Some(Msg.OpenFocused)
-    }
-    if code == 110u32 {
-        return .Some(Msg.StepStoreNext)
-    }
-    if code == 112u32 {
-        return .Some(Msg.StepStorePrev)
-    }
-    if s.hub_mode && code == 102u32 {
-        return .Some(Msg.SetWatchMode { mode: if s.watch_mode == 0u8 { 1u8 } else { 0u8 } })
-    }
-    if s.hub_mode && code == 91u32 {
-        return .Some(Msg.StepWatchPage { delta: -1i32 })
-    }
-    if s.hub_mode && code == 93u32 {
-        return .Some(Msg.StepWatchPage { delta: 1i32 })
+    if !s.hub_mode {
+        if code >= 49u32 && code <= 54u32 {
+            return .Some(Msg.FocusSection { idx: (code - 49u32).to_u8() })
+        }
+        if code == terminal.KEY_ENTER || code == 111u32 || code == 79u32 {
+            return .Some(Msg.OpenFocused)
+        }
+        if code == 110u32 {
+            return .Some(Msg.StepStoreNext)
+        }
+        if code == 112u32 {
+            return .Some(Msg.StepStorePrev)
+        }
+    } else {
+        if code == 102u32 {
+            return .Some(Msg.SetWatchMode { mode: if s.watch_mode == 0u8 { 1u8 } else { 0u8 } })
+        }
+        if code == 91u32 {
+            return .Some(Msg.StepWatchPage { delta: -1i32 })
+        }
+        if code == 93u32 {
+            return .Some(Msg.StepWatchPage { delta: 1i32 })
+        }
     }
     .None
 }
@@ -783,9 +780,10 @@ priv fn run_tui() -> u8 needs {
             }
         }
 
-        // Periodic clock refresh (keeps live HH:MM accurate to the minute in hub mode)
+        // Periodic clock + fast local probes (15s: clock, git dirty repos, evosync progress, bluetooth)
         if state.hub_mode && tick_now >= next_clock_ns {
             next_clock_ns = tick_now + 15_000_000_000u64
+            trigger_hub_fast_refresh(state.paths)
             if refresh_hub_clock(mut state.hub) {
                 rt.mark_dirty()
             }

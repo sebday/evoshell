@@ -57,6 +57,7 @@ pub struct HubGithub {
 
 pub struct HubWatchShow {
     pub name: str,
+    pub path: str,
     pub eps: i64,
 }
 
@@ -140,18 +141,24 @@ pub struct HubSyncAcct {
     pub paused: bool,
 }
 
+pub struct HubSyncActivity {
+    pub name: str,
+    pub direction: str,
+    pub percent: i64,
+    pub active: bool,
+}
+
 pub struct HubEvosync {
     pub ok: bool,
+    pub healthy: bool,
     pub status: str,
     pub paused: bool,
+    pub active: i64,
     pub pending: i64,
     pub synced_bytes: i64,
     pub synced_files: i64,
-    pub active_file: str,
-    pub active_pct: i64,
-    pub active_dir: str,
-    pub recent_file: str,
     pub accounts: Vec<HubSyncAcct>,
+    pub activity: Vec<HubSyncActivity>,
 }
 
 pub struct HubBtDev {
@@ -275,16 +282,15 @@ pub fn empty_hub_data() -> HubData {
         },
         evosync: HubEvosync {
             ok: false,
+            healthy: false,
             status: "Idle",
             paused: false,
+            active: 0,
             pending: 0,
             synced_bytes: 0,
             synced_files: 0,
-            active_file: "",
-            active_pct: 0,
-            active_dir: "",
-            recent_file: "",
             accounts: [],
+            activity: [],
         },
         bluetooth: HubBluetooth {
             ok: false,
@@ -727,24 +733,25 @@ pub fn parse_hub_watch(raw: str) -> HubWatch {
             let it = arr.elems()
             while it.next(arr) is .Some(sh) {
                 let nm = config.plain_text(hj_str(sh, "name"), 36u64)
+                let pth = hj_str(sh, "path")
                 if nm.len() == 0u64 { continue }
                 let eps = count_watch_eps(sh)
                 out.show_count += 1
                 out.ep_count += eps
-                out.shows.push(HubWatchShow { name: nm, eps })
+                out.shows.push(HubWatchShow { name: nm, path: pth, eps })
             }
         },
         .None => {},
     }
     match root.get("films") {
         .Some(arr) => if arr.is_array() {
-            out.film_count = arr.len().to_i64()
             let it = arr.elems()
             while it.next(arr) is .Some(fm) {
                 let nm = config.plain_text(hj_str(fm, "name"), 44u64)
                 let pth = hj_str(fm, "path")
                 let sz = hj_i64(fm, "size")
                 if nm.len() == 0u64 { continue }
+                out.film_count += 1
                 out.films.push(HubWatchFilm { name: nm, path: pth, size_bytes: sz })
             }
         },
@@ -796,9 +803,22 @@ pub fn parse_hub_weather(cur_raw: str, hr_raw: str, loc_name: str) -> HubWeather
     let doc = try { std.json.Doc.parse(src)? } catch { std.json.Bad { .. } => return out }
     let root = doc.root()
 
-    // Prefer fresh current.json for current conditions when present
+    // Prefer fresh hourly.json's current block (refreshed by evodashh); fall back to current.json
     let cur_parsed = false
-    if cur_raw.trim_view().len() > 0u64 {
+    if root.get("current") is .Some(c) {
+        out.temp_c = (hj_f64(c, "temperature_2m") + 0.5).to_i64()
+        out.feels_c = (hj_f64(c, "apparent_temperature") + 0.5).to_i64()
+        out.wind_kmh = (hj_f64(c, "wind_speed_10m") + 0.5).to_i64()
+        out.hum_pct = (hj_f64(c, "relative_humidity_2m") + 0.5).to_i64()
+        let wmo = hj_i64(c, "weather_code")
+        let is_day = hj_i64(c, "is_day") != 0
+        let (cl, ci) = wmo_info(wmo, is_day)
+        out.cond = cl
+        out.cond_icon = ci
+        cur_parsed = true
+        out.ok = true
+    }
+    if !cur_parsed && cur_raw.trim_view().len() > 0u64 {
         let cd_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(cur_raw.trim_view())?) } catch { std.json.Bad { .. } => .None }
         if cd_opt is .Some(cd) {
             if cd.root().get("current") is .Some(c) {
@@ -811,23 +831,8 @@ pub fn parse_hub_weather(cur_raw: str, hr_raw: str, loc_name: str) -> HubWeather
                 let (cl, ci) = wmo_info(wmo, is_day)
                 out.cond = cl
                 out.cond_icon = ci
-                cur_parsed = true
                 out.ok = true
             }
-        }
-    }
-    if !cur_parsed {
-        if root.get("current") is .Some(c) {
-            out.temp_c = (hj_f64(c, "temperature_2m") + 0.5).to_i64()
-            out.feels_c = (hj_f64(c, "apparent_temperature") + 0.5).to_i64()
-            out.wind_kmh = (hj_f64(c, "wind_speed_10m") + 0.5).to_i64()
-            out.hum_pct = (hj_f64(c, "relative_humidity_2m") + 0.5).to_i64()
-            let wmo = hj_i64(c, "weather_code")
-            let is_day = hj_i64(c, "is_day") != 0
-            let (cl, ci) = wmo_info(wmo, is_day)
-            out.cond = cl
-            out.cond_icon = ci
-            out.ok = true
         }
     }
 
@@ -978,7 +983,7 @@ pub fn parse_hub_security(raw: str) -> HubSecurity {
             let it = fa.elems()
             while it.next(fa) is .Some(f) {
                 let sev = hj_str(f, "severity")
-                if sev != "critical" && sev != "high" && sev != "medium" { continue }
+                if sev != "critical" && sev != "high" { continue }
                 let title = config.plain_text(hj_str(f, "title"), 64u64)
                 let target = config.plain_text(hj_str(f, "target"), 16u64)
                 let url = if target.len() > 0u64 { "${out.report_url}#${target}" } else { out.report_url.clone() }
@@ -1005,45 +1010,72 @@ priv fn parse_dec_i64(s: str) -> i64 {
 pub fn parse_hub_evosync(raw: str) -> HubEvosync {
     let out = HubEvosync {
         ok: false,
+        healthy: false,
         status: "Idle",
         paused: false,
+        active: 0,
         pending: 0,
         synced_bytes: 0,
         synced_files: 0,
-        active_file: "",
-        active_pct: 0,
-        active_dir: "",
-        recent_file: "",
         accounts: [],
+        activity: [],
     }
     let tr = raw.trim_view()
     if tr.len() == 0u64 { return out }
     let doc = try { std.json.Doc.parse(tr)? } catch { std.json.Bad { .. } => return out }
     let root = doc.root()
+    let ok_flag = hj_bool(root, "ok")
+    let daemon_up = hj_bool(root, "daemon")
+    let top_err = hj_str(root, "error")
+    let has_err = top_err.len() > 0u64
+    if root.get("errors") is .Some(ea) {
+        if ea.is_array() && ea.len() > 0u64 { has_err = true }
+    }
     let st = hj_str(root, "status")
     out.status = if st.len() > 0u64 { st } else { "Idle" }
     out.paused = hj_bool(root, "paused")
     out.synced_bytes = hj_i64(root, "syncedBytes")
     out.synced_files = hj_i64(root, "syncedFiles")
+    let queued_cnt: i64 = 0
     if root.get("files") is .Some(fa) {
         if fa.is_array() {
-            out.pending = fa.len().to_i64()
             let fit = fa.elems()
-            if fit.next(fa) is .Some(f0) {
-                out.active_file = config.plain_text(hj_str(f0, "name"), 34u64)
-                out.active_pct = hj_i64(f0, "percent")
-                out.active_dir = hj_str(f0, "direction")
+            while fit.next(fa) is .Some(f0) {
+                let act = hj_str(f0, "action")
+                if act.len() == 0u64 || act == "syncing" {
+                    out.active += 1
+                } else {
+                    queued_cnt += 1
+                }
+                if out.activity.len() < 4u64 {
+                    let nm = config.plain_text(hj_str(f0, "name"), 44u64)
+                    if nm.len() == 0u64 { continue }
+                    let pct = hj_i64(f0, "percent")
+                    let dir = hj_str(f0, "direction")
+                    out.activity.push(HubSyncActivity { name: nm, direction: dir, percent: pct, active: true })
+                }
             }
         }
     }
+    let top_pending = hj_i64(root, "pending")
+    out.pending = if top_pending > 0 { top_pending } else { queued_cnt }
     if root.get("recent") is .Some(ra) {
         if ra.is_array() {
             let rit = ra.elems()
-            if rit.next(ra) is .Some(r0) {
-                out.recent_file = config.plain_text(hj_str(r0, "name"), 30u64)
+            while rit.next(ra) is .Some(r0) && out.activity.len() < 4u64 {
+                let nm = config.plain_text(hj_str(r0, "name"), 44u64)
+                if nm.len() == 0u64 { continue }
+                let dup = false
+                for ai in 0u64..out.activity.len() {
+                    if out.activity[ai].name == nm { dup = true; break }
+                }
+                if !dup {
+                    out.activity.push(HubSyncActivity { name: nm, direction: "", percent: 100, active: false })
+                }
             }
         }
     }
+    let all_ready = true
     if root.get("accounts") is .Some(aa) {
         if aa.is_array() {
             let it = aa.elems()
@@ -1054,6 +1086,9 @@ pub fn parse_hub_evosync(raw: str) -> HubEvosync {
                 let label = if email.len() > 0u64 { email } else { config.plain_text(hj_str(ac, "name"), 36u64) }
                 let astate = hj_str(ac, "state")
                 let apaused = hj_bool(ac, "paused")
+                if astate == "error" || astate == "offline" || astate == "failed" {
+                    all_ready = false
+                }
                 used_sum += hj_i64(ac, "usedBytes")
                 out.accounts.push(HubSyncAcct { id, email: label, state: astate, paused: apaused })
             }
@@ -1063,6 +1098,7 @@ pub fn parse_hub_evosync(raw: str) -> HubEvosync {
         }
     }
     out.ok = true
+    out.healthy = ok_flag && daemon_up && !has_err && all_ready
     out
 }
 
@@ -1188,27 +1224,33 @@ pub fn reload_hub_caches(mut s: DashTuiState) -> bool needs { std.sys.Fs, std.sy
     changed
 }
 
-/// Spawns detached non-blocking probes that populate `evosync-hub.json` and `bt-hub.json`
-/// in `~/.cache/evoshell/` so `evodash` stays 100% instant and inotify-driven.
+priv const BT_PROBE_PY: str = "import json,subprocess,sys,os\ndef run(*a):\n    try: return subprocess.check_output(a,text=True,timeout=2,stderr=subprocess.DEVNULL)\n    except Exception: return \"\"\nsh=run(\"bluetoothctl\",\"show\")\npow=\"Powered: yes\" in sh\nscn=\"Discovering: yes\" in sh\nall_d=run(\"bluetoothctl\",\"devices\") if pow else \"\"\ncon_d=run(\"bluetoothctl\",\"devices\",\"Connected\") if pow else \"\"\npai_d=run(\"bluetoothctl\",\"devices\",\"Paired\") if pow else \"\"\ndef macs(t): return {l.split()[1] for l in t.splitlines() if l.startswith(\"Device \") and len(l.split())>=2}\ncm,pm=macs(con_d),macs(pai_d)\ndevs=[]\nfor l in all_d.splitlines():\n    if l.startswith(\"Device \") and len(l)>=25:\n        m=l[7:24]; n=l[25:].strip() or \"Device\"\n        devs.append({\"name\":n,\"connected\":m in cm,\"paired\":(m in cm or m in pm)})\ndevs.sort(key=lambda d:(not d[\"connected\"],not d[\"paired\"],d[\"name\"].lower()))\np=sys.argv[1]+\"/bt-hub.json\"\nwith open(p+\".tmp\",\"w\") as f:\n    f.write(json.dumps({\"powered\":pow,\"scanning\":scn,\"connected\":sum(1 for d in devs if d[\"connected\"]),\"paired\":sum(1 for d in devs if d[\"paired\"]),\"devices\":devs[:6]}))\nos.replace(p+\".tmp\",p)"
+
+/// Spawns detached non-blocking fast local probes (15s cadence) for `evosync`,
+/// `bluetooth`, and `repo-dirty-status` so local changes show up within seconds.
+pub fn trigger_hub_fast_refresh(paths: config.Paths) needs { std.sys.Process } {
+    if paths.cache_dir.len() == 0u64 || paths.evoshell_root.len() == 0u64 {
+        return
+    }
+    let root = paths.evoshell_root.clone()
+    let cdir = paths.cache_dir.clone()
+    let cmd = "mkdir -p \"$1/.locks\" \"$1/github\" 2>/dev/null || true; flock -n \"$1/.locks/evosync-hub.lock\" bash -c '\"$2/modules/evosync/bin/evosync-status\" > \"$1/evosync-hub.json.tmp\" 2>/dev/null && [ -s \"$1/evosync-hub.json.tmp\" ] && mv -f \"$1/evosync-hub.json.tmp\" \"$1/evosync-hub.json\"' _ \"$1\" \"$2\" & flock -n \"$1/.locks/bt-hub.lock\" python3 -c \"$3\" \"$1\" 2>/dev/null & flock -n \"$1/.locks/hub-dirty.lock\" bash \"$2/modules/github/bin/repo-dirty-status\" --refresh >/dev/null 2>&1 &"
+    proc.spawn_detached("/usr/bin/bash", ["-c", cmd, "_", cdir, root, BT_PROBE_PY])
+}
+
+/// Spawns detached non-blocking probes that refresh all Home Dashboard caches
+/// (`evosync`, `bluetooth`, `btc`, `spcx`, `github`, `repo-dirty`, `secmon`, `weather`)
+/// in `~/.cache/evoshell/` so `evodashh` stays 100% live and inotify-driven without `evobar`.
 pub fn trigger_hub_refresh(paths: config.Paths) needs { std.sys.Process } {
     if paths.cache_dir.len() == 0u64 || paths.evoshell_root.len() == 0u64 {
         return
     }
-    let sync_script = "${paths.evoshell_root}/modules/evosync/bin/evosync-status"
+    trigger_hub_fast_refresh(paths)
+    let root = paths.evoshell_root.clone()
     let cdir = paths.cache_dir.clone()
-    let cmd = "mkdir -p \"$1\" 2>/dev/null || true; (\"$2\" > \"$1/evosync-hub.json.tmp\" 2>/dev/null && mv -f \"$1/evosync-hub.json.tmp\" \"$1/evosync-hub.json\") & (python3 -c 'import json,subprocess,sys\ndef run(*a):\n    try: return subprocess.check_output(a,text=True,timeout=2,stderr=subprocess.DEVNULL)\n    except Exception: return \"\"\nsh=run(\"bluetoothctl\",\"show\")\npow=\"Powered: yes\" in sh\nscn=\"Discovering: yes\" in sh\nall_d=run(\"bluetoothctl\",\"devices\") if pow else \"\"\ncon_d=run(\"bluetoothctl\",\"devices\",\"Connected\") if pow else \"\"\npai_d=run(\"bluetoothctl\",\"devices\",\"Paired\") if pow else \"\"\ndef macs(t): return {l.split()[1] for l in t.splitlines() if l.startswith(\"Device \") and len(l.split())>=2}\ncm,pm=macs(con_d),macs(pai_d)\ndevs=[]\nfor l in all_d.splitlines():\n    if l.startswith(\"Device \") and len(l)>=25:\n        m=l[7:24]; n=l[25:].strip() or \"Device\"\n        devs.append({\"name\":n,\"connected\":m in cm,\"paired\":(m in cm or m in pm)})\ndevs.sort(key=lambda d:(not d[\"connected\"],not d[\"paired\"],d[\"name\"].lower()))\nprint(json.dumps({\"powered\":pow,\"scanning\":scn,\"connected\":sum(1 for d in devs if d[\"connected\"]),\"paired\":sum(1 for d in devs if d[\"paired\"]),\"devices\":devs[:6]}))' > \"$1/bt-hub.json.tmp\" 2>/dev/null && mv -f \"$1/bt-hub.json.tmp\" \"$1/bt-hub.json\") &"
-    proc.spawn_detached("/usr/bin/bash", ["-c", cmd, "_", cdir, sync_script])
-}
-
-pub fn open_hub_popout(paths: config.Paths, slug: str) needs { std.sys.Process } {
-    if paths.evoshell_root.len() == 0u64 || slug.len() == 0u64 {
-        return
-    }
-    if slug == "github" {
-        proc.spawn_detached("${paths.evoshell_root}/bin/evogit", [])
-    } else {
-        proc.spawn_detached("${paths.evoshell_root}/bin/evopanel", [slug.clone()])
-    }
+    let sdir = paths.state_dir.clone()
+    let cmd = "mkdir -p \"$1/.locks\" \"$1/weather\" \"$1/stocks/bar\" \"$1/github\" \"$1/secmon\" 2>/dev/null || true; flock -n \"$1/.locks/hub-btc.lock\" \"$2/modules/stocks/bin/btc-status\" >/dev/null 2>&1 & flock -n \"$1/.locks/hub-spcx.lock\" \"$2/modules/stocks/bin/spcx-status\" >/dev/null 2>&1 & flock -n \"$1/.locks/hub-gh.lock\" bash \"$2/modules/github/bin/github-status\" >/dev/null 2>&1 & flock -n \"$1/.locks/hub-sec.lock\" \"$2/modules/secmon/bin/secmon-status\" status >/dev/null 2>&1 & flock -n \"$1/.locks/hub-wx.lock\" python3 -c 'import json,os,sys,urllib.request\ncdir,sdir=sys.argv[1],sys.argv[2]\nlat,lon=52.9228,-1.4766\ntry:\n    with open(sdir+\"/weather/location.json\") as f:\n        loc=json.load(f)\n    lat=float(loc.get(\"latitude\",lat)); lon=float(loc.get(\"longitude\",lon))\nexcept Exception: pass\nurl=f\"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code,is_day&hourly=temperature_2m&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset&forecast_days=4&timezone=auto\"\nreq=urllib.request.Request(url,headers={\"User-Agent\":\"evoshell/1.0\"})\nwith urllib.request.urlopen(req,timeout=6) as r: body=r.read()\np=cdir+\"/weather/hourly.json\"\nwith open(p+\".tmp\",\"wb\") as f:\n    f.write(body)\nos.replace(p+\".tmp\",p)' \"$1\" \"$3\" 2>/dev/null &"
+    proc.spawn_detached("/usr/bin/bash", ["-c", cmd, "_", cdir, root, sdir])
 }
 
 pub fn hub_commit_repo(paths: config.Paths, repo_path: str) needs { std.sys.Process } {
@@ -1232,19 +1274,28 @@ pub fn hub_open_lazygit(path: str, name: str) needs { std.sys.Process } {
 }
 
 pub fn hub_toggle_bt_power(paths: config.Paths, currently_on: bool) needs { std.sys.Process } {
+    if paths.cache_dir.len() == 0u64 { return }
     let arg = if currently_on { "off" } else { "on" }
-    proc.spawn_detached("/usr/bin/bash", ["-c", "bluetoothctl power \"$1\" >/dev/null 2>&1 || true", "_", arg])
-    trigger_hub_refresh(paths)
+    let cdir = paths.cache_dir.clone()
+    let cmd = "bluetoothctl power \"$1\" >/dev/null 2>&1 || true; mkdir -p \"$2/.locks\" 2>/dev/null || true; flock -n \"$2/.locks/bt-hub.lock\" python3 -c \"$3\" \"$2\" 2>/dev/null || true"
+    proc.spawn_detached("/usr/bin/bash", ["-c", cmd, "_", arg, cdir, BT_PROBE_PY])
 }
 
 pub fn hub_toggle_bt_scan(paths: config.Paths, currently_scanning: bool) needs { std.sys.Process } {
-    let cmd = if currently_scanning { "bluetoothctl scan off >/dev/null 2>&1 || true" } else { "bluetoothctl --timeout 15 scan on >/dev/null 2>&1 || true" }
-    proc.spawn_detached("/usr/bin/bash", ["-c", cmd])
-    trigger_hub_refresh(paths)
+    if paths.cache_dir.len() == 0u64 { return }
+    let cdir = paths.cache_dir.clone()
+    let cmd = if currently_scanning {
+        "bluetoothctl scan off >/dev/null 2>&1 || true; mkdir -p \"$1/.locks\" 2>/dev/null || true; flock -n \"$1/.locks/bt-hub.lock\" python3 -c \"$2\" \"$1\" 2>/dev/null || true"
+    } else {
+        "mkdir -p \"$1/.locks\" 2>/dev/null || true; (bluetoothctl --timeout 15 scan on >/dev/null 2>&1 || true; flock -n \"$1/.locks/bt-hub.lock\" python3 -c \"$2\" \"$1\" 2>/dev/null || true) & sleep 0.4; flock -n \"$1/.locks/bt-hub.lock\" python3 -c \"$2\" \"$1\" 2>/dev/null || true"
+    }
+    proc.spawn_detached("/usr/bin/bash", ["-c", cmd, "_", cdir, BT_PROBE_PY])
 }
 
-pub fn hub_launch_secmon_agent() needs { std.sys.Process } {
-    proc.spawn_detached("/usr/bin/ghostty", ["--gtk-single-instance=false", "--title=Security Baseline Agent", "-e", "secmon-baseline-agent"])
+pub fn hub_launch_secmon_agent(paths: config.Paths) needs { std.sys.Process } {
+    if paths.evoshell_root.len() == 0u64 { return }
+    let script = "${paths.evoshell_root}/modules/secmon/bin/secmon-baseline-agent"
+    proc.spawn_detached("/usr/bin/ghostty", ["--gtk-single-instance=false", "--title=Security Baseline Agent", "-e", script])
 }
 
 pub fn hub_play_watch_path(paths: config.Paths, rel_path: str) needs { std.sys.Process } {

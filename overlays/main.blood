@@ -122,7 +122,7 @@ priv fn decode_wallpaper_img(path: str) -> Option<image.Image> needs { std.sys.F
 priv fn read_notif_placement(config_dir: str, evoshell_root: str) -> (str, str, str) needs { std.sys.Fs } {
     let u = ((try { Option.Some(std.sys.Fs.read_text("${config_dir}/shell.json")?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")
     let b = ((try { Option.Some(std.sys.Fs.read_text("${evoshell_root}/shell.json")?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")
-    let src = if u.contains("\"notifications\"") || u.contains("\"notificationPlacements\"") { u } else { b }
+    let src = if u.contains("\"notifications\"") { u } else { b }
     let out = ""
     let pos = "bottom"
     let align = "center"
@@ -140,26 +140,6 @@ priv fn read_notif_placement(config_dir: str, evoshell_root: str) -> (str, str, 
         if n.get("align") is .Some(v) {
             let s = v.as_str() ?? ""
             if s == "left" || s == "center" || s == "right" { align = s }
-        }
-    }
-    if out.len() == 0u64 {
-        if root.get("bar") is .Some(bar) {
-            if bar.get("notificationPlacements") is .Some(arr) && arr.is_array() && arr.len() > 0u64 {
-                if arr.at(0u64) is .Some(p0) {
-                    if p0.get("output") is .Some(v) {
-                        let s = v.as_str() ?? ""
-                        if s.len() > 0u64 { out = s }
-                    }
-                    if p0.get("position") is .Some(v) {
-                        let s = v.as_str() ?? ""
-                        if s == "top" || s == "bottom" { pos = s }
-                    }
-                    if p0.get("align") is .Some(v) {
-                        let s = v.as_str() ?? ""
-                        if s == "left" || s == "center" || s == "right" { align = s }
-                    }
-                }
-            }
         }
     }
     (out, pos, align)
@@ -570,25 +550,6 @@ priv fn load_looks_live(config_dir: str) -> LooksState needs { std.sys.Fs } {
     parse_looks_json(raw)
 }
 
-priv fn load_bar_panels_live(config_dir: str) -> Vec<BarPanelEntry> needs { std.sys.Fs } {
-    let raw = ((try { Option.Some(std.sys.Fs.read_text("${config_dir}/shell.json")?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")
-    parse_bar_panels_json(raw)
-}
-
-priv fn load_bar_widgets_live(config_dir: str) -> Vec<BarPanelEntry> needs { std.sys.Fs } {
-    let raw = ((try { Option.Some(std.sys.Fs.read_text("${config_dir}/shell.json")?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")
-    parse_bar_widgets_json(raw)
-}
-
-priv fn save_bar_panels_disk(config_dir: str, panels: Vec<BarPanelEntry>, widgets: Vec<BarPanelEntry>) needs { std.sys.Fs } {
-    let _ = try { std.sys.Fs.make_dir_all(config_dir)?; true } catch { std.sys.IoError { .. } => false }
-    let path = "${config_dir}/shell.json"
-    let existing = ((try { Option.Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")
-    let body = merge_bar_panels_shell_json(existing, panels, widgets)
-    let bs: [u8] = body
-    let _ = try { std.sys.Fs.write_atomic(path, bs)?; true } catch { std.sys.IoError { .. } => false }
-}
-
 priv fn sync_dock_textures(mut win: ui.Window, mut s: OverlayUiState) needs { std.sys.Fs, ui.WindowHost } {
     if !win.is_open() { return }
     let n = s.dock_apps.len()
@@ -870,19 +831,24 @@ priv fn sync_menu_thumbs(mut win: ui.Window, mut s: OverlayUiState, home: str) n
     let sel_row = s.menu_sel / cols
     let start_row: u64 = if sel_row >= 3u64 { sel_row - 2u64 } else { 0u64 }
     let start = start_row * cols
-    if s.runner_tab == 1u8 {
+    let (mode, sub_q) = runner_query_mode(s.runner_query)
+    if mode == 1u8 {
+        let idxs = filter_theme_indices(s.menu_themes, sub_q)
         let i = start
-        while i < s.menu_themes.len() && i < start + 9u64 {
-            if s.menu_themes[i].preview_path.len() > 0u64 {
-                paths.push(s.menu_themes[i].preview_path.clone())
+        while i < idxs.len() && i < start + 9u64 {
+            let p = s.menu_themes[idxs[i]].preview_path
+            if p.len() > 0u64 {
+                paths.push(p.clone())
             }
             i += 1u64
         }
-    } else if s.runner_tab == 2u8 {
+    } else if mode == 2u8 {
+        let idxs = filter_wallpaper_indices(s.menu_wallpapers, sub_q)
         let i = start
-        while i < s.menu_wallpapers.len() && i < start + 9u64 {
-            if s.menu_wallpapers[i].path.len() > 0u64 {
-                paths.push(s.menu_wallpapers[i].path.clone())
+        while i < idxs.len() && i < start + 9u64 {
+            let p = s.menu_wallpapers[idxs[i]].path
+            if p.len() > 0u64 {
+                paths.push(p.clone())
             }
             i += 1u64
         }
@@ -920,7 +886,7 @@ priv fn run_power_action(idx: u64, home: str) needs { std.sys.Process } {
     } else if idx == 1u64 {
         proc.spawn_detached("systemctl", ["suspend"])
     } else if idx == 2u64 {
-        proc.spawn_detached("hyprctl", ["dispatch", "hl.dsp.exit()"])
+        proc.spawn_detached("hyprctl", ["dispatch", "exit"])
     } else if idx == 3u64 {
         proc.spawn_detached(evo, ["system", "reboot"])
     } else if idx == 4u64 {
@@ -1019,12 +985,6 @@ priv fn apply_msg(mut s: OverlayUiState, msg: Msg, dirs: OverlayDirs, now_ns: u6
                 cancel_polkit_if_active(mut s, home)
             }
             if s.ctrl.dismiss(OV_NONE) {
-                s.ui_rev = s.ui_rev.wrapping_add(1u64)
-            }
-        },
-        Msg.PowerSelect { idx } => {
-            if idx < 5u64 && s.power_sel != idx {
-                s.power_sel = idx
                 s.ui_rev = s.ui_rev.wrapping_add(1u64)
             }
         },
@@ -1181,21 +1141,6 @@ priv fn apply_msg(mut s: OverlayUiState, msg: Msg, dirs: OverlayDirs, now_ns: u6
                 }
             }
         },
-        Msg.RunnerSetTab { tab } => {
-            if s.runner_tab != tab {
-                s.runner_tab = tab
-                s.menu_sel = 0u64
-                if tab == 1u8 {
-                    s.menu_themes = load_themes_disk(home)
-                    s.menu_sync_pending = true
-                } else if tab == 2u8 {
-                    s.menu_themes = load_themes_disk(home)
-                    s.menu_wallpapers = load_wallpapers_disk(home, state_dir, s.menu_themes)
-                    s.menu_sync_pending = true
-                }
-                s.ui_rev = s.ui_rev.wrapping_add(1u64)
-            }
-        },
         Msg.MenuApplyTheme { name } => {
             let _ = s.ctrl.dismiss(OV_NONE)
             s.ui_rev = s.ui_rev.wrapping_add(1u64)
@@ -1220,65 +1165,6 @@ priv fn apply_msg(mut s: OverlayUiState, msg: Msg, dirs: OverlayDirs, now_ns: u6
             let raw = capture_quick("${evoshell_root}/bin/evo-hyprland", ["reset"], 4096u64, 2500u64)
             s.looks = if raw.trim().len() > 0u64 { parse_looks_json(raw) } else { load_looks_live(config_dir) }
             s.ui_rev = s.ui_rev.wrapping_add(1u64)
-        },
-        Msg.BarPanelToggle { id } => {
-            let panel_changed = for i in 0u64..s.bar_panels.len() {
-                if s.bar_panels[i].id == id {
-                    s.bar_panels[i].enabled = !s.bar_panels[i].enabled
-                    break true
-                }
-            } else { false }
-            let changed = if panel_changed {
-                true
-            } else {
-                for wi in 0u64..s.bar_widgets.len() {
-                    if s.bar_widgets[wi].id == id {
-                        s.bar_widgets[wi].enabled = !s.bar_widgets[wi].enabled
-                        break true
-                    }
-                } else { false }
-            }
-            if changed {
-                save_bar_panels_disk(config_dir, s.bar_panels, s.bar_widgets)
-                s.ui_rev = s.ui_rev.wrapping_add(1u64)
-            }
-        },
-        Msg.BarPanelDragStart { id } => {
-            s.bar_drag_id = id.clone()
-            for i in 0u64..s.bar_panels.len() {
-                if s.bar_panels[i].id == id {
-                    s.bar_drag_origin = i
-                    break
-                }
-            }
-            s.ui_rev = s.ui_rev.wrapping_add(1u64)
-        },
-        Msg.BarPanelDragMove { id, dy } => {
-            if s.bar_drag_id != id {
-                s.bar_drag_id = id.clone()
-                for i in 0u64..s.bar_panels.len() {
-                    if s.bar_panels[i].id == id {
-                        s.bar_drag_origin = i
-                        break
-                    }
-                }
-            }
-            let step: f32 = 33.0
-            let shifted = dy / step
-            let delta: i64 = if shifted >= 0.0 { (shifted + 0.5).to_i64() } else { (shifted - 0.5).to_i64() }
-            let raw_t = s.bar_drag_origin.to_i64() + delta
-            let max_i = if s.bar_panels.len() > 0u64 { (s.bar_panels.len() - 1u64).to_i64() } else { 0 }
-            let clamped: u64 = if raw_t < 0 { 0u64 } else if raw_t > max_i { max_i.to_u64() } else { raw_t.to_u64() }
-            if reorder_bar_panel(mut s.bar_panels, id, clamped) {
-                s.ui_rev = s.ui_rev.wrapping_add(1u64)
-            }
-        },
-        Msg.BarPanelDragEnd => {
-            if s.bar_drag_id.len() > 0u64 {
-                s.bar_drag_id = ""
-                save_bar_panels_disk(config_dir, s.bar_panels, s.bar_widgets)
-                s.ui_rev = s.ui_rev.wrapping_add(1u64)
-            }
         },
         Msg.NotifClick { id } => {
             let run_prog = ""
@@ -1350,7 +1236,35 @@ priv fn kp_keysym_to_str(code: i32) -> str {
     ""
 }
 
-priv fn append_overlay_text(mut s: OverlayUiState, chunk: str, home: str) {
+priv fn sync_runner_query_state(mut s: OverlayUiState, dirs: OverlayDirs) needs { std.sys.Fs } {
+    let (mode, _) = runner_query_mode(s.runner_query)
+    let prev_mode = s.runner_tab
+    s.runner_tab = mode
+    if mode == 1u8 {
+        if prev_mode != 1u8 && s.menu_themes.len() == 0u64 {
+            s.menu_themes = load_themes_disk(dirs.home)
+        }
+        s.menu_sel = 0u64
+        s.menu_sync_pending = true
+    } else if mode == 2u8 {
+        if prev_mode != 2u8 {
+            if s.menu_themes.len() == 0u64 {
+                s.menu_themes = load_themes_disk(dirs.home)
+            }
+            if s.menu_wallpapers.len() == 0u64 {
+                s.menu_wallpapers = load_wallpapers_disk(dirs.home, dirs.state_dir, s.menu_themes)
+            }
+        }
+        s.menu_sel = 0u64
+        s.menu_sync_pending = true
+    } else {
+        s.runner_results = build_runner_results(s.runner_query, s.all_apps, s.menu_themes, dirs.home, s.runner_runs_json, s.pinned_ids)
+        s.runner_sel = 0u64
+    }
+    s.ui_rev = s.ui_rev.wrapping_add(1u64)
+}
+
+priv fn append_overlay_text(mut s: OverlayUiState, chunk: str, dirs: OverlayDirs) needs { std.sys.Fs } {
     if chunk.len() == 0u64 { return }
     if s.ctrl.active == OV_CLIPBOARD {
         let next = s.clip_query.clone()
@@ -1359,13 +1273,11 @@ priv fn append_overlay_text(mut s: OverlayUiState, chunk: str, home: str) {
         s.clip_sel = 0u64
         s.emoji_sync_pending = true
         s.ui_rev = s.ui_rev.wrapping_add(1u64)
-    } else if s.ctrl.active == OV_RUNNER && s.runner_tab == 0u8 {
+    } else if s.ctrl.active == OV_RUNNER {
         let next = s.runner_query.clone()
         next.push(chunk)
         s.runner_query = next
-        s.runner_results = build_runner_results(s.runner_query, s.all_apps, s.menu_themes, home, s.runner_runs_json, s.pinned_ids)
-        s.runner_sel = 0u64
-        s.ui_rev = s.ui_rev.wrapping_add(1u64)
+        sync_runner_query_state(mut s, dirs)
     } else if s.ctrl.active == OV_POLKIT {
         if s.polkit.push_password_text(chunk) {
             s.polkit.error = ""
@@ -1401,16 +1313,23 @@ priv fn handle_overlay_enter(
             }
         }
     } else if s.ctrl.active == OV_RUNNER {
-        if s.runner_tab == 1u8 && s.menu_themes.len() > 0u64 {
-            let safe = if s.menu_sel < s.menu_themes.len() { s.menu_sel } else { 0u64 }
-            let nm = s.menu_themes[safe].name.clone()
-            apply_msg(mut s, Msg.MenuApplyTheme { name: nm }, dirs, now_ns)
-            return true
-        } else if s.runner_tab == 2u8 && s.menu_wallpapers.len() > 0u64 {
-            let safe = if s.menu_sel < s.menu_wallpapers.len() { s.menu_sel } else { 0u64 }
-            let wp = s.menu_wallpapers[safe].path.clone()
-            apply_msg(mut s, Msg.MenuApplyWallpaper { path: wp }, dirs, now_ns)
-            return true
+        let (mode, sub_q) = runner_query_mode(s.runner_query)
+        if mode == 1u8 {
+            let idxs = filter_theme_indices(s.menu_themes, sub_q)
+            if idxs.len() > 0u64 {
+                let safe = if s.menu_sel < idxs.len() { s.menu_sel } else { 0u64 }
+                let nm = s.menu_themes[idxs[safe]].name.clone()
+                apply_msg(mut s, Msg.MenuApplyTheme { name: nm }, dirs, now_ns)
+                return true
+            }
+        } else if mode == 2u8 {
+            let idxs = filter_wallpaper_indices(s.menu_wallpapers, sub_q)
+            if idxs.len() > 0u64 {
+                let safe = if s.menu_sel < idxs.len() { s.menu_sel } else { 0u64 }
+                let wp = s.menu_wallpapers[idxs[safe]].path.clone()
+                apply_msg(mut s, Msg.MenuApplyWallpaper { path: wp }, dirs, now_ns)
+                return true
+            }
         } else if runner_is_start_menu(s.looks.window_mode, s.runner_query) {
             if s.dock_apps.len() > 0u64 {
                 let safe = if s.runner_sel < s.dock_apps.len() { s.runner_sel } else { 0u64 }
@@ -1450,7 +1369,7 @@ priv fn pump_overlay(
             match win.event_input(ev, 0.0, 0.0) {
                 .Some(inp) => match inp {
                     ui.Input.Commit { text, .. } => {
-                        append_overlay_text(mut s, text, home)
+                        append_overlay_text(mut s, text, dirs)
                     },
                     ui.Input.Key { key, mods } => {
                         match key {
@@ -1460,7 +1379,7 @@ priv fn pump_overlay(
                             },
                             ui.KeyIn.Char { ch } => {
                                 if mods.opt && !mods.ctrl && !mods.cmd && (ch == 112u32 || ch == 80u32) {
-                                    if s.ctrl.active == OV_RUNNER {
+                                    if s.ctrl.active == OV_RUNNER && s.runner_tab == 0u8 {
                                         apply_msg(mut s, Msg.RunnerTogglePin { idx: s.runner_sel }, dirs, now_ns)
                                     }
                                 } else if mods.ctrl && (ch == 117u32 || ch == 85u32) {
@@ -1470,9 +1389,7 @@ priv fn pump_overlay(
                                         s.ui_rev = s.ui_rev.wrapping_add(1u64)
                                     } else if s.ctrl.active == OV_RUNNER {
                                         s.runner_query = ""
-                                        s.runner_results = build_runner_results(s.runner_query, s.all_apps, s.menu_themes, home, s.runner_runs_json, s.pinned_ids)
-                                        s.runner_sel = 0u64
-                                        s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                                        sync_runner_query_state(mut s, dirs)
                                     } else if s.ctrl.active == OV_POLKIT {
                                         s.polkit.wipe_password()
                                         s.polkit.error = ""
@@ -1481,7 +1398,7 @@ priv fn pump_overlay(
                                 } else if !mods.ctrl && !mods.cmd && !mods.opt && ch >= 32u32 {
                                     let kp = kp_keysym_to_str(ch.to_i32())
                                     if kp.len() > 0u64 {
-                                        append_overlay_text(mut s, kp, home)
+                                        append_overlay_text(mut s, kp, dirs)
                                     } else if ch == 65421u32 {
                                         if handle_overlay_enter(mut s, dirs, now_ns) {
                                             return
@@ -1489,7 +1406,7 @@ priv fn pump_overlay(
                                     } else {
                                         let buf = ""
                                         append_codepoint(mut buf, ch.to_i32())
-                                        append_overlay_text(mut s, buf, home)
+                                        append_overlay_text(mut s, buf, dirs)
                                     }
                                 }
                             },
@@ -1498,7 +1415,7 @@ priv fn pump_overlay(
                                     apply_msg(mut s, Msg.PowerRun { idx: s.power_sel }, dirs, now_ns)
                                     return
                                 } else if !mods.ctrl && !mods.cmd && !mods.opt {
-                                    append_overlay_text(mut s, " ", home)
+                                    append_overlay_text(mut s, " ", dirs)
                                 }
                             },
                             ui.KeyIn.Backspace => {
@@ -1507,11 +1424,9 @@ priv fn pump_overlay(
                                     s.clip_sel = 0u64
                                     s.emoji_sync_pending = true
                                     s.ui_rev = s.ui_rev.wrapping_add(1u64)
-                                } else if s.ctrl.active == OV_RUNNER && s.runner_tab == 0u8 {
+                                } else if s.ctrl.active == OV_RUNNER {
                                     s.runner_query = pop_last_utf8_char(s.runner_query)
-                                    s.runner_results = build_runner_results(s.runner_query, s.all_apps, s.menu_themes, home, s.runner_runs_json, s.pinned_ids)
-                                    s.runner_sel = 0u64
-                                    s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                                    sync_runner_query_state(mut s, dirs)
                                 } else if s.ctrl.active == OV_POLKIT {
                                     s.polkit.pop_password_char()
                                     s.polkit.error = ""
@@ -1525,14 +1440,15 @@ priv fn pump_overlay(
                             },
                             ui.KeyIn.Tab => {
                                 if s.ctrl.active == OV_POWER {
-                                    s.power_sel = (s.power_sel + 1u64) % 5u64
+                                    s.power_sel = if mods.shift {
+                                        if s.power_sel == 0u64 { 4u64 } else { s.power_sel - 1u64 }
+                                    } else {
+                                        (s.power_sel + 1u64) % 5u64
+                                    }
                                     s.ui_rev = s.ui_rev.wrapping_add(1u64)
                                 } else if s.ctrl.active == OV_CLIPBOARD {
                                     let next_tab: u8 = if s.clip_tab == 0u8 { 1u8 } else { 0u8 }
                                     apply_msg(mut s, Msg.ClipSetTab { tab: next_tab }, dirs, now_ns)
-                                } else if s.ctrl.active == OV_RUNNER {
-                                    let next_tab: u8 = (s.runner_tab + 1u8) % 3u8
-                                    apply_msg(mut s, Msg.RunnerSetTab { tab: next_tab }, dirs, now_ns)
                                 }
                             },
                             ui.KeyIn.Up => {
@@ -1551,14 +1467,21 @@ priv fn pump_overlay(
                                         }
                                     }
                                 } else if s.ctrl.active == OV_RUNNER {
-                                    if s.runner_tab == 1u8 && s.menu_themes.len() > 0u64 {
-                                        s.menu_sel = if s.menu_sel >= 3u64 { s.menu_sel - 3u64 } else { 0u64 }
-                                        s.menu_sync_pending = true
-                                        s.ui_rev = s.ui_rev.wrapping_add(1u64)
-                                    } else if s.runner_tab == 2u8 && s.menu_wallpapers.len() > 0u64 {
-                                        s.menu_sel = if s.menu_sel >= 3u64 { s.menu_sel - 3u64 } else { 0u64 }
-                                        s.menu_sync_pending = true
-                                        s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                                    let (mode, sub_q) = runner_query_mode(s.runner_query)
+                                    if mode == 1u8 {
+                                        let idxs = filter_theme_indices(s.menu_themes, sub_q)
+                                        if idxs.len() > 0u64 {
+                                            s.menu_sel = if s.menu_sel >= 3u64 { s.menu_sel - 3u64 } else { 0u64 }
+                                            s.menu_sync_pending = true
+                                            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                                        }
+                                    } else if mode == 2u8 {
+                                        let idxs = filter_wallpaper_indices(s.menu_wallpapers, sub_q)
+                                        if idxs.len() > 0u64 {
+                                            s.menu_sel = if s.menu_sel >= 3u64 { s.menu_sel - 3u64 } else { 0u64 }
+                                            s.menu_sync_pending = true
+                                            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                                        }
                                     } else if runner_is_start_menu(s.looks.window_mode, s.runner_query) {
                                         if s.dock_apps.len() > 0u64 {
                                             s.runner_sel = if s.runner_sel >= 4u64 { s.runner_sel - 4u64 } else { 0u64 }
@@ -1586,14 +1509,21 @@ priv fn pump_overlay(
                                         }
                                     }
                                 } else if s.ctrl.active == OV_RUNNER {
-                                    if s.runner_tab == 1u8 && s.menu_themes.len() > 0u64 {
-                                        s.menu_sel = if s.menu_sel + 3u64 < s.menu_themes.len() { s.menu_sel + 3u64 } else { s.menu_themes.len() - 1u64 }
-                                        s.menu_sync_pending = true
-                                        s.ui_rev = s.ui_rev.wrapping_add(1u64)
-                                    } else if s.runner_tab == 2u8 && s.menu_wallpapers.len() > 0u64 {
-                                        s.menu_sel = if s.menu_sel + 3u64 < s.menu_wallpapers.len() { s.menu_sel + 3u64 } else { s.menu_wallpapers.len() - 1u64 }
-                                        s.menu_sync_pending = true
-                                        s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                                    let (mode, sub_q) = runner_query_mode(s.runner_query)
+                                    if mode == 1u8 {
+                                        let idxs = filter_theme_indices(s.menu_themes, sub_q)
+                                        if idxs.len() > 0u64 {
+                                            s.menu_sel = if s.menu_sel + 3u64 < idxs.len() { s.menu_sel + 3u64 } else { idxs.len() - 1u64 }
+                                            s.menu_sync_pending = true
+                                            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                                        }
+                                    } else if mode == 2u8 {
+                                        let idxs = filter_wallpaper_indices(s.menu_wallpapers, sub_q)
+                                        if idxs.len() > 0u64 {
+                                            s.menu_sel = if s.menu_sel + 3u64 < idxs.len() { s.menu_sel + 3u64 } else { idxs.len() - 1u64 }
+                                            s.menu_sync_pending = true
+                                            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                                        }
                                     } else if runner_is_start_menu(s.looks.window_mode, s.runner_query) {
                                         if s.dock_apps.len() > 0u64 {
                                             s.runner_sel = if s.runner_sel + 4u64 < s.dock_apps.len() { s.runner_sel + 4u64 } else { s.dock_apps.len() - 1u64 }
@@ -1616,14 +1546,21 @@ priv fn pump_overlay(
                                         s.ui_rev = s.ui_rev.wrapping_add(1u64)
                                     }
                                 } else if s.ctrl.active == OV_RUNNER {
-                                    if s.runner_tab == 1u8 && s.menu_themes.len() > 0u64 {
-                                        s.menu_sel = if s.menu_sel == 0u64 { s.menu_themes.len() - 1u64 } else { s.menu_sel - 1u64 }
-                                        s.menu_sync_pending = true
-                                        s.ui_rev = s.ui_rev.wrapping_add(1u64)
-                                    } else if s.runner_tab == 2u8 && s.menu_wallpapers.len() > 0u64 {
-                                        s.menu_sel = if s.menu_sel == 0u64 { s.menu_wallpapers.len() - 1u64 } else { s.menu_sel - 1u64 }
-                                        s.menu_sync_pending = true
-                                        s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                                    let (mode, sub_q) = runner_query_mode(s.runner_query)
+                                    if mode == 1u8 {
+                                        let idxs = filter_theme_indices(s.menu_themes, sub_q)
+                                        if idxs.len() > 0u64 {
+                                            s.menu_sel = if s.menu_sel == 0u64 { idxs.len() - 1u64 } else { s.menu_sel - 1u64 }
+                                            s.menu_sync_pending = true
+                                            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                                        }
+                                    } else if mode == 2u8 {
+                                        let idxs = filter_wallpaper_indices(s.menu_wallpapers, sub_q)
+                                        if idxs.len() > 0u64 {
+                                            s.menu_sel = if s.menu_sel == 0u64 { idxs.len() - 1u64 } else { s.menu_sel - 1u64 }
+                                            s.menu_sync_pending = true
+                                            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                                        }
                                     } else if runner_is_start_menu(s.looks.window_mode, s.runner_query) && s.dock_apps.len() > 0u64 {
                                         s.runner_sel = if s.runner_sel == 0u64 { s.dock_apps.len() - 1u64 } else { s.runner_sel - 1u64 }
                                         s.ui_rev = s.ui_rev.wrapping_add(1u64)
@@ -1641,14 +1578,21 @@ priv fn pump_overlay(
                                         s.ui_rev = s.ui_rev.wrapping_add(1u64)
                                     }
                                 } else if s.ctrl.active == OV_RUNNER {
-                                    if s.runner_tab == 1u8 && s.menu_themes.len() > 0u64 {
-                                        s.menu_sel = (s.menu_sel + 1u64) % s.menu_themes.len()
-                                        s.menu_sync_pending = true
-                                        s.ui_rev = s.ui_rev.wrapping_add(1u64)
-                                    } else if s.runner_tab == 2u8 && s.menu_wallpapers.len() > 0u64 {
-                                        s.menu_sel = (s.menu_sel + 1u64) % s.menu_wallpapers.len()
-                                        s.menu_sync_pending = true
-                                        s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                                    let (mode, sub_q) = runner_query_mode(s.runner_query)
+                                    if mode == 1u8 {
+                                        let idxs = filter_theme_indices(s.menu_themes, sub_q)
+                                        if idxs.len() > 0u64 {
+                                            s.menu_sel = (s.menu_sel + 1u64) % idxs.len()
+                                            s.menu_sync_pending = true
+                                            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                                        }
+                                    } else if mode == 2u8 {
+                                        let idxs = filter_wallpaper_indices(s.menu_wallpapers, sub_q)
+                                        if idxs.len() > 0u64 {
+                                            s.menu_sel = (s.menu_sel + 1u64) % idxs.len()
+                                            s.menu_sync_pending = true
+                                            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                                        }
                                     } else if runner_is_start_menu(s.looks.window_mode, s.runner_query) && s.dock_apps.len() > 0u64 {
                                         s.runner_sel = (s.runner_sel + 1u64) % s.dock_apps.len()
                                         s.ui_rev = s.ui_rev.wrapping_add(1u64)
@@ -1664,7 +1608,7 @@ priv fn pump_overlay(
                     if ev.kind == ui.engine.EV_KEY {
                         let kp = kp_keysym_to_str(ev.a)
                         if kp.len() > 0u64 {
-                            append_overlay_text(mut s, kp, home)
+                            append_overlay_text(mut s, kp, dirs)
                         } else if ev.a == 65421 {
                             if handle_overlay_enter(mut s, dirs, now_ns) {
                                 return
@@ -1673,7 +1617,7 @@ priv fn pump_overlay(
                     } else if ev.kind == ui.engine.EV_TEXT && ev.a >= 32 {
                         let buf = ""
                         append_codepoint(mut buf, ev.a)
-                        append_overlay_text(mut s, buf, home)
+                        append_overlay_text(mut s, buf, dirs)
                     }
                 },
             }
@@ -1805,6 +1749,7 @@ priv fn prepare_overlay_open(mut s: OverlayUiState, id: u8, payload: str, dirs: 
     } else if id == OV_RUNNER {
         let v = parse_payload_view(payload)
         s.runner_tab = if v == "themes" || v == "theme" { 1u8 } else if v == "wallpapers" || v == "wallpaper" { 2u8 } else { 0u8 }
+        s.runner_query = if s.runner_tab == 1u8 { "theme " } else if s.runner_tab == 2u8 { "wall " } else { "" }
         s.menu_sel = 0u64
         s.menu_sync_pending = true
         s.looks = load_looks_live(config_dir)
@@ -1814,14 +1759,10 @@ priv fn prepare_overlay_open(mut s: OverlayUiState, id: u8, payload: str, dirs: 
             s.menu_wallpapers = load_wallpapers_disk(home, state_dir, s.menu_themes)
         }
         s.runner_runs_json = ((try { Option.Some(std.sys.Fs.read_text("${state_dir}/menu-program-runs.json")?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")
-        s.runner_query = ""
         s.runner_sel = 0u64
         s.runner_results = build_runner_results("", s.all_apps, s.menu_themes, home, s.runner_runs_json, s.pinned_ids)
     } else if id == OV_MENU {
         s.looks = load_looks_live(config_dir)
-        s.bar_panels = load_bar_panels_live(config_dir)
-        s.bar_widgets = load_bar_widgets_live(config_dir)
-        s.bar_drag_id = ""
     }
 }
 
@@ -1898,6 +1839,19 @@ priv fn send_all_nonblocking(conn_raw: i32, data: str, timeout_ns: u64) needs { 
     tx.push_str(data)
     let sent: u64 = 0u64
     let deadline_ns = std.sys.Clock.now() + timeout_ns
+    let p_opt: Option<std.sys.Poller> = try { Option.Some(std.sys.Poll.open()?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(poll) = move p_opt else { return }
+    let r_ok = try {
+        std.sys.Poll.register(mut poll, conn_raw, std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Writable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let ready = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    defer {
+        if r_ok { std.sys.Poll.deregister(mut poll, conn_raw) ?? () }
+        std.sys.Poll.close(mut poll) ?? ()
+    }
     while sent < tx.len() {
         let cf = std.os.from_raw(conn_raw)
         let n_res: i64 = try {
@@ -1910,31 +1864,40 @@ priv fn send_all_nonblocking(conn_raw: i32, data: str, timeout_ns: u64) needs { 
             sent += n_res.to_u64()
             continue
         }
-        if n_res == -2 || n_res == 0 { break }
+        if n_res == -2 || n_res == 0 || !r_ok { break }
         let now = std.sys.Clock.now()
         if now >= deadline_ns { break }
         let rem = deadline_ns - now
-        let p_opt: Option<std.sys.Poller> = try { Option.Some(std.sys.Poll.open()?) } catch { std.sys.IoError { .. } => .None }
-        let .Some(poll) = move p_opt else { break }
-        let r_ok = try {
-            std.sys.Poll.register(mut poll, conn_raw, std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Writable))?
+        ready.clear()
+        let w_ok = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, Option.Some(rem))?
             true
         } catch {
             std.sys.IoError { .. } => false,
         }
-        let ready = Vec.with_capacity<std.sys.PollEvent>(4u64)
-        let w_ok = if r_ok {
-            try {
-                let _ = std.sys.Poll.wait(mut poll, mut ready, Option.Some(rem))?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-        } else { false }
-        if r_ok { std.sys.Poll.deregister(mut poll, conn_raw) ?? () }
-        std.sys.Poll.close(mut poll) ?? ()
         if !w_ok || ready.len() == 0u64 { break }
     }
+}
+
+priv fn resolve_panel_payload(panel: str, payload: str) -> str {
+    if payload.trim_view().len() > 0u64 {
+        return payload.clone()
+    }
+    if panel == "evo.sys.themes" || panel == "themes" {
+        return "{\"view\":\"themes\"}"
+    }
+    if panel == "evo.sys.wallpaper" || panel == "wallpaper" {
+        return "{\"view\":\"wallpapers\"}"
+    }
+    ""
+}
+
+priv fn requested_runner_tab(panel: str, payload: str) -> u8 {
+    let eff = resolve_panel_payload(panel, payload)
+    let view = parse_payload_view(eff)
+    if view == "themes" || view == "theme" { return 1u8 }
+    if view == "wallpapers" || view == "wallpaper" { return 2u8 }
+    0u8
 }
 
 priv fn handle_ipc_clients(
@@ -1981,28 +1944,32 @@ priv fn handle_ipc_clients(
                     s.mon_name = mn
                     s.mon_w = mw
                     s.mon_h = mh
-                    let was_polkit = (s.ctrl.active == OV_POLKIT)
-                    if s.ctrl.toggle(id) {
-                        if was_polkit {
-                            cancel_polkit_if_active(mut s, home)
-                        }
-                        if s.ctrl.active != OV_NONE {
-                            let eff_payload = if payload.trim_view().len() > 0u64 {
-                                payload
-                            } else if panel == "evo.sys.themes" || panel == "themes" {
-                                "{\"view\":\"themes\"}"
-                            } else if panel == "evo.sys.wallpaper" || panel == "wallpaper" {
-                                "{\"view\":\"wallpapers\"}"
-                            } else if panel == "evo.sys.settings" || panel == "settings" {
-                                "{\"view\":\"looks\"}"
-                            } else {
-                                ""
+                    let eff_payload = resolve_panel_payload(panel, payload)
+                    if id == OV_RUNNER && s.ctrl.active == OV_RUNNER {
+                        let want_tab = requested_runner_tab(panel, payload)
+                        if want_tab != s.runner_tab {
+                            s.runner_query = if want_tab == 1u8 { "theme " } else if want_tab == 2u8 { "wall " } else { "" }
+                            sync_runner_query_state(mut s, dirs)
+                            "{\"ok\":true,\"overlay\":\"${overlay_name(s.ctrl.active)}\"}\n"
+                        } else {
+                            if s.ctrl.toggle(id) {
+                                s.ui_rev = s.ui_rev.wrapping_add(1u64)
                             }
-                            prepare_overlay_open(mut s, s.ctrl.active, eff_payload, dirs)
+                            "{\"ok\":true,\"overlay\":\"${overlay_name(s.ctrl.active)}\"}\n"
                         }
-                        s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                    } else {
+                        let was_polkit = (s.ctrl.active == OV_POLKIT)
+                        if s.ctrl.toggle(id) {
+                            if was_polkit {
+                                cancel_polkit_if_active(mut s, home)
+                            }
+                            if s.ctrl.active != OV_NONE {
+                                prepare_overlay_open(mut s, s.ctrl.active, eff_payload, dirs)
+                            }
+                            s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                        }
+                        "{\"ok\":true,\"overlay\":\"${overlay_name(s.ctrl.active)}\"}\n"
                     }
-                    "{\"ok\":true,\"overlay\":\"${overlay_name(s.ctrl.active)}\"}\n"
                 } else {
                     "{\"ok\":false,\"error\":\"unsupported_panel\"}\n"
                 }
@@ -2025,17 +1992,7 @@ priv fn handle_ipc_clients(
                             if was_polkit {
                                 cancel_polkit_if_active(mut s, home)
                             }
-                            let eff_payload = if payload.trim_view().len() > 0u64 {
-                                payload
-                            } else if panel == "evo.sys.themes" || panel == "themes" {
-                                "{\"view\":\"themes\"}"
-                            } else if panel == "evo.sys.wallpaper" || panel == "wallpaper" {
-                                "{\"view\":\"wallpapers\"}"
-                            } else if panel == "evo.sys.settings" || panel == "settings" {
-                                "{\"view\":\"looks\"}"
-                            } else {
-                                ""
-                            }
+                            let eff_payload = resolve_panel_payload(panel, payload)
                             prepare_overlay_open(mut s, id, eff_payload, dirs)
                             s.ui_rev = s.ui_rev.wrapping_add(1u64)
                         }
@@ -2185,6 +2142,7 @@ priv fn handle_ipc_clients(
 priv fn reload_on_inotify(
     theme_watcher: sys.DirWatcher,
     mut cur_theme_target: str,
+    mut cur_theme_wd: i32,
     mut s: OverlayUiState,
     mut wp_wins: Vec<ui.Window>,
     mut wp_scenes: Vec<ui.Scene<Msg>>,
@@ -2197,11 +2155,18 @@ priv fn reload_on_inotify(
     let config_dir = dirs.config_dir
     let evoshell_root = dirs.evoshell_root
     let _ = theme_watcher.drain()
-    // Re-attach watch if ~/.themes/current symlink target changed
+    // Re-attach watch if ~/.themes/current symlink target changed (unwatching previous wd to avoid leaks)
     let new_target = ((try { Option.Some(std.sys.Fs.read_link(theme_dir)?) } catch { std.sys.IoError { .. } => .None }) ?? "")
     if new_target.len() > 0u64 && new_target != cur_theme_target {
         cur_theme_target = new_target
-        let _ = theme_watcher.watch_dir(theme_dir)
+        let new_wd = theme_watcher.watch_dir(theme_dir)
+        if cur_theme_wd >= 0 && cur_theme_wd != new_wd {
+            theme_watcher.unwatch(cur_theme_wd)
+            let _ = theme_watcher.drain()
+        }
+        if new_wd >= 0 {
+            cur_theme_wd = new_wd
+        }
     }
     let prev_bg = s.pal.bg
     s.pal = theme.load_live_with_looks(theme_dir, state_dir, config_dir)
@@ -2285,7 +2250,7 @@ pub fn main() -> u8 {
         // Watch ~/.themes (so symlink swaps of ~/.themes/current always notify) + theme/state/config dirs
         let theme_watcher = sys.DirWatcher.open()
         let _ = theme_watcher.watch_dir(themes_dir)
-        let _ = theme_watcher.watch_dir(theme_dir)
+        let cur_theme_wd = theme_watcher.watch_dir(theme_dir)
         let _ = theme_watcher.watch_dir(state_dir)
         let _ = theme_watcher.watch_dir(config_dir)
         let cur_theme_target = ((try { Option.Some(std.sys.Fs.read_link(theme_dir)?) } catch { std.sys.IoError { .. } => .None }) ?? "")
@@ -2312,15 +2277,11 @@ pub fn main() -> u8 {
         if std.sys.Fs.exists(polkit_bridge) ?? false {
             proc.spawn_detached(polkit_bridge, [])
         }
-        let tray_bridge = "${home}/.local/bin/evo-tray-bridge"
-        if std.sys.Fs.exists(tray_bridge) ?? false {
-            proc.spawn_detached(tray_bridge, [])
-        }
         let idle_bridge = "${home}/.local/bin/evo-idle-bridge"
         if std.sys.Fs.exists(idle_bridge) ?? false {
             proc.spawn_detached(idle_bridge, ["1200"])
         }
-        // Keep clipboard history watcher running natively without Quickshell
+        // Keep clipboard history watcher running natively
         let clip_script = "${evoshell_root}/bin/evo-clipboard"
         if std.sys.Fs.exists(clip_script) ?? false {
             proc.spawn_detached(clip_script, ["watch"])
@@ -2366,10 +2327,6 @@ pub fn main() -> u8 {
             menu_thumb_map: Map.new<str, CachedImg>(),
             menu_sync_pending: false,
             looks: LooksState.default(),
-            bar_panels: load_bar_panels_live(config_dir),
-            bar_widgets: load_bar_widgets_live(config_dir),
-            bar_drag_id: "",
-            bar_drag_origin: 0u64,
             osd: OsdData.empty(),
             notifs: NotifQueue.new(),
             notif_output: init_notif_out,
@@ -2427,6 +2384,7 @@ pub fn main() -> u8 {
         let opened_ov: u8 = OV_NONE
         let ov_open_w: f32 = 0.0
         let ov_open_h: f32 = 0.0
+        let ov_open_bottom_left = false
         let last_ov_rev: u64 = 0u64
         let ov_evs: Vec<ui.engine.HostEvent> = []
         let ok_ev: u64 = 0u64
@@ -2549,18 +2507,19 @@ pub fn main() -> u8 {
                         ov_open_w = cw; ov_open_h = ch
                     } else if opened_ov == OV_RUNNER {
                         let (rw, rh) = runner_window_size(s)
-                        ov_win = if s.looks.window_mode && s.runner_tab == 0u8 {
-                            open_bottom_left_overlay(rw, rh, 8, 48, "evo-runner", out_idx)
+                        let want_bl = s.looks.window_mode && s.runner_tab == 0u8
+                        ov_win = if want_bl {
+                            open_bottom_left_overlay(rw, rh, 8, 8, "evo-runner", out_idx)
                         } else {
                             open_centered_overlay(rw, rh, "evo-runner", out_idx)
                         }
                         ov_scene = ui.Scene.open<Msg>(2048u64, rw, rh)
-                        ov_open_w = rw; ov_open_h = rh
+                        ov_open_w = rw; ov_open_h = rh; ov_open_bottom_left = want_bl
                     } else if opened_ov == OV_MENU {
                         let (mw2, mh2) = menu_window_size()
                         ov_win = open_centered_overlay(mw2, mh2, "evo-menu", out_idx)
-                        ov_scene = ui.Scene.open<Msg>(2048u64, mw2, mh2)
-                        ov_open_w = mw2; ov_open_h = mh2
+                        ov_scene = ui.Scene.open<Msg>(512u64, mw2, mh2)
+                        ov_open_w = mw2; ov_open_h = mh2; ov_open_bottom_left = false
                     } else if opened_ov == OV_POLKIT {
                         let (pkw, pkh) = polkit_window_size()
                         ov_win = open_centered_overlay(pkw, pkh, "evo-polkit", out_idx)
@@ -2568,14 +2527,28 @@ pub fn main() -> u8 {
                             let _ = ov_win.set_screen_share_private(true)
                         }
                         ov_scene = ui.Scene.open<Msg>(512u64, pkw, pkh)
-                        ov_open_w = pkw; ov_open_h = pkh
+                        ov_open_w = pkw; ov_open_h = pkh; ov_open_bottom_left = false
                     }
                 }
             }
-            // Dynamically resize Runner window when switching between Runner and Themes/Wallpapers tabs
+            // Dynamically resize or re-anchor Runner window when switching between Runner and Themes/Wallpapers tabs
             if opened_ov == OV_RUNNER && ov_win.is_open() {
                 let (rw, rh) = runner_window_size(s)
-                if rw != ov_open_w || rh != ov_open_h {
+                let want_bl = s.looks.window_mode && s.runner_tab == 0u8
+                if want_bl != ov_open_bottom_left {
+                    let out_idx = sys.wl_output_index(s.mon_name)
+                    ov_win.close()
+                    ov_win = if want_bl {
+                        open_bottom_left_overlay(rw, rh, 8, 8, "evo-runner", out_idx)
+                    } else {
+                        open_centered_overlay(rw, rh, "evo-runner", out_idx)
+                    }
+                    ov_scene = ui.Scene.open<Msg>(2048u64, rw, rh)
+                    ov_open_w = rw
+                    ov_open_h = rh
+                    ov_open_bottom_left = want_bl
+                    last_ov_rev = 0u64
+                } else if rw != ov_open_w || rh != ov_open_h {
                     ov_win.set_logical_size(rw.to_u32(), rh.to_u32())
                     ov_scene = ui.Scene.open<Msg>(2048u64, rw, rh)
                     ov_open_w = rw
@@ -2743,7 +2716,7 @@ pub fn main() -> u8 {
             }
             for ai in 0u64..an {
                 if anchor_evs[ai].kind == 901u32 {
-                    reload_on_inotify(theme_watcher, mut cur_theme_target, mut s, mut wp_wins, mut wp_scenes, wp_slots, dirs)
+                    reload_on_inotify(theme_watcher, mut cur_theme_target, mut cur_theme_wd, mut s, mut wp_wins, mut wp_scenes, wp_slots, dirs)
                     match theme_wake { .Some(w) => { let _ = w.rearm() }, .None => {} }
                 } else if anchor_evs[ai].kind == 902u32 {
                     let _ = apps_watcher.drain()
