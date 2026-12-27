@@ -145,6 +145,24 @@ priv fn read_notif_placement(config_dir: str, evoshell_root: str) -> (str, str, 
     (out, pos, align)
 }
 
+priv fn read_idle_lock_secs(config_dir: str, evoshell_root: str) -> str needs { std.sys.Fs } {
+    let u = ((try { Option.Some(std.sys.Fs.read_text("${config_dir}/shell.json")?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")
+    let b = ((try { Option.Some(std.sys.Fs.read_text("${evoshell_root}/shell.json")?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")
+    let src = if u.contains("\"idle\"") { u } else { b }
+    let doc = try { std.json.Doc.parse(src.trim_view())? } catch { std.json.Bad { .. } => return "1200" }
+    if doc.root().get("idle") is .Some(idle_obj) {
+        if idle_obj.get("lock") is .Some(v) {
+            if v.as_i64() is .Some(secs) && secs > 0 {
+                return "${secs}"
+            }
+            if v.as_f64() is .Some(fsecs) && fsecs >= 1.0 {
+                return "${fsecs.to_i64()}"
+            }
+        }
+    }
+    "1200"
+}
+
 priv fn focused_monitor_info() -> (str, i64, i64) needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
     let raw = unix_roundtrip(hypr_sock1_path(), "j/monitors", 32768u64)
     let trimmed = raw.trim_view()
@@ -825,7 +843,7 @@ priv fn load_or_cache_thumb(src_path: str, home: str) -> Option<image.Image> nee
 }
 
 priv fn sync_menu_thumbs(mut win: ui.Window, mut s: OverlayUiState, home: str) needs { std.sys.Fs, ui.WindowHost } {
-    if !win.is_open() { return }
+    if !win.is_open() || !s.menu_sync_pending { return }
     let paths: Vec<str> = []
     let cols: u64 = 3u64
     let sel_row = s.menu_sel / cols
@@ -1251,9 +1269,7 @@ priv fn sync_runner_query_state(mut s: OverlayUiState, dirs: OverlayDirs) needs 
             if s.menu_themes.len() == 0u64 {
                 s.menu_themes = load_themes_disk(dirs.home)
             }
-            if s.menu_wallpapers.len() == 0u64 {
-                s.menu_wallpapers = load_wallpapers_disk(dirs.home, dirs.state_dir, s.menu_themes)
-            }
+            s.menu_wallpapers = load_wallpapers_disk(dirs.home, dirs.state_dir, s.menu_themes)
         }
         s.menu_sel = 0u64
         s.menu_sync_pending = true
@@ -2006,17 +2022,22 @@ priv fn handle_ipc_clients(
                 if panel == "evo.osd" || panel == "osd" {
                     let _ = s.ctrl.hide_osd()
                     s.osd_rev = s.osd_rev.wrapping_add(1u64)
+                    "{\"ok\":true,\"overlay\":\"${overlay_name(s.ctrl.active)}\"}\n"
                 } else {
                     let id = if panel.len() == 0u64 { OV_NONE } else { overlay_id_from_name(panel) }
-                    let was_polkit = (s.ctrl.active == OV_POLKIT)
-                    if s.ctrl.dismiss(id) {
-                        if was_polkit {
-                            cancel_polkit_if_active(mut s, home)
+                    if panel.len() > 0u64 && id == OV_NONE {
+                        "{\"ok\":false,\"error\":\"unsupported_panel\"}\n"
+                    } else {
+                        let was_polkit = (s.ctrl.active == OV_POLKIT)
+                        if s.ctrl.dismiss(id) {
+                            if was_polkit {
+                                cancel_polkit_if_active(mut s, home)
+                            }
+                            s.ui_rev = s.ui_rev.wrapping_add(1u64)
                         }
-                        s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                        "{\"ok\":true,\"overlay\":\"${overlay_name(s.ctrl.active)}\"}\n"
                     }
                 }
-                "{\"ok\":true,\"overlay\":\"${overlay_name(s.ctrl.active)}\"}\n"
             },
             IpcRequest.Osd { payload } => {
                 let (mn, mw, mh) = focused_monitor_info()
@@ -2179,6 +2200,7 @@ priv fn reload_on_inotify(
     if next_wp != s.wallpaper_path {
         s.wallpaper_path = next_wp
         s.wallpaper_rev = s.wallpaper_rev.wrapping_add(1u64)
+        s.menu_wallpapers.clear()
     } else if s.pal.bg != prev_bg {
         // Theme background changed without wallpaper file change: repaint without re-decoding image
         for wi_b in 0u64..wp_wins.len() {
@@ -2283,7 +2305,8 @@ pub fn main() -> u8 {
         }
         let idle_bridge = "${home}/.local/bin/evo-idle-bridge"
         if std.sys.Fs.exists(idle_bridge) ?? false {
-            proc.spawn_detached(idle_bridge, ["1200"])
+            let idle_secs = read_idle_lock_secs(config_dir, evoshell_root)
+            proc.spawn_detached(idle_bridge, [idle_secs])
         }
         // Keep clipboard history watcher running natively
         let clip_script = "${evoshell_root}/bin/evo-clipboard"
@@ -2542,6 +2565,11 @@ pub fn main() -> u8 {
                 if want_bl != ov_open_bottom_left {
                     let out_idx = sys.wl_output_index(s.mon_name)
                     ov_win.close()
+                    s.dock_imgs.clear()
+                    s.dock_img_paths.clear()
+                    s.runner_icon_map.clear()
+                    s.menu_thumb_map.clear()
+                    s.menu_sync_pending = true
                     ov_win = if want_bl {
                         open_bottom_left_overlay(rw, rh, 8, 8, "evo-runner", out_idx)
                     } else {

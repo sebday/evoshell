@@ -232,6 +232,12 @@ static DBusHandlerResult handle_watcher(DBusConnection *conn, DBusMessage *msg, 
                     dbus_message_unref(rep);
                 }
             }
+        } else {
+            DBusMessage *rep = dbus_message_new_error(msg, DBUS_ERROR_INVALID_ARGS, err.message ? err.message : "Invalid arguments");
+            if (rep) {
+                dbus_connection_send(conn, rep, NULL);
+                dbus_message_unref(rep);
+            }
         }
         dbus_error_free(&err);
         return DBUS_HANDLER_RESULT_HANDLED;

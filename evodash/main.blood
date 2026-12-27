@@ -200,11 +200,7 @@ pub fn apply_msg(mut s: DashTuiState, move msg: Msg) -> tui.Action needs { std.s
             if !s.refreshing || (now - s.last_refresh_ns) >= REFRESH_COOLDOWN_NS {
                 s.refreshing = true
                 s.last_refresh_ns = now
-                if s.hub_mode {
-                    trigger_hub_refresh(s.paths)
-                } else {
-                    trigger_refresh_scripts(s.paths, false)
-                }
+                trigger_refresh_scripts(s.paths, false)
             }
             tui.Action.None
         },
@@ -213,11 +209,7 @@ pub fn apply_msg(mut s: DashTuiState, move msg: Msg) -> tui.Action needs { std.s
             if !s.refreshing || (now - s.last_refresh_ns) >= 3_000_000_000 {
                 s.refreshing = true
                 s.last_refresh_ns = now
-                if s.hub_mode {
-                    trigger_hub_refresh(s.paths)
-                } else {
-                    trigger_refresh_scripts(s.paths, true)
-                }
+                trigger_refresh_scripts(s.paths, true)
             }
             tui.Action.None
         },
@@ -232,57 +224,6 @@ pub fn apply_msg(mut s: DashTuiState, move msg: Msg) -> tui.Action needs { std.s
             if url.len() > 0u64 {
                 open_url_brave(url)
             }
-            tui.Action.None
-        },
-        Msg.CommitRepo { path } => {
-            hub_commit_repo(s.paths, path)
-            tui.Action.None
-        },
-        Msg.PushRepo { path } => {
-            hub_push_repo(s.paths, path)
-            tui.Action.None
-        },
-        Msg.OpenLazygit { path, name } => {
-            hub_open_lazygit(path, name)
-            tui.Action.None
-        },
-        Msg.ToggleBtPower => {
-            hub_toggle_bt_power(s.paths, s.hub.bluetooth.powered)
-            s.hub.bluetooth.powered = !s.hub.bluetooth.powered
-            tui.Action.Redraw
-        },
-        Msg.ToggleBtScan => {
-            hub_toggle_bt_scan(s.paths, s.hub.bluetooth.scanning)
-            s.hub.bluetooth.scanning = !s.hub.bluetooth.scanning
-            tui.Action.Redraw
-        },
-        Msg.LaunchSecmonAgent => {
-            hub_launch_secmon_agent(s.paths)
-            tui.Action.None
-        },
-        Msg.SetWatchMode { mode } => {
-            if s.watch_mode != mode {
-                s.watch_mode = mode
-                s.watch_page = 0u64
-                tui.Action.Redraw
-            } else {
-                tui.Action.None
-            }
-        },
-        Msg.StepWatchPage { delta } => {
-            let total_items: u64 = if s.watch_mode == 1u8 { s.hub.watch.films.len() } else { s.hub.watch.shows.len() }
-            let max_p: u64 = if total_items > 0u64 { total_items - 1u64 } else { 0u64 }
-            let cur = s.watch_page.to_i64() + delta.to_i64()
-            let next: u64 = if cur < 0 { 0u64 } else if cur.to_u64() > max_p { max_p } else { cur.to_u64() }
-            if next != s.watch_page {
-                s.watch_page = next
-                tui.Action.Redraw
-            } else {
-                tui.Action.None
-            }
-        },
-        Msg.PlayWatchPath { path } => {
-            hub_play_watch_path(s.paths, path)
             tui.Action.None
         },
         other => apply_ui_msg(mut s, move other),
@@ -330,7 +271,7 @@ pub fn key_to_msg(code: u32, mods: u8, kind: u8, s: DashTuiState) -> Option<Msg>
     }
 
     // Navigation keys that support key-repeat
-    if !s.hub_mode && code == terminal.KEY_TAB && !has_ctrl && !has_alt {
+    if code == terminal.KEY_TAB && !has_ctrl && !has_alt {
         return .Some(if has_shift { Msg.FocusPrev } else { Msg.FocusNext })
     }
     if !has_ctrl && !has_alt {
@@ -378,29 +319,17 @@ pub fn key_to_msg(code: u32, mods: u8, kind: u8, s: DashTuiState) -> Option<Msg>
     if code == 114u32 || code == 82u32 {
         return .Some(Msg.ManualRefresh)
     }
-    if !s.hub_mode {
-        if code >= 49u32 && code <= 54u32 {
-            return .Some(Msg.FocusSection { idx: (code - 49u32).to_u8() })
-        }
-        if code == terminal.KEY_ENTER || code == 111u32 || code == 79u32 {
-            return .Some(Msg.OpenFocused)
-        }
-        if code == 110u32 {
-            return .Some(Msg.StepStoreNext)
-        }
-        if code == 112u32 {
-            return .Some(Msg.StepStorePrev)
-        }
-    } else {
-        if code == 102u32 {
-            return .Some(Msg.SetWatchMode { mode: if s.watch_mode == 0u8 { 1u8 } else { 0u8 } })
-        }
-        if code == 91u32 {
-            return .Some(Msg.StepWatchPage { delta: -1i32 })
-        }
-        if code == 93u32 {
-            return .Some(Msg.StepWatchPage { delta: 1i32 })
-        }
+    if code >= 49u32 && code <= 54u32 {
+        return .Some(Msg.FocusSection { idx: (code - 49u32).to_u8() })
+    }
+    if code == terminal.KEY_ENTER || code == 111u32 || code == 79u32 {
+        return .Some(Msg.OpenFocused)
+    }
+    if code == 110u32 {
+        return .Some(Msg.StepStoreNext)
+    }
+    if code == 112u32 {
+        return .Some(Msg.StepStorePrev)
     }
     .None
 }
@@ -417,39 +346,18 @@ priv fn ensure_dir(dir: str) needs { std.sys.Fs } {
     }
 }
 
-priv fn setup_inotify(p: config.Paths, hub_mode: bool) -> evotui.ThemeWatcher needs { sys.SysHost, std.sys.Fs } {
+priv fn setup_inotify(p: config.Paths) -> evotui.ThemeWatcher needs { sys.SysHost, std.sys.Fs } {
     let extra: Vec<str> = []
     if p.cache_dir.len() > 0u64 {
-        if hub_mode {
-            let stk_dir = "${p.cache_dir}/stocks/bar"
-            let gh_dir = "${p.cache_dir}/github"
-            let sec_dir = "${p.cache_dir}/secmon"
-            let wx_dir = "${p.cache_dir}/weather"
-            ensure_dir(stk_dir)
-            ensure_dir(gh_dir)
-            ensure_dir(sec_dir)
-            ensure_dir(wx_dir)
-            extra.push(p.cache_dir.clone())
-            extra.push(stk_dir)
-            extra.push(gh_dir)
-            extra.push(sec_dir)
-            extra.push(wx_dir)
-        } else {
-            let shop_dir = "${p.cache_dir}/shopify/bar"
-            let cf_dir = "${p.cache_dir}/cloudflare"
-            let cur_dir = "${p.cache_dir}/cursor"
-            ensure_dir(shop_dir)
-            ensure_dir(cf_dir)
-            ensure_dir(cur_dir)
-            extra.push(shop_dir)
-            extra.push(cf_dir)
-            extra.push(cur_dir)
-        }
-    }
-    if hub_mode && p.home.len() > 0u64 {
-        let watch_dir = "${p.home}/.cache/evo-watch"
-        ensure_dir(watch_dir)
-        extra.push(watch_dir)
+        let shop_dir = "${p.cache_dir}/shopify/bar"
+        let cf_dir = "${p.cache_dir}/cloudflare"
+        let cur_dir = "${p.cache_dir}/cursor"
+        ensure_dir(shop_dir)
+        ensure_dir(cf_dir)
+        ensure_dir(cur_dir)
+        extra.push(shop_dir)
+        extra.push(cf_dir)
+        extra.push(cur_dir)
     }
     ensure_dir(p.state_dir)
     ensure_dir(p.config_dir)
@@ -469,16 +377,6 @@ priv fn min_u64(a: u64, b: u64) -> u64 {
     if a < b { a } else { b }
 }
 
-priv fn has_hub_arg() -> bool needs { std.sys.Env } {
-    let args = std.os.args()
-    for i in 0u64..args.len() {
-        if args[i] == "--home" || args[i] == "home" || args[i] == "--hub" || args[i] == "hub" {
-            return true
-        }
-    }
-    false
-}
-
 priv fn run_tui() -> u8 needs {
     std.sys.Fs,
     std.sys.Env,
@@ -492,8 +390,7 @@ priv fn run_tui() -> u8 needs {
     sys.SysHost,
 } {
     std.sys.Process.ignore_sigpipe()
-    let hub_mode = has_hub_arg()
-    let win_title = if hub_mode { "Home" } else { "Work" }
+    let win_title = "Dashboard"
 
     let run_cfg = tui.RunConfig {
         alt_screen: true,
@@ -513,9 +410,9 @@ priv fn run_tui() -> u8 needs {
 
     let p = config.load_paths()
     let cfg = config.load_shopify(p)
-    let state = load_cached_state(move p, move cfg, hub_mode)
+    let state = load_cached_state(move p, move cfg)
     let wch = terminal.WakeChannel.open()
-    let watcher = setup_inotify(state.paths, hub_mode)
+    let watcher = setup_inotify(state.paths)
 
     let ws = host.size()
     let cols = if ws.ws_col > 0u16 { ws.ws_col } else { 120u16 }
@@ -535,7 +432,6 @@ priv fn run_tui() -> u8 needs {
     let next_theme_ns = now_start + theme_poll_ns
     let next_cache_ns = now_start + cache_poll_ns
     let next_auto_refresh_ns = now_start + auto_poll_ns
-    let next_clock_ns = now_start + 15_000_000_000u64
     let init_cd_secs = min_active_countdown_secs(state)
     let next_countdown_ns = if init_cd_secs > 0 {
         now_start + countdown_step_ns(init_cd_secs)
@@ -587,9 +483,7 @@ priv fn run_tui() -> u8 needs {
         let poll_now = host.now()
         let next_due = min_u64(next_theme_ns, next_cache_ns)
         next_due = min_u64(next_due, next_auto_refresh_ns)
-        if state.hub_mode {
-            next_due = min_u64(next_due, next_clock_ns)
-        } else if min_active_countdown_secs(state) > 0 {
+        if min_active_countdown_secs(state) > 0 {
             next_due = min_u64(next_due, next_countdown_ns)
         }
         next_due = rt.keys.wait_deadline(next_due)
@@ -780,26 +674,15 @@ priv fn run_tui() -> u8 needs {
             }
         }
 
-        // Periodic clock + fast local probes (15s: clock, git dirty repos, evosync progress, bluetooth)
-        if state.hub_mode && tick_now >= next_clock_ns {
-            next_clock_ns = tick_now + 15_000_000_000u64
-            trigger_hub_fast_refresh(state.paths)
-            if refresh_hub_clock(mut state.hub) {
-                rt.mark_dirty()
+        // Adaptive countdown tick when a 5h AI quota timer is active
+        let cd_before = min_active_countdown_secs(state)
+        if cd_before > 0 && tick_now >= next_countdown_ns {
+            state.now_ns = std.sys.Clock.wall().ns
+            let cd_after = min_active_countdown_secs(state)
+            if cd_after > 0 {
+                next_countdown_ns = tick_now + countdown_step_ns(cd_after)
             }
-        }
-
-        // Adaptive countdown tick when a 5h AI quota timer is active (dash mode)
-        if !state.hub_mode {
-            let cd_before = min_active_countdown_secs(state)
-            if cd_before > 0 && tick_now >= next_countdown_ns {
-                state.now_ns = std.sys.Clock.wall().ns
-                let cd_after = min_active_countdown_secs(state)
-                if cd_after > 0 {
-                    next_countdown_ns = tick_now + countdown_step_ns(cd_after)
-                }
-                rt.mark_dirty()
-            }
+            rt.mark_dirty()
         }
     }
 

@@ -93,7 +93,7 @@ pub fn map_terminal_event(s: Model, ev: terminal.Event) -> Option<Msg> {
                 return .None
             }
 
-            // Search input mode
+            // Search input mode (centered search & URL import modal)
             if s.search_focus {
                 if code == terminal.KEY_ESCAPE {
                     return .Some(Msg.CloseSearch)
@@ -103,6 +103,9 @@ pub fn map_terminal_event(s: Model, ev: terminal.Event) -> Option<Msg> {
                 }
                 if code == terminal.KEY_BACKSPACE {
                     return .Some(Msg.SearchBackspace)
+                }
+                if has_ctrl && !has_alt && (code == 117u32 || code == 85u32) {
+                    return .Some(Msg.SearchClear)
                 }
                 if code == terminal.KEY_UP {
                     return .Some(Msg.StepSel { delta: -1 })
@@ -355,7 +358,15 @@ pub fn apply_ui_msg(mut s: Model, move msg: Msg) -> Option<tui.Action> {
             s.help_open = false
             s.tag_open = false
             s.search_focus = true
+            s.art_dirty = true
             .Some(tui.Action.Redraw)
+        },
+        .SearchClear => {
+            if search_clear(mut s) {
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
         },
         .SearchBackspace => {
             if search_backspace(mut s) {
@@ -764,8 +775,27 @@ priv fn handle_msg(mut s: Model, move msg: Msg) -> tui.Action needs { std.sys.Un
             }
         },
         .SearchConfirm => {
+            let trimmed = sanitize_inline(s.query).trim()
+            let url_kind = detect_media_url_kind(trimmed)
             s.search_focus = false
-            load_view(mut s)
+            s.art_dirty = true
+            if url_kind.len() > 0u64 {
+                let url = normalize_media_url(trimmed)
+                s.query = ""
+                let params = std.json.object()
+                params.push("url", std.json.Value.Str(url))
+                params.push("import", std.json.Value.Bool(true))
+                let resp = call_daemon(s.socket, "job.download", params.finish())
+                if resp.ok {
+                    let _ = poll_settings_job(mut s)
+                    s.status_msg = if url_kind == "youtube" { "↓ Downloading YouTube…" } else { "↓ Downloading SoundCloud…" }
+                    s.error = ""
+                } else {
+                    s.error = resp.error.clone()
+                }
+            } else {
+                load_view(mut s)
+            }
             .Redraw
         },
         .Back => {
@@ -963,7 +993,7 @@ priv fn place_visible_art(mut s: Model, rt: tui.Runtime<Msg>, mut h: terminal.Ho
         if thumb.len() > 0u64 || is_cur {
             match keyed_node_rect(rt.view.decl, rt.laid, art_key) {
                 .Some(area) => {
-                    if area.h >= 2u16 {
+                    if area.h >= 1u16 && area.w >= 2u16 {
                         let pid = (10u64 + i.to_u64()).to_u32()
                         if thumb.len() > 0u64 && push_kitty_art(mut s, mut out, thumb, area, pid) {
                             placed_now = true
@@ -1173,7 +1203,7 @@ pub fn run_tui() -> u8 needs {
                 mut_state.status_until_ns = 0u64
                 need_render = true
             }
-            if mut_state.view == ViewTab.Settings && mut_state.job_status == "running" && now_loop >= next_job_ns {
+            if mut_state.job_status == "running" && now_loop >= next_job_ns {
                 next_job_ns = now_loop + 500_000_000u64
                 if poll_settings_job(mut mut_state) {
                     if mut_state.status_msg.len() > 0u64 {
@@ -1291,17 +1321,29 @@ pub fn run_tui() -> u8 needs {
                         }
                     },
                     .Paste { span } => {
-                        if mut_state.tag_open || mut_state.search_focus {
-                            let off = span.off.to_u64()
-                            let slen = span.len.to_u64()
-                            let rx = rt.rx.view_of()
-                            if off <= rx.len() && slen <= rx.len() - off {
-                                let pasted = std.text.from_utf8_lossy(rx[off..off + slen])
-                                if mut_state.tag_open {
-                                    if tag_push_paste(mut mut_state, pasted) {
-                                        need_render = true
-                                    }
+                        let off = span.off.to_u64()
+                        let slen = span.len.to_u64()
+                        let rx = rt.rx.view_of()
+                        if off <= rx.len() && slen <= rx.len() - off {
+                            let pasted = std.text.from_utf8_lossy(rx[off..off + slen])
+                            if mut_state.tag_open {
+                                if tag_push_paste(mut mut_state, pasted) {
+                                    need_render = true
+                                }
+                            } else if mut_state.search_focus {
+                                let cleaned = sanitize_inline(pasted).trim()
+                                if detect_media_url_kind(cleaned).len() > 0u64 {
+                                    mut_state.query = cleaned
+                                    need_render = true
                                 } else if search_push_paste(mut mut_state, pasted) {
+                                    need_render = true
+                                }
+                            } else if !mut_state.help_open {
+                                let cleaned = sanitize_inline(pasted).trim()
+                                if detect_media_url_kind(cleaned).len() > 0u64 {
+                                    mut_state.search_focus = true
+                                    mut_state.query = cleaned
+                                    mut_state.art_dirty = true
                                     need_render = true
                                 }
                             }
@@ -1327,7 +1369,7 @@ pub fn run_tui() -> u8 needs {
                     .Mouse { kind: mk, button: btn, col: mc, row: mr, .. } => {
                         mut_state.now_ns = wake_now
                         let prev_status = mut_state.status_msg.clone()
-                        if !mut_state.help_open && !mut_state.tag_open && (mk == terminal.MOUSE_SCROLL_UP || mk == terminal.MOUSE_SCROLL_DOWN) {
+                        if !mut_state.help_open && !mut_state.tag_open && !mut_state.search_focus && (mk == terminal.MOUSE_SCROLL_UP || mk == terminal.MOUSE_SCROLL_DOWN) {
                             if map_terminal_event(mut_state, ev) is .Some(mmsg) {
                                 let act = handle_msg(mut mut_state, move mmsg)
                                 if act is .Redraw { need_render = true }
@@ -1339,12 +1381,12 @@ pub fn run_tui() -> u8 needs {
                                 if act is .Quit { quit = true }
                                 if act is .Redraw { need_render = true }
                             }
-                        } else if !mut_state.help_open && !mut_state.tag_open && mk == terminal.MOUSE_PRESS && btn == 2u8 {
+                        } else if !mut_state.help_open && !mut_state.tag_open && !mut_state.search_focus && mk == terminal.MOUSE_PRESS && btn == 2u8 {
                             if hit_track_row_index(rt.view.decl, rt.laid, mut_state, mc.to_i16(), mr.to_i16()) is .Some(row_idx) {
                                 let act = handle_msg(mut mut_state, Msg.OpenTagEditor { index: row_idx })
                                 if act is .Redraw { need_render = true }
                             }
-                        } else if !mut_state.help_open && !mut_state.tag_open && mk == terminal.MOUSE_PRESS && btn == 0u8 {
+                        } else if !mut_state.help_open && !mut_state.tag_open && !mut_state.search_focus && mk == terminal.MOUSE_PRESS && btn == 0u8 {
                             if mut_state.view == ViewTab.Settings && !is_search_active(mut_state) && hit_eq_fader(rt.view.decl, rt.laid, mc.to_i16(), mr.to_i16()) is .Some(emsg) {
                                 let act = handle_msg(mut mut_state, move emsg)
                                 if act is .Redraw { need_render = true }

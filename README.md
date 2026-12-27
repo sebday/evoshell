@@ -75,7 +75,7 @@ bash scripts/install
 
 `scripts/link-dotfiles` atomically symlinks `.bashrc` and shared `.config/` directories (`hypr`, `bash`, `ghostty`, `fastfetch`, `imv`, `lazygit`, `mise`, `nano`, browser/Electron flags) into `$HOME`. `scripts/install` links `evoshell/` runtime helpers, built `.build/*` binaries (`evobar`, `evodesk`, `evolock`, `evodash`, `evogit`, `evopanel`, `evoplayer`, `evotop`, `evotop-tui`, `evoctl`, and C desktop bridges), `~/.themes`, systemd units, companion headless repos (`evoplayer`, `evosync`), and seeds missing private machine configs from `pass` when unlocked (`scripts/restore-private-config`). Machine-specific overrides live in gitignored `hosts/<host>/` (applied via `bash scripts/apply-host <host>`) and untracked `~/.config/bash/local`.
 
-All native Blood terminal UIs (`evodash` (`evodashw`/`evodashh`), `evogit`, `evopanel`, `evoplayer`, and `evotop` daemon/CLI/TUI) live directly in this workspace and share `evotui/`, `ipc/`, and `sys/`. The headless music daemon and CLI remain in `~/Projects/evoplayer`.
+All native Blood terminal UIs (`evodash`, `evogit`, `evopanel`, `evoplayer`, and `evotop` daemon/CLI/TUI) live directly in this workspace and share `evotui/`, `ipc/`, and `sys/`. The headless music daemon and CLI remain in `~/Projects/evoplayer`.
 
 To build and test the Blood workspace:
 

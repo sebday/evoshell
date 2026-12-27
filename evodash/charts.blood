@@ -693,9 +693,6 @@ pub fn hit_fieldset_msg(
     col: i16,
     row: i16,
 ) -> Option<Msg> {
-    if s.hub_mode {
-        return hit_hub_fieldset_msg(decl, laid, s, col, row)
-    }
     let (s0_opt, s1_opt) = visible_store_indices(s)
     let multi_store = s.shopify.stores.len() > 1u64
     let is_solo = s.solo_store != UNFOCUSED_STORE
@@ -744,158 +741,6 @@ pub fn hit_fieldset_msg(
     .None
 }
 
-// ---- Hub Market Line Chart (Auto-Zoomed Monotone Braille Curve + Open Reference Line) ----
-
-/// Paints a crisp financial line chart with auto-zoomed Y bounds (`min..max`), a subtle dotted
-/// opening-price reference line, and bullish/bearish coloring above/below the opening price.
-pub fn paint_hub_market_chart(
-    mut grid: terminal.Grid,
-    area: ui.tokens.Area,
-    series: [f64],
-    pal: evotui.TuiPalette,
-) {
-    let w = area.w.to_u64()
-    let h = area.h.to_u64()
-    if w < 4u64 || h < 2u64 || series.len() < 2u64 || grid.cols == 0u64 || grid.rows == 0u64 {
-        return
-    }
-    let ax = area.x.to_u64()
-    let ay = area.y.to_u64()
-    if ax >= grid.cols || ay >= grid.rows { return }
-    let aw = if ax + w > grid.cols { grid.cols - ax } else { w }
-    let ah = if ay + h > grid.rows { grid.rows - ay } else { h }
-    if aw < 4u64 || ah < 2u64 { return }
-
-    let bg_term = pal.bg.to_term()
-    let bg_style = terminal.style_fg_bg(bg_term, bg_term)
-    terminal.clear_rect(mut grid, ui.tokens.Area { x: ax.to_u16(), y: ay.to_u16(), w: aw.to_u16(), h: ah.to_u16() }, bg_style)
-
-    let n = series.len()
-    let min_v = series[0u64]
-    let max_v = series[0u64]
-    for i in 1u64..n {
-        let v = series[i]
-        if std.f64.is_finite(v) {
-            if v < min_v { min_v = v }
-            if v > max_v { max_v = v }
-        }
-    }
-    let span = max_v - min_v
-    let pad = if span > 0.0001 { span * 0.08 } else { 1.0 }
-    let lo = min_v - pad
-    let hi = max_v + pad
-    let denom_y = if hi > lo { hi - lo } else { 1.0 }
-
-    let sub_w = aw * 2u64
-    let sub_h = ah * 4u64
-    let xs: Vec<f64> = Vec.with_capacity<f64>(n)
-    let ys: Vec<f64> = Vec.with_capacity<f64>(n)
-    let denom_n = (n - 1u64).to_f64()
-    let max_sx_f = if sub_w > 1u64 { (sub_w - 1u64).to_f64() } else { 1.0 }
-    for i in 0u64..n {
-        xs.push((i.to_f64() / denom_n) * max_sx_f)
-        let v = if std.f64.is_finite(series[i]) { series[i] } else { min_v }
-        ys.push(clamp_unit((v - lo) / denom_y))
-    }
-    let tangents = compute_monotone_tangents(xs.view_of(), ys.view_of())
-
-    // Sample subpixel Y coordinates (0 = top, sub_h - 1 = bottom)
-    let sy_arr: Vec<u64> = Vec.with_capacity<u64>(sub_w)
-    let seg_k: u64 = 0u64
-    let max_sy = sub_h - 1u64
-    for sx in 0u64..sub_w {
-        let r = eval_monotone_spline_at(xs.view_of(), ys.view_of(), tangents.view_of(), sx.to_f64(), mut seg_k)
-        let from_bot = (r * max_sy.to_f64() + 0.5).to_u64()
-        let clamped_bot = if from_bot > max_sy { max_sy } else { from_bot }
-        sy_arr.push(max_sy - clamped_bot)
-    }
-
-    // Opening-price reference subpixel Y
-    let open_r = clamp_unit((series[0u64] - lo) / denom_y)
-    let open_bot = (open_r * max_sy.to_f64() + 0.5).to_u64()
-    let open_sy: u64 = max_sy - (if open_bot > max_sy { max_sy } else { open_bot })
-
-    let line_masks = make_zero_masks(aw * ah)
-    let ref_masks = make_zero_masks(aw * ah)
-    let up_flags = make_zero_masks(aw * ah)
-    let dn_flags = make_zero_masks(aw * ah)
-
-    // Subtle dotted reference line at opening price (every 4th subpixel = dashed look)
-    let rsx: u64 = 0u64
-    while rsx < sub_w {
-        if (rsx % 4u64) == 0u64 {
-            set_subpixel(mut ref_masks, aw, ah, rsx, open_sy)
-        }
-        rsx += 1u64
-    }
-
-    // Connected continuous Braille line curve (1-2 subpixels vertical continuity)
-    for sx in 0u64..sub_w {
-        let y0 = sy_arr[sx]
-        let y_prev = if sx > 0u64 { sy_arr[sx - 1u64] } else { y0 }
-        let y_lo = if y0 < y_prev { y0 } else { y_prev }
-        let y_hi = if y0 > y_prev { y0 } else { y_prev }
-        let y = y_lo
-        while y <= y_hi {
-            set_subpixel(mut line_masks, aw, ah, sx, y)
-            let idx = (y / 4u64) * aw + (sx / 2u64)
-            if idx < up_flags.len() {
-                if y <= open_sy {
-                    up_flags[idx] = 1u8
-                } else {
-                    dn_flags[idx] = 1u8
-                }
-            }
-            y += 1u64
-        }
-    }
-
-    let ref_col = evotui.mix_color(pal.bg, pal.fg, 0.24)
-    let ref_st = terminal.style_fg_bg(ref_col.to_term(), bg_term)
-    let up_hi = evotui.mix_color(pal.green, pal.cyan, 0.45)
-    let dn_lo = evotui.mix_color(pal.urgent, pal.orange, 0.25)
-
-    for cy in 0u64..ah {
-        let row_t = if ah > 1u64 { (ah - 1u64 - cy).to_f64() / (ah - 1u64).to_f64() } else { 0.5 }
-        let up_col = evotui.mix_color(pal.green, up_hi, row_t)
-        let dn_col = evotui.mix_color(pal.urgent, dn_lo, row_t)
-        let up_st = terminal.style_fg_bg(up_col.to_term(), bg_term)
-        let dn_st = terminal.style_fg_bg(dn_col.to_term(), bg_term)
-        for cx in 0u64..aw {
-            let idx = cy * aw + cx
-            let lm = line_masks[idx]
-            let rm = ref_masks[idx]
-            if lm != 0u8 {
-                let st = if up_flags[idx] != 0u8 && dn_flags[idx] == 0u8 {
-                    up_st
-                } else if dn_flags[idx] != 0u8 && up_flags[idx] == 0u8 {
-                    dn_st
-                } else if sy_arr[cx * 2u64] <= open_sy {
-                    up_st
-                } else {
-                    dn_st
-                }
-                let combined = lm | rm
-                evotui.put_scalar_safe(mut grid, ax + cx, ay + cy, 0x2800u32 + combined.to_u32(), st)
-            } else if rm != 0u8 {
-                evotui.put_scalar_safe(mut grid, ax + cx, ay + cy, 0x2800u32 + rm.to_u32(), ref_st)
-            }
-        }
-    }
-
-    // Highlight current (rightmost) endpoint cell subtly in bright accent
-    let end_y = sy_arr[sub_w - 1u64]
-    let end_cy = end_y / 4u64
-    let end_cx = aw - 1u64
-    let end_idx = end_cy * aw + end_cx
-    let end_mask = line_masks[end_idx] | ref_masks[end_idx]
-    if end_mask != 0u8 {
-        let end_col = if end_y <= open_sy { pal.cyan } else { pal.orange }
-        let end_st = terminal.style_fg_bg(end_col.to_term(), bg_term)
-        evotui.put_scalar_safe(mut grid, ax + end_cx, ay + end_cy, 0x2800u32 + end_mask.to_u32(), end_st)
-    }
-}
-
 // ---- Master Canvas Dispatcher ----
 
 /// Paints all dashboard Braille chart canvases directly onto `pal.bg` in `terminal.Grid`.
@@ -905,19 +750,6 @@ pub fn paint_dash_canvases(
     mut grid: terminal.Grid,
     s: DashTuiState,
 ) {
-    if s.hub_mode {
-        tui.paint_each_canvas(decl, laid, mut grid) { slot, area, mut g =>
-            if slot.tag == CANVAS_BTC {
-                paint_hub_market_chart(mut g, area, s.hub.btc.bars.view_of(), s.pal)
-            } else if slot.tag == CANVAS_SPCX {
-                paint_hub_market_chart(mut g, area, s.hub.spcx.bars.view_of(), s.pal)
-            } else if slot.tag == CANVAS_WEATHER {
-                paint_hub_sparkline(mut g, area, s.hub.weather.hourly.view_of(), s.pal.orange, s.pal.yellow, s.pal)
-            }
-        }
-        paint_hub_fieldsets(decl, laid, mut grid, s)
-        return
-    }
     let (s0_opt, s1_opt) = visible_store_indices(s)
     tui.paint_each_canvas(decl, laid, mut grid) { slot, area, mut g =>
         if slot.tag == CANVAS_STORE_0 {

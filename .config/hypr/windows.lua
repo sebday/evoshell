@@ -135,7 +135,8 @@ local function shell_bar_is_top()
 	if not bar_block then
 		return false
 	end
-	return bar_block:match('"position"%s*:%s*"top"') ~= nil
+	local inner = bar_block:sub(2, -2):gsub("%b[]", ""):gsub("%b{}", "")
+	return inner:match('"position"%s*:%s*"top"') ~= nil
 end
 
 local POPOUT_MOVE_X = "min(max(cursor_x - window_w * 0.5, 12), monitor_w - window_w - 12)"
@@ -203,8 +204,8 @@ hl.window_rule({
 hl.window_rule({
 	name = "dashboard-no-initial-focus",
 	match = {
-		class = "^(evo\\.player|evo\\.dash|evo\\.top)$",
-		title = "^(Dashboard|Evoplayer|Evotop)$",
+		class = "^(evo\\.player|evo\\.dash|evo\\.dashw|evo\\.top)$",
+		title = "^(Dashboard|Work|Evoplayer|Evotop)$",
 	},
 	no_initial_focus = true,
 })
@@ -213,7 +214,7 @@ if not window_mode then
 	hl.window_rule({
 		name = "dashboard-workspace-10",
 		match = {
-			class = "^(evo\\.top|evo\\.dash|evo\\.player)$",
+			class = "^(evo\\.top|evo\\.dash|evo\\.dashw|evo\\.player)$",
 		},
 		workspace = "10 silent",
 		no_initial_focus = true,
@@ -308,9 +309,6 @@ local function is_pinned_dashboard(win)
 		return true
 	end
 	if (class == "evo.dashw" and title == "Work") or (class == "evo.dash" and title == "Dashboard") then
-		return true
-	end
-	if (class == "evo.dashh" and title == "Home") or (class == "evo.hub" and title == "Hub") then
 		return true
 	end
 	if class == "evo.top" then

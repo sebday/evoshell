@@ -46,7 +46,7 @@ priv fn draw_now_panel(mut v: tui.View<Msg>, s: Model, cols: u16, rows: u16) -> 
         .Paused => pal.yellow,
         .Stopped => pal.accent,
     }
-    let show_vol = left_w >= 34u16
+    let show_vol = left_w >= 35u16
     let vol_bar_w: u64 = if left_w >= 58u16 { 10u64 } else { 6u64 }
 
     v.row_keyed("now_panel", tui.Box {
@@ -240,6 +240,7 @@ priv fn draw_track_row(mut v: tui.View<Msg>, s: Model, index: i64, inner_w: u16)
     let meta_fg = if selected { pal.fg } else { pal.muted }
     let show_year = inner_w >= 64u16
     let show_time = inner_w >= 62u16
+    let inline_meta = inner_w >= 92u16
     let key = "tr_${index}"
     let art_key = "tr_art_${index}"
     let like_key = "tr_${index}_like"
@@ -247,6 +248,98 @@ priv fn draw_track_row(mut v: tui.View<Msg>, s: Model, index: i64, inner_w: u16)
         if s.kitty { cell_bg } else { pal.bg }
     } else {
         pal.surface
+    }
+
+    if inline_meta {
+        let sub = sanitize_inline(track_sub_line(s.tracks[ix], false))
+        let title_clean = sanitize_inline(s.tracks[ix].title)
+        let fixed_w: u64 = 3u64 + (if !s.kitty { 3u64 } else { 0u64 }) + 24u64
+        let text_w: u64 = if inner_w.to_u64() > fixed_w + 12u64 { inner_w.to_u64() - fixed_w } else { 12u64 }
+        let title_cap: u64 = if sub.len() > 0u64 && text_w > 24u64 { text_w - 16u64 } else { text_w }
+        let title_vis = truncate_utf8(title_clean, title_cap)
+        let title_w = display_width(title_vis)
+        let sub_rem: u64 = if sub.len() > 0u64 && text_w > title_w + 2u64 { text_w - title_w - 2u64 } else { 0u64 }
+        let sub_vis = if sub_rem > 0u64 { truncate_utf8(sub, sub_rem) } else { "" }
+
+        v.row_keyed(key, tui.Box {
+            background: row_bg,
+            hover_background: hover_bg,
+            padding: tui.Insets.x(1u8),
+            width: tui.Sizing.Fill,
+            height: tui.Sizing.Fixed { cells: 1u16 },
+            gap: 1u8,
+        }) { mut v =>
+            v.on_click(Msg.ClickTrack { index: index })
+
+            // 2x1 Thumbnail art slot (square aspect in monospace terminal cells)
+            v.col_keyed(art_key, tui.Box {
+                background: art_bg,
+                width: tui.Sizing.Fixed { cells: 2u16 },
+                height: tui.Sizing.Fixed { cells: 1u16 },
+            }) { mut v =>
+                draw_art(mut v, s, s.tracks[ix].thumb.clone(), 2u16, 1u16, art_bg)
+            }
+
+            if !s.kitty {
+                let ind_txt = if playing {
+                    if s.state == PlayState.Playing { "▶ " } else { "❚❚" }
+                } else if selected {
+                    "▸ "
+                } else {
+                    "  "
+                }
+                let ind_fg = if playing { title_fg } else if selected { pal.accent } else { pal.faint }
+                v.text(ind_txt, tui.TextOptions {
+                    foreground: ind_fg,
+                    background: cell_bg,
+                    bold: playing || selected,
+                    width: tui.Sizing.Fixed { cells: 2u16 },
+                })
+            }
+
+            let title_st = tui.Style { foreground: title_fg, background: cell_bg, bold: playing || selected }
+            let sub_st = tui.Style { foreground: pal.muted, background: cell_bg, bold: false }
+            v.rich(tui.TextOptions { background: cell_bg, width: tui.Sizing.Fill }) { mut v =>
+                v.span(title_vis, title_st)
+                if sub_vis.len() > 0u64 {
+                    v.span("  ", sub_st)
+                    v.span(sub_vis, sub_st)
+                }
+            }
+
+            // Year (aligned directly beneath top-border `┐ year ┌` notch)
+            v.text_untrusted(s.tracks[ix].year.clone(), tui.TextOptions {
+                foreground: if playing { title_fg } else { meta_fg },
+                background: cell_bg,
+                width: tui.Sizing.Fixed { cells: 8u16 },
+                align: tui.TextAlign.Center,
+            })
+
+            // Duration (2-col trailing pad aligns right edge beneath `┐ time ┌`)
+            v.text_untrusted("${s.tracks[ix].duration}  ", tui.TextOptions {
+                foreground: if playing { title_fg } else { meta_fg },
+                background: cell_bg,
+                width: tui.Sizing.Fixed { cells: 8u16 },
+                align: tui.TextAlign.End,
+            })
+
+            // Clickable Heart
+            let liked = s.tracks[ix].liked
+            let heart = if liked { "  \u{f004}  " } else { "  \u{f08a}  " }
+            let heart_fg = if liked { pal.urgent } else { pal.faint }
+            v.box_keyed(like_key, tui.Box {
+                background: cell_bg,
+                width: tui.Sizing.Fixed { cells: 5u16 },
+                height: tui.Sizing.Fixed { cells: 1u16 },
+            }) { mut v =>
+                v.on_click(Msg.LikeIndex { index: index })
+                v.text(heart, tui.TextOptions {
+                    foreground: heart_fg,
+                    background: cell_bg,
+                })
+            }
+        }
+        return
     }
 
     v.row_keyed(key, tui.Box {
@@ -702,6 +795,7 @@ priv fn draw_tag_modal(mut v: tui.View<Msg>, s: Model, cols: u16) {
             draw_tag_field_row(mut v, TagFieldText { key: "tag_field_album", label: "Album", value: s.tag_album.clone(), placeholder: "" }, TagField.Album, s.tag_field == TagField.Album, s.tag_cursor, input_w, pal)
             draw_tag_field_row(mut v, TagFieldText { key: "tag_field_genre", label: "Genre", value: s.tag_genre.clone(), placeholder: "" }, TagField.Genre, s.tag_field == TagField.Genre, s.tag_cursor, input_w, pal)
             draw_tag_field_row(mut v, TagFieldText { key: "tag_field_year", label: "Year", value: s.tag_year.clone(), placeholder: "" }, TagField.Year, s.tag_field == TagField.Year, s.tag_cursor, input_w, pal)
+            draw_tag_field_row(mut v, TagFieldText { key: "tag_field_label", label: "Label", value: s.tag_label.clone(), placeholder: "" }, TagField.Label, s.tag_field == TagField.Label, s.tag_cursor, input_w, pal)
             draw_tag_field_row(mut v, TagFieldText { key: "tag_field_tags", label: "Tags", value: s.tag_tags.clone(), placeholder: "comma-separated" }, TagField.Tags, s.tag_field == TagField.Tags, s.tag_cursor, input_w, pal)
         }
 
@@ -765,6 +859,153 @@ priv fn draw_tag_modal(mut v: tui.View<Msg>, s: Model, cols: u16) {
     }
 }
 
+// ---- Centered Search & URL Import Modal Overlay ----
+
+priv fn draw_search_modal(mut v: tui.View<Msg>, s: Model, cols: u16) {
+    let pal = s.pal
+    let w: u16 = if cols >= 68u16 { 64u16 } else if cols > 4u16 { cols - 2u16 } else { cols }
+    let inner_w: u64 = if w > 6u16 { w.to_u64() - 6u64 } else { 12u64 }
+    let input_w: u64 = if inner_w > 2u64 { inner_w - 2u64 } else { 8u64 }
+    let bg = pal.surface
+    let field_bg = pal.bg
+    let cancel_bg = tui.Color.tint(pal.surface, pal.fg, 24u8)
+    let url_kind = detect_media_url_kind(s.query)
+    let is_url = url_kind.len() > 0u64
+    let action_lbl = if is_url { " [Download & Import] " } else { " [Search] " }
+    let action_bg = if is_url { pal.green } else { pal.accent }
+
+    v.overlay("search_modal", tui.Overlay {
+        background: bg,
+        border: .Rounded,
+        border_color: if is_url { pal.green } else { pal.accent },
+        padding: tui.Insets.xy(2u8, 1u8),
+        width: .Fixed { cells: w },
+        height: .Hug,
+        anchor: .Center,
+        backdrop: true,
+        trap_focus: true,
+    }) { mut v =>
+        v.on_backdrop_click(Msg.CloseSearch)
+        v.text("Search & Import", tui.TextOptions {
+            foreground: if is_url { pal.green } else { pal.accent },
+            background: bg,
+            width: .Fill,
+            bold: true,
+        })
+        v.text(truncate_utf8("Search library tracks, or paste a YouTube / SoundCloud URL", inner_w), tui.TextOptions {
+            foreground: pal.muted,
+            background: bg,
+            width: .Fill,
+        })
+        v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: bg })
+
+        v.box_keyed("search_input_box", tui.Box {
+            background: field_bg,
+            padding: tui.Insets.x(1u8),
+            width: .Fill,
+            height: .Fixed { cells: 1u16 },
+        }) { mut v =>
+            let norm_st = tui.Style { foreground: pal.fg, background: tui.Color.default(), bold: true }
+            let cur_st = tui.Style { foreground: evotui.on_fill(pal, action_bg), background: action_bg, bold: true }
+            let ph_st = tui.Style { foreground: pal.faint, background: tui.Color.default(), bold: false }
+            let clean_q = sanitize_inline(s.query)
+            if clean_q.len() > 0u64 {
+                let vis_cap = if input_w > 1u64 { input_w - 1u64 } else { 1u64 }
+                let vis_q = tail_fit_utf8(clean_q, vis_cap)
+                v.rich(tui.TextOptions { background: tui.Color.default(), width: tui.Sizing.Fill }) { mut v =>
+                    v.span(vis_q, norm_st)
+                    v.span(" ", cur_st)
+                }
+            } else {
+                let ph_cap = if input_w > 2u64 { input_w - 2u64 } else { 1u64 }
+                v.rich(tui.TextOptions { background: tui.Color.default(), width: tui.Sizing.Fill }) { mut v =>
+                    v.span(" ", cur_st)
+                    v.span(" ", ph_st)
+                    v.span(truncate_utf8("type query or paste URL…", ph_cap), ph_st)
+                }
+            }
+        }
+
+        if is_url {
+            let src_name = if url_kind == "youtube" { "YouTube" } else { "SoundCloud" }
+            v.text(truncate_utf8("↓ ${src_name} URL detected — Enter to download & import", inner_w), tui.TextOptions {
+                foreground: pal.green,
+                background: bg,
+                width: .Fill,
+                bold: true,
+            })
+        } else if s.job_status == "running" {
+            v.text(truncate_utf8("Running ${settings_job_title(s.job_name)}…", inner_w), tui.TextOptions {
+                foreground: pal.yellow,
+                background: bg,
+                width: .Fill,
+            })
+        } else if s.error.len() > 0u64 {
+            v.text_untrusted(truncate_utf8(sanitize_inline(s.error), inner_w), tui.TextOptions {
+                foreground: pal.urgent,
+                background: bg,
+                width: .Fill,
+                bold: true,
+            })
+        }
+
+        v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: bg })
+        v.row(tui.Box {
+            background: bg,
+            width: .Fill,
+            height: .Fixed { cells: 1u16 },
+            justify: .SpaceBetween,
+            gap: 1u8,
+        }) { mut v =>
+            if inner_w >= 42u64 && !is_url {
+                v.text("Enter search · Ctrl+U clear · Esc", tui.TextOptions {
+                    foreground: pal.muted,
+                    background: bg,
+                    width: .Fill,
+                })
+            } else if inner_w >= 50u64 && is_url {
+                v.text("Enter import · Ctrl+U clear · Esc", tui.TextOptions {
+                    foreground: pal.muted,
+                    background: bg,
+                    width: .Fill,
+                })
+            } else {
+                v.spacer(tui.Sizing.Fill, tui.Sizing.Fixed { cells: 1u16 })
+            }
+            v.row(tui.Box {
+                background: bg,
+                width: .Hug,
+                height: .Fixed { cells: 1u16 },
+                gap: 1u8,
+            }) { mut v =>
+                v.box_keyed("search_btn_cancel", tui.Box {
+                    background: cancel_bg,
+                    width: .Hug,
+                    height: .Fixed { cells: 1u16 },
+                }) { mut v =>
+                    v.on_click(Msg.CloseSearch)
+                    v.text(" [Cancel] ", tui.TextOptions {
+                        foreground: pal.fg,
+                        background: cancel_bg,
+                    })
+                }
+                v.box_keyed("search_btn_confirm", tui.Box {
+                    background: action_bg,
+                    width: .Hug,
+                    height: .Fixed { cells: 1u16 },
+                }) { mut v =>
+                    v.on_click(Msg.SearchConfirm)
+                    v.text(action_lbl, tui.TextOptions {
+                        foreground: evotui.on_fill(pal, action_bg),
+                        background: action_bg,
+                        bold: true,
+                    })
+                }
+            }
+        }
+    }
+}
+
 // ---- Centered ? Help Modal Overlay ----
 
 priv fn draw_help_modal(mut v: tui.View<Msg>, s: Model, cols: u16) {
@@ -815,6 +1056,8 @@ pub fn draw_tui(s: Model, mut v: tui.View<Msg>) {
 
         if s.tag_open {
             draw_tag_modal(mut v, s, cols)
+        } else if s.search_focus {
+            draw_search_modal(mut v, s, cols)
         } else if s.help_open {
             draw_help_modal(mut v, s, cols)
         }

@@ -30,6 +30,7 @@ pub enum TagField {
     Album
     Genre
     Year
+    Label
     Tags
 }
 
@@ -68,6 +69,7 @@ pub enum Msg {
     PrevTab
     OpenSearch
     CloseSearch
+    SearchClear
     SearchBackspace
     SearchChar { ch: u32 }
     SearchConfirm
@@ -518,7 +520,8 @@ pub fn tag_field_next(f: TagField) -> TagField {
         .Artist => TagField.Album,
         .Album => TagField.Genre,
         .Genre => TagField.Year,
-        .Year => TagField.Tags,
+        .Year => TagField.Label,
+        .Label => TagField.Tags,
         .Tags => TagField.Title,
     }
 }
@@ -531,7 +534,8 @@ pub fn tag_field_prev(f: TagField) -> TagField {
         .Album => TagField.Artist,
         .Genre => TagField.Album,
         .Year => TagField.Genre,
-        .Tags => TagField.Year,
+        .Label => TagField.Year,
+        .Tags => TagField.Label,
     }
 }
 
@@ -626,12 +630,16 @@ pub fn index_grid_rows(s: Model) -> i64 {
     if r < 1 { 1 } else { r }
 }
 
+pub fn track_row_is_inline(cols: u16) -> bool {
+    cols >= 96u16
+}
+
 pub fn visible_rows(s: Model) -> i64 {
     if showing_index(s) {
         return index_grid_rows(s) * index_grid_cols(s.cols)
     }
     let raw = if s.page_size > 0 { s.page_size } else { compute_page_size(s.cols, s.rows) }
-    let n = raw / 2
+    let n = if track_row_is_inline(s.cols) { raw } else { raw / 2 }
     if n < 1 { 1 } else { n }
 }
 
@@ -763,6 +771,78 @@ pub fn search_push_paste(mut s: Model, text: str) -> bool {
     added
 }
 
+pub fn search_clear(mut s: Model) -> bool {
+    if s.query.len() == 0u64 {
+        return false
+    }
+    s.query = ""
+    true
+}
+
+priv fn url_host_lower(url: str) -> str {
+    let trimmed = url.trim()
+    let rest = if trimmed.starts_with("https://") {
+        trimmed[8..trimmed.len()].clone()
+    } else if trimmed.starts_with("http://") {
+        trimmed[7..trimmed.len()].clone()
+    } else {
+        return ""
+    }
+    if rest.len() == 0u64 {
+        return ""
+    }
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return ""
+        }
+    }
+    let end = rest.len()
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            end = i
+            break
+        }
+    }
+    let auth = rest[0..end].clone()
+    // Reject userinfo (`user@host`) to match daemon URL safety checks
+    if auth.contains("@") || auth.contains("\\") {
+        return ""
+    }
+    let host_end = auth.len()
+    for i in 0u64..auth.len() {
+        if auth.byte(i) == 58u8 {
+            host_end = i
+            break
+        }
+    }
+    std.text.lower(auth[0..host_end].clone())
+}
+
+/// Returns `"youtube"`, `"soundcloud"`, or `""` when `raw` is a supported media URL.
+pub fn detect_media_url_kind(raw: str) -> str {
+    let host = url_host_lower(raw)
+    if host == "youtu.be" || host == "youtube.com" || host == "www.youtube.com" || host == "m.youtube.com" || host == "music.youtube.com" {
+        return "youtube"
+    }
+    if host == "soundcloud.com" || host == "www.soundcloud.com" || host == "m.soundcloud.com" || host == "on.soundcloud.com" {
+        return "soundcloud"
+    }
+    ""
+}
+
+/// Trims a media URL and upgrades plain `http://` to `https://` for daemon `job.download`.
+pub fn normalize_media_url(raw: str) -> str {
+    let trimmed = sanitize_inline(raw).trim()
+    if trimmed.starts_with("http://") {
+        let out = "https://"
+        out.push(trimmed[7..trimmed.len()])
+        return out
+    }
+    trimmed
+}
+
 pub fn tag_field_value(s: Model, f: TagField) -> str {
     match f {
         .Title => s.tag_title.clone(),
@@ -770,6 +850,7 @@ pub fn tag_field_value(s: Model, f: TagField) -> str {
         .Album => s.tag_album.clone(),
         .Genre => s.tag_genre.clone(),
         .Year => s.tag_year.clone(),
+        .Label => s.tag_label.clone(),
         .Tags => s.tag_tags.clone(),
     }
 }
@@ -781,6 +862,7 @@ pub fn set_tag_field_value(mut s: Model, f: TagField, move val: str) {
         .Album => { s.tag_album = move val },
         .Genre => { s.tag_genre = move val },
         .Year => { s.tag_year = move val },
+        .Label => { s.tag_label = move val },
         .Tags => { s.tag_tags = move val },
     }
 }
@@ -1508,6 +1590,9 @@ pub fn load_view(mut s: Model) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, 
         ensure_visible(mut s)
         return
     }
+    if s.view == ViewTab.Settings {
+        return
+    }
     if s.view == ViewTab.Playlists && s.open_name.len() == 0u64 {
         let resp = call_daemon(s.socket, "library.playlist.list", std.json.Value.Null)
         if !resp.ok {
@@ -1848,7 +1933,16 @@ pub fn poll_settings_job(mut s: Model) -> bool needs { std.sys.Unix, std.sys.Net
         }
         refresh_counts(mut s)
         if s.job_status == "done" {
-            s.status_msg = "✓ Job complete"
+            if s.job_name == "download-url" || s.job_name == "download" {
+                s.status_msg = "✓ Downloaded & imported"
+                if !s.search_focus && s.view != ViewTab.Settings {
+                    load_view(mut s)
+                }
+            } else {
+                s.status_msg = "✓ Job complete"
+            }
+        } else if s.job_status == "error" && s.job_error.len() > 0u64 {
+            s.error = s.job_error.clone()
         }
         return true
     }

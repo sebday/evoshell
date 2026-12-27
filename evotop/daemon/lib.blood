@@ -119,7 +119,7 @@ pub struct Server {
     pub hosts: Vec<HostSlot>,
     pub next_req_id: u64,
     pub pending_cmds: Vec<(u64, evotop_collector.HostCmd)>,
-    pub pending_waiters: Map<u64, (u64, i64)>,
+    pub pending_waiters: Vec<(u64, u64, i64, u64)>,
     pub stop_requested: bool,
 }
 
@@ -141,8 +141,74 @@ pub fn Server.new(cfg: evotop_config.AppConfig) -> Server {
         hosts,
         next_req_id: 1u64,
         pending_cmds: [],
-        pending_waiters: Map.new<u64, (u64, i64)>(),
+        pending_waiters: [],
         stop_requested: false,
+    }
+}
+
+priv fn prune_waiters_for_slot(mut s: Server, slot_idx: u64) {
+    let kept: Vec<(u64, u64, i64, u64)> = []
+    for i in 0u64..s.pending_waiters.len() {
+        let w = s.pending_waiters[i]
+        if w.1 != slot_idx {
+            kept.push(w)
+        }
+    }
+    s.pending_waiters = move kept
+}
+
+priv fn take_waiter_by_req(mut s: Server, req_id: u64) -> Option<(u64, i64)> {
+    let kept: Vec<(u64, u64, i64, u64)> = []
+    let found: Option<(u64, i64)> = .None
+    for i in 0u64..s.pending_waiters.len() {
+        let w = s.pending_waiters[i]
+        if w.0 == req_id && found.is_none() {
+            found = .Some((w.1, w.2))
+        } else {
+            kept.push(w)
+        }
+    }
+    s.pending_waiters = move kept
+    found
+}
+
+priv fn fail_waiters_for_host(
+    mut s: Server,
+    mut conns: ConnPool,
+    mut poll: std.sys.Poller,
+    host_idx: u64,
+    reason: str,
+) needs { std.sys.Poll, std.sys.Net } {
+    let kept: Vec<(u64, u64, i64, u64)> = []
+    let failed: Vec<(u64, u64, i64)> = []
+    for i in 0u64..s.pending_waiters.len() {
+        let w = s.pending_waiters[i]
+        if w.3 == host_idx {
+            failed.push((w.0, w.1, w.2))
+        } else {
+            kept.push(w)
+        }
+    }
+    s.pending_waiters = move kept
+    for i in 0u64..failed.len() {
+        let (rid, w_slot, rpc_id) = failed[i]
+        match conns.take(w_slot) {
+            .Some(c) => {
+                let wd = std.json.object()
+                wd.push("req_id", std.json.Value.from_u64(rid))
+                wd.push("host_idx", std.json.Value.from_u64(host_idx))
+                wd.push("message", std.json.Value.Str(reason.clone()))
+                let resp = ipc.encode_response(rpc_id, false, "host_disconnected", reason.clone(), wd.finish())
+                let queued = queue_line(mut c, resp)
+                if queued && flush_conn(mut poll, w_slot, mut c) && (!c.read_eof || c.outbox.len() > 0u64) {
+                    conns.put_back(w_slot, move c)
+                } else {
+                    close_conn(mut poll, move c)
+                    prune_waiters_for_slot(mut s, w_slot)
+                }
+            },
+            .None => {},
+        }
     }
 }
 
@@ -273,15 +339,15 @@ pub struct RpcOutcome {
     pub data: std.json.Value,
     pub subscribed_now: bool,
     pub broadcast_config: bool,
-    pub deferred_req_id: Option<u64>,
+    pub deferred_req: Option<(u64, u64)>,
 }
 
 priv fn rpc_ok(move data: std.json.Value) -> RpcOutcome {
-    RpcOutcome { ok: true, code: "", error: "", data: move data, subscribed_now: false, broadcast_config: false, deferred_req_id: .None }
+    RpcOutcome { ok: true, code: "", error: "", data: move data, subscribed_now: false, broadcast_config: false, deferred_req: .None }
 }
 
 priv fn rpc_err(code: str, error: str) -> RpcOutcome {
-    RpcOutcome { ok: false, code: code.clone(), error: error.clone(), data: std.json.Value.Null, subscribed_now: false, broadcast_config: false, deferred_req_id: .None }
+    RpcOutcome { ok: false, code: code.clone(), error: error.clone(), data: std.json.Value.Null, subscribed_now: false, broadcast_config: false, deferred_req: .None }
 }
 
 pub fn handle_rpc(mut s: Server, req: ipc.Request) -> RpcOutcome {
@@ -305,7 +371,7 @@ pub fn handle_rpc(mut s: Server, req: ipc.Request) -> RpcOutcome {
             data: d.finish(),
             subscribed_now: true,
             broadcast_config: false,
-            deferred_req_id: .None,
+            deferred_req: .None,
         }
     }
     if req.method == "proc.signal" {
@@ -332,7 +398,7 @@ pub fn handle_rpc(mut s: Server, req: ipc.Request) -> RpcOutcome {
                     data: d.finish(),
                     subscribed_now: false,
                     broadcast_config: false,
-                    deferred_req_id: if wait_action { .Some(rid) } else { .None },
+                    deferred_req: if wait_action { .Some((rid, hidx)) } else { .None },
                 }
             },
             .None => return rpc_err("not_found", "unknown host"),
@@ -362,7 +428,7 @@ pub fn handle_rpc(mut s: Server, req: ipc.Request) -> RpcOutcome {
                     data: d.finish(),
                     subscribed_now: false,
                     broadcast_config: false,
-                    deferred_req_id: if wait_action { .Some(rid) } else { .None },
+                    deferred_req: if wait_action { .Some((rid, hidx)) } else { .None },
                 }
             },
             .None => return rpc_err("not_found", "unknown host"),
@@ -387,7 +453,7 @@ pub fn handle_rpc(mut s: Server, req: ipc.Request) -> RpcOutcome {
             data: d.finish(),
             subscribed_now: false,
             broadcast_config: true,
-            deferred_req_id: .None,
+            deferred_req: .None,
         }
     }
     if req.method == "host.reconnect" {
@@ -608,9 +674,9 @@ priv fn on_client(
                     match ipc.parse_request(line) {
                         .Some(req) => {
                             let out = handle_rpc(mut s, req)
-                            match out.deferred_req_id {
-                                .Some(rid) => {
-                                    s.pending_waiters.insert(rid, (slot_idx, req.id))
+                            match out.deferred_req {
+                                .Some((rid, hidx)) => {
+                                    s.pending_waiters.push((rid, slot_idx, req.id, hidx))
                                 },
                                 .None => {
                                     let resp_line = ipc.encode_response(req.id, out.ok, out.code, out.error, out.data)
@@ -651,6 +717,7 @@ priv fn on_client(
         conns.put_back(slot_idx, move c)
     } else {
         close_conn(mut poll, move c)
+        prune_waiters_for_slot(mut s, slot_idx)
     }
 
     if want_cfg_broadcast {
@@ -683,7 +750,16 @@ priv fn apply_collector_event(
         .Status { host_idx, status } => {
             if host_idx < s.hosts.len() {
                 let (st_str, att, err) = status_to_json(status)
+                let dropped = match status {
+                    .Reconnecting { .. } => true,
+                    .Offline { .. } => true,
+                    _ => false,
+                }
                 s.hosts[host_idx].status = move status
+                if dropped {
+                    let msg = if err.len() > 0u64 { err.clone() } else { "host disconnected" }
+                    fail_waiters_for_host(mut s, mut conns, mut poll, host_idx, msg)
+                }
                 let d = std.json.object()
                 d.push("host_idx", std.json.Value.from_u64(host_idx))
                 d.push("status", std.json.Value.Str(st_str))
@@ -694,7 +770,7 @@ priv fn apply_collector_event(
         },
         .ActionDone { req_id, host_idx, ok, message } => {
             // Reply to any CLI caller waiting synchronously for this action result
-            match s.pending_waiters.remove(req_id) {
+            match take_waiter_by_req(mut s, req_id) {
                 .Some((w_slot, rpc_id)) => {
                     match conns.take(w_slot) {
                         .Some(c) => {
@@ -714,6 +790,7 @@ priv fn apply_collector_event(
                                 conns.put_back(w_slot, move c)
                             } else {
                                 close_conn(mut poll, move c)
+                                prune_waiters_for_slot(mut s, w_slot)
                             }
                         },
                         .None => {},

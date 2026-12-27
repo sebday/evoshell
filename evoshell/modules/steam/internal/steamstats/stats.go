@@ -375,8 +375,17 @@ func parseAppInfoV40(data []byte) (map[uint32]string, error) {
 
 func parseAppInfoV41(data []byte) (map[uint32]string, error) {
 	types := map[uint32]string{}
+	if len(data) < 16 {
+		return nil, fmt.Errorf("appinfo v41 header is truncated")
+	}
 	keyTableOffset := int64(binary.LittleEndian.Uint64(data[8:16]))
+	if keyTableOffset < 16 || keyTableOffset+4 > int64(len(data)) {
+		return nil, fmt.Errorf("appinfo v41 key table offset out of range")
+	}
 	keyCount := int(binary.LittleEndian.Uint32(data[keyTableOffset : keyTableOffset+4]))
+	if keyCount < 0 {
+		return nil, fmt.Errorf("appinfo v41 key count negative")
+	}
 
 	keyTable := make([]string, 0, keyCount)
 	tableI := int(keyTableOffset) + 4

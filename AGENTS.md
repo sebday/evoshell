@@ -1,6 +1,6 @@
 # Agent guide
 
-Desktop shell for Hyprland — native Blood workspace at repo root (`evobar`, `evodesk`, `evolock`, `evodash` (`evodashw`/`evodashh`), `evogit`, `evopanel`, `evoplayer`, `evotop`, `evotop-tui`, `evoctl`, + C desktop bridges), `evoshell/` themes/runtime assets/helper scripts, and shared Arch/Hyprland dotfiles (`.bashrc`, `.config/`, `.install/`, `scripts/link-dotfiles`). Zero Quickshell. Per-host overrides live in gitignored `hosts/` and private URLs/hosts live in `pass` (`evoshell/config/*`).
+Desktop shell for Hyprland — native Blood workspace at repo root (`evobar`, `evodesk`, `evolock`, `evodash`, `evogit`, `evopanel`, `evoplayer`, `evotop`, `evotop-tui`, `evoctl`, + C desktop bridges), `evoshell/` themes/runtime assets/helper scripts, and shared Arch/Hyprland dotfiles (`.bashrc`, `.config/`, `.install/`, `scripts/link-dotfiles`). Zero Quickshell. Per-host overrides live in gitignored `hosts/` and private URLs/hosts live in `pass` (`evoshell/config/*`).
 
 ## Paths
 
@@ -27,7 +27,7 @@ Resolved in [`evoshell/bin/evo-paths-lib`](evoshell/bin/evo-paths-lib) and `conf
 | `bar/` | `evobar` status bar + floating/detachable hover panels (EvoSync, Watch, GitHub, Secmon, Bluetooth, Display, Audio, Markets, Weather, Calendar, Now Playing) |
 | `overlays/` | `evodesk` layer-shell daemon (Power, Clipboard + Noto Color Emoji, Runner + inline math + live `theme`/`wall` thumbnail grids, Look settings, OSD, Notifications, Polkit prompt, 4-output Wallpaper) |
 | `lock/` | `evolock` (`ext-session-lock-v1` + Cairo + xkbcommon + `libpam` C shim) |
-| `evodash/` | `evodash` native Blood terminal TUI dashboards: Work (`evodashw`, `--class=evo.dashw`, Shopify/Monitor/AI/Cloudflare) and Home (`evodashh`, `--home`, `--class=evo.dashh`, BTC/SPCX/GitHub/Watch/Weather/Clock/Security/EvoSync/Bluetooth) |
+| `evodash/` | `evodash` native Blood terminal TUI dashboard (`evodashw`, `--class=evo.dashw`, Shopify/Monitor/AI/Cloudflare) |
 | `evogit/` | `evogit` native Blood GitHub TUI popout (Ghostty `--class=evo.git`; binary linked as `evogit-tui`, wrapper as `evogit`) |
 | `evopanel/` | `evopanel` shared Blood TUI for the bar hover/detachable panels |
 | `evoplayer/` | `evoplayer` native Blood music player TUI (Ghostty `--class=evo.player`, talks to headless `evoplayer serve` over Unix socket; binary linked into `~/.local/lib/evoshell/libexec/evoplayer`) |
@@ -45,7 +45,7 @@ Resolved in [`evoshell/bin/evo-paths-lib`](evoshell/bin/evo-paths-lib) and `conf
 - `Super+V` opens Clipboard & Emoji (`evo.sys.clipboard`).
 - `Super+Escape` opens Power (`evo.power`); `Super+L` locks via `evolock`.
 - `Super+Home` opens Theme picker (`evo.sys.runner` pre-filled with `theme `); `evo.sys.menu` opens Look settings.
-- `Super+Alt+W` toggles `evodashw` (Work); `Super+Alt+H` toggles `evodashh` (Home); `Super+Alt+P` toggles `evoplayer`; `Super+Alt+T` toggles `evotop`.
+- `Super+Alt+W` toggles `evodashw` (Dashboard); `Super+Alt+P` toggles `evoplayer`; `Super+Alt+T` toggles `evotop`.
 - `Super+F5` restarts `evobar.service` and `evodesk.service` (`evo system restart`).
 
 ## Building, IPC, and reload
