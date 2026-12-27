@@ -308,24 +308,31 @@ pub fn paint_weather_radar(mut g: terminal.Grid, area: ui.tokens.Area, s: PanelS
     let cell_bg_g: Vec<u8> = Vec.with_capacity<u8>(eff_w * eff_h)
     let cell_bg_b: Vec<u8> = Vec.with_capacity<u8>(eff_w * eff_h)
 
-    let cy: u64 = 0u64
-    while cy < eff_h {
-        let py_top = cy * 2u64
-        let py_bot = py_top + 1u64
-        let cx: u64 = 0u64
-        while cx < eff_w {
-            let top_rgb = radar_pixel_rgb(cx, py_top, pw, ph, radar, y0, crop_h, g_sz, has_cells, ring_radii, base_rgb, ring_rgb)
-            let bot_rgb = radar_pixel_rgb(cx, py_bot, pw, ph, radar, y0, crop_h, g_sz, has_cells, ring_radii, base_rgb, ring_rgb)
-            let fg_t = tui.Color.rgb(top_rgb.0, top_rgb.1, top_rgb.2).to_term()
-            let bg_t = tui.Color.rgb(bot_rgb.0, bot_rgb.1, bot_rgb.2).to_term()
-            evotui.put_scalar_safe(mut g, ax + cx, ay + cy, 0x2580u32, terminal.style_fg_bg(fg_t, bg_t))
-            // Average top/bot pixel RGB for readable text overlay background
-            cell_bg_r.push(((top_rgb.0.to_u32() + bot_rgb.0.to_u32()) / 2u32).to_u8())
-            cell_bg_g.push(((top_rgb.1.to_u32() + bot_rgb.1.to_u32()) / 2u32).to_u8())
-            cell_bg_b.push(((top_rgb.2.to_u32() + bot_rgb.2.to_u32()) / 2u32).to_u8())
-            cx += 1u64
+    if s.radar_kitty {
+        // Kitty Graphics Protocol renders the pixel-resolution radar at z=-1 behind the grid;
+        // clear cells to default transparent background so the image shines through behind text labels.
+        let clear_st = terminal.style_fg_bg(terminal.Color.Default, terminal.Color.Default)
+        terminal.clear_rect(mut g, ui.tokens.Area { x: ax.to_u16(), y: ay.to_u16(), w: eff_w.to_u16(), h: eff_h.to_u16() }, clear_st)
+    } else {
+        let cy: u64 = 0u64
+        while cy < eff_h {
+            let py_top = cy * 2u64
+            let py_bot = py_top + 1u64
+            let cx: u64 = 0u64
+            while cx < eff_w {
+                let top_rgb = radar_pixel_rgb(cx, py_top, pw, ph, radar, y0, crop_h, g_sz, has_cells, ring_radii, base_rgb, ring_rgb)
+                let bot_rgb = radar_pixel_rgb(cx, py_bot, pw, ph, radar, y0, crop_h, g_sz, has_cells, ring_radii, base_rgb, ring_rgb)
+                let fg_t = tui.Color.rgb(top_rgb.0, top_rgb.1, top_rgb.2).to_term()
+                let bg_t = tui.Color.rgb(bot_rgb.0, bot_rgb.1, bot_rgb.2).to_term()
+                evotui.put_scalar_safe(mut g, ax + cx, ay + cy, 0x2580u32, terminal.style_fg_bg(fg_t, bg_t))
+                // Average top/bot pixel RGB for readable text overlay background
+                cell_bg_r.push(((top_rgb.0.to_u32() + bot_rgb.0.to_u32()) / 2u32).to_u8())
+                cell_bg_g.push(((top_rgb.1.to_u32() + bot_rgb.1.to_u32()) / 2u32).to_u8())
+                cell_bg_b.push(((top_rgb.2.to_u32() + bot_rgb.2.to_u32()) / 2u32).to_u8())
+                cx += 1u64
+            }
+            cy += 1u64
         }
-        cy += 1u64
     }
 
     // Stamp nearby UK towns via Mercator projection (skip any that overlap home row/edges)
@@ -345,15 +352,23 @@ pub fn paint_weather_radar(mut g: terminal.Grid, area: ui.tokens.Area, s: PanelS
                 // Avoid colliding directly with home crosshair/label on the center row
                 let near_home = ty == home_cy && tx + lbl_w + 2u64 >= home_cx && tx <= home_cx + 8u64
                 if !near_home {
-                    let dot_ix = ty * eff_w + tx
-                    let dot_bg = tui.Color.rgb(cell_bg_r[dot_ix], cell_bg_g[dot_ix], cell_bg_b[dot_ix])
+                    let dot_bg = if s.radar_kitty {
+                        tui.Color.default()
+                    } else {
+                        let dot_ix = ty * eff_w + tx
+                        tui.Color.rgb(cell_bg_r[dot_ix], cell_bg_g[dot_ix], cell_bg_b[dot_ix])
+                    }
                     let dot_st = tui.to_term_style(pal.fg, dot_bg, 1u16)
                     evotui.put_scalar_safe(mut g, ax + tx, ay + ty, 0x2022u32, dot_st)
                     let lx = tx + 1u64
                     for ci in 0u64..nm.len() {
                         if lx + ci >= eff_w { break }
-                        let cix = ty * eff_w + (lx + ci)
-                        let cbg = tui.Color.rgb(cell_bg_r[cix], cell_bg_g[cix], cell_bg_b[cix])
+                        let cbg = if s.radar_kitty {
+                            tui.Color.default()
+                        } else {
+                            let cix = ty * eff_w + (lx + ci)
+                            tui.Color.rgb(cell_bg_r[cix], cell_bg_g[cix], cell_bg_b[cix])
+                        }
                         let cst = tui.to_term_style(pal.fg, cbg, 0u16)
                         evotui.put_scalar_safe(mut g, ax + lx + ci, ay + ty, nm.byte(ci).to_u32(), cst)
                     }
@@ -363,20 +378,209 @@ pub fn paint_weather_radar(mut g: terminal.Grid, area: ui.tokens.Area, s: PanelS
     }
 
     // Stamp home crosshair (`+`) and bold home city label at map center
-    let h_ix = home_cy * eff_w + home_cx
-    let h_bg = tui.Color.rgb(cell_bg_r[h_ix], cell_bg_g[h_ix], cell_bg_b[h_ix])
+    let h_bg = if s.radar_kitty {
+        tui.Color.default()
+    } else {
+        let h_ix = home_cy * eff_w + home_cx
+        tui.Color.rgb(cell_bg_r[h_ix], cell_bg_g[h_ix], cell_bg_b[h_ix])
+    }
     evotui.put_scalar_safe(mut g, ax + home_cx, ay + home_cy, 0x002Bu32, tui.to_term_style(pal.accent, h_bg, 1u16))
     let home_name = if s.extra_str_c.len() > 0u64 { s.extra_str_c.clone() } else { "Derby" }
     let hlx = home_cx + 1u64
     let h_col: u64 = 0u64
     for ch in home_name.chars() {
         if hlx + h_col >= eff_w { break }
-        let cix = home_cy * eff_w + (hlx + h_col)
-        let cbg = tui.Color.rgb(cell_bg_r[cix], cell_bg_g[cix], cell_bg_b[cix])
+        let cbg = if s.radar_kitty {
+            tui.Color.default()
+        } else {
+            let cix = home_cy * eff_w + (hlx + h_col)
+            tui.Color.rgb(cell_bg_r[cix], cell_bg_g[cix], cell_bg_b[cix])
+        }
         let cst = tui.to_term_style(pal.blue, cbg, 1u16)
         terminal.put_char(mut g, ax + hlx + h_col, ay + home_cy, ch, cst)
         h_col += 1u64
     }
+}
+
+/// Renders a high-resolution PNG (10x20 px per cell) for Ghostty Kitty Graphics Protocol
+/// with crisp fine radar squares (~2.8px from the 512px RainViewer tile) and antialiased range rings.
+pub fn build_radar_kitty_png_b64(s: PanelState, cols: u16, rows: u16) -> str {
+    if cols < 4u16 || rows < 2u16 {
+        return ""
+    }
+    let pw = cols.to_u32() * 10u32
+    let ph = rows.to_u32() * 20u32
+    let pwu = pw.to_u64()
+    let phu = ph.to_u64()
+
+    let pal = s.pal
+    let radar = s.radar
+    let map_base_col = evotui.mix_color(pal.bg, pal.surface, 0.70)
+    let ring_col = evotui.mix_color(pal.border, pal.fg, 0.35)
+    let base_rgb = evotui.color_rgb(map_base_col)
+    let ring_rgb = evotui.color_rgb(ring_col)
+
+    // Decode native 512x512 RainViewer PNG when cached, falling back to 64x64 JSON cells.
+    let src_w: u64 = 0u64
+    let src_h: u64 = 0u64
+    let src_px: Vec<u8> = []
+    if s.radar_png.len() > 64u64 {
+        let dec: Option<image.Image> = try {
+            .Some(image.decode(s.radar_png.view_of(), image.Caps.default())?)
+        } catch {
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
+        }
+        match dec {
+            .Some(im) => {
+                if im.w >= 64u32 && im.h >= 64u32 && im.pixels.len() >= im.w.to_u64() * im.h.to_u64() * 4u64 {
+                    src_w = im.w.to_u64()
+                    src_h = im.h.to_u64()
+                    src_px = im.pixels
+                }
+            },
+            .None => {},
+        }
+    }
+    let has_png = src_w >= 64u64 && src_h >= 64u64
+    let g_sz: u64 = if radar.grid >= 16 && radar.grid <= 64 { radar.grid.to_u64() } else { 64u64 }
+    let has_cells = !has_png && radar.ok && radar.cells.len() == g_sz * g_sz
+
+    // Quantize PNG onto crisp fine squares (160 cells wide -> ~2.8px per square on 460px radar)
+    let fine_grid: u64 = if has_png { 160u64 } else { g_sz }
+    let ratio_raw = phu.to_f64() / pwu.to_f64()
+    let ratio = if ratio_raw < 0.25 { 0.25 } else if ratio_raw > 1.0 { 1.0 } else { ratio_raw }
+    let crop_i = (fine_grid.to_f64() * ratio + 0.5).to_u64()
+    let crop_h: u64 = if crop_i < 8u64 { 8u64 } else if crop_i > fine_grid { fine_grid } else { crop_i }
+    let y0: u64 = (fine_grid - crop_h) / 2u64
+
+    let ring_radii: Vec<f64> = []
+    let tile_m = (std.f64.cos((radar.lat * 3.141592653589793) / 180.0) * 40075016.686) / radar_pow2(radar.zoom)
+    let mpp = tile_m / pwu.to_f64()
+    if mpp > 0.0 {
+        ring_radii.push(25000.0 / mpp)
+        ring_radii.push(50000.0 / mpp)
+        ring_radii.push(100000.0 / mpp)
+    }
+
+    let cx_f = pwu.to_f64() * 0.5
+    let cy_f = phu.to_f64() * 0.5
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(pwu * phu * 4u64)
+
+    let py: u64 = 0u64
+    while py < phu {
+        let dy = (py.to_f64() + 0.5) - cy_f
+        let dy2 = dy * dy
+        let gy = y0 + (py * crop_h) / phu
+        let gy_c = if gy >= fine_grid { fine_grid - 1u64 } else { gy }
+        let sy_png = if has_png { ((gy_c * 2u64 + 1u64) * src_h) / (fine_grid * 2u64) } else { 0u64 }
+        let sy_c = if has_png && sy_png >= src_h { src_h - 1u64 } else { sy_png }
+
+        let px: u64 = 0u64
+        while px < pwu {
+            let rgb = base_rgb
+            let dx = (px.to_f64() + 0.5) - cx_f
+            let dist = std.f64.sqrt(dx * dx + dy2)
+
+            // Smooth antialiased 1.2px concentric 25/50/100km range rings
+            for ri in 0u64..ring_radii.len() {
+                let rr = ring_radii[ri]
+                let diff = if dist >= rr { dist - rr } else { rr - dist }
+                if diff <= 1.35 {
+                    let cov = if diff <= 0.45 { 1.0 } else { (1.35 - diff) / 0.9 }
+                    let a_ring = (115.0 * cov + 0.5).to_i64().to_u8()
+                    rgb = blend_rgb_u8(rgb.0, rgb.1, rgb.2, ring_rgb.0, ring_rgb.1, ring_rgb.2, a_ring)
+                    break
+                }
+            }
+
+            if has_png {
+                let gx = (px * fine_grid) / pwu
+                let gx_c = if gx >= fine_grid { fine_grid - 1u64 } else { gx }
+                let sx_png = ((gx_c * 2u64 + 1u64) * src_w) / (fine_grid * 2u64)
+                let sx_c = if sx_png >= src_w { src_w - 1u64 } else { sx_png }
+                let off = (sy_c * src_w + sx_c) * 4u64
+                let a = src_px[off + 3u64]
+                if a >= 28u8 {
+                    rgb = blend_rgb_u8(rgb.0, rgb.1, rgb.2, src_px[off], src_px[off + 1u64], src_px[off + 2u64], a)
+                }
+            } else if has_cells {
+                let gx = (px * g_sz) / pwu
+                let gx_c = if gx >= g_sz { g_sz - 1u64 } else { gx }
+                let packed = radar.cells[gy_c * g_sz + gx_c]
+                let a = (packed & 0xFFu32).to_u8()
+                if a > 0u8 {
+                    let rr = ((packed >> 24u32) & 0xFFu32).to_u8()
+                    let gg = ((packed >> 16u32) & 0xFFu32).to_u8()
+                    let bb = ((packed >> 8u32) & 0xFFu32).to_u8()
+                    rgb = blend_rgb_u8(rgb.0, rgb.1, rgb.2, rr, gg, bb, a)
+                }
+            }
+
+            pixels.push(rgb.0)
+            pixels.push(rgb.1)
+            pixels.push(rgb.2)
+            pixels.push(255u8)
+            px += 1u64
+        }
+        py += 1u64
+    }
+
+    let img = image.Image { w: pw, h: ph, pixels: move pixels }
+    let png_opt: Option<Vec<u8>> = try {
+        .Some(image.png_encode(img)?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
+    }
+    match png_opt {
+        .Some(raw) => std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard),
+        .None => "",
+    }
+}
+
+pub fn kitty_transmit_radar(id: u32, png_b64: str) -> str {
+    let out = ""
+    if png_b64.len() == 0u64 {
+        return out
+    }
+    let chunk_n = 4096u64
+    let total = png_b64.len()
+    let at: u64 = 0u64
+    while at < total {
+        let end = if at + chunk_n > total { total } else { at + chunk_n }
+        let more = end < total
+        out.push("\u{1b}_G")
+        if at == 0u64 {
+            out.push("a=t,f=100,i=")
+            std.text.push_u64(mut out, id.to_u64())
+            out.push(",q=2,")
+        } else {
+            out.push("q=2,")
+        }
+        if more { out.push("m=1;") } else { out.push("m=0;") }
+        out.push(png_b64[at..end].clone())
+        out.push("\u{1b}\\")
+        at = end
+    }
+    out
+}
+
+pub fn kitty_place_radar(id: u32, col: u16, row: u16, cols: u16, rows: u16) -> str {
+    let out = "\u{1b}["
+    std.text.push_u64(mut out, row.to_u64() + 1u64)
+    out.push(";")
+    std.text.push_u64(mut out, col.to_u64() + 1u64)
+    out.push("H\u{1b}_Ga=p,i=")
+    std.text.push_u64(mut out, id.to_u64())
+    out.push(",p=1,c=")
+    std.text.push_u64(mut out, cols.to_u64())
+    out.push(",r=")
+    std.text.push_u64(mut out, rows.to_u64())
+    out.push(",z=-1,q=2,C=1\u{1b}\\")
+    out
+}
+
+pub fn kitty_clear_radar() -> str {
+    "\u{1b}_Ga=d,d=A,q=2\u{1b}\\"
 }
 
 priv fn pad_right_cells(s: str, width: u64) -> str {

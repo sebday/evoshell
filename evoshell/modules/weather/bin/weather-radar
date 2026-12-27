@@ -27,6 +27,7 @@ OUT_MAX = 131072
 PLAY_OUT_MAX = 393216
 CACHE_TTL = 180
 CACHE_NAME = "weather-radar.json"
+CACHE_PNG = "weather-radar.png"
 CACHE_PLAY = "weather-radar-play.json"
 MAX_FRAMES = 12
 FUTURE_FRAMES = 8
@@ -173,6 +174,53 @@ def cache_read(dirfd, key, name=CACHE_NAME, limit=OUT_MAX):
         return payload
     except (OSError, ValueError, json.JSONDecodeError):
         return None
+    finally:
+        os.close(fd)
+
+
+def cache_write_bytes(dirfd, raw, name=CACHE_PNG, limit=PNG_MAX):
+    if not raw or len(raw) > limit:
+        return
+    tmp = ".weather-radar." + os.urandom(8).hex() + ".tmp"
+    fd = os.open(
+        tmp,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+        dir_fd=dirfd,
+    )
+    try:
+        os.fchmod(fd, 0o600)
+        view = memoryview(raw)
+        while view:
+            n = os.write(fd, view)
+            view = view[n:]
+        os.fsync(fd)
+        os.rename(tmp, name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+        os.fsync(dirfd)
+    except BaseException:
+        try:
+            os.unlink(tmp, dir_fd=dirfd)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(fd)
+
+
+def cache_png_exists(dirfd, name=CACHE_PNG, limit=PNG_MAX):
+    try:
+        fd = os.open(
+            name,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            dir_fd=dirfd,
+        )
+    except FileNotFoundError:
+        return False
+    try:
+        st = os.fstat(fd)
+        return stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and st.st_nlink == 1 and 64 <= st.st_size <= limit
+    except OSError:
+        return False
     finally:
         os.close(fd)
 
@@ -422,11 +470,16 @@ def emit(payload):
     sys.stdout.write("\n")
 
 
-def build_latest(host, maps, lat, lon):
+def build_latest(host, maps, lat, lon, dirfd=None):
     frame = latest_frame(maps)
     if not frame:
         fail("no frames")
     png = fetch_bytes(frame_url(host, frame["path"], lat, lon), PNG_MAX)
+    if dirfd is not None:
+        try:
+            cache_write_bytes(dirfd, png, CACHE_PNG, PNG_MAX)
+        except OSError:
+            pass
     return {
         "ok": True,
         "error": "",
@@ -551,6 +604,8 @@ def main():
                 frames = cached.get("frames")
                 if not isinstance(frames, list) or len(frames) < 2:
                     cached = None
+            elif not cache_png_exists(dirfd, CACHE_PNG, PNG_MAX):
+                cached = None
             if cached:
                 emit(cached)
                 return
@@ -559,7 +614,7 @@ def main():
         host = maps.get("host") if isinstance(maps, dict) else None
         if not isinstance(host, str) or not host_ok(host):
             fail("bad host")
-        payload = build_play(host, maps, lat, lon) if play else build_latest(host, maps, lat, lon)
+        payload = build_play(host, maps, lat, lon) if play else build_latest(host, maps, lat, lon, dirfd)
         payload["cacheKey"] = key
         if play:
             payload = trim_play(payload)

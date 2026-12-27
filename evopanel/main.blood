@@ -459,6 +459,66 @@ priv fn sync_panel_window_height(
     ])
 }
 
+priv fn want_kitty() -> bool needs { std.sys.Env } {
+    if (std.sys.Env.var("TMUX") ?? "").len() > 0u64 { return false }
+    if (std.sys.Env.var("ZELLIJ") ?? "").len() > 0u64 { return false }
+    if (std.sys.Env.var("STY") ?? "").len() > 0u64 { return false }
+    let term = std.sys.Env.var("TERM") ?? ""
+    let prog = std.sys.Env.var("TERM_PROGRAM") ?? ""
+    prog == "ghostty"
+        || prog == "kitty"
+        || term.contains("ghostty")
+        || term.contains("kitty")
+        || (std.sys.Env.var("KITTY_WINDOW_ID") ?? "").len() > 0u64
+}
+
+priv fn sync_weather_radar_kitty(
+    s: PanelState,
+    rt: tui.Runtime<Msg>,
+    mut host: terminal.Host,
+    mut last_sig: str,
+    mut placed: bool,
+) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if !s.radar_kitty {
+        return
+    }
+    match evotui.find_keyed_node(rt.view.decl, "weather_radar") {
+        .Some(node) => {
+            if node >= rt.laid.inner.len() { return }
+            let area = rt.laid.inner[node]
+            if area.w < 4u16 || area.h < 2u16 {
+                if placed {
+                    let _ = host.write(std.bytes.of_str("\u{1b}[?2026h\u{1b}7${kitty_clear_radar()}\u{1b}8\u{1b}[?2026l").view_of())
+                    placed = false
+                    last_sig = ""
+                }
+                return
+            }
+            let bg_rgb = evotui.color_rgb(s.pal.bg)
+            let sig = "${s.radar.time}|${s.radar_png.len()}|${area.x}|${area.y}|${area.w}|${area.h}|${bg_rgb.0}|${bg_rgb.1}|${bg_rgb.2}"
+            if sig != last_sig {
+                let b64 = build_radar_kitty_png_b64(s, area.w, area.h)
+                if b64.len() > 0u64 {
+                    let seq = "\u{1b}[?2026h\u{1b}7${kitty_clear_radar()}${kitty_transmit_radar(777u32, b64)}${kitty_place_radar(777u32, area.x, area.y, area.w, area.h)}\u{1b}8\u{1b}[?2026l"
+                    let _ = host.write(std.bytes.of_str(seq).view_of())
+                    last_sig = sig
+                    placed = true
+                }
+            } else if placed {
+                let seq = "\u{1b}[?2026h\u{1b}7${kitty_place_radar(777u32, area.x, area.y, area.w, area.h)}\u{1b}8\u{1b}[?2026l"
+                let _ = host.write(std.bytes.of_str(seq).view_of())
+            }
+        },
+        .None => {
+            if placed {
+                let _ = host.write(std.bytes.of_str("\u{1b}[?2026h\u{1b}7${kitty_clear_radar()}\u{1b}8\u{1b}[?2026l").view_of())
+                placed = false
+                last_sig = ""
+            }
+        },
+    }
+}
+
 priv fn run_tui(panel: u8) -> u8 needs {
     std.sys.Fs,
     std.sys.Env,
@@ -492,6 +552,7 @@ priv fn run_tui(panel: u8) -> u8 needs {
     let paths = config.load_paths()
     let pal = evotui.load_live_palette_dirs(paths.theme_dir, paths.state_dir)
     let state = empty_state(panel, move paths, pal)
+    state.radar_kitty = (panel == PANEL_WEATHER) && want_kitty()
     let wch = terminal.WakeChannel.open()
     let watcher = setup_theme_watcher(state.paths)
 
@@ -521,6 +582,8 @@ priv fn run_tui(panel: u8) -> u8 needs {
     let painted_once = false
     let initial_refresh_done = false
     let last_evosync_rows: u16 = 0u16
+    let radar_sent_sig = ""
+    let radar_placed = false
     let running = true
 
     while running {
@@ -541,6 +604,7 @@ priv fn run_tui(panel: u8) -> u8 needs {
             if !rt.flush(mut host) {
                 break
             }
+            sync_weather_radar_kitty(state, rt, mut host, mut radar_sent_sig, mut radar_placed)
             painted_once = true
         }
 
@@ -723,6 +787,9 @@ priv fn run_tui(panel: u8) -> u8 needs {
         }
     }
 
+    if radar_placed {
+        let _ = host.write(std.bytes.of_str(kitty_clear_radar()).view_of())
+    }
     watcher.close()
     wch.close()
     let _ = host.close()
