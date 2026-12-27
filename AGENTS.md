@@ -24,12 +24,12 @@ Resolved in [`evoshell/bin/evo-paths-lib`](evoshell/bin/evo-paths-lib) and `conf
 | `evotui/` | Shared Blood TUI library (`palette`, `fieldset`, `widgets`, `watcher`) used by all 4 Blood TUIs |
 | `charts/` | Shared GPU canvas charts (sparklines, split area charts, bar/line charts) |
 | `config/`, `core/`, `ipc/`, `proc/`, `sys/` | Shared config/path helpers, NDJSON Unix-socket IPC, process spawning, `inotify`/socket/host shims |
-| `bar/` | `evobar` status bar + floating/detachable popout panels (Steam, EvoSync, Watch, GitHub, Secmon, Network, Bluetooth, Display, Audio, Markets, Weather, Calendar, Now Playing) |
+| `bar/` | `evobar` status bar + floating/detachable popout panels (Steam, EvoSync, Watch, GitHub, Secmon, Bluetooth, Display, Audio, Markets, Weather, Calendar, Now Playing) |
 | `overlays/` | `evodesk` layer-shell daemon (Power, Dock, Clipboard + Noto Color Emoji, Runner + inline math, Settings/Themes/Wallpapers/Looks, OSD, Notifications, Polkit prompt, 4-output Wallpaper) |
 | `lock/` | `evolock` (`ext-session-lock-v1` + Cairo + xkbcommon + `libpam` C shim) |
 | `evodash/` | `evodash` native Blood terminal TUI dashboard (Shopify / Monitor / AI / Cloudflare; Ghostty `--class=evo.dash`; old GPU panel archived on `evodash-gui`) |
 | `evogit/` | `evogit` native Blood GitHub TUI popout (Ghostty `--class=evo.git`; binary linked as `evogit-tui`, wrapper as `evogit`) |
-| `evopanel/` | `evopanel` shared Blood TUI for the Steam, EvoSync, Watch, Security, Network, Wi-Fi, Bluetooth, Display, Volume, Battery, BTC, SPCX, Now Playing, Weather, and Calendar bar panels |
+| `evopanel/` | `evopanel` shared Blood TUI for the Steam, EvoSync, Watch, Security, Wi-Fi, Bluetooth, Display, Volume, Battery, BTC, SPCX, Now Playing, Weather, and Calendar bar panels |
 | `evoplayer/` | `evoplayer` native Blood music player TUI (Ghostty `--class=evo.player`, talks to headless `evoplayer serve` over Unix socket; binary linked into `~/.local/lib/evoshell/libexec/evoplayer`) |
 | `evotop/` | `evotop` multi-host telemetry daemon (`evotop serve`), CLI (`evotop`), and terminal UI (`evotop-tui`; Ghostty `--class=evo.top`) |
 | `evoctl/` | `evoctl` Unix-socket IPC CLI (`$XDG_RUNTIME_DIR/evoshell/ipc.sock`) |

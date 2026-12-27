@@ -56,69 +56,8 @@ priv fn draw_kpi_delta_rich(mut v: tui.View<Msg>, card: KpiCard, pal: evotui.Tui
     }
 }
 
-priv fn draw_kpi_label(mut v: tui.View<Msg>, label: str, arrow_col: Option<tui.Color>, muted: tui.Color, bg: tui.Color, fill: bool) {
-    match arrow_col {
-        .Some(ac) => {
-            v.rich(tui.TextOptions { background: bg, width: if fill { .Fill } else { .Hug } }) { mut v =>
-                v.span("▸ ", tui.Style { foreground: ac, background: bg, bold: true })
-                v.span(label, tui.Style { foreground: muted, background: bg })
-            }
-        },
-        .None => {
-            v.text(label, tui.TextOptions { foreground: muted, background: bg, width: if fill { .Fill } else { .Hug } })
-        },
-    }
-}
-
-/// 4-across clean KPI cell (used in Wide mode where each store has >= 72 inner cols).
-priv fn draw_store_kpi_wide(mut v: tui.View<Msg>, key: str, card: KpiCard, pal: evotui.TuiPalette, arrow_col: Option<tui.Color>) {
-    let muted = muted_text_color(pal)
-    let hover = if card.url.len() > 0u64 { hover_row_bg(pal) } else { pal.bg }
-    let cell_bg = tui.Color.default()
-
-    v.col_keyed(key, tui.Box {
-        background: pal.bg,
-        hover_background: hover,
-        width: .FillWeight { weight: 1u8 },
-        height: .Hug,
-    }) { mut v =>
-        if card.url.len() > 0u64 {
-            v.on_click(Msg.OpenUrl { url: card.url.clone() })
-        }
-        draw_kpi_label(mut v, card.label, arrow_col, muted, cell_bg, true)
-        v.text(card.value, tui.TextOptions { foreground: pal.fg, background: cell_bg, width: .Fill, bold: true })
-        draw_kpi_delta_rich(mut v, card, pal, false)
-    }
-}
-
-/// 2x2 clean KPI cell (used in Medium 122-col and Compact >= 68-col):
-/// Row 1: left-aligned label + right-aligned bold value.
-/// Row 2: right-aligned bold colored delta + muted comparison (`-87% vs £8,708`).
-priv fn draw_store_kpi_pair_cell(mut v: tui.View<Msg>, key: str, card: KpiCard, pal: evotui.TuiPalette, arrow_col: Option<tui.Color>) {
-    let muted = muted_text_color(pal)
-    let hover = if card.url.len() > 0u64 { hover_row_bg(pal) } else { pal.bg }
-    let cell_bg = tui.Color.default()
-
-    v.col_keyed(key, tui.Box {
-        background: pal.bg,
-        hover_background: hover,
-        width: .FillWeight { weight: 1u8 },
-        height: .Hug,
-    }) { mut v =>
-        if card.url.len() > 0u64 {
-            v.on_click(Msg.OpenUrl { url: card.url.clone() })
-        }
-        v.row(tui.Box {
-            background: cell_bg,
-            width: .Fill,
-            height: .Fixed { cells: 1u16 },
-            justify: .SpaceBetween,
-        }) { mut v =>
-            draw_kpi_label(mut v, card.label, arrow_col, muted, cell_bg, false)
-            v.text(card.value, tui.TextOptions { foreground: pal.fg, background: cell_bg, bold: true })
-        }
-        draw_kpi_delta_rich(mut v, card, pal, true)
-    }
+priv fn draw_kpi_label(mut v: tui.View<Msg>, label: str, muted: tui.Color, bg: tui.Color, fill: bool) {
+    v.text(label, tui.TextOptions { foreground: muted, background: bg, width: if fill { .Fill } else { .Hug } })
 }
 
 priv fn kpi_short_label(id: str) -> Option<str> {
@@ -152,118 +91,141 @@ priv fn kpi_short_label(id: str) -> Option<str> {
     .None
 }
 
-priv fn kpi_inline_width(card: KpiCard) -> u64 {
-    let lbl_w = match kpi_short_label(card.id) {
-        .Some(s) => std.text.str_width(s),
-        .None => std.text.str_width(card.label),
-    }
-    let row1_w = lbl_w + 1u64 + std.text.str_width(card.value)
-    let delta_w = std.text.str_width(card.delta)
-    if row1_w >= delta_w { row1_w } else { delta_w }
-}
-
-priv fn kpi_row_width(cards: [KpiCard]) -> u64 {
-    let w: u64 = 0u64
-    let n = if cards.len() < 4u64 { cards.len() } else { 4u64 }
-    for i in 0u64..n {
-        if i > 0u64 {
-            w += 1u64
-        }
-        w += kpi_inline_width(cards[i])
-    }
-    w
-}
-
-/// Exact row height of `draw_store_kpi_strip` for layout scroll-threshold calculations.
-priv fn kpi_strip_height(
-    cards: [KpiCard],
-    inner_w: u16,
-    use_4_col: bool,
-    use_2x2: bool,
-    has_arrow: bool,
-) -> u16 {
+/// Exact row height of `draw_store_kpi_strip` (4-across 2-row cards when inner_w >= 48,
+/// 2x2 compact rows when inner_w >= 34, else 1-col stack).
+priv fn kpi_strip_height(cards: [KpiCard], inner_w: u16) -> u16 {
     let cn = cards.len()
-    let extra_w: u64 = if has_arrow { 2u64 } else { 0u64 }
-    let inline_fit = cn >= 4u64 && (kpi_row_width(cards) + extra_w) <= inner_w.to_u64()
-    if use_4_col && cn >= 4u64 {
-        3u16
-    } else if inline_fit {
+    if inner_w >= 34u16 && cn >= 4u64 {
         2u16
-    } else if use_2x2 && cn >= 4u64 {
-        4u16
     } else {
         cn.to_u16()
     }
 }
 
+priv fn store_has_chart_summary(st: StoreData, inner_w: u16) -> bool {
+    st.bars.len() > 0u64 && inner_w >= 28u16
+}
+
+priv fn store_has_channel_bar(st: StoreData, solo: bool, inner_w: u16) -> bool {
+    solo && st.channel_cards.len() >= 4u64 && inner_w >= 48u16
+}
+
 priv fn store_panel_height(st: StoreData, solo: bool, est_w: u16, chart_h: u16) -> u16 {
     if !st.ok {
-        return 4u16
+        return 3u16
     }
     let inner_w: u16 = if est_w > 4u16 { est_w - 4u16 } else { 24u16 }
-    let use_4_col = inner_w >= 70u16
-    let use_2x2 = !use_4_col && inner_w >= 50u16
-    let h: u16 = 4u16 + kpi_strip_height(st.cards.view_of(), inner_w, use_4_col, use_2x2, true) + chart_h
+    let h: u16 = 2u16 + kpi_strip_height(st.cards.view_of(), inner_w) + 1u16 + chart_h
+    if store_has_chart_summary(st, inner_w) {
+        h += 1u16
+    }
     if solo && st.extra_cards.len() >= 4u64 {
-        h += 1u16 + kpi_strip_height(st.extra_cards.view_of(), inner_w, use_4_col, use_2x2, false)
+        h += 1u16 + kpi_strip_height(st.extra_cards.view_of(), inner_w)
+    }
+    if solo && st.channel_cards.len() >= 4u64 {
+        h += 1u16 + kpi_strip_height(st.channel_cards.view_of(), inner_w)
+        if store_has_channel_bar(st, solo, inner_w) {
+            h += 1u16
+        }
     }
     h
 }
 
-/// Two-row inline KPI cell: short label + bold value on row 1, bold % delta aligned underneath on row 2.
-priv fn draw_store_kpi_inline(
+/// 2-row KPI card inside the 4-across store header strip:
+/// Row 1: muted label (with optional semantic dot)
+/// Row 2: bold value + inline colored % delta (no awkward dead whitespace or trailing gaps).
+priv fn draw_store_kpi_tile(
     mut v: tui.View<Msg>,
     key: str,
     card: KpiCard,
+    val_col: tui.Color,
+    dot_col: Option<tui.Color>,
     pal: evotui.TuiPalette,
-    arrow_col: Option<tui.Color>,
 ) {
     let muted = muted_text_color(pal)
     let delta_col = if card.tone != 0i8 { tone_color(card.tone, pal) } else { muted }
     let hover = if card.url.len() > 0u64 { hover_row_bg(pal) } else { pal.bg }
     let cell_bg = tui.Color.default()
-    let extra_w: u64 = if arrow_col.is_some() { 2u64 } else { 0u64 }
-    let col_w = (kpi_inline_width(card) + extra_w).to_u16()
+    let lbl = match kpi_short_label(card.id) {
+        .Some(s) => s,
+        .None => card.label.clone(),
+    }
+    let eff_val_col = if card.value == "—" { muted } else { val_col }
 
     v.col_keyed(key, tui.Box {
         background: pal.bg,
         hover_background: hover,
-        width: .Fixed { cells: col_w },
+        width: .FillWeight { weight: 1u8 },
         height: .Fixed { cells: 2u16 },
     }) { mut v =>
         if card.url.len() > 0u64 {
             v.on_click(Msg.OpenUrl { url: card.url.clone() })
         }
-        v.row(tui.Box {
-            background: cell_bg,
-            width: .Fill,
-            height: .Fixed { cells: 1u16 },
-            justify: .SpaceBetween,
-            gap: 1u8,
-        }) { mut v =>
-            match kpi_short_label(card.id) {
-                .Some(s) => draw_kpi_label(mut v, s, arrow_col, muted, cell_bg, false),
-                .None => draw_kpi_label(mut v, card.label, arrow_col, muted, cell_bg, false),
+        v.rich(tui.TextOptions { background: cell_bg, width: .Fill, height: .Fixed { cells: 1u16 } }) { mut v =>
+            if dot_col is .Some(dc) {
+                v.span("● ", tui.Style { foreground: dc, background: cell_bg })
             }
-            v.text(card.value, tui.TextOptions { foreground: pal.fg, background: cell_bg, bold: true })
+            v.span(lbl, tui.Style { foreground: muted, background: cell_bg })
         }
-        let d_txt = if card.delta.len() > 0u64 { card.delta } else { " " }
-        v.text(d_txt, tui.TextOptions {
-            foreground: delta_col,
-            background: cell_bg,
-            width: .Fill,
-            align: .End,
-            bold: true,
-        })
+        v.rich(tui.TextOptions { background: cell_bg, width: .Fill, height: .Fixed { cells: 1u16 } }) { mut v =>
+            v.span(card.value, tui.Style { foreground: eff_val_col, background: cell_bg, bold: card.value != "—" })
+            if card.delta.len() > 0u64 {
+                v.span(" ${card.delta}", tui.Style { foreground: delta_col, background: cell_bg, bold: card.tone != 0i8 })
+            }
+        }
     }
 }
 
-/// Ultra-compact single-row KPI line (for tiny terminals < 68 cols).
-priv fn draw_store_kpi_tiny_row(mut v: tui.View<Msg>, key: str, card: KpiCard, pal: evotui.TuiPalette, arrow_col: Option<tui.Color>) {
+/// Compact 1-line KPI cell for medium-narrow widths (`34 <= inner_w < 48`).
+priv fn draw_store_kpi_cell(
+    mut v: tui.View<Msg>,
+    key: str,
+    card: KpiCard,
+    val_col: tui.Color,
+    pal: evotui.TuiPalette,
+) {
     let muted = muted_text_color(pal)
     let delta_col = if card.tone != 0i8 { tone_color(card.tone, pal) } else { muted }
     let hover = if card.url.len() > 0u64 { hover_row_bg(pal) } else { pal.bg }
     let cell_bg = tui.Color.default()
+    let lbl = match kpi_short_label(card.id) {
+        .Some(s) => s,
+        .None => card.label.clone(),
+    }
+    let eff_val_col = if card.value == "—" { muted } else { val_col }
+
+    v.row_keyed(key, tui.Box {
+        background: pal.bg,
+        hover_background: hover,
+        width: .FillWeight { weight: 1u8 },
+        height: .Fixed { cells: 1u16 },
+        justify: .SpaceBetween,
+        gap: 1u8,
+    }) { mut v =>
+        if card.url.len() > 0u64 {
+            v.on_click(Msg.OpenUrl { url: card.url.clone() })
+        }
+        draw_kpi_label(mut v, lbl, muted, cell_bg, false)
+        v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+            v.span(card.value, tui.Style { foreground: eff_val_col, background: cell_bg, bold: card.value != "—" })
+            if card.delta.len() > 0u64 {
+                v.span(" ${card.delta}", tui.Style { foreground: delta_col, background: cell_bg, bold: card.tone != 0i8 })
+            }
+        }
+    }
+}
+
+/// Ultra-compact single-row KPI line (for tiny terminals < 38 cols).
+priv fn draw_store_kpi_tiny_row(mut v: tui.View<Msg>, key: str, card: KpiCard, val_col: tui.Color, pal: evotui.TuiPalette) {
+    let muted = muted_text_color(pal)
+    let delta_col = if card.tone != 0i8 { tone_color(card.tone, pal) } else { muted }
+    let hover = if card.url.len() > 0u64 { hover_row_bg(pal) } else { pal.bg }
+    let cell_bg = tui.Color.default()
+    let lbl = match kpi_short_label(card.id) {
+        .Some(s) => s,
+        .None => card.label.clone(),
+    }
+    let eff_val_col = if card.value == "—" { muted } else { val_col }
 
     v.row_keyed(key, tui.Box {
         background: pal.bg,
@@ -275,11 +237,153 @@ priv fn draw_store_kpi_tiny_row(mut v: tui.View<Msg>, key: str, card: KpiCard, p
         if card.url.len() > 0u64 {
             v.on_click(Msg.OpenUrl { url: card.url.clone() })
         }
-        draw_kpi_label(mut v, card.label, arrow_col, muted, cell_bg, false)
+        draw_kpi_label(mut v, lbl, muted, cell_bg, false)
         v.rich(tui.TextOptions { background: cell_bg }) { mut v =>
-            v.span(card.value, tui.Style { foreground: pal.fg, background: cell_bg, bold: true })
+            v.span(card.value, tui.Style { foreground: eff_val_col, background: cell_bg, bold: card.value != "—" })
             if card.delta.len() > 0u64 {
                 v.span(" ${card.delta}", tui.Style { foreground: delta_col, background: cell_bg, bold: true })
+            }
+        }
+    }
+}
+
+priv fn channel_accent(idx: u64, pal: evotui.TuiPalette) -> tui.Color {
+    if idx == 0u64 { return pal.magenta }
+    if idx == 1u64 { return pal.green }
+    if idx == 2u64 { return pal.cyan }
+    pal.yellow
+}
+
+priv fn parse_share_pct(delta: str) -> u64 {
+    let trimmed = std.text.trim_view(delta)
+    if trimmed.len() < 2u64 || trimmed.byte(trimmed.len() - 1u64) != 37u8 {
+        return 0u64
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..(trimmed.len() - 1u64) {
+        let b = trimmed.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return 0u64
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+    }
+    if acc > 100u64 { 100u64 } else { acc }
+}
+
+priv fn repeat_glyph(glyph: str, count: u64) -> str {
+    if count == 0u64 {
+        return ""
+    }
+    let b = std.text.Builder.with_capacity(count * glyph.len())
+    for _ in 0u64..count {
+        b.push_str(glyph)
+    }
+    b.finish()
+}
+
+priv fn draw_channel_mix_bar(
+    mut v: tui.View<Msg>,
+    key: str,
+    cards: [KpiCard],
+    pal: evotui.TuiPalette,
+    inner_w: u16,
+) {
+    let w = inner_w.to_u64()
+    if w < 8u64 || cards.len() < 4u64 {
+        return
+    }
+    let p0 = parse_share_pct(cards[0].delta)
+    let p1 = parse_share_pct(cards[1].delta)
+    let p2 = parse_share_pct(cards[2].delta)
+    let p3 = parse_share_pct(cards[3].delta)
+    let total_p = p0 + p1 + p2 + p3
+    let trk = track_color(pal)
+
+    v.rich(tui.TextOptions { background: pal.bg, width: .Fill, height: .Fixed { cells: 1u16 } }) { mut v =>
+        let _ = key
+        if total_p == 0u64 {
+            v.span(repeat_glyph("▫", w), tui.Style { foreground: trk, background: pal.bg })
+            return
+        }
+        let c0 = (p0 * w + total_p / 2u64) / total_p
+        let c1 = (p1 * w + total_p / 2u64) / total_p
+        let c2 = (p2 * w + total_p / 2u64) / total_p
+        let used0 = if c0 > w { w } else { c0 }
+        let rem1 = w - used0
+        let used1 = if c1 > rem1 { rem1 } else { c1 }
+        let rem2 = rem1 - used1
+        let used2 = if c2 > rem2 { rem2 } else { c2 }
+        let rem3 = rem2 - used2
+        let used3 = if p3 > 0u64 { rem3 } else { 0u64 }
+        let tail = rem3 - used3
+        if used0 > 0u64 {
+            v.span(repeat_glyph("▪", used0), tui.Style { foreground: channel_accent(0u64, pal), background: pal.bg })
+        }
+        if used1 > 0u64 {
+            v.span(repeat_glyph("▪", used1), tui.Style { foreground: channel_accent(1u64, pal), background: pal.bg })
+        }
+        if used2 > 0u64 {
+            v.span(repeat_glyph("▪", used2), tui.Style { foreground: channel_accent(2u64, pal), background: pal.bg })
+        }
+        if used3 > 0u64 {
+            v.span(repeat_glyph("▪", used3), tui.Style { foreground: channel_accent(3u64, pal), background: pal.bg })
+        }
+        if tail > 0u64 {
+            v.span(repeat_glyph("▫", tail), tui.Style { foreground: trk, background: pal.bg })
+        }
+    }
+}
+
+priv fn draw_store_chart_summary(
+    mut v: tui.View<Msg>,
+    key: str,
+    st: StoreData,
+    store_hue: tui.Color,
+    pal: evotui.TuiPalette,
+    inner_w: u16,
+) {
+    let n = st.bars.len()
+    if n == 0u64 {
+        return
+    }
+    let sum_v: f64 = 0.0
+    let peak_v: f64 = 0.0
+    for i in 0u64..n {
+        let bv = st.bars[i].value
+        if std.f64.is_finite(bv) && bv > 0.0 {
+            sum_v += bv
+            if bv > peak_v { peak_v = bv }
+        }
+    }
+    let avg_v = sum_v / n.to_f64()
+    let sym = if st.symbol.len() > 0u64 { st.symbol } else { "£" }
+    let sum_s = axis_label_currency(sum_v, sym)
+    let avg_s = axis_label_currency(avg_v, sym)
+    let peak_s = axis_label_currency(peak_v, sym)
+    let muted = muted_text_color(pal)
+
+    v.row_keyed(key, tui.Box {
+        background: pal.bg,
+        width: .Fill,
+        height: .Fixed { cells: 1u16 },
+        justify: .SpaceBetween,
+        gap: 1u8,
+    }) { mut v =>
+        v.rich(tui.TextOptions { background: pal.bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+            v.span("Total ", tui.Style { foreground: muted, background: pal.bg })
+            v.span(sum_s, tui.Style { foreground: store_hue, background: pal.bg, bold: true })
+        }
+        if inner_w >= 38u16 {
+            v.rich(tui.TextOptions { background: pal.bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                v.span("Avg ", tui.Style { foreground: muted, background: pal.bg })
+                v.span(avg_s, tui.Style { foreground: pal.fg, background: pal.bg, bold: true })
+                v.span("  Peak ", tui.Style { foreground: muted, background: pal.bg })
+                v.span(peak_s, tui.Style { foreground: pal.fg, background: pal.bg, bold: true })
+            }
+        } else {
+            v.rich(tui.TextOptions { background: pal.bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                v.span("Peak ", tui.Style { foreground: muted, background: pal.bg })
+                v.span(peak_s, tui.Style { foreground: pal.fg, background: pal.bg, bold: true })
             }
         }
     }
@@ -289,50 +393,35 @@ priv fn draw_store_kpi_strip(
     mut v: tui.View<Msg>,
     prefix: str,
     cards: [KpiCard],
+    hero_col: tui.Color,
+    is_channels: bool,
     pal: evotui.TuiPalette,
     inner_w: u16,
-    use_4_col: bool,
-    use_2x2: bool,
-    arrow_col: Option<tui.Color>,
 ) {
     let cn = cards.len()
-    let extra_w: u64 = if arrow_col.is_some() { 2u64 } else { 0u64 }
-    let inline_fit = cn >= 4u64 && (kpi_row_width(cards) + extra_w) <= inner_w.to_u64()
-    if use_4_col && cn >= 4u64 {
-        v.row(tui.Box { background: pal.bg, width: .Fill, height: .Hug, gap: 1u8 }) { mut v =>
-            draw_store_kpi_wide(mut v, "${prefix}_0", cards[0], pal, arrow_col)
-            draw_store_kpi_wide(mut v, "${prefix}_1", cards[1], pal, .None)
-            draw_store_kpi_wide(mut v, "${prefix}_2", cards[2], pal, .None)
-            draw_store_kpi_wide(mut v, "${prefix}_3", cards[3], pal, .None)
-        }
-    } else if inline_fit {
-        v.row(tui.Box {
-            background: pal.bg,
-            width: .Fill,
-            height: .Fixed { cells: 2u16 },
-            justify: .SpaceBetween,
-            gap: 1u8,
-        }) { mut v =>
-            draw_store_kpi_inline(mut v, "${prefix}_0", cards[0], pal, arrow_col)
-            draw_store_kpi_inline(mut v, "${prefix}_1", cards[1], pal, .None)
-            draw_store_kpi_inline(mut v, "${prefix}_2", cards[2], pal, .None)
-            draw_store_kpi_inline(mut v, "${prefix}_3", cards[3], pal, .None)
-        }
-    } else if use_2x2 && cn >= 4u64 {
-        v.col(tui.Box { background: pal.bg, width: .Fill, height: .Hug, gap: 0u8 }) { mut v =>
-            v.row(tui.Box { background: pal.bg, width: .Fill, height: .Hug, gap: 3u8 }) { mut v =>
-                draw_store_kpi_pair_cell(mut v, "${prefix}_0", cards[0], pal, arrow_col)
-                draw_store_kpi_pair_cell(mut v, "${prefix}_1", cards[1], pal, .None)
+    if inner_w >= 48u16 && cn >= 4u64 {
+        v.row(tui.Box { background: pal.bg, width: .Fill, height: .Fixed { cells: 2u16 }, gap: 1u8 }) { mut v =>
+            for ci in 0u64..4u64 {
+                let vc = if ci == 0u64 && !is_channels { hero_col } else { pal.fg }
+                let dc: Option<tui.Color> = if is_channels { .Some(channel_accent(ci, pal)) } else { .None }
+                draw_store_kpi_tile(mut v, "${prefix}_${ci}", cards[ci], vc, dc, pal)
             }
-            v.row(tui.Box { background: pal.bg, width: .Fill, height: .Hug, gap: 3u8 }) { mut v =>
-                draw_store_kpi_pair_cell(mut v, "${prefix}_2", cards[2], pal, .None)
-                draw_store_kpi_pair_cell(mut v, "${prefix}_3", cards[3], pal, .None)
+        }
+    } else if inner_w >= 34u16 && cn >= 4u64 {
+        v.col(tui.Box { background: pal.bg, width: .Fill, height: .Hug, gap: 0u8 }) { mut v =>
+            v.row(tui.Box { background: pal.bg, width: .Fill, height: .Fixed { cells: 1u16 }, gap: 2u8 }) { mut v =>
+                draw_store_kpi_cell(mut v, "${prefix}_0", cards[0], if !is_channels { hero_col } else { pal.fg }, pal)
+                draw_store_kpi_cell(mut v, "${prefix}_1", cards[1], pal.fg, pal)
+            }
+            v.row(tui.Box { background: pal.bg, width: .Fill, height: .Fixed { cells: 1u16 }, gap: 2u8 }) { mut v =>
+                draw_store_kpi_cell(mut v, "${prefix}_2", cards[2], pal.fg, pal)
+                draw_store_kpi_cell(mut v, "${prefix}_3", cards[3], pal.fg, pal)
             }
         }
     } else {
         for ci in 0u64..cn {
-            let ac: Option<tui.Color> = if ci == 0u64 { arrow_col } else { .None }
-            draw_store_kpi_tiny_row(mut v, "${prefix}_${ci}", cards[ci], pal, ac)
+            let vc = if ci == 0u64 && !is_channels { hero_col } else { pal.fg }
+            draw_store_kpi_tiny_row(mut v, "${prefix}_${ci}", cards[ci], vc, pal)
         }
     }
 }
@@ -350,9 +439,6 @@ priv fn draw_store_panel(
 ) {
     let canvas_tag = if slot_idx == 0u8 { CANVAS_STORE_0 } else { CANVAS_STORE_1 }
     let inner_w: u16 = if est_w > 4u16 { est_w - 4u16 } else { 24u16 }
-    let use_4_col = inner_w >= 70u16
-    let use_2x2 = !use_4_col && inner_w >= 50u16
-
     let store_hue = evotui.store_accent(pal, store_idx)
 
     v.col_keyed("store_slot_${slot_idx}", tui.Box {
@@ -363,26 +449,34 @@ priv fn draw_store_panel(
         width: .FillWeight { weight: 1u8 },
         height: .Hug,
     }) { mut v =>
-        v.divider(tui.DividerOptions { foreground: subtle_divider_color(pal), background: pal.bg })
         if !st.ok {
             let err_s = if st.error.len() > 0u64 { st.error } else { "Store data unavailable" }
             v.text(err_s, tui.TextOptions { foreground: pal.urgent, background: pal.bg, width: .Fill })
         } else {
-            let arrow_c = evotui.title_color(pal, store_hue, focused)
-            draw_store_kpi_strip(mut v, "kpi_${slot_idx}", st.cards.view_of(), pal, inner_w, use_4_col, use_2x2, .Some(arrow_c))
+            draw_store_kpi_strip(mut v, "kpi_${slot_idx}", st.cards.view_of(), store_hue, false, pal, inner_w)
             if solo && st.extra_cards.len() >= 4u64 {
-                v.divider(tui.DividerOptions { foreground: subtle_divider_color(pal), background: pal.bg })
-                draw_store_kpi_strip(mut v, "kpi_x_${slot_idx}", st.extra_cards.view_of(), pal, inner_w, use_4_col, use_2x2, .None)
+                v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: pal.bg })
+                draw_store_kpi_strip(mut v, "kpi_x_${slot_idx}", st.extra_cards.view_of(), pal.fg, false, pal, inner_w)
             }
-
-            v.divider(tui.DividerOptions { foreground: subtle_divider_color(pal), background: pal.bg })
-
-            v.canvas("store_plot_${slot_idx}", tui.CanvasOptions {
-                background: pal.bg,
-                tag: canvas_tag,
-                width: .Fill,
-                height: .Fixed { cells: chart_h },
-            })
+            if solo && st.channel_cards.len() >= 4u64 {
+                v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: pal.bg })
+                draw_store_kpi_strip(mut v, "kpi_c_${slot_idx}", st.channel_cards.view_of(), pal.fg, true, pal, inner_w)
+                if store_has_channel_bar(st, solo, inner_w) {
+                    draw_channel_mix_bar(mut v, "kpi_cbar_${slot_idx}", st.channel_cards.view_of(), pal, inner_w)
+                }
+            }
+            if chart_h > 0u16 {
+                v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: pal.bg })
+                if store_has_chart_summary(st, inner_w) {
+                    draw_store_chart_summary(mut v, "store_sum_${slot_idx}", st, store_hue, pal, inner_w)
+                }
+                v.canvas("store_plot_${slot_idx}", tui.CanvasOptions {
+                    background: pal.bg,
+                    tag: canvas_tag,
+                    width: .Fill,
+                    height: .Fixed { cells: chart_h },
+                })
+            }
         }
     }
 }
@@ -475,7 +569,7 @@ priv fn draw_metric_row(
     }
 
     let lbl_w: u16 = if inner_w >= 42u16 { 14u16 } else { 12u16 }
-    let val_w: u16 = if inner_w >= 42u16 { 8u16 } else { 6u16 }
+    let val_w: u16 = if inner_w >= 42u16 { 8u16 } else { 7u16 }
 
     v.row_keyed(key, tui.Box {
         background: pal.bg,
@@ -518,13 +612,25 @@ priv fn draw_metric_row(
     }
 }
 
+priv fn pill_count_value(pill: str) -> str {
+    let trimmed = std.text.trim_view(pill)
+    if trimmed.len() == 0u64 {
+        return "—"
+    }
+    let end: u64 = 0u64
+    while end < trimmed.len() && trimmed.byte(end) != 32u8 {
+        end += 1u64
+    }
+    let tok: view str = trimmed[0u64..end]
+    tok.to_owned()
+}
+
 priv fn draw_apps_panel(mut v: tui.View<Msg>, s: DashTuiState, focused: bool, est_w: u16) {
     let pal = s.pal
     let muted = muted_text_color(pal)
     let mon_base = monitor_base_url(s)
     let inner_w: u16 = if est_w > 4u16 { est_w - 4u16 } else { 24u16 }
     let apps_hue = apps_border_hue(pal)
-    let hdr_bg = tui.Color.default()
 
     v.col_keyed("apps_panel", tui.Box {
         background: pal.bg,
@@ -534,29 +640,18 @@ priv fn draw_apps_panel(mut v: tui.View<Msg>, s: DashTuiState, focused: bool, es
         width: .FillWeight { weight: 1u8 },
         height: .Hug,
     }) { mut v =>
-        v.divider(tui.DividerOptions { foreground: subtle_divider_color(pal), background: pal.bg })
-        v.row_keyed("apps_hdr_click", tui.Box {
-            background: pal.bg,
-            hover_background: hover_row_bg(pal),
-            width: .Fill,
-            height: .Fixed { cells: 1u16 },
-            justify: .SpaceBetween,
-        }) { mut v =>
-            if mon_base.len() > 0u64 {
-                v.on_click(Msg.OpenUrl { url: "${mon_base}/apps" })
-            }
-            v.rich(tui.TextOptions { background: hdr_bg }) { mut v =>
-                v.span("▸ ", tui.Style { foreground: evotui.title_color(pal, apps_hue, focused), background: hdr_bg, bold: true })
-                if s.monitor.apps_pill.len() > 0u64 {
-                    v.span(s.monitor.apps_pill, tui.Style { foreground: muted, background: hdr_bg })
-                }
-            }
-        }
-
-        v.divider(tui.DividerOptions { foreground: subtle_divider_color(pal), background: pal.bg })
-
         if s.monitor.ok && s.monitor.apps.len() >= 4u64 {
             let apps_dw = max_card_delta_w(s.monitor.apps.view_of())
+            let installs_card = KpiCard {
+                id: "installs",
+                label: "Installs",
+                value: pill_count_value(s.monitor.apps_pill),
+                delta: "",
+                compare: "",
+                tone: 0i8,
+                url: if mon_base.len() > 0u64 { "${mon_base}/apps" } else { "" },
+            }
+            draw_metric_row(mut v, "app_inst", installs_card, pal, inner_w, false, apps_dw)
             draw_metric_row(mut v, "app_0", s.monitor.apps[0], pal, inner_w, false, apps_dw)
             draw_metric_row(mut v, "app_1", s.monitor.apps[1], pal, inner_w, false, apps_dw)
             draw_metric_row(mut v, "app_2", s.monitor.apps[2], pal, inner_w, false, apps_dw)
@@ -570,11 +665,9 @@ priv fn draw_apps_panel(mut v: tui.View<Msg>, s: DashTuiState, focused: bool, es
 
 priv fn draw_scraping_panel(mut v: tui.View<Msg>, s: DashTuiState, focused: bool, est_w: u16) {
     let pal = s.pal
-    let muted = muted_text_color(pal)
     let mon_base = monitor_base_url(s)
     let inner_w: u16 = if est_w > 4u16 { est_w - 4u16 } else { 24u16 }
     let scrap_hue = scraping_border_hue(pal)
-    let hdr_bg = tui.Color.default()
 
     v.col_keyed("scraping_panel", tui.Box {
         background: pal.bg,
@@ -584,29 +677,18 @@ priv fn draw_scraping_panel(mut v: tui.View<Msg>, s: DashTuiState, focused: bool
         width: .FillWeight { weight: 1u8 },
         height: .Hug,
     }) { mut v =>
-        v.divider(tui.DividerOptions { foreground: subtle_divider_color(pal), background: pal.bg })
-        v.row_keyed("scrap_hdr_click", tui.Box {
-            background: pal.bg,
-            hover_background: hover_row_bg(pal),
-            width: .Fill,
-            height: .Fixed { cells: 1u16 },
-            justify: .SpaceBetween,
-        }) { mut v =>
-            if mon_base.len() > 0u64 {
-                v.on_click(Msg.OpenUrl { url: "${mon_base}/scraping" })
-            }
-            v.rich(tui.TextOptions { background: hdr_bg }) { mut v =>
-                v.span("▸ ", tui.Style { foreground: evotui.title_color(pal, scrap_hue, focused), background: hdr_bg, bold: true })
-                if s.monitor.scraping_pill.len() > 0u64 {
-                    v.span(s.monitor.scraping_pill, tui.Style { foreground: muted, background: hdr_bg })
-                }
-            }
-        }
-
-        v.divider(tui.DividerOptions { foreground: subtle_divider_color(pal), background: pal.bg })
-
         if s.monitor.ok && s.monitor.scraping.len() >= 3u64 {
             let scr_dw = max_card_delta_w(s.monitor.scraping.view_of())
+            let urls_card = KpiCard {
+                id: "urls",
+                label: "URLs",
+                value: pill_count_value(s.monitor.scraping_pill),
+                delta: "",
+                compare: "",
+                tone: 0i8,
+                url: if mon_base.len() > 0u64 { "${mon_base}/scraping" } else { "" },
+            }
+            draw_metric_row(mut v, "scr_urls", urls_card, pal, inner_w, true, scr_dw)
             draw_metric_row(mut v, "scr_0", s.monitor.scraping[0], pal, inner_w, true, scr_dw)
             draw_metric_row(mut v, "scr_n", s.cloudflare.neurons_card, pal, inner_w, true, scr_dw)
             draw_metric_row(mut v, "scr_1", s.monitor.scraping[1], pal, inner_w, true, scr_dw)
@@ -786,166 +868,80 @@ priv fn draw_ai_panel(
         width: .Fill,
         height: .Hug,
     }) { mut v =>
-        v.divider(tui.DividerOptions { foreground: subtle_divider_color(pal), background: pal.bg })
         draw_ai_providers_block(mut v, s, inner_w, false)
     }
 }
 
-// ---- Cloudflare Section (compact 2-row summary on pal.bg with semantic colors) ----
+// ---- Cloudflare Section (chartless 2x4 summary table + live Zones & Top Workers) ----
 
-priv struct CfItemText {
+priv struct CfSummaryCell {
     key: str,
     label: str,
+    count: str,
     value: str,
-    extra: str,
-}
-
-priv struct CfInvUrls {
-    workers: str,
-    pages: str,
-    r2: str,
-    d1: str,
-    kv: str,
-    queues: str,
-}
-
-priv fn draw_cf_item(
-    mut v: tui.View<Msg>,
-    labels: CfItemText,
-    val_col: tui.Color,
+    hue: tui.Color,
     url: str,
-    pal: evotui.TuiPalette,
-) {
-    let key = labels.key
-    let label = labels.label
-    let value = labels.value
-    let extra = labels.extra
-    let muted = muted_text_color(pal)
-    let hover = if url.len() > 0u64 { hover_row_bg(pal) } else { pal.bg }
-    let cell_bg = tui.Color.default()
+}
 
-    v.box_keyed(key, tui.Box {
+priv fn draw_cf_summary_cell(mut v: tui.View<Msg>, cell: CfSummaryCell, pal: evotui.TuiPalette) {
+    let muted = muted_text_color(pal)
+    let hover = if cell.url.len() > 0u64 { hover_row_bg(pal) } else { pal.bg }
+    let cell_bg = tui.Color.default()
+    v.row_keyed(cell.key, tui.Box {
         background: pal.bg,
         hover_background: hover,
-        width: .Hug,
+        width: .FillWeight { weight: 1u8 },
         height: .Fixed { cells: 1u16 },
+        justify: .SpaceBetween,
+        gap: 1u8,
     }) { mut v =>
-        if url.len() > 0u64 {
-            v.on_click(Msg.OpenUrl { url: url.clone() })
+        if cell.url.len() > 0u64 {
+            v.on_click(Msg.OpenUrl { url: cell.url.clone() })
         }
-        v.rich(tui.TextOptions { background: cell_bg }) { mut v =>
-            v.span("${label} ", tui.Style { foreground: muted, background: cell_bg })
-            v.span(value, tui.Style { foreground: val_col, background: cell_bg, bold: true })
-            if extra.len() > 0u64 {
-                v.span(" ${extra}", tui.Style { foreground: muted, background: cell_bg })
+        v.row(tui.Box {
+            background: cell_bg,
+            width: .Hug,
+            height: .Fixed { cells: 1u16 },
+            gap: 1u8,
+        }) { mut v =>
+            v.text(cell.label, tui.TextOptions {
+                foreground: muted,
+                background: cell_bg,
+                width: .Fixed { cells: 7u16 },
+            })
+            if cell.count.len() > 0u64 {
+                v.text(cell.count, tui.TextOptions {
+                    foreground: pal.fg,
+                    background: cell_bg,
+                    bold: true,
+                    width: .Fixed { cells: 2u16 },
+                    align: .End,
+                })
             }
         }
+        v.text(cell.value, tui.TextOptions {
+            foreground: cell.hue,
+            background: cell_bg,
+            bold: true,
+        })
     }
 }
 
-priv fn draw_cf_dot(mut v: tui.View<Msg>, pal: evotui.TuiPalette) {
-    v.text("·", tui.TextOptions { foreground: faint_sep_color(pal), background: pal.bg })
-}
-
-priv fn cf_inv_item_width(label: str, val: str) -> u64 {
-    std.text.str_width(label) + 1u64 + std.text.str_width(val)
-}
-
-priv fn draw_cf_inventory_bounded(
-    mut v: tui.View<Msg>,
-    cf: CloudflareSnapshot,
-    pal: evotui.TuiPalette,
-    urls: CfInvUrls,
-    short_labels: bool,
-    max_w: u64,
-) {
-    let workers_url = urls.workers
-    let pages_url = urls.pages
-    let r2_url = urls.r2
-    let d1_url = urls.d1
-    let kv_url = urls.kv
-    let queues_url = urls.queues
-    let used: u64 = 0u64
-    let sep = false
-
-    let w_lbl = if short_labels { "W" } else { "Workers" }
-    let p_lbl = if short_labels { "P" } else { "Pages" }
-    let q_lbl = if short_labels { "Q" } else { "Queues" }
-
-    if cf.workers > 0 || short_labels {
-        let vs = format_commas(cf.workers)
-        let iw = cf_inv_item_width(w_lbl, vs)
-        let need = if sep { 3u64 + iw } else { iw }
-        if used + need <= max_w {
-            if sep { draw_cf_dot(mut v, pal) }
-            draw_cf_item(mut v, CfItemText { key: "cf_inv_workers", label: w_lbl, value: vs, extra: "" }, pal.magenta, workers_url, pal)
-            used += need
-            sep = true
-        }
-    }
-    if cf.pages > 0 || short_labels {
-        let vs = format_commas(cf.pages)
-        let iw = cf_inv_item_width(p_lbl, vs)
-        let need = if sep { 3u64 + iw } else { iw }
-        if used + need <= max_w {
-            if sep { draw_cf_dot(mut v, pal) }
-            draw_cf_item(mut v, CfItemText { key: "cf_inv_pages", label: p_lbl, value: vs, extra: "" }, pal.blue, pages_url, pal)
-            used += need
-            sep = true
-        }
-    }
-    if cf.buckets > 0 || short_labels {
-        let vs = format_commas(cf.buckets)
-        let iw = cf_inv_item_width("R2", vs)
-        let need = if sep { 3u64 + iw } else { iw }
-        if used + need <= max_w {
-            if sep { draw_cf_dot(mut v, pal) }
-            draw_cf_item(mut v, CfItemText { key: "cf_inv_r2", label: "R2", value: vs, extra: "" }, pal.yellow, r2_url, pal)
-            used += need
-            sep = true
-        }
-    }
-    if cf.databases > 0 || short_labels {
-        let vs = format_commas(cf.databases)
-        let iw = cf_inv_item_width("D1", vs)
-        let need = if sep { 3u64 + iw } else { iw }
-        if used + need <= max_w {
-            if sep { draw_cf_dot(mut v, pal) }
-            draw_cf_item(mut v, CfItemText { key: "cf_inv_d1", label: "D1", value: vs, extra: "" }, pal.green, d1_url, pal)
-            used += need
-            sep = true
-        }
-    }
-    if cf.namespaces > 0 || short_labels {
-        let vs = format_commas(cf.namespaces)
-        let iw = cf_inv_item_width("KV", vs)
-        let need = if sep { 3u64 + iw } else { iw }
-        if used + need <= max_w {
-            if sep { draw_cf_dot(mut v, pal) }
-            draw_cf_item(mut v, CfItemText { key: "cf_inv_kv", label: "KV", value: vs, extra: "" }, pal.orange, kv_url, pal)
-            used += need
-            sep = true
-        }
-    }
-    if cf.queues > 0 {
-        let vs = format_commas(cf.queues)
-        let iw = cf_inv_item_width(q_lbl, vs)
-        let need = if sep { 3u64 + iw } else { iw }
-        if used + need <= max_w {
-            if sep { draw_cf_dot(mut v, pal) }
-            draw_cf_item(mut v, CfItemText { key: "cf_inv_queues", label: q_lbl, value: vs, extra: "" }, pal.cyan, queues_url, pal)
-        }
+priv fn cf_zone_url(acct: str, zone_name: str) -> str {
+    if acct.len() > 0u64 && zone_name.len() > 0u64 {
+        "https://dash.cloudflare.com/${acct}/${zone_name}"
+    } else {
+        cf_dash_url(acct, "home")
     }
 }
 
-priv fn draw_cloudflare_panel(mut v: tui.View<Msg>, s: DashTuiState, focused: bool, est_w: u16, chart_h: u16) {
+priv fn draw_cloudflare_panel(mut v: tui.View<Msg>, s: DashTuiState, focused: bool, est_w: u16, detail_budget: u16) {
     let pal = s.pal
     let muted = muted_text_color(pal)
     let acct = s.cloudflare.account_id
     let inner_w: u16 = if est_w > 4u16 { est_w - 4u16 } else { 24u16 }
     let cf_hue = cf_border_hue(pal)
-    let hdr_bg = tui.Color.default()
-    let has_chart = s.cloudflare.daily_bars.len() > 1u64
+    let two_col = inner_w >= 48u16
 
     let cf_home_url = cf_dash_url(acct, "home")
     let workers_url = cf_dash_url(acct, "workers/services")
@@ -953,18 +949,7 @@ priv fn draw_cloudflare_panel(mut v: tui.View<Msg>, s: DashTuiState, focused: bo
     let r2_url = cf_dash_url(acct, "r2")
     let d1_url = cf_dash_url(acct, "workers/d1")
     let kv_url = cf_dash_url(acct, "workers/kv/namespaces")
-    let queues_url = cf_dash_url(acct, "workers/queues")
     let spend_url = cf_dash_url(acct, "billing")
-
-    let spend_val = format_usd_2dp(s.cloudflare.spend_usd)
-    let spend_w = cf_inv_item_width("Spend", spend_val)
-    // Reserve `▸` (1) + gap(1) + gap(1) + Spend item on the header row.
-    let inline_inv_avail: u64 = if inner_w.to_u64() > spend_w + 3u64 {
-        inner_w.to_u64() - spend_w - 3u64
-    } else {
-        0u64
-    }
-    let wrap_inv = s.cloudflare.ok && inline_inv_avail < 32u64
 
     v.col_keyed("cf_panel", tui.Box {
         background: pal.bg,
@@ -974,111 +959,136 @@ priv fn draw_cloudflare_panel(mut v: tui.View<Msg>, s: DashTuiState, focused: bo
         width: .Fill,
         height: .Hug,
     }) { mut v =>
-        v.divider(tui.DividerOptions { foreground: subtle_divider_color(pal), background: pal.bg })
-        let spend_col = if s.cloudflare.spend_usd >= 10.0 { pal.urgent } else { pal.yellow }
-        v.row_keyed("cf_hdr_row", tui.Box {
-            background: pal.bg,
-            width: .Fill,
-            height: .Fixed { cells: 1u16 },
-            justify: .SpaceBetween,
-            gap: 1u8,
-        }) { mut v =>
-            v.row(tui.Box {
-                background: pal.bg,
-                width: .Hug,
-                height: .Fixed { cells: 1u16 },
-                justify: .Start,
-                gap: 1u8,
-            }) { mut v =>
-                v.box_keyed("cf_hdr_home", tui.Box {
-                    background: pal.bg,
-                    hover_background: hover_row_bg(pal),
-                    width: .Hug,
-                    height: .Fixed { cells: 1u16 },
-                }) { mut v =>
-                    v.on_click(Msg.OpenUrl { url: cf_home_url.clone() })
-                    v.text("▸", tui.TextOptions { foreground: evotui.title_color(pal, cf_hue, focused), background: hdr_bg, bold: true })
-                }
-                if s.cloudflare.ok && !wrap_inv {
-                    let use_short = inner_w < 62u16
-                    draw_cf_inventory_bounded(mut v, s.cloudflare, pal, CfInvUrls { workers: workers_url.clone(), pages: pages_url.clone(), r2: r2_url.clone(), d1: d1_url.clone(), kv: kv_url.clone(), queues: queues_url.clone() }, use_short, inline_inv_avail)
-                }
-            }
-            if s.cloudflare.ok {
-                draw_cf_item(mut v, CfItemText { key: "cf_spend", label: "Spend", value: spend_val, extra: "" }, spend_col, spend_url, pal)
-            }
-        }
-        if wrap_inv {
-            v.row_keyed("cf_inv_row", tui.Box {
-                background: pal.bg,
-                width: .Fill,
-                height: .Fixed { cells: 1u16 },
-                justify: .Start,
-                gap: 1u8,
-            }) { mut v =>
-                draw_cf_inventory_bounded(mut v, s.cloudflare, pal, CfInvUrls { workers: workers_url.clone(), pages: pages_url.clone(), r2: r2_url.clone(), d1: d1_url.clone(), kv: kv_url.clone(), queues: queues_url.clone() }, true, inner_w.to_u64())
-            }
-        }
-
         if !s.cloudflare.ok {
             v.text("Cloudflare cache unavailable", tui.TextOptions { foreground: muted, background: pal.bg, width: .Fill })
             return
         }
 
-        if inner_w >= 36u16 {
-            let r2_extra = if inner_w >= 62u16 && s.cloudflare.r2_objects > 0 { "(${format_commas(s.cloudflare.r2_objects)} obj)" } else { "" }
-            v.row(tui.Box {
-                background: pal.bg,
-                width: .Fill,
-                height: .Fixed { cells: 1u16 },
-                justify: .SpaceBetween,
-                gap: 2u8,
-            }) { mut v =>
-                draw_cf_item(mut v, CfItemText { key: "cf_r2", label: "R2 storage", value: format_bytes(s.cloudflare.r2_bytes), extra: r2_extra }, pal.cyan, r2_url, pal)
-                draw_cf_item(mut v, CfItemText { key: "cf_d1", label: "D1 reads", value: format_compact_count(s.cloudflare.d1_reads), extra: "" }, pal.green, d1_url, pal)
+        let err_cnt = s.cloudflare.worker_errors
+        let err_col = if err_cnt > 0 { pal.urgent } else { pal.green }
+        let err_val = if err_cnt == 1 { "1 error" } else { "${format_commas(err_cnt)} errors" }
+        let spend_col = if s.cloudflare.spend_usd >= 10.0 { pal.urgent } else { pal.yellow }
+        let spend_val = format_usd_2dp(s.cloudflare.spend_usd)
+        let zone_cnt_s = if s.cloudflare.zones > 0 { format_commas(s.cloudflare.zones) } else { "" }
+        let req_val = "${format_commas(s.cloudflare.zone_requests)} reqs"
+        let w_val = "${format_compact_count(s.cloudflare.worker_requests)} reqs"
+        let p_val = "${format_commas(s.cloudflare.pages)} live"
+        let r2_val = format_bytes(s.cloudflare.r2_bytes)
+        let d1_val = "${format_compact_count(s.cloudflare.d1_reads)} reads"
+        let kv_val = if s.cloudflare.kv_ops > 0 { "${format_compact_count(s.cloudflare.kv_ops)} ops" } else { "0 ops" }
+
+        let c_zones = CfSummaryCell { key: "cf_s_zones", label: "Zones", count: zone_cnt_s, value: req_val, hue: pal.orange, url: cf_home_url.clone() }
+        let c_workers = CfSummaryCell { key: "cf_s_workers", label: "Workers", count: format_commas(s.cloudflare.workers), value: w_val, hue: pal.magenta, url: workers_url.clone() }
+        let c_r2 = CfSummaryCell { key: "cf_s_r2", label: "R2", count: format_commas(s.cloudflare.buckets), value: r2_val, hue: pal.cyan, url: r2_url }
+        let c_d1 = CfSummaryCell { key: "cf_s_d1", label: "D1", count: format_commas(s.cloudflare.databases), value: d1_val, hue: pal.green, url: d1_url }
+        let c_kv = CfSummaryCell { key: "cf_s_kv", label: "KV", count: format_commas(s.cloudflare.namespaces), value: kv_val, hue: pal.yellow, url: kv_url }
+        let c_pages = CfSummaryCell { key: "cf_s_pages", label: "Pages", count: format_commas(s.cloudflare.pages), value: p_val, hue: pal.blue, url: pages_url }
+        let c_errors = CfSummaryCell { key: "cf_s_errors", label: "Errors", count: format_commas(err_cnt), value: err_val, hue: err_col, url: workers_url.clone() }
+        let c_spend = CfSummaryCell { key: "cf_s_spend", label: "Spend", count: "", value: spend_val, hue: spend_col, url: spend_url }
+
+        if two_col {
+            v.row_keyed("cf_sum_0", tui.Box { background: pal.bg, width: .Fill, height: .Fixed { cells: 1u16 }, gap: 3u8 }) { mut v =>
+                draw_cf_summary_cell(mut v, c_zones, pal)
+                draw_cf_summary_cell(mut v, c_workers, pal)
+            }
+            v.row_keyed("cf_sum_1", tui.Box { background: pal.bg, width: .Fill, height: .Fixed { cells: 1u16 }, gap: 3u8 }) { mut v =>
+                draw_cf_summary_cell(mut v, c_r2, pal)
+                draw_cf_summary_cell(mut v, c_d1, pal)
+            }
+            v.row_keyed("cf_sum_2", tui.Box { background: pal.bg, width: .Fill, height: .Fixed { cells: 1u16 }, gap: 3u8 }) { mut v =>
+                draw_cf_summary_cell(mut v, c_kv, pal)
+                draw_cf_summary_cell(mut v, c_pages, pal)
+            }
+            v.row_keyed("cf_sum_3", tui.Box { background: pal.bg, width: .Fill, height: .Fixed { cells: 1u16 }, gap: 3u8 }) { mut v =>
+                draw_cf_summary_cell(mut v, c_errors, pal)
+                draw_cf_summary_cell(mut v, c_spend, pal)
             }
         } else {
-            // Tiny terminal fallback (< 36 inner cols)
-            let cell_bg = tui.Color.default()
-            v.row_keyed("cf_r2", tui.Box {
-                background: pal.bg,
-                hover_background: hover_row_bg(pal),
-                width: .Fill,
-                height: .Fixed { cells: 1u16 },
-                justify: .SpaceBetween,
-            }) { mut v =>
-                v.on_click(Msg.OpenUrl { url: r2_url })
-                v.text("R2 storage", tui.TextOptions { foreground: muted, background: cell_bg })
-                v.text(format_bytes(s.cloudflare.r2_bytes), tui.TextOptions { foreground: pal.cyan, background: cell_bg, bold: true })
-            }
-            v.row_keyed("cf_d1", tui.Box {
-                background: pal.bg,
-                hover_background: hover_row_bg(pal),
-                width: .Fill,
-                height: .Fixed { cells: 1u16 },
-                justify: .SpaceBetween,
-            }) { mut v =>
-                v.on_click(Msg.OpenUrl { url: d1_url })
-                v.text("D1 reads", tui.TextOptions { foreground: muted, background: cell_bg })
-                v.text(format_compact_count(s.cloudflare.d1_reads), tui.TextOptions { foreground: pal.green, background: cell_bg, bold: true })
+            draw_cf_summary_cell(mut v, c_zones, pal)
+            draw_cf_summary_cell(mut v, c_workers, pal)
+            draw_cf_summary_cell(mut v, c_r2, pal)
+            draw_cf_summary_cell(mut v, c_d1, pal)
+            draw_cf_summary_cell(mut v, c_spend, pal)
+            return
+        }
+
+        // Remaining vertical budget holds live Zones table + 7-day Requests chart
+        let rem: u64 = detail_budget.to_u64()
+        let has_req_chart = s.cloudflare.daily_bars.len() >= 2u64
+        let zn = s.cloudflare.zone_rows.len()
+        if zn > 0u64 && rem >= 3u64 {
+            let show_bw = inner_w >= 54u16
+            let show_thr = inner_w >= 62u16
+            let want_chart_min: u64 = if has_req_chart && rem >= 8u64 { 5u64 } else { 0u64 }
+            let max_z_cap = if rem > 2u64 + want_chart_min { rem - 2u64 - want_chart_min } else { rem - 2u64 }
+            let show_z = if zn < max_z_cap { zn } else { max_z_cap }
+            if show_z > 0u64 {
+                v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: pal.bg })
+                v.row_keyed("cf_zones_hdr", tui.Box {
+                    background: pal.bg,
+                    width: .Fill,
+                    height: .Fixed { cells: 1u16 },
+                    justify: .SpaceBetween,
+                    gap: 1u8,
+                }) { mut v =>
+                    v.text("Zones", tui.TextOptions { foreground: pal.orange, background: pal.bg, bold: true })
+                    v.row(tui.Box { background: pal.bg, width: .Hug, height: .Fixed { cells: 1u16 }, gap: 1u8 }) { mut v =>
+                        v.text("Reqs", tui.TextOptions { foreground: muted, background: pal.bg, width: .Fixed { cells: 8u16 }, align: .End })
+                        if show_bw {
+                            v.text("BW", tui.TextOptions { foreground: muted, background: pal.bg, width: .Fixed { cells: 7u16 }, align: .End })
+                        }
+                        if show_thr {
+                            v.text("Thrt", tui.TextOptions { foreground: muted, background: pal.bg, width: .Fixed { cells: 5u16 }, align: .End })
+                        }
+                    }
+                }
+                let right_cols: u64 = 9u64 + (if show_bw { 8u64 } else { 0u64 }) + (if show_thr { 6u64 } else { 0u64 })
+                let name_cap: u64 = if inner_w.to_u64() > right_cols + 4u64 { inner_w.to_u64() - right_cols - 3u64 } else { 14u64 }
+                for zi in 0u64..show_z {
+                    let z = s.cloudflare.zone_rows[zi]
+                    let z_url = cf_zone_url(acct, z.name)
+                    let dot_col = if z.active { pal.green } else { pal.urgent }
+                    let name_s = evotui.truncate_width(z.name, name_cap)
+                    let req_s = format_commas(z.requests)
+                    let bw_s = format_bytes(z.bytes)
+                    let thr_s = format_compact_count(z.threats)
+                    let cell_bg = tui.Color.default()
+                    v.row_keyed("cf_z_${zi}", tui.Box {
+                        background: pal.bg,
+                        hover_background: hover_row_bg(pal),
+                        width: .Fill,
+                        height: .Fixed { cells: 1u16 },
+                        justify: .SpaceBetween,
+                        gap: 1u8,
+                    }) { mut v =>
+                        v.on_click(Msg.OpenUrl { url: z_url })
+                        v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                            v.span("● ", tui.Style { foreground: dot_col, background: cell_bg })
+                            v.span(name_s, tui.Style { foreground: if z.requests > 0 { pal.fg } else { muted }, background: cell_bg })
+                        }
+                        v.row(tui.Box { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 }, gap: 1u8 }) { mut v =>
+                            v.text(req_s, tui.TextOptions { foreground: if z.requests > 0 { pal.fg } else { muted }, background: cell_bg, bold: z.requests > 0, width: .Fixed { cells: 8u16 }, align: .End })
+                            if show_bw {
+                                v.text(bw_s, tui.TextOptions { foreground: pal.cyan, background: cell_bg, width: .Fixed { cells: 7u16 }, align: .End })
+                            }
+                            if show_thr {
+                                v.text(thr_s, tui.TextOptions { foreground: if z.threats > 0 { pal.yellow } else { muted }, background: cell_bg, width: .Fixed { cells: 5u16 }, align: .End })
+                            }
+                        }
+                    }
+                }
+                rem = if rem > show_z + 2u64 { rem - show_z - 2u64 } else { 0u64 }
             }
         }
 
-        if has_chart && chart_h > 0u16 {
-            v.divider(tui.DividerOptions { foreground: subtle_divider_color(pal), background: pal.bg })
-            v.box_keyed("cf_plot_click", tui.Box {
+        if has_req_chart && rem >= 4u64 {
+            v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: pal.bg })
+            v.canvas("cf_plot", tui.CanvasOptions {
                 background: pal.bg,
+                tag: CANVAS_CF_REQUESTS,
                 width: .Fill,
-                height: .Fixed { cells: chart_h },
-            }) { mut v =>
-                v.on_click(Msg.OpenUrl { url: cf_home_url })
-                v.canvas("cf_plot", tui.CanvasOptions {
-                    background: pal.bg,
-                    tag: CANVAS_CF_REQUESTS,
-                    width: .Fill,
-                    height: .Fill,
-                })
-            }
+                height: .Fixed { cells: (rem - 1u64).to_u16() },
+            })
         }
     }
 }
@@ -1171,12 +1181,25 @@ pub fn draw_dash(s: DashTuiState, mut v: tui.View<Msg>) {
             let left_w: u16 = (cols - 1u16) / 2u16
             let right_w: u16 = if cols > left_w + 1u16 { cols - left_w - 1u16 } else { left_w }
             let mon_each_w: u16 = (right_w - 1u16) / 2u16
+            let right_fixed: u16 = 19u16
+            let left_overhead = stores_column_height(s, s0_opt, s1_opt, solo, left_w, 0u16, 0u16)
+            let store_cnt: u16 = if !solo && s1_opt.is_some() { 2u16 } else { 1u16 }
 
-            let store_ch: u16 = if avail_h >= 46u16 { 11u16 } else if avail_h >= 40u16 { 10u16 } else { 9u16 }
-            let cf_ch: u16 = if avail_h >= 46u16 { 13u16 } else if avail_h >= 40u16 { 12u16 } else { 10u16 }
-            let ch0_noscr: u16 = if solo { store_ch * 2u16 + 3u16 } else if s1_opt.is_none() { store_ch + 2u16 } else { store_ch }
+            let store_ch: u16 = if avail_h > left_overhead + store_cnt * 8u16 {
+                let per = (avail_h - left_overhead) / store_cnt
+                if per > 22u16 { 22u16 } else { per }
+            } else {
+                9u16
+            }
+            let cf_ch: u16 = if avail_h > right_fixed + 8u16 {
+                let c = avail_h - right_fixed
+                if c > 24u16 { 24u16 } else { c }
+            } else {
+                10u16
+            }
+            let ch0_noscr: u16 = if solo { store_ch } else if s1_opt.is_none() { store_ch } else { store_ch }
             let left_h = stores_column_height(s, s0_opt, s1_opt, solo, left_w, ch0_noscr, store_ch)
-            let right_h: u16 = 23u16 + cf_ch
+            let right_h: u16 = right_fixed + cf_ch
             let need_h: u16 = if left_h > right_h { left_h } else { right_h }
 
             if avail_h < need_h {
@@ -1207,7 +1230,7 @@ pub fn draw_dash(s: DashTuiState, mut v: tui.View<Msg>) {
                             match s0_opt {
                                 .None => draw_empty_stores_panel(mut v, s),
                                 .Some(ix0) => {
-                                    let ch0 = if solo { store_ch * 2u16 + 3u16 } else { store_ch }
+                                    let ch0 = store_ch
                                     draw_store_panel(mut v, 0u8, ix0, s.shopify.stores[ix0], pal, s.focused_section == SECTION_STORE_0, solo, s_left_w, ch0)
                                     if s1_opt is .Some(ix1) {
                                         draw_store_panel(mut v, 1u8, ix1, s.shopify.stores[ix1], pal, s.focused_section == SECTION_STORE_1, false, s_left_w, store_ch)
@@ -1273,11 +1296,24 @@ pub fn draw_dash(s: DashTuiState, mut v: tui.View<Msg>) {
             // Left: TGS above IN. Right: Apps|Scraping side-by-side, then AI and Cloudflare.
             let half_w: u16 = (cols - 1u16) / 2u16
             let mon_each_w: u16 = if half_w > 1u16 { (half_w - 1u16) / 2u16 } else { half_w }
-            let store_ch: u16 = if avail_h >= 54u16 { 12u16 } else if avail_h >= 40u16 { 11u16 } else { 10u16 }
-            let cf_ch: u16 = if avail_h >= 48u16 { 14u16 } else if avail_h >= 38u16 { 12u16 } else { 10u16 }
-            let ch0: u16 = if solo { store_ch * 2u16 + 3u16 } else { store_ch }
+            let right_fixed: u16 = 19u16
+            let left_overhead = stores_column_height(s, s0_opt, s1_opt, solo, half_w, 0u16, 0u16)
+            let store_cnt: u16 = if !solo && s1_opt.is_some() { 2u16 } else { 1u16 }
+            let store_ch: u16 = if avail_h > left_overhead + store_cnt * 8u16 {
+                let per = (avail_h - left_overhead) / store_cnt
+                if per > 22u16 { 22u16 } else { per }
+            } else {
+                10u16
+            }
+            let cf_ch: u16 = if avail_h > right_fixed + 8u16 {
+                let c = avail_h - right_fixed
+                if c > 24u16 { 24u16 } else { c }
+            } else {
+                10u16
+            }
+            let ch0: u16 = store_ch
             let left_h = stores_column_height(s, s0_opt, s1_opt, solo, half_w, ch0, store_ch)
-            let right_h: u16 = 9u16 + 7u16 + (7u16 + cf_ch)
+            let right_h: u16 = right_fixed + cf_ch
             let need_h: u16 = if left_h > right_h { left_h } else { right_h }
 
             if avail_h < need_h {

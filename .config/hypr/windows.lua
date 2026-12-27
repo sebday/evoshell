@@ -131,12 +131,16 @@ hl.window_rule({
 	size = { 1600, 900 },
 })
 
+-- Terminal popout widths in Ghostty at 13pt CaskaydiaMono (10px/cell + 32px horizontal padding).
+local TUI_POPOUT_W = 532      -- 50 cols
+local TUI_POPOUT_W_40 = 432   -- 40 cols
+
 hl.window_rule({
 	name = "evogit-tui-popout",
 	match = { class = "^(evo\\.git|evogit)$" },
 	float = true,
 	no_anim = true,
-	size = { 540, 520 },
+	size = { TUI_POPOUT_W_40, 212 },
 	move = { "min(max(cursor_x - window_w * 0.5, 12), monitor_w - window_w - 12)", "monitor_h - window_h - 44" },
 })
 
@@ -150,27 +154,24 @@ hl.window_rule({
 	},
 	float = true,
 	no_anim = true,
-	size = { 540, 520 },
+	size = { TUI_POPOUT_W_40, 212 },
 	move = { "min(max(cursor_x - window_w * 0.5, 12), monitor_w - window_w - 12)", "monitor_h - window_h - 44" },
 })
 
 local EVOPANEL_POPOUT_SPECS = {
-	{ slug = "steam", title = "Steam", size = { 560, 520 } },
-	{ slug = "evosync", title = "EvoSync", size = { 560, 520 } },
-	{ slug = "watch", title = "Watch", size = { 560, 520 } },
-	{ slug = "evotop", title = "Evotop", size = { 760, 540 } },
-	{ slug = "secmon", title = "Security", size = { 560, 520 } },
-	{ slug = "network", title = "Network", size = { 560, 480 } },
-	{ slug = "wifi", title = "Wi-Fi", size = { 560, 480 } },
-	{ slug = "bluetooth", title = "Bluetooth", size = { 520, 400 } },
-	{ slug = "display", title = "Displays", size = { 520, 400 } },
-	{ slug = "audio", title = "Volume", size = { 520, 360 } },
-	{ slug = "battery", title = "Battery", size = { 520, 380 } },
-	{ slug = "btc", title = "BTC", size = { 560, 500 } },
-	{ slug = "spcx", title = "SPCX", size = { 560, 500 } },
-	{ slug = "nowplaying", title = "Now Playing", size = { 520, 420 } },
-	{ slug = "weather", title = "Weather", size = { 560, 620 } },
-	{ slug = "calendar", title = "Calendar", size = { 520, 400 } },
+	{ slug = "steam", title = "Steam", size = { TUI_POPOUT_W, 520 } },
+	{ slug = "evosync", title = "EvoSync", size = { TUI_POPOUT_W_40, 192 } },
+	{ slug = "watch", title = "Watch", size = { TUI_POPOUT_W_40, 352 } },
+	{ slug = "secmon", title = "Security", size = { TUI_POPOUT_W, 520 } },
+	{ slug = "wifi", title = "Wi-Fi", size = { TUI_POPOUT_W, 480 } },
+	{ slug = "bluetooth", title = "Bluetooth", size = { TUI_POPOUT_W_40, 112 } },
+	{ slug = "display", title = "Displays", size = { TUI_POPOUT_W_40, 272 } },
+	{ slug = "audio", title = "Volume", size = { TUI_POPOUT_W_40, 172 } },
+	{ slug = "battery", title = "Battery", size = { TUI_POPOUT_W, 380 } },
+	{ slug = "btc", title = "BTC", size = { TUI_POPOUT_W, 440 } },
+	{ slug = "spcx", title = "SPCX", size = { TUI_POPOUT_W, 440 } },
+	{ slug = "weather", title = "Weather", size = { TUI_POPOUT_W, 620 } },
+	{ slug = "calendar", title = "Calendar", size = { TUI_POPOUT_W, 400 } },
 }
 
 for _, spec in ipairs(EVOPANEL_POPOUT_SPECS) do
@@ -360,9 +361,7 @@ local TUI_POPOUT_TITLES = {
 	Steam = "steam",
 	EvoSync = "evosync",
 	Watch = "watch",
-	Evotop = "evotop",
 	Security = "secmon",
-	Network = "network",
 	["Wi-Fi"] = "wifi",
 	Bluetooth = "bluetooth",
 	Displays = "display",
@@ -370,7 +369,6 @@ local TUI_POPOUT_TITLES = {
 	Battery = "battery",
 	BTC = "btc",
 	SPCX = "spcx",
-	["Now Playing"] = "nowplaying",
 	Weather = "weather",
 	Calendar = "calendar",
 }
@@ -455,7 +453,12 @@ local function is_evogit_drag_moved(win)
 		return false
 	end
 	local nx, ny = window_pos(win)
+	local nw, nh = window_size(win)
 	if not nx or not ny then
+		return false
+	end
+	-- Ignore programmatic height auto-fit resizes (which change h while keeping bottom-anchor/width).
+	if evogit_drag_origin.w and evogit_drag_origin.h and (nw ~= evogit_drag_origin.w or nh ~= evogit_drag_origin.h) then
 		return false
 	end
 	return math.abs(nx - evogit_drag_origin.x) > 3
@@ -603,8 +606,9 @@ if not window_mode then
 			return
 		end
 		local x, y = window_pos(win)
+		local w, h = window_size(win)
 		if x and y then
-			evogit_drag_origin = { addr = evogit_popout_addr, x = x, y = y }
+			evogit_drag_origin = { addr = evogit_popout_addr, x = x, y = y, w = w, h = h }
 		else
 			evogit_drag_origin = nil
 		end
@@ -629,6 +633,10 @@ if not window_mode then
 				return
 			end
 			local nx, ny = window_pos(win)
+			local nw, nh = window_size(win)
+			if origin.w and origin.h and (nw ~= origin.w or nh ~= origin.h) then
+				return
+			end
 			if nx and ny and (math.abs(nx - origin.x) > 3 or math.abs(ny - origin.y) > 3) then
 				clear_evogit_popout()
 				hl.dispatch(hl.dsp.window.float({ action = "unset", window = win }))

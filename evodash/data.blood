@@ -91,6 +91,7 @@ pub struct StoreData {
     pub url: str,
     pub cards: Vec<KpiCard>,
     pub extra_cards: Vec<KpiCard> = [],
+    pub channel_cards: Vec<KpiCard> = [],
     pub bars: Vec<ChartPoint>,
 }
 
@@ -108,13 +109,31 @@ pub struct MonitorSnapshot {
     pub scraping: Vec<KpiCard>,
 }
 
+pub struct CfZoneRow {
+    pub name: str,
+    pub active: bool,
+    pub requests: i64,
+    pub bytes: i64,
+    pub threats: i64,
+}
+
+pub struct CfWorkerRow {
+    pub name: str,
+    pub requests: i64,
+    pub errors: i64,
+}
+
 pub struct CloudflareSnapshot {
     pub ok: bool,
     pub account_id: str,
+    pub zones: i64,
     pub zone_requests: i64,
+    pub worker_requests: i64,
+    pub worker_errors: i64,
     pub r2_bytes: i64,
     pub r2_objects: i64,
     pub d1_reads: i64,
+    pub kv_ops: i64,
     pub ai_neurons: i64,
     pub ai_free_neurons: i64,
     pub spend_usd: f64,
@@ -126,6 +145,13 @@ pub struct CloudflareSnapshot {
     pub queues: i64,
     pub daily_bars: Vec<f64>,
     pub daily_dates: Vec<str>,
+    pub worker_hours: Vec<f64>,
+    pub page_hours: Vec<f64>,
+    pub r2_op_hours: Vec<f64>,
+    pub d1_read_hours: Vec<f64>,
+    pub kv_hours: Vec<f64>,
+    pub zone_rows: Vec<CfZoneRow> = [],
+    pub top_workers: Vec<CfWorkerRow> = [],
     pub neurons_card: KpiCard,
 }
 
@@ -561,6 +587,14 @@ priv struct ShopifyTodayDetailWire {
     prev: Option<ShopifyPrevWire> = .None,
 }
 
+@derive(std.Json, Copy)
+priv struct ShopifyChannelsWire {
+    paid: Option<f64> = .None,
+    organic: Option<f64> = .None,
+    direct: Option<f64> = .None,
+    email: Option<f64> = .None,
+}
+
 @derive(std.Json)
 priv struct ShopifyPayloadWire {
     symbol: Option<str> = .None,
@@ -576,6 +610,7 @@ priv struct ShopifyPayloadWire {
     grossMargin: Option<f64> = .None,
     refunds: Option<f64> = .None,
     prev: Option<ShopifyPrevWire> = .None,
+    channels: Option<ShopifyChannelsWire> = .None,
     bars: Option<Vec<ShopifyBarWire>> = .None,
     todayDetail: Option<ShopifyTodayDetailWire> = .None,
 }
@@ -618,9 +653,20 @@ priv struct MonitorWire {
     scraping: Option<MonitorScrapingWire> = .None,
 }
 
-@derive(std.Json, Copy)
+@derive(std.Json)
 priv struct CloudflareZoneWire {
+    name: Option<str> = .None,
+    status: Option<str> = .None,
     requests: Option<f64> = .None,
+    bytes: Option<f64> = .None,
+    threats: Option<f64> = .None,
+}
+
+@derive(std.Json)
+priv struct CloudflareWorkerWire {
+    name: Option<str> = .None,
+    requests: Option<f64> = .None,
+    errors: Option<f64> = .None,
 }
 
 @derive(std.Json)
@@ -633,6 +679,13 @@ priv struct CloudflareDayWire {
 priv struct CloudflareAccountWire {
     loaded: Option<bool> = .None,
     id: Option<str> = .None,
+    requests: Option<f64> = .None,
+    errors: Option<f64> = .None,
+    hours: Option<Vec<f64>> = .None,
+    pageHours: Option<Vec<f64>> = .None,
+    r2OpHours: Option<Vec<f64>> = .None,
+    d1ReadHours: Option<Vec<f64>> = .None,
+    kvHours: Option<Vec<f64>> = .None,
     r2Bytes: Option<f64> = .None,
     r2Objects: Option<f64> = .None,
     d1Reads: Option<f64> = .None,
@@ -640,7 +693,7 @@ priv struct CloudflareAccountWire {
     aiFreeNeurons: Option<f64> = .None,
     spendUsd: Option<f64> = .None,
     dailyRequests: Option<Vec<CloudflareDayWire>> = .None,
-    workerRows: Option<Vec<EmptyRow>> = .None,
+    workerRows: Option<Vec<CloudflareWorkerWire>> = .None,
     pageRows: Option<Vec<EmptyRow>> = .None,
     bucketRows: Option<Vec<EmptyRow>> = .None,
     databaseRows: Option<Vec<EmptyRow>> = .None,
@@ -756,24 +809,37 @@ priv fn parse_store_payload(key: str, title: str, p: ShopifyPayloadWire, monitor
     let prev_margin: Option<f64> = .None
 
     let cos_raw = match p.todayDetail {
-        .Some(td) => config.plain_text(td.cos ?? "", 16u64),
+        .Some(td) => config.plain_text(td.cos ?? (p.cos ?? ""), 16u64),
         .None => config.plain_text(p.cos ?? "", 16u64),
     }
     let has_date = match p.todayDetail {
-        .Some(td) => match td.date { .Some(s) => s.len() > 0u64, .None => false },
+        .Some(td) => match td.date {
+            .Some(s) => s.len() > 0u64,
+            .None => match p.date { .Some(s) => s.len() > 0u64, .None => false },
+        },
         .None => match p.date { .Some(s) => s.len() > 0u64, .None => false },
     }
 
     if p.todayDetail is .Some(td) {
         if td.revenue is .Some(v) { rev_opt = .Some(v) }
         if td.orders is .Some(v) { ord_opt = .Some(v) }
-        sess_opt = td.sessions
-        spend = td.spend
-        cvr_opt = td.cvr
-        aov_opt = td.aov
-        gm_opt = td.grossMargin
-        ref_opt = td.refunds
+        if td.sessions is .Some(v) { sess_opt = .Some(v) }
+        if td.spend is .Some(v) { spend = .Some(v) }
+        if td.cvr is .Some(v) { cvr_opt = .Some(v) }
+        if td.aov is .Some(v) { aov_opt = .Some(v) }
+        if td.grossMargin is .Some(v) { gm_opt = .Some(v) }
+        if td.refunds is .Some(v) { ref_opt = .Some(v) }
         if td.prev is .Some(pv) {
+            prev_rev = pv.revenue
+            prev_cos = pv.cos
+            prev_sess = pv.sessions
+            prev_spend = pv.spend
+            prev_cvr = pv.cvr
+            prev_aov = pv.aov
+            prev_orders = pv.orders
+            prev_refunds = pv.refunds
+            prev_margin = pv.grossMargin
+        } else if p.prev is .Some(pv) {
             prev_rev = pv.revenue
             prev_cos = pv.cos
             prev_sess = pv.sessions
@@ -881,6 +947,33 @@ priv fn parse_store_payload(key: str, title: str, p: ShopifyPayloadWire, monitor
         fourth_card,
     ]
 
+    let ch_paid: f64 = 0.0
+    let ch_organic: f64 = 0.0
+    let ch_direct: f64 = 0.0
+    let ch_email: f64 = 0.0
+    if p.channels is .Some(ch) {
+        let pv = ch.paid ?? 0.0
+        let ov = ch.organic ?? 0.0
+        let dv = ch.direct ?? 0.0
+        let ev = ch.email ?? 0.0
+        if std.f64.is_finite(pv) && pv > 0.0 { ch_paid = pv }
+        if std.f64.is_finite(ov) && ov > 0.0 { ch_organic = ov }
+        if std.f64.is_finite(dv) && dv > 0.0 { ch_direct = dv }
+        if std.f64.is_finite(ev) && ev > 0.0 { ch_email = ev }
+    }
+    let ch_sum = ch_paid + ch_organic + ch_direct + ch_email
+    let ch_denom = if ch_sum > 0.0 { ch_sum } else if rev > 0.0 { rev } else { 0.0 }
+    let paid_pct = if ch_denom > 0.0 && ch_paid > 0.0 { "${round_f64_i64((ch_paid / ch_denom) * 100.0)}%" } else { "" }
+    let org_pct = if ch_denom > 0.0 && ch_organic > 0.0 { "${round_f64_i64((ch_organic / ch_denom) * 100.0)}%" } else { "" }
+    let dir_pct = if ch_denom > 0.0 && ch_direct > 0.0 { "${round_f64_i64((ch_direct / ch_denom) * 100.0)}%" } else { "" }
+    let eml_pct = if ch_denom > 0.0 && ch_email > 0.0 { "${round_f64_i64((ch_email / ch_denom) * 100.0)}%" } else { "" }
+    let channel_cards: Vec<KpiCard> = [
+        KpiCard { id: "paid", label: "Paid", value: format_revenue(ch_paid, symbol), delta: paid_pct, compare: "", tone: 0i8, url: store_url.clone() },
+        KpiCard { id: "organic", label: "Organic", value: format_revenue(ch_organic, symbol), delta: org_pct, compare: "", tone: 0i8, url: store_url.clone() },
+        KpiCard { id: "direct", label: "Direct", value: format_revenue(ch_direct, symbol), delta: dir_pct, compare: "", tone: 0i8, url: store_url.clone() },
+        KpiCard { id: "email", label: "Email", value: format_revenue(ch_email, symbol), delta: eml_pct, compare: "", tone: 0i8, url: store_url.clone() },
+    ]
+
     StoreData {
         key: key.clone(),
         title: title.clone(),
@@ -891,6 +984,7 @@ priv fn parse_store_payload(key: str, title: str, p: ShopifyPayloadWire, monitor
         url: store_url,
         cards,
         extra_cards,
+        channel_cards,
         bars,
     }
 }
@@ -1089,11 +1183,11 @@ pub fn make_neurons_card(ok: bool, account_id: str, ai_neurons: i64, ai_free_neu
 
 pub fn parse_cloudflare_snapshot(raw: str) -> CloudflareSnapshot {
     let empty = CloudflareSnapshot {
-        ok: false, account_id: "", zone_requests: 0,
-        r2_bytes: 0, r2_objects: 0, d1_reads: 0, ai_neurons: 0, ai_free_neurons: 10000,
+        ok: false, account_id: "", zones: 0, zone_requests: 0, worker_requests: 0, worker_errors: 0,
+        r2_bytes: 0, r2_objects: 0, d1_reads: 0, kv_ops: 0, ai_neurons: 0, ai_free_neurons: 10000,
         spend_usd: 0.0, workers: 0, pages: 0, buckets: 0,
         databases: 0, namespaces: 0, queues: 0,
-        daily_bars: [], daily_dates: [],
+        daily_bars: [], daily_dates: [], worker_hours: [], page_hours: [], r2_op_hours: [], d1_read_hours: [], kv_hours: [],
         neurons_card: make_neurons_card(false, "", 0, 10000),
     }
     let trimmed = std.text.trim_view(raw)
@@ -1109,9 +1203,24 @@ pub fn parse_cloudflare_snapshot(raw: str) -> CloudflareSnapshot {
         return empty
     }
     let z_reqs: i64 = 0
+    let z_cnt: i64 = 0
+    let zone_rows: Vec<CfZoneRow> = []
     if wire.zones is .Some(zs) {
+        z_cnt = zs.len().to_i64()
         for z in zs {
-            z_reqs = std.i64.saturating_add(z_reqs, opt_f64_to_i64(z.requests) ?? 0)
+            let zr = opt_f64_to_i64(z.requests) ?? 0
+            z_reqs = std.i64.saturating_add(z_reqs, zr)
+            let zn = config.plain_text(z.name ?? "", 64u64)
+            if zn.len() > 0u64 {
+                let st = config.plain_text(z.status ?? "", 16u64)
+                zone_rows.push(CfZoneRow {
+                    name: zn,
+                    active: st == "active" || st.len() == 0u64,
+                    requests: if zr < 0 { 0 } else { zr },
+                    bytes: opt_f64_to_i64(z.bytes) ?? 0,
+                    threats: opt_f64_to_i64(z.threats) ?? 0,
+                })
+            }
         }
     }
     let .Some(acc) = wire.account else { return empty }
@@ -1136,20 +1245,74 @@ pub fn parse_cloudflare_snapshot(raw: str) -> CloudflareSnapshot {
             }
         }
     }
+    let worker_hours: Vec<f64> = []
+    if acc.hours is .Some(hrs) {
+        for v in hrs {
+            worker_hours.push(if std.f64.is_finite(v) && v >= 0.0 { v } else { 0.0 })
+        }
+    }
+    let page_hours: Vec<f64> = []
+    if acc.pageHours is .Some(hrs) {
+        for v in hrs {
+            page_hours.push(if std.f64.is_finite(v) && v >= 0.0 { v } else { 0.0 })
+        }
+    }
+    let r2_op_hours: Vec<f64> = []
+    if acc.r2OpHours is .Some(hrs) {
+        for v in hrs {
+            r2_op_hours.push(if std.f64.is_finite(v) && v >= 0.0 { v } else { 0.0 })
+        }
+    }
+    let d1_read_hours: Vec<f64> = []
+    if acc.d1ReadHours is .Some(hrs) {
+        for v in hrs {
+            d1_read_hours.push(if std.f64.is_finite(v) && v >= 0.0 { v } else { 0.0 })
+        }
+    }
+    let kv_hours: Vec<f64> = []
+    let kv_sum: f64 = 0.0
+    if acc.kvHours is .Some(hrs) {
+        for v in hrs {
+            let cv = if std.f64.is_finite(v) && v >= 0.0 { v } else { 0.0 }
+            kv_hours.push(cv)
+            kv_sum += cv
+        }
+    }
+    let worker_cnt: i64 = 0
+    let top_workers: Vec<CfWorkerRow> = []
+    if acc.workerRows is .Some(wrs) {
+        worker_cnt = wrs.len().to_i64()
+        for w in wrs {
+            let wn = config.plain_text(w.name ?? "", 64u64)
+            let wreq = opt_f64_to_i64(w.requests) ?? 0
+            let werr = opt_f64_to_i64(w.errors) ?? 0
+            if wn.len() > 0u64 && (wreq > 0 || werr > 0) && top_workers.len() < 8u64 {
+                top_workers.push(CfWorkerRow {
+                    name: wn,
+                    requests: if wreq < 0 { 0 } else { wreq },
+                    errors: if werr < 0 { 0 } else { werr },
+                })
+            }
+        }
+    }
     let raw_acct = config.plain_text(acc.id ?? "", 64u64)
     let account_id = if is_valid_cf_account_id(raw_acct) { raw_acct } else { "" }
     let neurons_card = make_neurons_card(true, account_id, clean_neurons, clean_free)
     CloudflareSnapshot {
         ok: true,
         account_id,
+        zones: z_cnt,
         zone_requests: z_reqs,
+        worker_requests: opt_f64_to_i64(acc.requests) ?? 0,
+        worker_errors: opt_f64_to_i64(acc.errors) ?? 0,
         r2_bytes: opt_f64_to_i64(acc.r2Bytes) ?? 0,
         r2_objects: opt_f64_to_i64(acc.r2Objects) ?? 0,
         d1_reads: opt_f64_to_i64(acc.d1Reads) ?? 0,
+        kv_ops: kv_sum.to_i64(),
         ai_neurons: clean_neurons,
         ai_free_neurons: clean_free,
         spend_usd: if std.f64.is_finite(raw_spend) { raw_spend } else { 0.0 },
-        workers: opt_empty_rows_len(acc.workerRows),
+        workers: worker_cnt,
         pages: opt_empty_rows_len(acc.pageRows),
         buckets: opt_empty_rows_len(acc.bucketRows),
         databases: opt_empty_rows_len(acc.databaseRows),
@@ -1157,6 +1320,13 @@ pub fn parse_cloudflare_snapshot(raw: str) -> CloudflareSnapshot {
         queues: opt_empty_rows_len(acc.queueRows),
         daily_bars,
         daily_dates,
+        worker_hours,
+        page_hours,
+        r2_op_hours,
+        d1_read_hours,
+        kv_hours,
+        zone_rows,
+        top_workers,
         neurons_card,
     }
 }
@@ -1343,10 +1513,14 @@ pub fn empty_state(move pal: evotui.TuiPalette) -> DashTuiState {
         cloudflare: CloudflareSnapshot {
             ok: false,
             account_id: "",
+            zones: 0,
             zone_requests: 0,
+            worker_requests: 0,
+            worker_errors: 0,
             r2_bytes: 0,
             r2_objects: 0,
             d1_reads: 0,
+            kv_ops: 0,
             ai_neurons: 0,
             ai_free_neurons: 10000,
             spend_usd: 0.0,
@@ -1358,6 +1532,11 @@ pub fn empty_state(move pal: evotui.TuiPalette) -> DashTuiState {
             queues: 0,
             daily_bars: [],
             daily_dates: [],
+            worker_hours: [],
+            page_hours: [],
+            r2_op_hours: [],
+            d1_read_hours: [],
+            kv_hours: [],
             neurons_card: make_neurons_card(false, "", 0, 10000),
         },
         usage: UsageSnapshot {

@@ -33,17 +33,17 @@ get_current_theme() {
     current_theme_name 2>/dev/null || echo ""
 }
 
-cycle_theme() {
+cycle_target_theme() {
     local direction="$1"
-    local current names=() idx=-1 i
+    local base_theme="$2"
+    local names=() idx=-1 i
 
     mapfile -t names < <(theme_names_sorted)
     [[ ${#names[@]} -gt 0 ]] || return 1
 
-    current=$(get_current_theme)
-    if [[ -n "$current" ]]; then
+    if [[ -n "$base_theme" ]]; then
         for i in "${!names[@]}"; do
-            if [[ "${names[$i]}" == "$current" ]]; then
+            if [[ "${names[$i]}" == "$base_theme" ]]; then
                 idx=$i
                 break
             fi
@@ -53,10 +53,138 @@ cycle_theme() {
     if [[ "$direction" == "next" ]]; then
         idx=$(( (idx + 1) % ${#names[@]} ))
     else
-        idx=$(( (idx - 1 + ${#names[@]}) % ${#names[@]} ))
+        if [[ $idx -lt 0 ]]; then
+            idx=$(( ${#names[@]} - 1 ))
+        else
+            idx=$(( (idx - 1 + ${#names[@]}) % ${#names[@]} ))
+        fi
     fi
 
-    apply_theme "${names[$idx]}"
+    printf '%s' "${names[$idx]}"
+}
+
+queue_and_apply_theme() {
+    local mode="$1"        # "cycle" or "direct"
+    local arg1="$2"        # direction ("next"|"prev") or theme_name
+    local arg2="${3:-}"    # optional wallpaper_path (direct mode)
+    local theme_lock="${EVOSHELL_STATE}/theme.lock"
+    local queue_lock="${EVOSHELL_STATE}/theme-queue.lock"
+    local pending_file="${EVOSHELL_STATE}/theme-pending"
+    local seq=0 prev_seq=0 prev_theme="" prev_wp="" prev_mode="" target_theme="" target_wp=""
+
+    mkdir -p "$(dirname "$theme_lock")"
+
+    # Atomically enqueue/coalesce the target theme under a short-lived queue lock.
+    exec 8>"$queue_lock"
+    flock 8
+    if [[ -f "$pending_file" ]]; then
+        local pmtime now_s
+        pmtime="$(stat -c %Y "$pending_file" 2>/dev/null || echo 0)"
+        now_s="$(date +%s)"
+        if (( now_s - pmtime < 15 )); then
+            IFS=$'\t' read -r prev_seq prev_mode prev_theme prev_wp <"$pending_file" || true
+            [[ "$prev_seq" =~ ^[0-9]+$ ]] || prev_seq=0
+        else
+            rm -f "$pending_file"
+        fi
+    fi
+    seq=$((prev_seq + 1))
+
+    if [[ "$mode" == "cycle" ]]; then
+        local base_theme="$prev_theme"
+        [[ -n "$base_theme" ]] || base_theme="$(get_current_theme)"
+        target_theme="$(cycle_target_theme "$arg1" "$base_theme")" || {
+            flock -u 8 2>/dev/null || true
+            exec 8>&-
+            return 1
+        }
+        target_wp=""
+    else
+        target_theme="$arg1"
+        target_wp="$arg2"
+        if [[ -z "$target_theme" || ! -d "$THEME_DIR/$target_theme" ]]; then
+            flock -u 8 2>/dev/null || true
+            exec 8>&-
+            return 1
+        fi
+    fi
+
+    printf '%s\t%s\t%s\t%s\n' "$seq" "$mode" "$target_theme" "$target_wp" >"${pending_file}.tmp.$$"
+    mv -f "${pending_file}.tmp.$$" "$pending_file"
+    flock -u 8
+    exec 8>&-
+
+    # If a theme worker is already running, it will pick up our coalesced target automatically.
+    exec 9>"$theme_lock"
+    if ! flock -n 9; then
+        return 0
+    fi
+    trap 'flock -u 9 2>/dev/null || true; cleanup_staging' EXIT
+
+    while true; do
+        local cur_seq=0 cur_mode="" cur_theme="" cur_wp=""
+        exec 8>"$queue_lock"
+        flock 8
+        if [[ -f "$pending_file" ]]; then
+            IFS=$'\t' read -r cur_seq cur_mode cur_theme cur_wp <"$pending_file" || true
+            [[ "$cur_seq" =~ ^[0-9]+$ ]] || cur_seq=0
+        fi
+        flock -u 8
+        exec 8>&-
+
+        [[ -n "$cur_theme" && -d "$THEME_DIR/$cur_theme" ]] || break
+
+        # Debounce rapid cycle presses (180ms quiet window) so bursts jump straight to final theme.
+        if [[ "$cur_mode" == "cycle" ]]; then
+            sleep 0.18
+            local after_seq=0
+            exec 8>"$queue_lock"
+            flock 8
+            if [[ -f "$pending_file" ]]; then
+                IFS=$'\t' read -r after_seq _ _ _ <"$pending_file" || true
+                [[ "$after_seq" =~ ^[0-9]+$ ]] || after_seq=0
+            fi
+            flock -u 8
+            exec 8>&-
+            if [[ "$after_seq" != "$cur_seq" ]]; then
+                continue
+            fi
+        fi
+
+        local live_now
+        live_now="$(get_current_theme)"
+        if [[ "$cur_theme" != "$live_now" || -n "$cur_wp" || "$cur_mode" == "direct" ]]; then
+            theme_timing_init
+            build_theme "$cur_theme"
+            promote_theme
+            theme_timing_step "build+promote done"
+            activate_theme "$cur_wp" "$cur_theme"
+            theme_timing_step "activate_theme returned"
+            theme_timing_step "total"
+        fi
+
+        # Clear pending only if no newer request arrived while we were switching.
+        local done_all=0
+        exec 8>"$queue_lock"
+        flock 8
+        local end_seq=0
+        if [[ -f "$pending_file" ]]; then
+            IFS=$'\t' read -r end_seq _ _ _ <"$pending_file" || true
+            [[ "$end_seq" =~ ^[0-9]+$ ]] || end_seq=0
+        fi
+        if [[ "$end_seq" == "$cur_seq" ]]; then
+            rm -f "$pending_file"
+            done_all=1
+        fi
+        flock -u 8
+        exec 8>&-
+
+        [[ "$done_all" == "1" ]] && break
+    done
+
+    flock -u 9
+    exec 9>&-
+    trap cleanup_staging EXIT
 }
 
 activate_gtk_files() {
@@ -231,32 +359,7 @@ webthemes_sync() {
 apply_theme() {
     local theme_name="$1"
     local wallpaper_path="${2:-}"
-    local theme_lock="${EVOSHELL_STATE}/theme.lock"
-
-    [ -z "$theme_name" ] && return 1
-    [ -d "$THEME_DIR/$theme_name" ] || return 1
-
-    theme_timing_init
-
-    mkdir -p "$(dirname "$theme_lock")"
-    exec 9>"$theme_lock"
-    if ! flock -n 9; then
-        evoshell_notify -g "󰸌" "Theme" "Theme switch already in progress" 2>/dev/null || true
-        return 1
-    fi
-    trap 'flock -u 9 2>/dev/null || true; cleanup_staging' EXIT
-
-    build_theme "$theme_name"
-    promote_theme
-    theme_timing_step "build+promote done"
-
-    activate_theme "$wallpaper_path" "$theme_name"
-    theme_timing_step "activate_theme returned"
-    flock -u 9
-    exec 9>&-
-
-    theme_timing_step "total"
-    trap cleanup_staging EXIT
+    queue_and_apply_theme "direct" "$theme_name" "$wallpaper_path"
 }
 
 COMMAND="${1:-}"
@@ -273,7 +376,7 @@ case "$COMMAND" in
         ;;
 
     next|prev)
-        cycle_theme "$COMMAND" || exit 1
+        queue_and_apply_theme "cycle" "$COMMAND" || exit 1
         ;;
 
     refresh)

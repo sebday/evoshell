@@ -172,30 +172,59 @@ test "compact 64x26 and wide 110x34 layouts render fieldsets, heatmap, readout, 
     assert(compact.contains("Today 12"))
     assert(compact.contains("30d 452"))
     assert(compact.contains("Streak 27d"))
-    assert(compact.contains("Dirty 25"))
-    assert(compact.contains("Ahead 9"))
-    assert(compact.contains("Thu 25 Dec · 12 contributions"))
+    assert(!compact.contains("Dirty 25"))
+    assert(!compact.contains("Ahead 9"))
+    assert(!compact.contains("Thu 25 Dec · 12 contributions"))
     assert(compact.contains("²Repositories"))
-    assert(compact.contains("evoshell"))
-    assert(compact.contains("blood"))
-    assert(compact.contains("●14"))
-    assert(compact.contains("↑2"))
+    assert(compact.contains("evoshell  blood  ●14 ↑2"))
+    assert(!compact.contains("[commit all]"))
+    assert(!compact.contains("[push all]"))
     assert(compact.contains("[commit]"))
     assert(compact.contains("[push]"))
+    assert(compact.contains("c commit · p push · l lazygit"))
+    assert(!compact.contains("q quit"))
     assert(!compact.contains("? help"))
+
+    // 50-col popout width renders cleanly with repo summary in the top-right notch
+    let pop50 = render_snapshot(s, 50u16, 26u16)
+    assert(!pop50.contains("[commit all]"))
+    assert(!pop50.contains("[push all]"))
+    assert(pop50.contains("4 repos · 25 dirty · ↑9"))
+    assert(pop50.contains("evoshell  blood  ●14 ↑2"))
 
     let wide = render_snapshot(s, 110u16, 34u16)
     assert(wide.contains("¹@sebday"))
     assert(wide.contains("²Repositories"))
-    assert(wide.contains("Promote Blood TUI evoplayer"))
-    assert(wide.contains("Less"))
-    assert(wide.contains("More"))
+    assert(!wide.contains("▸"))
+    assert(!wide.contains("Promote Blood TUI evoplayer"))
 
-    // Narrow / tiny terminal fallback (42x16) and empty-clean state render with zero layout/frame errors
-    let tiny = render_snapshot(s, 42u16, 16u16)
+    // Expanding a repo reveals its last commit inline underneath
+    let _ = apply_ui_msg(mut s, Msg.ToggleRepoExpand { idx: 0u64 })
+    let expanded = render_snapshot(s, 110u16, 34u16)
+    assert(expanded.contains("Promote Blood TUI evoplayer"))
+    assert(expanded.contains("▾"))
+    let _ = apply_ui_msg(mut s, Msg.ToggleRepoExpand { idx: 0u64 })
+
+    // 40x9 fitted single-repo popout renders 2-row repo card with [commit] and [push] level with repo name
+    let single = sample_populated_state()
+    let first_repo = single.gh.repos[0u64].clone()
+    single.gh.repos = [first_repo]
+    assert(evogit_desired_rows(single) == 9u16)
+    let pop40 = render_snapshot(single, 40u16, 9u16)
+    assert(pop40.contains("evoshell"))
+    assert(pop40.contains("[commit]"))
+    assert(pop40.contains("[push]"))
+    assert(pop40.contains("~/Projects/evoshell"))
+    assert(evogit_desired_rows(s) == 18u16)
+
+    // Narrow / tiny terminal fallback (42x12) and empty-clean state (40x8) render with zero layout/frame errors
+    let tiny = render_snapshot(s, 42u16, 12u16)
     assert(tiny.contains("evoshell"))
 
     let empty = empty_state(evotui.default_palette())
+    assert(evogit_desired_rows(empty) == 8u16)
+    let empty_fit = render_snapshot(empty, 40u16, 8u16)
+    assert(empty_fit.contains("All local repositories clean"))
     let empty_txt = render_snapshot(empty, 64u16, 26u16)
     assert(empty_txt.contains("All local repositories clean"))
     assert(empty_txt.contains("GitHub"))
@@ -240,14 +269,15 @@ test "Braille spinner states, concurrent active repos, selection navigation, and
     assert(s.selected_repo == 0u64)
 
     // Keyboard bindings map cleanly
-    assert(key_to_msg(104u32, 0u8, terminal.KEY_PRESS, s) is .Some(Msg.StepDay { delta: -1i32 }))
-    assert(key_to_msg(108u32, 0u8, terminal.KEY_PRESS, s) is .Some(Msg.StepDay { delta: 1i32 }))
+    assert(key_to_msg(terminal.KEY_LEFT, 0u8, terminal.KEY_PRESS, s) is .Some(Msg.StepDay { delta: -1i32 }))
+    assert(key_to_msg(terminal.KEY_RIGHT, 0u8, terminal.KEY_PRESS, s) is .Some(Msg.StepDay { delta: 1i32 }))
+    assert(key_to_msg(108u32, 0u8, terminal.KEY_PRESS, s) is .Some(Msg.OpenSelectedRepo))
     assert(key_to_msg(106u32, 0u8, terminal.KEY_PRESS, s) is .Some(Msg.StepRepo { delta: 1i32 }))
     assert(key_to_msg(107u32, 0u8, terminal.KEY_PRESS, s) is .Some(Msg.StepRepo { delta: -1i32 }))
     assert(key_to_msg(99u32, 0u8, terminal.KEY_PRESS, s) is .Some(Msg.CommitSelected))
     assert(key_to_msg(112u32, 0u8, terminal.KEY_PRESS, s) is .Some(Msg.PushSelected))
-    assert(key_to_msg(111u32, 0u8, terminal.KEY_PRESS, s) is .Some(Msg.OpenProfile))
-    assert(key_to_msg(114u32, 0u8, terminal.KEY_PRESS, s) is .Some(Msg.ManualRefresh))
+    assert(key_to_msg(111u32, 0u8, terminal.KEY_PRESS, s) is .None)
+    assert(key_to_msg(114u32, 0u8, terminal.KEY_PRESS, s) is .None)
     assert(key_to_msg(terminal.KEY_ENTER, 0u8, terminal.KEY_PRESS, s) is .Some(Msg.OpenSelectedRepo))
     assert(key_to_msg(113u32, 0u8, terminal.KEY_PRESS, s) is .Some(Msg.Quit))
     assert(key_to_msg(terminal.KEY_ESCAPE, 0u8, terminal.KEY_PRESS, s) is .Some(Msg.Quit))
@@ -283,10 +313,10 @@ test "mouse hover selects heatmap day, nested chip clicks trigger CommitRepo/Pus
         paint_evogit_fieldsets(d, l, mut g, s)
     })
 
-    // Scan row 4 (heatmap row, below top divider + KPI row + divider) with MOUSE_MOVE
+    // Scan row 3 (heatmap row, below KPI row + blank spacer) with MOUSE_MOVE
     let hovered_day_hit = false
     for c in 2u32..62u32 {
-        let ev = terminal.Event.Mouse { kind: terminal.MOUSE_MOVE, button: 0u8, col: c, row: 4u32, mods: 0u8 }
+        let ev = terminal.Event.Mouse { kind: terminal.MOUSE_MOVE, button: 0u8, col: c, row: 3u32, mods: 0u8 }
         if rt.route_event(ev) is .Some(ix) {
             if rt.msg_at(ix) is .Some(Msg.SelectDay { idx }) {
                 if idx < 29u64 {
@@ -298,11 +328,12 @@ test "mouse hover selects heatmap day, nested chip clicks trigger CommitRepo/Pus
     }
     assert(hovered_day_hit)
 
-    // Scan repo area with MOUSE_PRESS to confirm nested [commit] and [push] chips win over row SelectRepo
+    // Scan repo area with MOUSE_PRESS to confirm nested [commit], [push], and expand arrow win over row SelectRepo
     let clicked_commit = false
     let clicked_push = false
     let clicked_select = false
-    for r in 8u32..24u32 {
+    let clicked_expand = false
+    for r in 6u32..24u32 {
         for c in 2u32..62u32 {
             let ev = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: c, row: r, mods: 0u8 }
             if rt.route_event(ev) is .Some(ix) {
@@ -314,6 +345,9 @@ test "mouse hover selects heatmap day, nested chip clicks trigger CommitRepo/Pus
                         Msg.PushRepo { path } => {
                             if path == "/home/seb/Projects/evoshell" { clicked_push = true }
                         },
+                        Msg.ToggleRepoExpand { idx } => {
+                            if idx == 0u64 { clicked_expand = true }
+                        },
                         Msg.SelectRepo { .. } => { clicked_select = true },
                         _ => {},
                     }
@@ -324,6 +358,7 @@ test "mouse hover selects heatmap day, nested chip clicks trigger CommitRepo/Pus
     assert(clicked_commit)
     assert(clicked_push)
     assert(clicked_select)
+    assert(clicked_expand)
 
     // Many repos force scrolling and clamp cleanly
     for k in 0u64..10u64 {

@@ -171,11 +171,13 @@ test "braille dot bits and waveform profile painting" {
     }
     assert(max_a > 0.7)
 
-    let grid = terminal.new_grid(40u64, 3u64)
-    paint_wave_canvas(mut grid, ui.tokens.Area { x: 0u16, y: 0u16, w: 40u16, h: 3u16 }, s)
+    let grid = terminal.new_grid(40u64, 5u64)
+    paint_wave_canvas(mut grid, ui.tokens.Area { x: 0u16, y: 0u16, w: 40u16, h: 5u16 }, s)
     let saw_braille = false
+    let first_fg = terminal.Color.Default
+    let saw_two_fgs = false
     let saw_playhead = false
-    for r in 0u64..3u64 {
+    for r in 0u64..5u64 {
         for c in 0u64..40u64 {
             let txt = terminal.cell_text(grid, c, r)
             if txt == "┃" {
@@ -183,12 +185,19 @@ test "braille dot bits and waveform profile painting" {
             }
             for cp in txt.chars() {
                 if cp >= 0x2801u32 && cp <= 0x28FFu32 {
-                    saw_braille = true
+                    let fg = terminal.cell_style(grid, c, r).fg
+                    if !saw_braille {
+                        first_fg = fg
+                        saw_braille = true
+                    } else if fg != first_fg {
+                        saw_two_fgs = true
+                    }
                 }
             }
         }
     }
     assert(saw_braille)
+    assert(saw_two_fgs)
     assert(saw_playhead)
 }
 
@@ -202,8 +211,8 @@ test "key and mouse mapping handles normal, search, help, and modifiers" {
     assert(map_terminal_event(s, key_ev(32u32, 0u8)) == .Some(Msg.Toggle))
     assert(map_terminal_event(s, key_ev(106u32, 0u8)) == .Some(Msg.StepSel { delta: 1 }))
     assert(map_terminal_event(s, key_ev(107u32, 0u8)) == .Some(Msg.StepSel { delta: -1 }))
-    assert(map_terminal_event(s, key_ev(100u32, terminal.MOD_CTRL)) == .Some(Msg.StepSel { delta: 10 }))
-    assert(map_terminal_event(s, key_ev(117u32, terminal.MOD_CTRL)) == .Some(Msg.StepSel { delta: -10 }))
+    assert(map_terminal_event(s, key_ev(100u32, terminal.MOD_CTRL)) == .Some(Msg.StepSel { delta: 5 }))
+    assert(map_terminal_event(s, key_ev(117u32, terminal.MOD_CTRL)) == .Some(Msg.StepSel { delta: -5 }))
     assert(map_terminal_event(s, key_ev(103u32, 0u8)) == .Some(Msg.SelectFirst))
     assert(map_terminal_event(s, key_ev(71u32, terminal.MOD_SHIFT)) == .Some(Msg.SelectLast))
     assert(map_terminal_event(s, key_ev(49u32, 0u8)) == .Some(Msg.ShowQueue))
@@ -295,6 +304,11 @@ test "kitty escape sequence helpers emit expected commands" {
     assert(kitty_delete_id(42u32) == "\u{1b}_Ga=d,d=I,i=42,q=2\u{1b}\\")
     let tx = kitty_transmit_b64(9u32, "AQID")
     assert(tx.contains("a=t,f=100,i=9,q=2,m=0;AQID"))
+    let seq_z = kitty_place_z(OVERLAY_PAUSE_ID, 3u16, 2u16, 4u16, 2u16, 1)
+    assert(seq_z.contains("z=1,q=2,C=1"))
+    let pal = evotui.default_palette()
+    assert(make_play_overlay_b64(false, pal.green).len() > 64u64)
+    assert(make_play_overlay_b64(true, pal.accent).len() > 64u64)
 
     // Verify rounded-corner alpha mask zeroes corners while preserving interior
     let px: Vec<u8> = Vec.with_capacity(40u64 * 40u64 * 4u64)
@@ -322,7 +336,8 @@ test "headless render: standard 120x36 paints rounded fieldset notches, waveform
     assert(text.contains("⁴Mixes"))
     assert(text.contains("⁵Search"))
     assert(!text.contains("/Search"))
-    assert(text.contains("▶ Archangel · Burial · 2007"))
+    assert(text.contains("▶ Archangel"))
+    assert(!text.contains("▶ Archangel · Burial"))
     assert(!text.contains("Burial · 2007 · Dubstep"))
     assert(!text.contains("Burial  ·  Untrue"))
     assert(!text.contains("78%"))
@@ -332,7 +347,7 @@ test "headless render: standard 120x36 paints rounded fieldset notches, waveform
     assert(text.contains("Archangel"))
     assert(text.contains("Burial"))
     assert(text.contains("Near Dark"))
-    assert(text.contains("3 tracks · 2h 14m"))
+    assert(text.contains("2/3 tracks 2h 14m"))
     assert(!text.contains("? help"))
     assert(!text.contains("space play"))
     assert(!text.contains("┐ artist ┌"))
@@ -396,7 +411,7 @@ test "headless render: standard 120x36 paints rounded fieldset notches, waveform
         _ => assert(false),
     }
 
-    // Verify every control button hitbox routes to its exact Msg
+    // Verify every control button hitbox routes to its exact Msg (including settings icon before heart)
     assert(click_keyed_msg(mut rt, "btn_play") == .Some(Msg.Toggle))
     assert(click_keyed_msg(mut rt, "btn_prev") == .Some(Msg.Prev))
     assert(click_keyed_msg(mut rt, "btn_next") == .Some(Msg.Next))
@@ -404,7 +419,15 @@ test "headless render: standard 120x36 paints rounded fieldset notches, waveform
     assert(click_keyed_msg(mut rt, "btn_vup") == .Some(Msg.VolUp))
     assert(click_keyed_msg(mut rt, "btn_shuf") == .Some(Msg.Shuffle))
     assert(click_keyed_msg(mut rt, "btn_rep") == .Some(Msg.Repeat))
+    assert(click_keyed_msg(mut rt, "btn_settings") == .Some(Msg.ToggleSettings))
     assert(click_keyed_msg(mut rt, "btn_like") == .Some(Msg.Like))
+    match (keyed_node_rect(rt.view.decl, rt.laid, "btn_rep"), keyed_node_rect(rt.view.decl, rt.laid, "btn_settings"), keyed_node_rect(rt.view.decl, rt.laid, "btn_like")) {
+        (.Some(a_rp), .Some(a_st), .Some(a_lk)) => {
+            assert(a_rp.y == a_st.y && a_st.y == a_lk.y)
+            assert(a_rp.x < a_st.x && a_st.x < a_lk.x)
+        },
+        _ => assert(false),
+    }
 
     // Verify play and pause buttons share identical fixed odd width (3 cells) with 1-cell centered glyphs
     assert(display_width("\u{f040a}") == 1u64)
@@ -431,9 +454,35 @@ test "headless render: standard 120x36 paints rounded fieldset notches, waveform
             assert(art_a.y == row_a.y)
             assert(hit_track_row_index(rt.view.decl, rt.laid, s, (row_a.x + 5u16).to_i16(), row_a.y.to_i16()) == .Some(0))
             assert(hit_track_row_index(rt.view.decl, rt.laid, s, (row2_a.x + 5u16).to_i16(), (row2_a.y + 1u16).to_i16()) == .Some(2))
+            assert(click_keyed_msg(mut rt, "tr_0") == .Some(Msg.ClickTrack { index: 0 }))
         },
         _ => assert(false),
     }
+
+    // Verify single-click selects a track and double-click within DOUBLE_CLICK_NS triggers play
+    let sc = make_fixture_model()
+    assert(!register_track_click(mut sc, 2, 1000000000u64))
+    assert(sc.sel == 2)
+    assert(register_track_click(mut sc, 2, 1200000000u64))
+    assert(sc.sel == 2)
+    // Next click after double-click resets to single-click select
+    assert(!register_track_click(mut sc, 2, 1300000000u64))
+    // Clicking a different row selects only
+    assert(!register_track_click(mut sc, 0, 1400000000u64))
+    assert(sc.sel == 0)
+    // Slow second click beyond DOUBLE_CLICK_NS selects only
+    assert(!register_track_click(mut sc, 0, 2000000000u64))
+
+    // Verify follow_now_playing scrolls the track list to keep the newly playing track in view
+    let fs = make_fixture_model()
+    fs.page_size = 4 // 2 visible 2-row tracks at a time
+    fs.sel = 0
+    fs.scroll = 0
+    fs.path = "/music/burial/03-near-dark.flac"
+    follow_now_playing(mut fs)
+    assert(fs.sel == 2)
+    assert(fs.playing_index == 2)
+    assert(fs.scroll >= 1)
 
     // Verify clicking the waveform canvas maps to SeekFraction
     match evotui.find_keyed_node(rt.view.decl, "wave_canvas") {
@@ -622,7 +671,8 @@ test "tag editor modal: open, keyboard/mouse editing, key trap, cancel, and save
 
     let (_, after_txt) = render_headless(mut s, 120u16, 36u16)
     assert(after_txt.contains("✓ Saved tags"))
-    assert(after_txt.contains("Archangel (VIP) · Burial · 2007"))
+    assert(after_txt.contains("▶ Archangel (VIP)"))
+    assert(!after_txt.contains("Archangel (VIP) · Burial"))
 
     // Cursor navigation (Home/End/Left/Right/Delete/Ctrl+U) and Kitty PUA functional key rejection
     assert(open_tag_editor_from_row(mut s, 1))
@@ -648,4 +698,71 @@ test "tag editor modal: open, keyboard/mouse editing, key trap, cancel, and save
     assert(s.tag_cursor == 3u64)
     assert(apply_ui_msg(mut s, Msg.TagClear) == .Some(tui.Action.Redraw))
     assert(s.tag_title == "" && s.tag_cursor == 0u64)
+}
+
+test "settings page: EQ deck, library tools, incoming rows, fader hit-testing, and keyboard navigation" {
+    let s = make_fixture_model()
+    s.view = ViewTab.Settings
+    s.eq_enabled = true
+    s.eq_preamp = 2
+    s.eq_gains = [3, 2, 1, 0, -1, 0, 1, 2, 3, 2]
+    s.eq_presets_set = [true, false, true]
+    s.liked_only = false
+    s.job_status = "running"
+    s.job_name = "cache"
+    s.job_done = 12
+    s.job_total = 40
+    s.job_log = "scanning /music\nindexed 12 tracks\n"
+    s.incoming = [
+        IncomingRow { path: "/music/incoming/test.mp3", title: "Midnight", artist: "Bicep", folder: "House", genre: "House", needs_genre: false },
+    ]
+    s.incoming_folders = ["House", "Techno", "DnB"]
+
+    let (rt, txt) = render_headless(mut s, 120u16, 36u16)
+    assert(txt.contains("Settings · ← Esc"))
+    assert(txt.contains("EQ ON"))
+    assert(txt.contains("Flat"))
+    assert(txt.contains("Save"))
+    assert(txt.contains("vol"))
+    assert(txt.contains("pre"))
+    assert(txt.contains("16k"))
+    assert(txt.contains("Rebuild"))
+    assert(txt.contains("Import"))
+    assert(txt.contains("Sync Likes"))
+    assert(txt.contains("All Tracks"))
+    assert(txt.contains("Rebuild Library"))
+    assert(txt.contains("Bicep — Midnight"))
+    assert(txt.contains("EQ ON · All Tracks"))
+
+    assert(click_keyed_msg(mut rt, "eq_btn_on") == .Some(Msg.EqToggle))
+    assert(click_keyed_msg(mut rt, "eq_btn_flat") == .Some(Msg.EqReset))
+    assert(click_keyed_msg(mut rt, "eq_btn_save") == .Some(Msg.EqArmSave))
+    assert(click_keyed_msg(mut rt, "eq_btn_p1") == .Some(Msg.EqPreset { slot: 1 }))
+    assert(click_keyed_msg(mut rt, "tool_rebuild") == .Some(Msg.RebuildLibrary))
+    assert(click_keyed_msg(mut rt, "tool_import") == .Some(Msg.ImportIncoming))
+    assert(click_keyed_msg(mut rt, "tool_sync") == .Some(Msg.SyncLikes))
+    assert(click_keyed_msg(mut rt, "tool_filter") == .Some(Msg.FilterLiked))
+    assert(click_keyed_msg(mut rt, "job_stop") == .Some(Msg.CancelJob))
+    assert(click_keyed_msg(mut rt, "in_row_0") == .Some(Msg.PlayIncoming { index: 0 }))
+    assert(click_keyed_msg(mut rt, "inf_0_1") == .Some(Msg.SetIncomingFolder { index: 0, folder_index: 1 }))
+
+    // Verify clicking eq_canvas hits vol, pre, and 16k faders cleanly
+    match keyed_node_rect(rt.view.decl, rt.laid, "eq_canvas") {
+        .Some(a) => {
+            assert(hit_eq_fader(rt.view.decl, rt.laid, a.x.to_i16(), (a.y + 1u16).to_i16()) == .Some(Msg.SetVolume { volume: 100 }))
+            assert(hit_eq_fader(rt.view.decl, rt.laid, (a.x + a.w - 1u16).to_i16(), (a.y + 1u16).to_i16()) == .Some(Msg.SetEqBand { band: 9, value: 12 }))
+        },
+        .None => assert(false),
+    }
+
+    // Verify compact settings layout renders cleanly without panic or overflow
+    let (_, compact) = render_headless(mut s, 60u16, 20u16)
+    assert(compact.contains("Settings"))
+    assert(compact.contains("Rebuild"))
+
+    // Verify keyboard navigation on Settings page
+    assert(map_terminal_event(s, key_ev(104u32, 0u8)) == .Some(Msg.ToggleSettings))
+    assert(map_terminal_event(s, key_ev(terminal.KEY_RIGHT, 0u8)) == .Some(Msg.EqSelectFader { index: 2 }))
+    assert(map_terminal_event(s, key_ev(terminal.KEY_UP, 0u8)) == .Some(Msg.EqStepFader { delta: 1 }))
+    assert(map_terminal_event(s, key_ev(terminal.KEY_ESCAPE, 0u8)) == .Some(Msg.Back))
 }

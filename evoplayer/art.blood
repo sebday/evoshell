@@ -300,7 +300,101 @@ pub fn kitty_transmit_at(s: Model, ix: u64) -> str {
     kitty_transmit_b64(s.arts[ix].id, s.arts[ix].png_b64)
 }
 
+pub const OVERLAY_PLAY_ID: u32 = 2147483601u32
+pub const OVERLAY_PAUSE_ID: u32 = 2147483602u32
+
+pub fn make_play_overlay_b64(paused: bool, col: tui.Color) -> str {
+    let w: u32 = 64u32
+    let h: u32 = 64u32
+    let rgb = evotui.color_rgb(col)
+    let fr = rgb.0
+    let fg = rgb.1
+    let fb = rgb.2
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4u64)
+    let y: u32 = 0u32
+    while y < h {
+        let yf = y.to_f64() + 0.5
+        let x: u32 = 0u32
+        while x < w {
+            let xf = x.to_f64() + 0.5
+            let in_icon = false
+            let cov: f64 = 0.0
+            if paused {
+                // Two crisp centered vertical bars inside 64x64
+                if y >= 16u32 && y < 48u32 && ((x >= 19u32 && x < 28u32) || (x >= 36u32 && x < 45u32)) {
+                    in_icon = true
+                    cov = 1.0
+                }
+            } else {
+                // Optically centered right-pointing triangle inside 64x64
+                if xf >= 21.0 && xf <= 47.0 {
+                    let half_h = (47.0 - xf) * 16.5 / 26.0
+                    let dy = if yf >= 32.0 { yf - 32.0 } else { 32.0 - yf }
+                    if dy <= half_h + 0.5 {
+                        in_icon = true
+                        cov = if dy <= half_h - 0.5 { 1.0 } else { half_h + 0.5 - dy }
+                    }
+                }
+            }
+            if in_icon && cov > 0.0 {
+                let c = if cov > 1.0 { 1.0 } else { cov }
+                let inv = 1.0 - c
+                let rr = (fr.to_f64() * c + 8.0 * inv + 0.5).to_i64().to_u8()
+                let gg = (fg.to_f64() * c + 8.0 * inv + 0.5).to_i64().to_u8()
+                let bb = (fb.to_f64() * c + 12.0 * inv + 0.5).to_i64().to_u8()
+                let aa = (255.0 * c + 160.0 * inv + 0.5).to_i64().to_u8()
+                pixels.push(rr)
+                pixels.push(gg)
+                pixels.push(bb)
+                pixels.push(aa)
+            } else {
+                // Translucent dark scrim over the album art
+                pixels.push(8u8)
+                pixels.push(8u8)
+                pixels.push(12u8)
+                pixels.push(160u8)
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    round_image_corners(mut pixels, w, h, 2.0)
+    let img = image.Image { w: w, h: h, pixels: move pixels }
+    let png: Option<Vec<u8>> = try {
+        .Some(image.png_encode(img)?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
+    }
+    match png {
+        .Some(raw) => std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard),
+        .None => "",
+    }
+}
+
+pub fn kitty_place_id(id: u32, placement_id: u32, col: u16, row: u16, cols: u16, rows: u16) -> str {
+    let out = "\u{1b}["
+    std.text.push_u64(mut out, row.to_u64() + 1u64)
+    out.push(";")
+    std.text.push_u64(mut out, col.to_u64() + 1u64)
+    out.push("H\u{1b}_Ga=p,i=")
+    std.text.push_u64(mut out, id.to_u64())
+    if placement_id > 0u32 {
+        out.push(",p=")
+        std.text.push_u64(mut out, placement_id.to_u64())
+    }
+    out.push(",c=")
+    std.text.push_u64(mut out, cols.to_u64())
+    out.push(",r=")
+    std.text.push_u64(mut out, rows.to_u64())
+    out.push(",q=2,C=1\u{1b}\\")
+    out
+}
+
 pub fn kitty_place(id: u32, col: u16, row: u16, cols: u16, rows: u16) -> str {
+    kitty_place_id(id, 0u32, col, row, cols, rows)
+}
+
+pub fn kitty_place_z(id: u32, col: u16, row: u16, cols: u16, rows: u16, z: i32) -> str {
     let out = "\u{1b}["
     std.text.push_u64(mut out, row.to_u64() + 1u64)
     out.push(";")
@@ -311,7 +405,7 @@ pub fn kitty_place(id: u32, col: u16, row: u16, cols: u16, rows: u16) -> str {
     std.text.push_u64(mut out, cols.to_u64())
     out.push(",r=")
     std.text.push_u64(mut out, rows.to_u64())
-    out.push(",q=2,C=1\u{1b}\\")
+    out.push(",z=${z},q=2,C=1\u{1b}\\")
     out
 }
 

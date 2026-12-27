@@ -58,17 +58,38 @@ pub fn apply_scroll_by(mut s: PanelState, delta: i32, max_y: u32) -> tui.Action 
     }
 }
 
+priv fn visual_row_for_selected(s: PanelState) -> u64 {
+    if s.sections.len() <= 1u64 {
+        return s.selected
+    }
+    let rem = s.selected
+    let vis_y: u64 = 0u64
+    for i in 0u64..s.sections.len() {
+        if i > 0u64 {
+            vis_y += 2u64
+        }
+        let n = s.sections[i].rows.len()
+        if rem < n {
+            return vis_y + rem
+        }
+        rem -= n
+        vis_y += n
+    }
+    vis_y
+}
+
 priv fn ensure_selected_visible(mut s: PanelState, view_h: u64, max_y: u32) {
     let n = total_row_count(s)
     if n == 0u64 || view_h == 0u64 {
         return
     }
     let cur = s.scroll.to_u64()
+    let target = visual_row_for_selected(s)
     let next = cur
-    if s.selected < cur {
-        next = s.selected
-    } else if s.selected + 1u64 > cur + view_h {
-        next = (s.selected + 1u64) - view_h
+    if target < cur {
+        next = target
+    } else if target + 1u64 > cur + view_h {
+        next = (target + 1u64) - view_h
     }
     let lim = max_y.to_u64()
     if next > lim { next = lim }
@@ -79,6 +100,15 @@ priv fn ensure_selected_visible(mut s: PanelState, view_h: u64, max_y: u32) {
 
 pub fn apply_ui_msg(mut s: PanelState, move msg: Msg) -> tui.Action {
     match msg {
+        .Jump { idx } => {
+            let n = total_row_count(s)
+            if idx < n && s.selected != idx {
+                s.selected = idx
+                tui.Action.Redraw
+            } else {
+                tui.Action.None
+            }
+        },
         .Hover { idx } => {
             let n = total_row_count(s)
             let next_h = if idx < n { idx.to_i64() } else { -1 }
@@ -165,7 +195,10 @@ pub fn apply_msg(mut s: PanelState, move msg: Msg) -> tui.Action needs { std.sys
         .Select { idx } => {
             let n = total_row_count(s)
             if idx < n {
-                if s.selected == idx {
+                if s.panel == PANEL_SECMON {
+                    s.selected = idx
+                    activate_selected(mut s)
+                } else if s.selected == idx {
                     activate_selected(mut s)
                 } else {
                     s.selected = idx
@@ -287,8 +320,11 @@ pub fn key_to_msg(code: u32, mods: u8, kind: u8, s: PanelState) -> Option<Msg> {
         return .Some(Msg.Quit)
     }
 
-    // Section focus switching
+    // Section focus switching (Watch uses Tab to swap TV Shows <-> Films)
     if code == terminal.KEY_TAB && !has_ctrl && !has_alt {
+        if s.panel == PANEL_WATCH {
+            return .Some(Msg.RunAction { id: "watch-tab-toggle" })
+        }
         let next: u8 = if s.focused_section == 0u8 { 1u8 } else { 0u8 }
         return .Some(Msg.FocusSection { idx: next })
     }
@@ -312,14 +348,14 @@ pub fn key_to_msg(code: u32, mods: u8, kind: u8, s: PanelState) -> Option<Msg> {
             return .Some(Msg.Step { delta: 1i32 })
         }
         if code == terminal.KEY_LEFT || code == 104u32 || code == 45u32 {
-            if s.panel == PANEL_AUDIO || s.panel == PANEL_DISPLAY || s.panel == PANEL_BATTERY || s.meter_show {
+            if s.panel == PANEL_AUDIO || (s.meter_show && s.panel != PANEL_BATTERY) {
                 return .Some(Msg.AdjustDelta { delta: -5 })
             }
             if s.panel == PANEL_CALENDAR { return .Some(Msg.CalStep { delta: -1 }) }
             return .Some(Msg.Step { delta: -1i32 })
         }
         if code == terminal.KEY_RIGHT || code == 108u32 || code == 43u32 || code == 61u32 {
-            if s.panel == PANEL_AUDIO || s.panel == PANEL_DISPLAY || s.panel == PANEL_BATTERY || s.meter_show {
+            if s.panel == PANEL_AUDIO || (s.meter_show && s.panel != PANEL_BATTERY) {
                 return .Some(Msg.AdjustDelta { delta: 5 })
             }
             if s.panel == PANEL_CALENDAR { return .Some(Msg.CalStep { delta: 1 }) }
@@ -332,11 +368,11 @@ pub fn key_to_msg(code: u32, mods: u8, kind: u8, s: PanelState) -> Option<Msg> {
             return .Some(Msg.Scroll { delta: -6i32 })
         }
         if code == terminal.KEY_HOME {
-            return .Some(Msg.Select { idx: 0u64 })
+            return .Some(Msg.Jump { idx: 0u64 })
         }
         if code == terminal.KEY_END {
             let n = total_row_count(s)
-            if n > 0u64 { return .Some(Msg.Select { idx: n - 1u64 }) }
+            if n > 0u64 { return .Some(Msg.Jump { idx: n - 1u64 }) }
         }
         if code == terminal.KEY_BACKSPACE && s.subview_depth > 0u8 {
             return .Some(Msg.Back)
@@ -379,6 +415,48 @@ priv fn sync_runtime_theme(mut rt: tui.Runtime<Msg>, pal: evotui.TuiPalette) {
 
 priv fn min_u64(a: u64, b: u64) -> u64 {
     if a < b { a } else { b }
+}
+
+priv fn sync_panel_window_height(
+    s: PanelState,
+    cols: u16,
+    cur_rows: u16,
+    mut last_rows: u16,
+) needs { std.sys.Env, std.sys.Process } {
+    if !s.loaded || (s.panel != PANEL_EVOSYNC && s.panel != PANEL_WATCH && s.panel != PANEL_BLUETOOTH && s.panel != PANEL_DISPLAY && s.panel != PANEL_AUDIO) {
+        return
+    }
+    let want = if s.panel == PANEL_EVOSYNC {
+        evosync_desired_rows(s, cols)
+    } else if s.panel == PANEL_WATCH {
+        watch_desired_rows(s, cols)
+    } else if s.panel == PANEL_BLUETOOTH {
+        bluetooth_desired_rows(s)
+    } else if s.panel == PANEL_DISPLAY {
+        display_desired_rows(s)
+    } else {
+        audio_desired_rows(s)
+    }
+    if want == last_rows {
+        return
+    }
+    last_rows = want
+    if want == cur_rows {
+        return
+    }
+    let sig = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? ""
+    if sig.len() == 0u64 {
+        return
+    }
+    let win_title = panel_title(s.panel)
+    let target_h = want.to_u64() * 20u64 + 32u64
+    proc.spawn_detached("/usr/bin/bash", [
+        "-c",
+        "win_title=\"$$1\"; target_h=\"$$2\"; info=\"$$(hyprctl clients -j 2>/dev/null | jq -r --arg t \"$$win_title\" '.[] | select(.floating == true and (.class == \"com.mitchellh.ghostty\" or .class == \"evo.panel\") and (.title == $$t or .initialTitle == $$t)) | \"\\(.address) \\(.at[0]) \\(.at[1]) \\(.size[0]) \\(.size[1])\"' | head -n1)\"; [[ -n \"$$info\" ]] || exit 0; read -r addr x y w h <<<\"$$info\"; [[ \"$$h\" =~ ^[0-9]+$$ ]] || exit 0; (( h == target_h )) && exit 0; new_y=$$(( y + h - target_h )); hyprctl dispatch \"hl.dsp.window.resize({ x = $${w}, y = $${target_h}, relative = false, window = \\\"address:$${addr}\\\" })\" >/dev/null 2>&1 || true; hyprctl dispatch \"hl.dsp.window.move({ x = $${x}, y = $${new_y}, relative = false, window = \\\"address:$${addr}\\\" })\" >/dev/null 2>&1 || true",
+        "_",
+        win_title,
+        "${target_h}",
+    ])
 }
 
 priv fn run_tui(panel: u8) -> u8 needs {
@@ -442,6 +520,7 @@ priv fn run_tui(panel: u8) -> u8 needs {
     let events: Vec<terminal.Event> = []
     let painted_once = false
     let initial_refresh_done = false
+    let last_evosync_rows: u16 = 0u16
     let running = true
 
     while running {
@@ -469,6 +548,7 @@ priv fn run_tui(panel: u8) -> u8 needs {
         if painted_once && !initial_refresh_done {
             initial_refresh_done = true
             refresh_panel(mut state)
+            sync_panel_window_height(state, rt.cols, rt.rows, mut last_evosync_rows)
             next_refresh = host.now() + refresh_every
             rt.mark_dirty()
             continue
@@ -548,6 +628,7 @@ priv fn run_tui(panel: u8) -> u8 needs {
                     .Key { code, mods, kind, .. } => {
                         if key_to_msg(code, mods, kind, state) is .Some(m) {
                             let act = dispatch_live_msg(mut state, rt, move m)
+                            sync_panel_window_height(state, rt.cols, rt.rows, mut last_evosync_rows)
                             match act {
                                 .Quit => { running = false },
                                 .Redraw => { rt.mark_dirty() },
@@ -555,11 +636,12 @@ priv fn run_tui(panel: u8) -> u8 needs {
                             }
                         } else if kind == terminal.KEY_PRESS && !state.input_active && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0u8 {
                             if handle_panel_hotkey(mut state, code) {
+                                sync_panel_window_height(state, rt.cols, rt.rows, mut last_evosync_rows)
                                 rt.mark_dirty()
                             }
                         }
                     },
-                    .Mouse { kind: mk, button: btn, .. } => {
+                    .Mouse { kind: mk, button: btn, col: mc, row: mr, .. } => {
                         if mk == terminal.MOUSE_SCROLL_DOWN {
                             let act = dispatch_live_msg(mut state, rt, Msg.Scroll { delta: 2i32 })
                             if act is tui.Action.Redraw { rt.mark_dirty() }
@@ -567,9 +649,21 @@ priv fn run_tui(panel: u8) -> u8 needs {
                             let act = dispatch_live_msg(mut state, rt, Msg.Scroll { delta: -2i32 })
                             if act is tui.Action.Redraw { rt.mark_dirty() }
                         }
-                        if rt.route_event(ev) is .Some(ix) {
+                        if mk == terminal.MOUSE_PRESS && btn == 2u8 && state.panel == PANEL_WATCH {
+                            if hit_scroll_row_index(rt.view.decl, rt.laid, state, mc.to_i16(), mr.to_i16()) is .Some(row_idx) {
+                                state.selected = row_idx
+                                let act = dispatch_live_msg(mut state, rt, Msg.RunAction { id: "watch-open-sel" })
+                                sync_panel_window_height(state, rt.cols, rt.rows, mut last_evosync_rows)
+                                match act {
+                                    .Quit => { running = false },
+                                    .Redraw => { rt.mark_dirty() },
+                                    .None => { rt.mark_dirty() },
+                                }
+                            }
+                        } else if rt.route_event(ev) is .Some(ix) {
                             if rt.msg_at(ix) is .Some(m) {
                                 let act = dispatch_live_msg(mut state, rt, move m)
+                                sync_panel_window_height(state, rt.cols, rt.rows, mut last_evosync_rows)
                                 match act {
                                     .Quit => { running = false },
                                     .Redraw => { rt.mark_dirty() },
@@ -579,6 +673,7 @@ priv fn run_tui(panel: u8) -> u8 needs {
                         } else if mk == terminal.MOUSE_PRESS && btn == 0u8 {
                             if hit_panel_fieldset_msg(rt.view.decl, rt.laid, state, rt.mouse_col, rt.mouse_row) is .Some(m) {
                                 let act = dispatch_live_msg(mut state, rt, move m)
+                                sync_panel_window_height(state, rt.cols, rt.rows, mut last_evosync_rows)
                                 match act {
                                     .Quit => { running = false },
                                     .Redraw => { rt.mark_dirty() },
@@ -622,6 +717,7 @@ priv fn run_tui(panel: u8) -> u8 needs {
             next_refresh = tick_now + refresh_every
             if !state.input_active {
                 refresh_panel(mut state)
+                sync_panel_window_height(state, rt.cols, rt.rows, mut last_evosync_rows)
                 rt.mark_dirty()
             }
         }
@@ -645,7 +741,7 @@ pub fn main() -> u8 {
         let slug = std.sys.Env.arg(0u64) ?? ""
         let panel = parse_panel(slug)
         if panel == 0u8 {
-            std.sys.Stdio.eprintln("usage: evopanel <steam|evosync|watch|secmon|network|wifi|bluetooth|display|audio|battery|btc|spcx|nowplaying|weather|calendar>")
+            std.sys.Stdio.eprintln("usage: evopanel <steam|evosync|watch|secmon|wifi|bluetooth|display|audio|battery|btc|spcx|nowplaying|weather|calendar>")
             return 1u8
         }
         run_tui(panel)

@@ -213,23 +213,22 @@ pub fn paint_store_revenue_chart(
         return
     }
 
-    // Scale Y ceiling strictly from the current 7-day revenue bars.
-    let max_v: f64 = 0.0
+    // Reserve minimal left Y-axis width first, then fit as many uniformly-spaced bars as possible
+    // (1-cell solid Braille bars with identical gaps, never touching) showing the most recent days.
+    let raw_max_v: f64 = 0.0
     for i in 0u64..n {
         let bv = st.bars[i].value
-        if std.f64.is_finite(bv) && bv > max_v { max_v = bv }
+        if std.f64.is_finite(bv) && bv > raw_max_v { raw_max_v = bv }
     }
-    let top = nice_ceil(max_v, 4)
-
+    let raw_top = nice_ceil(raw_max_v, 4)
     let sym = if st.symbol.len() > 0u64 { st.symbol } else { "£" }
-    let top_lbl = axis_label_currency(top, sym)
-    let mid_lbl = axis_label_currency(top * 0.5, sym)
+    let est_top_lbl = axis_label_currency(raw_top, sym)
+    let est_mid_lbl = axis_label_currency(raw_top * 0.5, sym)
     let zero_lbl = "${sym}0"
 
-    // Auto-sized left Y-axis width so labels never collide with bars or waste columns.
     let axis_w: u64 = if aw >= 18u64 && ah >= 2u64 {
-        let w1 = std.text.str_width(top_lbl)
-        let w2 = std.text.str_width(mid_lbl)
+        let w1 = std.text.str_width(est_top_lbl)
+        let w2 = std.text.str_width(est_mid_lbl)
         let w3 = std.text.str_width(zero_lbl)
         let max_lw = if w1 >= w2 && w1 >= w3 { w1 } else if w2 >= w3 { w2 } else { w3 }
         let cand = max_lw + 1u64
@@ -238,46 +237,78 @@ pub fn paint_store_revenue_chart(
         0u64
     }
 
-    let has_x_axis = ah >= 4u64
-    let has_baseline = ah >= 2u64
-    let reserved_rows = (if has_baseline { 1u64 } else { 0u64 }) + (if has_x_axis { 1u64 } else { 0u64 })
     let px = ax + axis_w
     let py = ay
     let pw = aw - axis_w
-    let ph = if ah > reserved_rows { ah - reserved_rows } else { 1u64 }
+    let ph = if ah >= 1u64 { ah } else { 1u64 }
     if pw < 2u64 || ph < 1u64 {
         return
     }
+
+    // Uniform cell-aligned bar spacing: every bar has the same width and every gap is identical.
+    let max_fit_bars = (pw + 1u64) / 2u64
+    let vis_n: u64 = if max_fit_bars == 0u64 {
+        1u64
+    } else if n > max_fit_bars {
+        max_fit_bars
+    } else {
+        n
+    }
+    let start_i = n - vis_n
+
+    // Scale Y ceiling from the visible bars so the tallest shown bar fills the plot cleanly.
+    let max_v: f64 = 0.0
+    for i in start_i..n {
+        let bv = st.bars[i].value
+        if std.f64.is_finite(bv) && bv > max_v { max_v = bv }
+    }
+    let top = nice_ceil(max_v, 4)
+    let top_lbl = axis_label_currency(top, sym)
+    let mid_lbl = axis_label_currency(top * 0.5, sym)
 
     let sub_w = pw * 2u64
     let sub_h = ph * 4u64
     let total_cells = pw * ph
     let bar_masks = make_zero_masks(total_cells)
+    let floor_masks = make_zero_masks(total_cells)
+    let crest_cells: Vec<bool> = Vec.with_capacity<bool>(total_cells)
+    let peak_cells: Vec<bool> = Vec.with_capacity<bool>(total_cells)
+    for _ in 0u64..total_cells {
+        crest_cells.push(false)
+        peak_cells.push(false)
+    }
 
-    // Separate daily columns cleanly (works for both 7-day and 30-day series across wide & narrow panes).
-    let min_slot = sub_w / n
-    let bar_gap: u64 = if min_slot >= 6u64 { 2u64 } else if min_slot >= 2u64 { 1u64 } else { 0u64 }
-    let bar_w: u64 = if min_slot > bar_gap { min_slot - bar_gap } else { 1u64 }
+    let slot = pw / vis_n
+    let bar_cells: u64 = if vis_n == 1u64 {
+        if pw >= 4u64 { 2u64 } else { 1u64 }
+    } else if slot >= 7u64 {
+        3u64
+    } else if slot >= 4u64 {
+        2u64
+    } else {
+        1u64
+    }
+    let gap_cells: u64 = if vis_n > 1u64 {
+        let rem = if pw > vis_n * bar_cells { pw - vis_n * bar_cells } else { vis_n - 1u64 }
+        let g = rem / (vis_n - 1u64)
+        if g < 1u64 { 1u64 } else { g }
+    } else {
+        0u64
+    }
+    let stride = bar_cells + gap_cells
+    let used_w = vis_n * bar_cells + (if vis_n > 1u64 { (vis_n - 1u64) * gap_cells } else { 0u64 })
+    let x_off = if pw > used_w { (pw - used_w + 1u64) / 2u64 } else { 0u64 }
 
-    // 1. Rasterize daily revenue bars (current period) and record bar centers.
-    let bar_centers: Vec<f64> = Vec.with_capacity<f64>(n)
-    for i in 0u64..n {
-        let raw_x0 = (i * sub_w) / n
-        let slot_x0 = if raw_x0 >= sub_w { sub_w - 1u64 } else { raw_x0 }
-        let slot_x1_raw = ((i + 1u64) * sub_w) / n
-        let slot_x1 = if slot_x1_raw <= slot_x0 {
-            if slot_x0 + 1u64 <= sub_w { slot_x0 + 1u64 } else { sub_w }
-        } else if slot_x1_raw > sub_w {
-            sub_w
-        } else {
-            slot_x1_raw
+    // 1. Rasterize uniformly-spaced daily revenue bars, subtle zero-day floor ticks, and peak/crest flags.
+    for k in 0u64..vis_n {
+        let i = start_i + k
+        let c0 = x_off + k * stride
+        let bx0 = c0 * 2u64
+        let cand1 = (c0 + bar_cells) * 2u64
+        let bx1 = if cand1 > sub_w { sub_w } else { cand1 }
+        if bx0 >= sub_w {
+            continue
         }
-        let slot_w = slot_x1 - slot_x0
-        let eff_bw = if bar_w > slot_w { slot_w } else if bar_w == 0u64 { 1u64 } else { bar_w }
-        let bx0 = slot_x0 + (slot_w - eff_bw) / 2u64
-        let bx1 = if bx0 + eff_bw > sub_w { sub_w } else { bx0 + eff_bw }
-        let center_x = bx0.to_f64() + (eff_bw.to_f64() - 1.0) * 0.5
-        bar_centers.push(center_x)
 
         let v = st.bars[i].value
         if std.f64.is_finite(v) && v > 0.0 {
@@ -291,33 +322,56 @@ pub fn paint_store_revenue_chart(
                 raw_h
             }
             let y_top = sub_h - bh
+            let crest_cy = y_top / 4u64
+            let is_peak_bar = max_v > 0.0 && v >= max_v * 0.999
             for sx in bx0..bx1 {
+                let cx = sx / 2u64
+                if cx < pw && crest_cy < ph {
+                    let cidx = crest_cy * pw + cx
+                    if cidx < total_cells {
+                        crest_cells[cidx] = true
+                        if is_peak_bar {
+                            peak_cells[cidx] = true
+                        }
+                    }
+                }
                 for sy in y_top..sub_h {
                     set_subpixel(mut bar_masks, pw, ph, sx, sy)
                 }
             }
+        } else {
+            // Subtle bottom-dot floor tick on £0 days so quiet stores stay visually grounded.
+            let y_bot = sub_h - 1u64
+            for sx in bx0..bx1 {
+                set_subpixel(mut floor_masks, pw, ph, sx, y_bot)
+            }
         }
     }
 
-    // 2. Paint left Y-axis labels (top, optional 50% mid, and 0 aligned to baseline).
+    // 2. Paint left Y-axis labels (top, optional 50% mid, and 0 aligned to bottom row).
+    let mid_row = ph / 2u64
+    let show_mid_grid = ph >= 4u64
     if axis_w >= 4u64 {
         let lbl_w = axis_w - 1u64
         put_str_right_aligned(mut grid, ax, py, lbl_w, top_lbl, axis_style)
-        if ph >= 4u64 {
-            let mid_row = ph / 2u64
+        if show_mid_grid {
             put_str_right_aligned(mut grid, ax, py + mid_row, lbl_w, mid_lbl, axis_style)
         }
-        if has_baseline {
-            put_str_right_aligned(mut grid, ax, py + ph, lbl_w, zero_lbl, axis_style)
-        } else if ph >= 2u64 {
+        if ph >= 2u64 {
             put_str_right_aligned(mut grid, ax, py + ph - 1u64, lbl_w, zero_lbl, axis_style)
         }
     }
 
-    // 3. Paint store-accent gradient bars matching each store's border hue onto `pal.bg`.
+    // 3. Paint subtle reference gridlines + store-accent gradient bars with luminous crests onto `pal.bg`.
     let hue = evotui.store_accent(pal, store_idx)
-    let bar_base = evotui.mix_color(pal.bg, hue, 0.65)
-    let bar_peak = evotui.mix_color(hue, pal.fg, 0.22)
+    let bar_base = evotui.mix_color(pal.bg, hue, 0.48)
+    let bar_peak = evotui.mix_color(hue, pal.fg, 0.20)
+    let bar_crest = evotui.mix_color(hue, pal.fg, 0.42)
+    let peak_crest = evotui.mix_color(hue, pal.fg, 0.62)
+    let grid_col = evotui.mix_color(pal.bg, pal.divider, 0.65)
+    let grid_st = terminal.style_fg_bg(grid_col.to_term(), bg_term)
+    let floor_col = evotui.mix_color(pal.bg, hue, 0.24)
+    let floor_st = terminal.style_fg_bg(floor_col.to_term(), bg_term)
 
     for cy in 0u64..ph {
         let t = if ph > 1u64 {
@@ -325,91 +379,216 @@ pub fn paint_store_revenue_chart(
         } else {
             0.85
         }
-        let bar_st = terminal.style_fg_bg(evotui.mix_color(bar_base, bar_peak, t).to_term(), bg_term)
+        let row_col = if t < 0.5 {
+            evotui.mix_color(bar_base, hue, t * 2.0)
+        } else {
+            evotui.mix_color(hue, bar_peak, (t - 0.5) * 2.0)
+        }
+        let bar_st = terminal.style_fg_bg(row_col.to_term(), bg_term)
+        let crest_st = terminal.style_fg_bg(bar_crest.to_term(), bg_term)
+        let peak_st = terminal.style_fg_bg(peak_crest.to_term(), bg_term)
+        let is_grid_row = cy == 0u64 || (show_mid_grid && cy == mid_row)
 
         for cx in 0u64..pw {
             let idx = cy * pw + cx
             let bm = bar_masks[idx]
             if bm != 0u8 {
-                evotui.put_braille_mask(mut grid, px + cx, py + cy, bm, bar_st)
+                let st_cell = if peak_cells[idx] {
+                    peak_st
+                } else if crest_cells[idx] {
+                    crest_st
+                } else {
+                    bar_st
+                }
+                evotui.put_braille_mask(mut grid, px + cx, py + cy, bm, st_cell)
+            } else if floor_masks[idx] != 0u8 {
+                evotui.put_braille_mask(mut grid, px + cx, py + cy, floor_masks[idx], floor_st)
+            } else if is_grid_row && (cx % 2u64 == 0u64) {
+                evotui.put_scalar_safe(mut grid, px + cx, py + cy, 0x00B7u32, grid_st)
             } else {
                 evotui.put_scalar_safe(mut grid, px + cx, py + cy, 0x0020u32, bg_style)
             }
-        }
-    }
-
-    // 5. Crisp continuous horizontal bottom baseline (`─`).
-    if has_baseline {
-        terminal.hline(mut grid, px, py + ph, pw, terminal.Border.Single, base_style)
-    }
-
-    // 6. X-axis dates: 3 evenly spaced compact ordinals (first, middle, last — e.g. 27th, 11th, 26th).
-    if has_x_axis {
-        let row_y = py + ph + 1u64
-        let first_lbl = format_ordinal_day(st.bars[0u64].date)
-        let last_lbl = if n >= 2u64 { format_ordinal_day(st.bars[n - 1u64].date) } else { "" }
-        let first_w = std.text.str_width(first_lbl)
-        let last_w = std.text.str_width(last_lbl)
-
-        let first_c = (bar_centers[0u64] * 0.5 + 0.5).to_u64()
-        let first_raw = if first_c > first_w / 2u64 { first_c - first_w / 2u64 } else { 0u64 }
-        let first_max = if pw > first_w { pw - first_w } else { 0u64 }
-        let first_x = if first_raw > first_max { first_max } else { first_raw }
-
-        let last_x: u64 = 0u64
-        if n >= 2u64 {
-            let last_c = (bar_centers[n - 1u64] * 0.5 + 0.5).to_u64()
-            let last_raw = if last_c > last_w / 2u64 { last_c - last_w / 2u64 } else { 0u64 }
-            let last_max = if pw > last_w { pw - last_w } else { 0u64 }
-            last_x = if last_raw > last_max { last_max } else { last_raw }
-        }
-
-        let last_end: u64 = 0u64
-        if first_lbl.len() > 0u64 {
-            let _ = terminal.put_str_clipped(mut grid, px + first_x, row_y, pw - first_x, first_lbl, axis_style)
-            last_end = first_x + first_w
-        }
-
-        let show_last = n >= 2u64 && last_lbl.len() > 0u64 && (first_lbl.len() == 0u64 || last_x >= last_end + 1u64)
-        let limit_x = if show_last { last_x } else { pw + 1u64 }
-
-        if n >= 3u64 {
-            let bi = (n - 1u64) / 2u64
-            let lbl = format_ordinal_day(st.bars[bi].date)
-            if lbl.len() > 0u64 {
-                let lw = std.text.str_width(lbl)
-                let center_cell = (bar_centers[bi] * 0.5 + 0.5).to_u64()
-                let raw_x = if center_cell > lw / 2u64 { center_cell - lw / 2u64 } else { 0u64 }
-                let max_x = if pw > lw { pw - lw } else { 0u64 }
-                let col_off = if raw_x > max_x { max_x } else { raw_x }
-                if col_off >= last_end + 1u64 && col_off + lw + 1u64 <= limit_x {
-                    let _ = terminal.put_str_clipped(mut grid, px + col_off, row_y, pw - col_off, lbl, axis_style)
-                }
-            }
-        }
-
-        if show_last {
-            let _ = terminal.put_str_clipped(mut grid, px + last_x, row_y, pw - last_x, last_lbl, axis_style)
         }
     }
 }
 
 // ---- Smooth Monotone-Cubic 7-Day Braille Area Chart ----
 
-/// Paints a smooth monotone-cubic 7-day Braille area chart directly onto `pal.bg`
-/// with a vertical gradient (`hue` -> `peak_hue` + luminous crest), crisp `─` bottom
-/// baseline, ordinal X-axis dates (`19th`, `22nd`, `25th`), and optional top-left overlay text.
-priv fn paint_smooth_area_chart(
+/// Paints a single upright smooth monotone cubic spline Braille area chart growing from bottom to top.
+priv fn paint_upright_spline_braille(
     mut grid: terminal.Grid,
-    area: ui.tokens.Area,
-    daily_bars: Vec<f64>,
-    daily_dates: Vec<str>,
-    empty_msg: str,
-    overlay_val: str,
-    overlay_unit: str,
-    show_baseline: bool,
+    px: u64,
+    py: u64,
+    pw: u64,
+    ph: u64,
+    series: [f64],
+    zoom_floor: bool,
     hue: tui.Color,
     peak_hue: tui.Color,
+    pal: evotui.TuiPalette,
+) {
+    if pw < 2u64 || ph < 1u64 {
+        return
+    }
+    let bg_term = pal.bg.to_term()
+    let bg_style = terminal.style_fg_bg(bg_term, bg_term)
+    let n = series.len()
+    if n < 2u64 {
+        for cy in 0u64..ph {
+            for cx in 0u64..pw {
+                evotui.put_scalar_safe(mut grid, px + cx, py + cy, 0x0020u32, bg_style)
+            }
+        }
+        return
+    }
+
+    let min_v = series[0u64]
+    let max_v = series[0u64]
+    for i in 1u64..n {
+        let v = series[i]
+        if std.f64.is_finite(v) {
+            if v < min_v { min_v = v }
+            if v > max_v { max_v = v }
+        }
+    }
+    let lo: f64 = if zoom_floor {
+        let span = max_v - min_v
+        if span > 0.0 {
+            let f = min_v - span * 0.45
+            if f > 0.0 { f } else { 0.0 }
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    }
+    let hi: f64 = if max_v > lo { max_v } else { lo + 1.0 }
+    let flat_nonzero = zoom_floor && max_v > 0.0 && (max_v - min_v) <= 0.0001
+
+    let sub_w = pw * 2u64
+    let sub_h = ph * 4u64
+    let xs: Vec<f64> = Vec.with_capacity<f64>(n)
+    let ys: Vec<f64> = Vec.with_capacity<f64>(n)
+    let denom_n = (n - 1u64).to_f64()
+    let max_sx_f = if sub_w > 1u64 { (sub_w - 1u64).to_f64() } else { 1.0 }
+    for i in 0u64..n {
+        xs.push((i.to_f64() / denom_n) * max_sx_f)
+        let r = if flat_nonzero {
+            0.55
+        } else {
+            let v = if std.f64.is_finite(series[i]) && series[i] > lo { series[i] - lo } else { 0.0 }
+            clamp_unit(v / (hi - lo))
+        }
+        ys.push(r)
+    }
+    let tangents = compute_monotone_tangents(xs.view_of(), ys.view_of())
+
+    let heights: Vec<u64> = Vec.with_capacity<u64>(sub_w)
+    let seg_k: u64 = 0u64
+    for sx in 0u64..sub_w {
+        let r = eval_monotone_spline_at(xs.view_of(), ys.view_of(), tangents.view_of(), sx.to_f64(), mut seg_k)
+        if r <= 0.0001 {
+            heights.push(0u64)
+        } else {
+            let px_h = (r * sub_h.to_f64() + 0.35).to_u64()
+            let clamped = if px_h == 0u64 { 1u64 } else if px_h > sub_h { sub_h } else { px_h }
+            heights.push(clamped)
+        }
+    }
+
+    let base_grad = evotui.mix_color(pal.bg, hue, 0.44)
+    let crest_hi = evotui.mix_color(peak_hue, pal.fg, 0.25)
+
+    let cy: u64 = 0u64
+    while cy < ph {
+        let t = if ph > 1u64 {
+            ((ph - 1u64 - cy).to_f64() + 0.5) / ph.to_f64()
+        } else {
+            0.80
+        }
+        let row_col = if t < 0.5 {
+            evotui.mix_color(base_grad, hue, t * 2.0)
+        } else {
+            evotui.mix_color(hue, peak_hue, (t - 0.5) * 2.0)
+        }
+        let row_st = terminal.style_fg_bg(row_col.to_term(), bg_term)
+        let crest_st = terminal.style_fg_bg(evotui.mix_color(row_col, crest_hi, 0.50).to_term(), bg_term)
+        let cell_y_top = cy * 4u64
+        let cell_y_bot = cell_y_top + 4u64
+
+        for cx in 0u64..pw {
+            let mask: u8 = 0u8
+            let touches_crest = false
+            for dx in 0u64..2u64 {
+                let col_h = heights[cx * 2u64 + dx]
+                if col_h > 0u64 {
+                    let crest_y = sub_h - col_h
+                    if crest_y >= cell_y_top && crest_y < cell_y_bot {
+                        touches_crest = true
+                    }
+                    for dy in 0u64..4u64 {
+                        let from_bot = sub_h - 1u64 - (cell_y_top + dy)
+                        if from_bot < col_h {
+                            mask = mask | evotui.braille_dot_bit(dx, dy)
+                        }
+                    }
+                }
+            }
+            if mask != 0u8 {
+                evotui.put_braille_mask(mut grid, px + cx, py + cy, mask, if touches_crest { crest_st } else { row_st })
+            } else {
+                evotui.put_scalar_safe(mut grid, px + cx, py + cy, 0x0020u32, bg_style)
+            }
+        }
+        cy += 1u64
+    }
+}
+
+priv fn paint_cf_x_axis(
+    mut grid: terminal.Grid,
+    px: u64,
+    row_y: u64,
+    pw: u64,
+    daily_dates: Vec<str>,
+    pal: evotui.TuiPalette,
+) {
+    let dn = daily_dates.len()
+    if dn == 0u64 || pw < 4u64 {
+        return
+    }
+    let axis_col = evotui.mix_color(pal.muted, pal.fg, 0.28)
+    let axis_style = terminal.style_fg_bg(axis_col.to_term(), pal.bg.to_term())
+    let first_lbl = format_ordinal_day(daily_dates[0u64])
+    let last_lbl = if dn >= 2u64 { format_ordinal_day(daily_dates[dn - 1u64]) } else { "" }
+    let first_w = std.text.str_width(first_lbl)
+    let last_w = std.text.str_width(last_lbl)
+    let end_x = if pw > last_w { pw - last_w } else { 0u64 }
+    let last_end: u64 = 0u64
+    if first_lbl.len() > 0u64 {
+        let _ = terminal.put_str_clipped(mut grid, px, row_y, pw, first_lbl, axis_style)
+        last_end = first_w
+    }
+    let show_last = dn >= 2u64 && last_lbl.len() > 0u64 && (first_lbl.len() == 0u64 || end_x >= last_end + 2u64)
+    let limit_x = if show_last { end_x } else { pw + 2u64 }
+    if dn >= 3u64 && pw >= 22u64 {
+        let mid_lbl_d = format_ordinal_day(daily_dates[dn / 2u64])
+        let mw = std.text.str_width(mid_lbl_d)
+        let mid_x = if pw > mw { (pw - mw) / 2u64 } else { 0u64 }
+        if mid_lbl_d.len() > 0u64 && mid_x >= last_end + 2u64 && mid_x + mw + 2u64 <= limit_x {
+            let _ = terminal.put_str_clipped(mut grid, px + mid_x, row_y, pw - mid_x, mid_lbl_d, axis_style)
+        }
+    }
+    if show_last {
+        let _ = terminal.put_str_clipped(mut grid, px + end_x, row_y, last_w, last_lbl, axis_style)
+    }
+}
+
+/// Paints the hero Cloudflare 7-day Zone Requests smooth Braille area chart (`pal.orange -> pal.yellow`)
+/// with the ordinal X-axis dateline (`20th   23rd   26th`) cleanly aligned on the bottom row.
+pub fn paint_cf_requests_chart(
+    mut grid: terminal.Grid,
+    area: ui.tokens.Area,
+    cf: CloudflareSnapshot,
     pal: evotui.TuiPalette,
 ) {
     let w = area.w.to_u64()
@@ -432,190 +611,19 @@ priv fn paint_smooth_area_chart(
     let bg_style = terminal.style_fg_bg(bg_term, bg_term)
     let axis_col = evotui.mix_color(pal.muted, pal.fg, 0.28)
     let axis_style = terminal.style_fg_bg(axis_col.to_term(), bg_term)
-    let base_col = evotui.mix_color(pal.bg, pal.fg, 0.26)
-    let base_style = terminal.style_fg_bg(base_col.to_term(), bg_term)
-    let grid_col = evotui.mix_color(pal.bg, pal.fg, 0.18)
-    let grid_style = terminal.style_fg_bg(grid_col.to_term(), bg_term)
-
     terminal.clear_rect(mut grid, ui.tokens.Area { x: ax.to_u16(), y: ay.to_u16(), w: aw.to_u16(), h: ah.to_u16() }, bg_style)
 
-    let n = daily_bars.len()
-    if n < 2u64 {
-        let _ = terminal.put_str_clipped(mut grid, ax, ay + ah / 2u64, aw, empty_msg, axis_style)
+    if cf.daily_bars.len() < 2u64 {
+        let _ = terminal.put_str_clipped(mut grid, ax, ay + ah / 2u64, aw, "No 7-day request data", axis_style)
         return
     }
 
-    let max_v: f64 = 0.0
-    for i in 0u64..n {
-        let v = daily_bars[i]
-        if std.f64.is_finite(v) && v > max_v {
-            max_v = v
-        }
-    }
-    let top = if max_v > 0.0 { max_v } else { 1.0 }
-
-    let has_x_axis = ah >= 4u64 && daily_dates.len() > 0u64
-    let has_baseline = show_baseline && ah >= 2u64
-    let reserved_rows = (if has_baseline { 1u64 } else { 0u64 }) + (if has_x_axis { 1u64 } else { 0u64 })
-    let px = ax
-    let py = ay
-    let pw = aw
-    let ph = if ah > reserved_rows { ah - reserved_rows } else { 1u64 }
-    if pw < 2u64 || ph < 1u64 {
-        return
-    }
-
-    let sub_w = pw * 2u64
-    let sub_h = ph * 4u64
-
-    // Build control points and monotone cubic tangents across `0..sub_w`.
-    let xs: Vec<f64> = Vec.with_capacity<f64>(n)
-    let ys: Vec<f64> = Vec.with_capacity<f64>(n)
-    let denom_n = (n - 1u64).to_f64()
-    let max_sx_f = if sub_w > 1u64 { (sub_w - 1u64).to_f64() } else { 1.0 }
-    for i in 0u64..n {
-        xs.push((i.to_f64() / denom_n) * max_sx_f)
-        let v = if std.f64.is_finite(daily_bars[i]) && daily_bars[i] > 0.0 {
-            daily_bars[i]
-        } else {
-            0.0
-        }
-        ys.push(clamp_unit(v / top))
-    }
-    let tangents = compute_monotone_tangents(xs.view_of(), ys.view_of())
-
-    // Precompute filled subpixel heights (0..=sub_h) with monotonic segment cursor `seg_k`.
-    let heights: Vec<u64> = Vec.with_capacity<u64>(sub_w)
-    let seg_k: u64 = 0u64
-    for sx in 0u64..sub_w {
-        let r = eval_monotone_spline_at(xs.view_of(), ys.view_of(), tangents.view_of(), sx.to_f64(), mut seg_k)
-        if r <= 0.0001 {
-            heights.push(0u64)
-        } else {
-            let px_h = (r * sub_h.to_f64() + 0.35).to_u64()
-            let clamped = if px_h == 0u64 { 1u64 } else if px_h > sub_h { sub_h } else { px_h }
-            heights.push(clamped)
-        }
-    }
-
-    // Paint area with soft base -> hue mid -> bright peak crest gradient onto `pal.bg`.
-    let base_grad = evotui.mix_color(pal.bg, hue, 0.44)
-    let mid_grad = hue
-    let peak_grad = peak_hue
-    let crest_hi = evotui.mix_color(peak_hue, pal.fg, 0.25)
-    let mid_row = ph / 2u64
-    let show_mid_grid = ph >= 3u64
-
-    let cy: u64 = 0u64
-    while cy < ph {
-        let t = if ph > 1u64 {
-            ((ph - 1u64 - cy).to_f64() + 0.5) / ph.to_f64()
-        } else {
-            0.80
-        }
-        let row_col = if t < 0.5 {
-            evotui.mix_color(base_grad, mid_grad, t * 2.0)
-        } else {
-            evotui.mix_color(mid_grad, peak_grad, (t - 0.5) * 2.0)
-        }
-        let row_st = terminal.style_fg_bg(row_col.to_term(), bg_term)
-        let crest_st = terminal.style_fg_bg(evotui.mix_color(row_col, crest_hi, 0.50).to_term(), bg_term)
-        let is_mid_row = show_mid_grid && cy == mid_row
-
-        let cell_y_top = cy * 4u64
-        let cell_y_bot = cell_y_top + 4u64
-
-        for cx in 0u64..pw {
-            let mask: u8 = 0u8
-            let touches_crest = false
-            for dx in 0u64..2u64 {
-                let col_h = heights[cx * 2u64 + dx]
-                if col_h > 0u64 {
-                    let crest_global_y = sub_h - col_h
-                    if crest_global_y >= cell_y_top && crest_global_y < cell_y_bot {
-                        touches_crest = true
-                    }
-                    for dy in 0u64..4u64 {
-                        let global_y = cell_y_top + dy
-                        let from_bot = sub_h - 1u64 - global_y
-                        if from_bot < col_h {
-                            mask = mask | evotui.braille_dot_bit(dx, dy)
-                        }
-                    }
-                }
-            }
-
-            if mask != 0u8 {
-                let st_use = if touches_crest { crest_st } else { row_st }
-                evotui.put_braille_mask(mut grid, px + cx, py + cy, mask, st_use)
-            } else if is_mid_row && (cx % 2u64 == 0u64) {
-                evotui.put_scalar_safe(mut grid, px + cx, py + cy, 0x00B7u32, grid_style)
-            } else {
-                evotui.put_scalar_safe(mut grid, px + cx, py + cy, 0x0020u32, bg_style)
-            }
-        }
-        cy += 1u64
-    }
-
-    // Optional top-left overlay label (e.g. `254,509 reqs`) painted cleanly over the chart.
-    if overlay_val.len() > 0u64 && ph >= 2u64 {
-        let val_st = evotui.fieldset_style(pal.fg, pal.bg, true)
-        let unit_st = evotui.fieldset_style(axis_col, pal.bg, false)
-        let right_lim = px + pw
-        let end_col = terminal.put_str_clipped(mut grid, px, py, pw, overlay_val, val_st)
-        if overlay_unit.len() > 0u64 && end_col < right_lim {
-            let _ = terminal.put_str_clipped(mut grid, end_col, py, right_lim - end_col, overlay_unit, unit_st)
-        }
-    }
-
-    // Crisp continuous bottom baseline (`─`).
-    if has_baseline {
-        terminal.hline(mut grid, px, py + ph, pw, terminal.Border.Single, base_style)
-    }
-
-    // Compact X-axis dates (first, middle, last ordinals).
+    let has_x_axis = ah >= 3u64 && cf.daily_dates.len() > 0u64
+    let plot_h = if has_x_axis { ah - 1u64 } else { ah }
+    paint_upright_spline_braille(mut grid, ax, ay, aw, plot_h, cf.daily_bars.view_of(), false, pal.orange, pal.yellow, pal)
     if has_x_axis {
-        let row_y = py + ph + (if has_baseline { 1u64 } else { 0u64 })
-        let dn = daily_dates.len()
-        if dn > 0u64 {
-            let first_lbl = format_ordinal_day(daily_dates[0u64])
-            let last_lbl = if dn >= 2u64 { format_ordinal_day(daily_dates[dn - 1u64]) } else { "" }
-            let first_w = std.text.str_width(first_lbl)
-            let last_w = std.text.str_width(last_lbl)
-            let end_x = if pw > last_w { pw - last_w } else { 0u64 }
-            let last_end: u64 = 0u64
-            if first_lbl.len() > 0u64 {
-                let _ = terminal.put_str_clipped(mut grid, px, row_y, pw, first_lbl, axis_style)
-                last_end = first_w
-            }
-            let show_last = dn >= 2u64 && last_lbl.len() > 0u64 && (first_lbl.len() == 0u64 || end_x >= last_end + 2u64)
-            let limit_x = if show_last { end_x } else { pw + 2u64 }
-            if dn >= 3u64 && pw >= 22u64 {
-                let mid_lbl_d = format_ordinal_day(daily_dates[dn / 2u64])
-                let mw = std.text.str_width(mid_lbl_d)
-                let mid_x = if pw > mw { (pw - mw) / 2u64 } else { 0u64 }
-                if mid_lbl_d.len() > 0u64 && mid_x >= last_end + 2u64 && mid_x + mw + 2u64 <= limit_x {
-                    let _ = terminal.put_str_clipped(mut grid, px + mid_x, row_y, pw - mid_x, mid_lbl_d, axis_style)
-                }
-            }
-            if show_last {
-                let _ = terminal.put_str_clipped(mut grid, px + end_x, row_y, last_w, last_lbl, axis_style)
-            }
-        }
+        paint_cf_x_axis(mut grid, ax, ay + ah - 1u64, aw, cf.daily_dates, pal)
     }
-}
-
-/// Paints the Cloudflare 7-day zone requests smooth Braille area chart matching Cloudflare's orange border hue,
-/// with the 7-day request total overlaid cleanly in the top-left corner.
-pub fn paint_cf_requests_chart(
-    mut grid: terminal.Grid,
-    area: ui.tokens.Area,
-    cf: CloudflareSnapshot,
-    pal: evotui.TuiPalette,
-) {
-    let ov_val = if cf.zone_requests > 0 { format_commas(cf.zone_requests) } else { "" }
-    let ov_unit = if cf.zone_requests > 0 { " reqs " } else { "" }
-    paint_smooth_area_chart(mut grid, area, cf.daily_bars, cf.daily_dates, "No 7-day request data", ov_val, ov_unit, true, pal.orange, pal.yellow, pal)
 }
 
 // ---- Shared `evotui` Fieldset Notches on Rounded Panel Borders ----
@@ -669,12 +677,7 @@ pub fn paint_evodash_fieldsets(decl: tui.engine.Decl, laid: tui.engine.Laid, mut
 
     let ai_focused = s.focused_section == SECTION_AI
     let ai_hue = ai_border_hue(pal)
-    let ai_right = if s.usage.ok && s.usage.tokens_total > 0 {
-        "${format_compact_count(s.usage.tokens_total)} tokens"
-    } else {
-        ""
-    }
-    let _ = evotui.paint_top_notch(decl, laid, mut grid, evotui.NotchText { key: "ai_panel", hotkey: "⁵", left: "AI", right: ai_right }, evotui.border_color(pal, ai_hue, ai_focused), evotui.title_color(pal, ai_hue, ai_focused), pal.urgent, pal.muted, pal.bg)
+    let _ = evotui.paint_top_notch(decl, laid, mut grid, evotui.NotchText { key: "ai_panel", hotkey: "⁵", left: "AI", right: "" }, evotui.border_color(pal, ai_hue, ai_focused), evotui.title_color(pal, ai_hue, ai_focused), pal.urgent, pal.muted, pal.bg)
     let cf_focused = s.focused_section == SECTION_CLOUDFLARE
     let cf_hue = cf_border_hue(pal)
     let cf_border = evotui.border_color(pal, cf_hue, cf_focused)

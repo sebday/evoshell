@@ -20,6 +20,7 @@ pub enum Msg {
     SelectDay { idx: u64 }
     StepDay { delta: i32 }
     SelectRepo { idx: u64 }
+    ToggleRepoExpand { idx: u64 }
     StepRepo { delta: i32 }
     ScrollBy { delta: i32 }
     CommitRepo { path: str }
@@ -283,6 +284,7 @@ pub struct GhTuiState {
     pub focused_section: u8,
     pub selected_day: u64,
     pub selected_repo: u64,
+    pub expanded_repos: Vec<str>,
     pub scroll_y: u32,
     pub committing: Vec<str>,
     pub commit_started_ns: Vec<i64>,
@@ -493,8 +495,9 @@ pub fn parse_github_snapshot(gh_raw: str, dirty_raw: str) -> GithubSnapshot {
                     let sum_30: i64 = 0
                     let best_calc: i64 = 0
                     if gw.cells is .Some(cw_list) {
-                        let lim = if cw_list.len() > 30u64 { 30u64 } else { cw_list.len() }
-                        for i in 0u64..lim {
+                        let lim = if cw_list.len() > 365u64 { 365u64 } else { cw_list.len() }
+                        let start_i = cw_list.len() - lim
+                        for i in start_i..cw_list.len() {
                             let cw = cw_list[i]
                             let cnt_raw = cw.count ?? 0
                             let cnt = if cnt_raw > 0 { cnt_raw } else { 0 }
@@ -504,9 +507,11 @@ pub fn parse_github_snapshot(gh_raw: str, dirty_raw: str) -> GithubSnapshot {
                             }
                             let dt = config.plain_text(cw.date ?? "", 16u64)
                             cells.push(HeatmapCell { level: lv, count: cnt, date: dt })
-                            sum_30 += cnt
-                            if cnt > best_calc {
-                                best_calc = cnt
+                            if i + 30u64 >= cw_list.len() {
+                                sum_30 += cnt
+                                if cnt > best_calc {
+                                    best_calc = cnt
+                                }
                             }
                         }
                     }
@@ -696,6 +701,7 @@ pub fn empty_state(move pal: evotui.TuiPalette) -> GhTuiState {
         focused_section: SECTION_REPOS,
         selected_day: 0u64,
         selected_repo: 0u64,
+        expanded_repos: [],
         scroll_y: 0u32,
         committing: [],
         commit_started_ns: [],
@@ -752,10 +758,19 @@ pub fn reload_caches(mut s: GhTuiState) -> bool needs { std.sys.Fs, std.sys.Env,
     if gh_raw != s.raw_gh || dirty_raw != s.raw_dirty {
         let had_cells = s.gh.cells.len()
         let was_at_today = had_cells == 0u64 || s.selected_day + 1u64 >= had_cells
-        let parsed = parse_github_snapshot(gh_raw, dirty_raw)
-        if parsed.ok || parsed.repos.len() > 0u64 || dirty_raw.len() > 0u64 {
+        let use_gh = if gh_raw.trim_view().len() > 0u64 { gh_raw.clone() } else { s.raw_gh.clone() }
+        let parsed = parse_github_snapshot(use_gh, dirty_raw)
+        if !parsed.ok && s.gh.ok && gh_raw != s.raw_gh && !parsed.error.contains("Auth") && !parsed.error.contains("token") {
+            let fallback = parse_github_snapshot(s.raw_gh, dirty_raw)
+            if fallback.ok {
+                s.gh = fallback
+                s.raw_dirty = dirty_raw
+                clamp_selections(mut s)
+                data_changed = true
+            }
+        } else if parsed.ok || parsed.repos.len() > 0u64 || parsed.error.len() > 0u64 {
             s.gh = parsed
-            s.raw_gh = gh_raw
+            s.raw_gh = use_gh
             s.raw_dirty = dirty_raw
             if was_at_today && s.gh.cells.len() > 0u64 {
                 s.selected_day = s.gh.cells.len() - 1u64

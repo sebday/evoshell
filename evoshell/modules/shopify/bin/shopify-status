@@ -194,6 +194,24 @@ cmd_cache() {
     printf '%s\n' "$EMPTY_SNAPSHOT"
 }
 
+attach_store_channels() {
+    local snap="$1" tz_enc="$2"
+    local today keys key lk ch_raw ch_json
+    today="$(/usr/bin/jq -r '[.payloads[]?.todayDetail?.date // empty][0] // ""' <<<"$snap" 2>/dev/null || true)"
+    [[ -n "$today" ]] || { printf '%s\n' "$snap"; return 0; }
+    keys="$(/usr/bin/jq -r '.stores[]?.key // empty' <<<"$snap" 2>/dev/null || true)"
+    while IFS= read -r key; do
+        [[ -n "$key" ]] || continue
+        lk="${key,,}"
+        ch_raw="$(evo_worker_curl "${API_URL}/v1/sites/${lk}/kpi/summary?from=${today}&to=${today}&tz=${tz_enc}" 2>/dev/null || true)"
+        ch_json="$(/usr/bin/jq -c '(.channels // .period.channels // null) | if type == "object" then { paid: ((.paid // 0) | tonumber? // 0), organic: ((.organic // 0) | tonumber? // 0), direct: ((.direct // 0) | tonumber? // 0), email: ((.email // 0) | tonumber? // 0) } else empty end' <<<"$ch_raw" 2>/dev/null || true)"
+        if [[ -n "$ch_json" ]]; then
+            snap="$(/usr/bin/jq -c --arg k "$key" --argjson ch "$ch_json" '.payloads[$k].channels = $ch' <<<"$snap")"
+        fi
+    done <<<"$keys"
+    printf '%s\n' "$snap"
+}
+
 cmd_refresh() {
     local tz_enc url raw snapshot
     resolve_config
@@ -212,6 +230,7 @@ cmd_refresh() {
     if raw="$(evo_worker_curl "$url" 2>/dev/null)" \
         && snapshot="$(map_dashboard_to_snapshot "$raw" 2>/dev/null)" \
         && /usr/bin/jq -e '(.stores | length) > 0' <<<"$snapshot" >/dev/null 2>&1; then
+        snapshot="$(attach_store_channels "$snapshot" "$tz_enc")"
         printf '%s\n' "$snapshot" | evo_bar_cache_write "$(snapshot_cache_key)" || true
         printf '%s\n' "$snapshot"
         return 0

@@ -42,6 +42,7 @@ pub struct LocalCollector {
     gpu_dev_dir: str,
     gpu_temp_path: str,
     gpu_power_path: str,
+    gpu_freq_path: str,
     scratch: std.bytes.Bytes,
     prev_total: Option<CpuTimes>,
     prev_cores: Vec<CpuTimes>,
@@ -256,7 +257,7 @@ priv fn discover_cpu_hwmon() -> (str, Map<u32, str>) needs { std.sys.Fs } {
     (pkg_path, core_paths)
 }
 
-priv fn discover_gpu() -> (str, str, str) needs { std.sys.Fs } {
+priv fn discover_gpu() -> (str, str, str, str) needs { std.sys.Fs } {
     let cards = std.sys.Fs.list("/sys/class/drm") ?? []
     for c in cards {
         if !c.name.starts_with("card") || c.name.contains("-") { continue }
@@ -267,6 +268,7 @@ priv fn discover_gpu() -> (str, str, str) needs { std.sys.Fs } {
         // Link GPU hwmon directly from this specific DRM card's device/hwmon directory
         let temp_p = ""
         let power_p = ""
+        let freq_p = ""
         let hws = std.sys.Fs.list("${dev}/hwmon") ?? []
         for hw in hws {
             if !hw.name.starts_with("hwmon") { continue }
@@ -284,10 +286,14 @@ priv fn discover_gpu() -> (str, str, str) needs { std.sys.Fs } {
                     power_p = p_in
                 }
             }
+            let f1 = "${hdir}/freq1_input"
+            if freq_p.len() == 0u64 && path_exists(f1) {
+                freq_p = f1
+            }
         }
-        return (dev, temp_p, power_p)
+        return (dev, temp_p, power_p, freq_p)
     }
-    ("", "", "")
+    ("", "", "", "")
 }
 
 pub fn LocalCollector.new(fallback_host: str) -> LocalCollector needs { std.sys.Fs, std.sys.Clock, sys.SysHost } {
@@ -297,7 +303,7 @@ pub fn LocalCollector.new(fallback_host: str) -> LocalCollector needs { std.sys.
     let pg = sys.page_size()
     let (cpufreq_paths, cpu_core_ids) = discover_cpu_paths()
     let (pkg_temp_path, core_temp_paths) = discover_cpu_hwmon()
-    let (gpu_dev_dir, gpu_temp_path, gpu_power_path) = discover_gpu()
+    let (gpu_dev_dir, gpu_temp_path, gpu_power_path, gpu_freq_path) = discover_gpu()
     let lc = LocalCollector {
         hostname: host,
         arch: sys.arch(),
@@ -312,6 +318,7 @@ pub fn LocalCollector.new(fallback_host: str) -> LocalCollector needs { std.sys.
         gpu_dev_dir,
         gpu_temp_path,
         gpu_power_path,
+        gpu_freq_path,
         scratch: std.bytes.Bytes.with_capacity(4096u64),
         prev_total: .None,
         prev_cores: [],
@@ -404,10 +411,37 @@ priv fn read_temp_c(path: str, mut scratch: std.bytes.Bytes) -> Option<f64> need
     }
 }
 
+priv fn read_gpu_freq_mhz(
+    gpu_dev_dir: str,
+    gpu_freq_path: str,
+    mut scratch: std.bytes.Bytes,
+) -> f64 needs { std.sys.Fs } {
+    if gpu_freq_path.len() > 0u64 {
+        if read_into_str_opt(gpu_freq_path, mut scratch) is .Some(fr) {
+            let hz = parse_u64_clean(fr)
+            if hz > 0u64 {
+                return hz.to_f64() / 1000000.0
+            }
+        }
+    }
+    let sclk_raw = read_into_str_opt("${gpu_dev_dir}/pp_dpm_sclk", mut scratch) ?? ""
+    for line in sclk_raw.lines() {
+        if line.contains("*") {
+            let parts = split_ws(line)
+            if parts.len() >= 2u64 {
+                let mhz = parse_f64_clean(parts[1])
+                if mhz > 0.0 { return mhz }
+            }
+        }
+    }
+    0.0
+}
+
 priv fn read_gpu(
     gpu_dev_dir: str,
     gpu_temp_path: str,
     gpu_power_path: str,
+    gpu_freq_path: str,
     mut scratch: std.bytes.Bytes,
 ) -> Option<evotop_model.GpuSample> needs { std.sys.Fs } {
     if gpu_dev_dir.len() == 0u64 {
@@ -418,6 +452,7 @@ priv fn read_gpu(
         return .None
     }
     let busy = parse_f64_clean(busy_raw)
+    let freq_mhz = read_gpu_freq_mhz(gpu_dev_dir, gpu_freq_path, mut scratch)
     let vu = parse_u64_clean(read_into_str_opt("${gpu_dev_dir}/mem_info_vram_used", mut scratch) ?? "")
     let vt = parse_u64_clean(read_into_str_opt("${gpu_dev_dir}/mem_info_vram_total", mut scratch) ?? "")
     let temp_c = read_temp_c(gpu_temp_path, mut scratch)
@@ -435,6 +470,7 @@ priv fn read_gpu(
     .Some(evotop_model.GpuSample {
         name: "GPU",
         busy_pct: evotop_model.clamp_pct(busy),
+        freq_mhz,
         vram_used_bytes: vu,
         vram_total_bytes: vt,
         temp_c,
@@ -856,7 +892,7 @@ pub fn LocalCollector.sample(mut lc: LocalCollector) -> evotop_model.HostSample 
     let l15 = if ld_parts.len() > 2u64 { parse_f64_clean(ld_parts[2]) } else { 0.0 }
 
     let mem = read_mem_local()
-    let gpu = read_gpu(lc.gpu_dev_dir, lc.gpu_temp_path, lc.gpu_power_path, mut lc.scratch)
+    let gpu = read_gpu(lc.gpu_dev_dir, lc.gpu_temp_path, lc.gpu_power_path, lc.gpu_freq_path, mut lc.scratch)
     let disks = read_disks_local(mut lc.prev_disks, eff_dt)
     let nets = read_nets_local(mut lc.prev_nets, eff_dt, mut lc.scratch)
 

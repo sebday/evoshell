@@ -120,7 +120,14 @@ pub fn map_terminal_event(s: Model, ev: terminal.Event) -> Option<Msg> {
 
             // Half-page Ctrl+d / Ctrl+u
             if has_ctrl && !has_alt {
-                let half = if s.page_size > 2 { s.page_size / 2 } else { 5 }
+                let vis = visible_rows(s)
+                let base_half = if vis > 2 { vis / 2 } else { 1 }
+                let half = if showing_index(s) {
+                    let gc = index_grid_cols(s.cols)
+                    if base_half > gc { (base_half / gc) * gc } else { gc }
+                } else {
+                    base_half
+                }
                 if code == 100u32 {
                     return .Some(Msg.StepSel { delta: half })
                 }
@@ -140,6 +147,16 @@ pub fn map_terminal_event(s: Model, ev: terminal.Event) -> Option<Msg> {
             if code == terminal.KEY_ESCAPE { return .Some(Msg.Back) }
             if code == 47u32 { return .Some(Msg.OpenSearch) }
             if code == 32u32 { return .Some(Msg.Toggle) }
+
+            // Settings page EQ fader navigation (←/→ select fader, ↑/↓/j/k adjust)
+            if s.view == ViewTab.Settings && !is_search_active(s) {
+                if code == 104u32 { return .Some(Msg.ToggleSettings) }
+                if code == terminal.KEY_LEFT { return .Some(Msg.EqSelectFader { index: if s.eq_sel > 0 { s.eq_sel - 1 } else { 0 } }) }
+                if code == terminal.KEY_RIGHT { return .Some(Msg.EqSelectFader { index: if s.eq_sel < 11 { s.eq_sel + 1 } else { 11 } }) }
+                if code == terminal.KEY_UP || code == 107u32 { return .Some(Msg.EqStepFader { delta: 1 }) }
+                if code == terminal.KEY_DOWN || code == 106u32 { return .Some(Msg.EqStepFader { delta: -1 }) }
+            }
+
             if code == terminal.KEY_ENTER { return .Some(Msg.Activate) }
 
             // List / Grid navigation
@@ -149,15 +166,20 @@ pub fn map_terminal_event(s: Model, ev: terminal.Event) -> Option<Msg> {
             if showing_index(s) && (code == terminal.KEY_LEFT || code == 104u32) {
                 return .Some(Msg.StepSel { delta: -1 })
             }
+            if !showing_index(s) && code == 104u32 {
+                return .Some(Msg.ToggleSettings)
+            }
             if showing_index(s) && code == terminal.KEY_RIGHT {
                 return .Some(Msg.StepSel { delta: 1 })
             }
             if code == terminal.KEY_PAGE_DOWN {
-                let pg = if s.page_size > 1 { s.page_size } else { 10 }
+                let vis = visible_rows(s)
+                let pg = if vis > 1 { vis } else { 1 }
                 return .Some(Msg.StepSel { delta: pg })
             }
             if code == terminal.KEY_PAGE_UP {
-                let pg = if s.page_size > 1 { s.page_size } else { 10 }
+                let vis = visible_rows(s)
+                let pg = if vis > 1 { vis } else { 1 }
                 return .Some(Msg.StepSel { delta: -pg })
             }
             if code == terminal.KEY_HOME || (code == 103u32 && !has_shift) { return .Some(Msg.SelectFirst) }
@@ -194,6 +216,15 @@ pub fn map_terminal_event(s: Model, ev: terminal.Event) -> Option<Msg> {
         },
         .Mouse { kind, .. } => {
             if s.help_open || s.tag_open {
+                return .None
+            }
+            if s.view == ViewTab.Settings && !is_search_active(s) {
+                if kind == terminal.MOUSE_SCROLL_UP {
+                    return .Some(Msg.EqStepFader { delta: 1 })
+                }
+                if kind == terminal.MOUSE_SCROLL_DOWN {
+                    return .Some(Msg.EqStepFader { delta: -1 })
+                }
                 return .None
             }
             let scroll_step = if showing_index(s) { index_grid_cols(s.cols) } else { 3 }
@@ -345,6 +376,7 @@ pub fn apply_ui_msg(mut s: Model, move msg: Msg) -> Option<tui.Action> {
             s.sel += delta
             ensure_visible(mut s)
             if s.sel != prev {
+                s.art_dirty = true
                 .Some(tui.Action.Redraw)
             } else {
                 .Some(tui.Action.None)
@@ -355,6 +387,7 @@ pub fn apply_ui_msg(mut s: Model, move msg: Msg) -> Option<tui.Action> {
             s.sel = 0
             ensure_visible(mut s)
             if s.sel != prev {
+                s.art_dirty = true
                 .Some(tui.Action.Redraw)
             } else {
                 .Some(tui.Action.None)
@@ -366,6 +399,20 @@ pub fn apply_ui_msg(mut s: Model, move msg: Msg) -> Option<tui.Action> {
             s.sel = if n > 0 { n - 1 } else { 0 }
             ensure_visible(mut s)
             if s.sel != prev {
+                s.art_dirty = true
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .EqArmSave => {
+            s.eq_save_armed = !s.eq_save_armed
+            .Some(tui.Action.Redraw)
+        },
+        .EqSelectFader { index } => {
+            let clamped = if index < 0 { 0 } else if index > 11 { 11 } else { index }
+            if clamped != s.eq_sel {
+                s.eq_sel = clamped
                 .Some(tui.Action.Redraw)
             } else {
                 .Some(tui.Action.None)
@@ -384,6 +431,8 @@ priv fn switch_view_tab(mut s: Model, tab: ViewTab) needs { std.sys.Unix, std.sy
     s.search_focus = false
     s.sel = 0
     s.scroll = 0
+    s.last_click_idx = -1
+    s.last_click_ns = 0u64
     load_view(mut s)
 }
 
@@ -524,6 +573,177 @@ priv fn handle_msg(mut s: Model, move msg: Msg) -> tui.Action needs { std.sys.Un
             switch_view_tab(mut s, ViewTab.Mixes)
             .Redraw
         },
+        .ToggleSettings => {
+            if s.view == ViewTab.Settings && !is_search_active(s) {
+                let back_tab = if s.prev_view == ViewTab.Settings { ViewTab.Queue } else { s.prev_view }
+                switch_view_tab(mut s, back_tab)
+            } else {
+                if s.view != ViewTab.Settings {
+                    s.prev_view = s.view
+                }
+                s.view = ViewTab.Settings
+                s.open_name = ""
+                s.open_kind = OpenKind.None
+                s.query = ""
+                s.search_focus = false
+                s.eq_save_armed = false
+                s.art_dirty = true
+                load_settings_data(mut s)
+            }
+            .Redraw
+        },
+        .EqToggle => {
+            s.eq_enabled = !s.eq_enabled
+            s.eq_save_armed = false
+            push_eq_state(mut s)
+            .Redraw
+        },
+        .EqReset => {
+            s.eq_save_armed = false
+            let resp = call_daemon(s.socket, "eq.reset", std.json.Value.Null)
+            if resp.ok {
+                apply_eq_json(mut s, resp.data)
+                s.status_msg = "✓ EQ flat"
+                s.error = ""
+            } else {
+                s.error = resp.error.clone()
+            }
+            .Redraw
+        },
+        .EqPreset { slot } => {
+            let params = std.json.object()
+            params.push("slot", std.json.Value.from_i64(slot))
+            let method = if s.eq_save_armed { "eq.preset.save" } else { "eq.preset.load" }
+            let was_save = s.eq_save_armed
+            s.eq_save_armed = false
+            let resp = call_daemon(s.socket, method, params.finish())
+            if resp.ok {
+                apply_eq_json(mut s, resp.data)
+                s.status_msg = if was_save { "✓ Saved preset ${slot}" } else { "✓ Loaded preset ${slot}" }
+                s.error = ""
+            } else {
+                s.error = resp.error.clone()
+            }
+            .Redraw
+        },
+        .SetEqPre { value } => {
+            s.eq_sel = 1
+            s.eq_preamp = clamp_eq_db(value)
+            push_eq_state(mut s)
+            .Redraw
+        },
+        .SetEqBand { band, value } => {
+            if band >= 0 && band < 10 {
+                s.eq_sel = band + 2
+                if band.to_u64() < s.eq_gains.len() {
+                    s.eq_gains[band.to_u64()] = clamp_eq_db(value)
+                }
+                push_eq_state(mut s)
+            }
+            .Redraw
+        },
+        .EqStepFader { delta } => {
+            if s.eq_sel == 0 {
+                let next_v = s.volume + delta * 5
+                return handle_msg(mut s, Msg.SetVolume { volume: next_v })
+            }
+            if s.eq_sel == 1 {
+                return handle_msg(mut s, Msg.SetEqPre { value: s.eq_preamp + delta })
+            }
+            let bi = s.eq_sel - 2
+            if bi >= 0 && bi.to_u64() < s.eq_gains.len() {
+                return handle_msg(mut s, Msg.SetEqBand { band: bi, value: s.eq_gains[bi.to_u64()] + delta })
+            }
+            .None
+        },
+        .RebuildLibrary => {
+            let resp = call_daemon(s.socket, "job.cache", std.json.Value.Null)
+            if resp.ok {
+                let _ = poll_settings_job(mut s)
+                s.status_msg = "Rebuilding library…"
+                s.error = ""
+            } else {
+                s.error = resp.error.clone()
+            }
+            .Redraw
+        },
+        .ImportIncoming => {
+            let resp = call_daemon(s.socket, "job.import", std.json.Value.Null)
+            if resp.ok {
+                let _ = poll_settings_job(mut s)
+                s.status_msg = "Importing incoming…"
+                s.error = ""
+            } else {
+                s.error = resp.error.clone()
+            }
+            .Redraw
+        },
+        .SyncLikes => {
+            let resp = call_daemon(s.socket, "job.likes_sync", std.json.Value.Null)
+            if resp.ok {
+                let _ = poll_settings_job(mut s)
+                s.status_msg = "Syncing likes…"
+                s.error = ""
+            } else {
+                s.error = resp.error.clone()
+            }
+            .Redraw
+        },
+        .FilterLiked => {
+            let next_only = !s.liked_only
+            let params = std.json.object()
+            params.push("liked_only", std.json.Value.Bool(next_only))
+            let resp = call_daemon(s.socket, "library.playlist.filter", params.finish())
+            if resp.ok {
+                s.liked_only = json_bool(resp.data, "liked_only")
+                refresh_counts(mut s)
+                s.status_msg = if s.liked_only { "Filter: Only Likes" } else { "Filter: All Tracks" }
+                s.error = ""
+            } else {
+                s.error = resp.error.clone()
+            }
+            .Redraw
+        },
+        .CancelJob => {
+            let resp = call_daemon(s.socket, "job.cancel", std.json.Value.Null)
+            if resp.ok {
+                let _ = poll_settings_job(mut s)
+                s.status_msg = "Job cancelled"
+                s.error = ""
+            } else {
+                s.error = resp.error.clone()
+            }
+            .Redraw
+        },
+        .PlayIncoming { index } => {
+            if index >= 0 && index.to_u64() < s.incoming.len() {
+                let p = s.incoming[index.to_u64()].path.clone()
+                let params = std.json.object()
+                params.push("paths", paths_value([p.clone()]))
+                params.push("start_path", std.json.Value.Str(p))
+                let resp = call_daemon(s.socket, "queue.replace", params.finish())
+                s.error = if resp.ok { "" } else { resp.error.clone() }
+            }
+            .Redraw
+        },
+        .SetIncomingFolder { index, folder_index } => {
+            if index >= 0 && index.to_u64() < s.incoming.len() && folder_index >= 0 && folder_index.to_u64() < s.incoming_folders.len() {
+                let params = std.json.object()
+                params.push("path", std.json.Value.Str(s.incoming[index.to_u64()].path.clone()))
+                params.push("folder", std.json.Value.Str(s.incoming_folders[folder_index.to_u64()].clone()))
+                let resp = call_daemon(s.socket, "library.incoming.set_folder", params.finish())
+                if resp.ok {
+                    let inc_resp = call_daemon(s.socket, "library.incoming.list", std.json.Value.Null)
+                    if inc_resp.ok {
+                        apply_incoming_json(mut s, inc_resp.data)
+                    }
+                    s.error = ""
+                } else {
+                    s.error = resp.error.clone()
+                }
+            }
+            .Redraw
+        },
         .NextTab => {
             switch_view_tab(mut s, view_tab_next(s.view))
             .Redraw
@@ -565,6 +785,10 @@ priv fn handle_msg(mut s: Model, move msg: Msg) -> tui.Action needs { std.sys.Un
                 s.scroll = 0
                 load_view(mut s)
                 .Redraw
+            } else if s.view == ViewTab.Settings {
+                let back_tab = if s.prev_view == ViewTab.Settings { ViewTab.Queue } else { s.prev_view }
+                switch_view_tab(mut s, back_tab)
+                .Redraw
             } else if s.view != ViewTab.Queue {
                 switch_view_tab(mut s, ViewTab.Queue)
                 .Redraw
@@ -579,12 +803,22 @@ priv fn handle_msg(mut s: Model, move msg: Msg) -> tui.Action needs { std.sys.Un
                 handle_msg(mut s, Msg.PlayIndex { index: s.sel })
             }
         },
+        .ClickTrack { index } => {
+            if register_track_click(mut s, index, s.now_ns) {
+                if index >= 0 && index.to_u64() < s.tracks.len() {
+                    let _ = play_path(mut s, s.tracks[index.to_u64()].path.clone())
+                }
+            }
+            s.art_dirty = true
+            .Redraw
+        },
         .PlayIndex { index } => {
             s.sel = index
             ensure_visible(mut s)
             if index >= 0 && index.to_u64() < s.tracks.len() {
                 let _ = play_path(mut s, s.tracks[index.to_u64()].path.clone())
             }
+            s.art_dirty = true
             .Redraw
         },
         .LikeIndex { index } => {
@@ -597,6 +831,7 @@ priv fn handle_msg(mut s: Model, move msg: Msg) -> tui.Action needs { std.sys.Un
                     sync_liked_rows(mut s, p, next_liked)
                 }
             }
+            s.art_dirty = true
             .Redraw
         },
         .OpenIndex { index } => {
@@ -605,6 +840,8 @@ priv fn handle_msg(mut s: Model, move msg: Msg) -> tui.Action needs { std.sys.Un
                 s.open_kind = if s.view == ViewTab.Genres { OpenKind.Genre } else { OpenKind.Playlist }
                 s.sel = 0
                 s.scroll = 0
+                s.last_click_idx = -1
+                s.last_click_ns = 0u64
                 load_view(mut s)
             }
             .Redraw
@@ -643,7 +880,7 @@ priv fn warm_visible_art(mut s: Model) needs { std.sys.Fs } {
     }
 }
 
-priv fn push_kitty_art(mut s: Model, mut out: str, path: str, area: ui.tokens.Area) -> bool {
+priv fn push_kitty_art(mut s: Model, mut out: str, path: str, area: ui.tokens.Area, placement_id: u32) -> bool {
     match find_art(s, path) {
         .Some(ix) => {
             if !s.arts[ix].failed && s.arts[ix].id != 0u32 {
@@ -651,7 +888,7 @@ priv fn push_kitty_art(mut s: Model, mut out: str, path: str, area: ui.tokens.Ar
                     out.push(kitty_transmit_at(s, ix))
                     s.arts[ix].sent = true
                 }
-                out.push(kitty_place(s.arts[ix].id, area.x, area.y, area.w, area.h))
+                out.push(kitty_place_id(s.arts[ix].id, placement_id, area.x, area.y, area.w, area.h))
                 return true
             }
             false
@@ -689,11 +926,18 @@ priv fn place_visible_art(mut s: Model, rt: tui.Runtime<Msg>, mut h: terminal.Ho
     let placed_now = false
     match cover_node_rect(rt.view.decl, rt.laid) {
         .Some(area) => {
-            if push_kitty_art(mut s, mut out, s.art.clone(), area) {
+            if push_kitty_art(mut s, mut out, s.art.clone(), area, 1u32) {
                 placed_now = true
             }
         },
         .None => {},
+    }
+    if s.view == ViewTab.Settings && !is_search_active(s) {
+        out.push("\u{1b}8\u{1b}[?2026l")
+        let _ = h.write(std.bytes.of_str(out).view_of())
+        s.art_placed = placed_now
+        s.art_dirty = false
+        return
     }
     let vis = visible_rows(s)
     let is_idx = showing_index(s)
@@ -710,11 +954,28 @@ priv fn place_visible_art(mut s: Model, rt: tui.Runtime<Msg>, mut h: terminal.Ho
         } else {
             ""
         }
-        if thumb.len() > 0u64 {
+        let is_cur = !is_idx
+            && idx >= 0
+            && idx.to_u64() < s.tracks.len()
+            && s.tracks[idx.to_u64()].path.len() > 0u64
+            && s.tracks[idx.to_u64()].path == s.path
+            && s.state != PlayState.Stopped
+        if thumb.len() > 0u64 || is_cur {
             match keyed_node_rect(rt.view.decl, rt.laid, art_key) {
                 .Some(area) => {
                     if area.h >= 2u16 {
-                        if push_kitty_art(mut s, mut out, thumb, area) {
+                        let pid = (10u64 + i.to_u64()).to_u32()
+                        if thumb.len() > 0u64 && push_kitty_art(mut s, mut out, thumb, area, pid) {
+                            placed_now = true
+                        }
+                        if is_cur {
+                            if !s.overlay_sent {
+                                out.push(kitty_transmit_b64(OVERLAY_PLAY_ID, make_play_overlay_b64(false, s.pal.green)))
+                                out.push(kitty_transmit_b64(OVERLAY_PAUSE_ID, make_play_overlay_b64(true, s.pal.accent)))
+                                s.overlay_sent = true
+                            }
+                            let ov_id = if s.state == PlayState.Playing { OVERLAY_PLAY_ID } else { OVERLAY_PAUSE_ID }
+                            out.push(kitty_place_z(ov_id, area.x, area.y, area.w, area.h, 1))
                             placed_now = true
                         }
                     }
@@ -757,6 +1018,8 @@ priv fn refresh_player(
         if state.ok {
             apply_state(mut s, state.data)
             sync_track_waveform(mut s)
+            refresh_counts(mut s)
+            load_view(mut s)
             s.error = ""
             let synced = ipc.Stream.set_viz(move again, s.state == PlayState.Playing)
             return (synced, true)
@@ -899,6 +1162,7 @@ pub fn run_tui() -> u8 needs {
         let now0 = h.now()
         let last_reconnect_ns = now0
         let next_theme_ns = now0 + THEME_POLL_NS
+        let next_job_ns = now0 + 500_000_000u64
         let quit = false
         let need_render = true
 
@@ -909,6 +1173,15 @@ pub fn run_tui() -> u8 needs {
                 mut_state.status_until_ns = 0u64
                 need_render = true
             }
+            if mut_state.view == ViewTab.Settings && mut_state.job_status == "running" && now_loop >= next_job_ns {
+                next_job_ns = now_loop + 500_000_000u64
+                if poll_settings_job(mut mut_state) {
+                    if mut_state.status_msg.len() > 0u64 {
+                        mut_state.status_until_ns = now_loop + STATUS_TOAST_NS
+                    }
+                    need_render = true
+                }
+            }
             let refreshed = refresh_player(mut mut_state, move stream, now_loop, mut last_reconnect_ns)
             stream = refreshed.0
             if refreshed.1 {
@@ -916,6 +1189,9 @@ pub fn run_tui() -> u8 needs {
             }
 
             if need_render || rt.is_dirty() {
+                if rt.is_dirty() {
+                    mut_state.art_dirty = true
+                }
                 warm_visible_art(mut mut_state)
                 sync_layout_metrics(mut mut_state, rt.cols, rt.rows)
                 let now_draw = h.now()
@@ -952,6 +1228,9 @@ pub fn run_tui() -> u8 needs {
 
             let wait_rc = wake.wait_host(mut h, theme_watcher.raw_fd(), wait_ns)
             let wake_now = h.now()
+            if wait_rc == -std.os.EINTR {
+                continue
+            }
             if wait_rc < 0i32 {
                 break
             }
@@ -959,6 +1238,8 @@ pub fn run_tui() -> u8 needs {
             if (wait_rc & terminal.WAIT_EXTRA) != 0i32 {
                 if theme_watcher.poll_reload(mut_state.pal) is .Some(fresh_pal) {
                     mut_state.pal = fresh_pal
+                    mut_state.overlay_sent = false
+                    mut_state.art_dirty = true
                     sync_runtime_theme(mut rt, mut_state.pal)
                     need_render = true
                 }
@@ -971,6 +1252,7 @@ pub fn run_tui() -> u8 needs {
                     sync_layout_metrics(mut mut_state, next_ws.ws_col, next_ws.ws_row)
                 }
                 if (wait_rc & terminal.WAIT_RESUMED) != 0i32 {
+                    rt.enc.note_resume()
                     terminal.redraw(mut rt.grid, mut rt.enc)
                 }
                 mut_state.art_dirty = true
@@ -1043,6 +1325,7 @@ pub fn run_tui() -> u8 needs {
                         }
                     },
                     .Mouse { kind: mk, button: btn, col: mc, row: mr, .. } => {
+                        mut_state.now_ns = wake_now
                         let prev_status = mut_state.status_msg.clone()
                         if !mut_state.help_open && !mut_state.tag_open && (mk == terminal.MOUSE_SCROLL_UP || mk == terminal.MOUSE_SCROLL_DOWN) {
                             if map_terminal_event(mut_state, ev) is .Some(mmsg) {
@@ -1062,7 +1345,10 @@ pub fn run_tui() -> u8 needs {
                                 if act is .Redraw { need_render = true }
                             }
                         } else if !mut_state.help_open && !mut_state.tag_open && mk == terminal.MOUSE_PRESS && btn == 0u8 {
-                            if hit_vol_bar(rt.view.decl, rt.laid, mc.to_i16(), mr.to_i16()) is .Some(vmsg) {
+                            if mut_state.view == ViewTab.Settings && !is_search_active(mut_state) && hit_eq_fader(rt.view.decl, rt.laid, mc.to_i16(), mr.to_i16()) is .Some(emsg) {
+                                let act = handle_msg(mut mut_state, move emsg)
+                                if act is .Redraw { need_render = true }
+                            } else if hit_vol_bar(rt.view.decl, rt.laid, mc.to_i16(), mr.to_i16()) is .Some(vmsg) {
                                 let act = handle_msg(mut mut_state, move vmsg)
                                 if act is .Redraw { need_render = true }
                             } else if hit_wave_seek(rt.view.decl, rt.laid, mut_state, mc.to_i16(), mr.to_i16()) is .Some(smsg) {

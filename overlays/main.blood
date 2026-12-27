@@ -466,18 +466,19 @@ priv fn refresh_dock_apps(mut s: OverlayUiState, home: str, config_dir: str, evo
 priv fn load_themes_disk(home: str) -> Vec<ThemeItem> needs { std.sys.Fs } {
     let out: Vec<ThemeItem> = []
     let themes_dir = "${home}/.themes"
-    let cur_link = ((try { Option.Some(std.sys.Fs.read_link("${themes_dir}/current")?) } catch { std.sys.IoError { .. } => .None }) ?? "")
-    // Basename of current theme symlink target
-    let cur_name = ""
-    let ls_idx: i64 = -1
-    for ci in 0u64..cur_link.len() {
-        if cur_link.byte(ci) == 47u8 { ls_idx = ci.to_i64() }
-    }
-    if ls_idx >= 0 && (ls_idx.to_u64() + 1u64) < cur_link.len() {
-        let tail: view str = cur_link[ls_idx.to_u64() + 1u64..cur_link.len()]
-        cur_name = tail.trim()
-    } else {
-        cur_name = cur_link.trim()
+    let cur_name = (((try { Option.Some(std.sys.Fs.read_text("${themes_dir}/current/.theme-name")?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")).trim()
+    if cur_name.len() == 0u64 {
+        let cur_link = ((try { Option.Some(std.sys.Fs.read_link("${themes_dir}/current")?) } catch { std.sys.IoError { .. } => .None }) ?? "")
+        let ls_idx: i64 = -1
+        for ci in 0u64..cur_link.len() {
+            if cur_link.byte(ci) == 47u8 { ls_idx = ci.to_i64() }
+        }
+        if ls_idx >= 0 && (ls_idx.to_u64() + 1u64) < cur_link.len() {
+            let tail: view str = cur_link[ls_idx.to_u64() + 1u64..cur_link.len()]
+            cur_name = tail.trim()
+        } else {
+            cur_name = cur_link.trim()
+        }
     }
 
     let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(themes_dir)? } catch { std.sys.IoError { .. } => return out }
@@ -544,11 +545,12 @@ priv fn load_wallpapers_disk(home: str, state_dir: str, themes: Vec<ThemeItem>) 
                     let fnm = files[fi].name.clone()
                     if is_wallpaper_ext(fnm) {
                         let full = "${wp_dir}/${fnm}"
+                        let wp_suffix = "/${th.name}/wallpapers/${fnm}"
                         out.push(WallpaperItem {
                             path: full.clone(),
                             filename: fnm,
                             theme_name: th.name.clone(),
-                            active: (full == cur_wp),
+                            active: (full == cur_wp || cur_wp.ends_with(wp_suffix)),
                         })
                     }
                 }
@@ -918,7 +920,7 @@ priv fn run_power_action(idx: u64, home: str) needs { std.sys.Process } {
     } else if idx == 1u64 {
         proc.spawn_detached("systemctl", ["suspend"])
     } else if idx == 2u64 {
-        proc.spawn_detached("hyprctl", ["dispatch", "exit"])
+        proc.spawn_detached("hyprctl", ["dispatch", "hl.dsp.exit()"])
     } else if idx == 3u64 {
         proc.spawn_detached(evo, ["system", "reboot"])
     } else if idx == 4u64 {
@@ -1161,6 +1163,12 @@ priv fn apply_msg(mut s: OverlayUiState, msg: Msg, dirs: OverlayDirs, now_ns: u6
         Msg.ClipDelete { id } => {
             let _ = capture_quick("${evoshell_root}/bin/evo-clipboard", ["delete", id.clone()], 512u64, 2000u64)
             s.clip_items = load_clip_items_live(evoshell_root)
+            let rem_n = filter_clip_indices(s.clip_items, s.clip_query).len()
+            if rem_n == 0u64 {
+                s.clip_sel = 0u64
+            } else if s.clip_sel >= rem_n {
+                s.clip_sel = rem_n - 1u64
+            }
             s.ui_rev = s.ui_rev.wrapping_add(1u64)
         },
         Msg.ClipClear => {
@@ -1253,7 +1261,7 @@ priv fn apply_msg(mut s: OverlayUiState, msg: Msg, dirs: OverlayDirs, now_ns: u6
             } else if action == "settings" {
                 s.runner_query = ""
                 if s.ctrl.summon(OV_MENU) {
-                    prepare_overlay_open(mut s, OV_MENU, "", dirs)
+                    prepare_overlay_open(mut s, OV_MENU, "{\"view\":\"looks\"}", dirs)
                     s.ui_rev = s.ui_rev.wrapping_add(1u64)
                 }
             } else if action == "power" {
@@ -2129,7 +2137,16 @@ priv fn handle_ipc_clients(
                             cancel_polkit_if_active(mut s, home)
                         }
                         if s.ctrl.active != OV_NONE {
-                            prepare_overlay_open(mut s, s.ctrl.active, payload, dirs)
+                            let eff_payload = if payload.trim_view().len() > 0u64 {
+                                payload
+                            } else if panel == "evo.sys.wallpaper" || panel == "wallpaper" {
+                                "{\"view\":\"wallpapers\"}"
+                            } else if panel == "evo.sys.settings" || panel == "settings" {
+                                "{\"view\":\"looks\"}"
+                            } else {
+                                ""
+                            }
+                            prepare_overlay_open(mut s, s.ctrl.active, eff_payload, dirs)
                         }
                         s.ui_rev = s.ui_rev.wrapping_add(1u64)
                     }
@@ -2156,7 +2173,16 @@ priv fn handle_ipc_clients(
                             if was_polkit {
                                 cancel_polkit_if_active(mut s, home)
                             }
-                            prepare_overlay_open(mut s, id, payload, dirs)
+                            let eff_payload = if payload.trim_view().len() > 0u64 {
+                                payload
+                            } else if panel == "evo.sys.wallpaper" || panel == "wallpaper" {
+                                "{\"view\":\"wallpapers\"}"
+                            } else if panel == "evo.sys.settings" || panel == "settings" {
+                                "{\"view\":\"looks\"}"
+                            } else {
+                                ""
+                            }
+                            prepare_overlay_open(mut s, id, eff_payload, dirs)
                             s.ui_rev = s.ui_rev.wrapping_add(1u64)
                         }
                         "{\"ok\":true,\"overlay\":\"${overlay_name(s.ctrl.active)}\"}\n"

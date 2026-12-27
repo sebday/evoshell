@@ -128,11 +128,22 @@ priv fn draw_fleet_strip(mut v: tui.View<Msg>, s: AppState, cols: u16, rows: u16
                 }) { mut v =>
                     v.on_click(Msg.SelectHost { idx: host_idx })
 
-                    // Left: status dot + arch/temp (host name lives on the fieldset border)
+                    // Left: status dot + uptime + arch/temp (host name lives on the fieldset border)
                     v.col(tui.Box { background: card_bg, width: tui.Sizing.Fill, height: tui.Sizing.Fixed { cells: 2u16 } }) { mut v =>
+                        let up_s = if hs.status.is_online() && hs.sample.uptime_sec > 0u64 {
+                            let d = hs.sample.uptime_sec / 86400u64
+                            let h = (hs.sample.uptime_sec % 86400u64) / 3600u64
+                            let m = (hs.sample.uptime_sec % 3600u64) / 60u64
+                            if d > 0u64 { "${d}d ${h}h" } else if h > 0u64 { "${h}h ${m}m" } else { "${m}m" }
+                        } else {
+                            ""
+                        }
                         v.rich(tui.TextOptions { background: card_bg }) { mut v =>
                             v.span("●", tui.Style { foreground: dot_c, background: card_bg })
-                            if disk_warn && per_card_w >= 34u16 {
+                            if up_s.len() > 0u64 {
+                                v.span(" ${up_s}", tui.Style { foreground: card_sub, background: card_bg })
+                            }
+                            if disk_warn && per_card_w >= 38u16 {
                                 v.span(" !DSK", tui.Style { foreground: pal.urgent, background: card_bg, bold: true })
                             }
                         }
@@ -223,6 +234,44 @@ priv fn draw_cpu_core_cell(
     }
 }
 
+priv fn format_watts_short(w: Option<f64>) -> str {
+    match w {
+        .Some(v) => {
+            if !std.f64.is_finite(v) || v < 0.0 {
+                "—"
+            } else {
+                let n = (v + 0.5).to_i64()
+                "${n}W"
+            }
+        },
+        .None => "—",
+    }
+}
+
+priv fn draw_dot_metric_cell(
+    mut v: tui.View<Msg>,
+    label: str,
+    pct: f64,
+    val_str: str,
+    col: tui.Color,
+    bold_val: bool,
+    pal: evotui.TuiPalette,
+    bar_w: u64,
+) {
+    let (filled, empty) = evotui.meter_bar_seg(pct, bar_w)
+    let val_pad = pad_left(val_str, 4u64)
+    v.rich(tui.TextOptions { background: pal.bg, width: tui.Sizing.Hug }) { mut v =>
+        v.span("${label} ", tui.Style { foreground: pal.muted, background: pal.bg })
+        if filled.len() > 0u64 {
+            v.span(filled, tui.Style { foreground: col, background: pal.bg })
+        }
+        if empty.len() > 0u64 {
+            v.span(empty, tui.Style { foreground: pal.faint, background: pal.bg })
+        }
+        v.span(val_pad, tui.Style { foreground: col, background: pal.bg, bold: bold_val })
+    }
+}
+
 priv fn draw_cpu_gpu_band(
     mut v: tui.View<Msg>,
     s: AppState,
@@ -233,14 +282,9 @@ priv fn draw_cpu_gpu_band(
     let pal = s.pal
     let cpu = hs.sample.cpu
     let has_gpu = hs.sample.gpu.is_some() && s.show_gpu
-    let cpu_col = evotui.pct_color(pal, cpu.total_pct)
-    let t_str = evotop_model.format_temp_opt(cpu.pkg_temp_c)
-    let t_col = match cpu.pkg_temp_c { .Some(tc) => temp_color(tc, pal), .None => pal.muted }
-    let w_str = evotop_model.format_watts_opt(cpu.watts)
 
     let inner_h: u16 = if band_h > 2u16 { band_h - 2u16 } else { 1u16 }
-    let top_gap: u16 = if inner_h >= 5u16 { 1u16 } else { 0u16 }
-    let body_h: u16 = if inner_h > top_gap { inner_h - top_gap } else { inner_h }
+    let body_h: u16 = inner_h
     let any_core_temp = for cti in 0u64..cpu.cores.len() {
         if cpu.cores[cti].temp_c.is_some() { break true }
     } else { false }
@@ -255,6 +299,16 @@ priv fn draw_cpu_gpu_band(
         26u16
     }
     let show_chart = cols >= 54u16
+    let show_gpu_now = has_gpu && s.chart_gpu
+    let cpu_tab_col = if !show_gpu_now { evotui.pct_color(pal, cpu.total_pct) } else { evotui.muted_text(pal) }
+    let gpu_tab_col = if show_gpu_now { pal.magenta } else { evotui.muted_text(pal) }
+    let fghz = evotop_model.format_freq_ghz(cpu.freq_mhz)
+    let gpu_ghz = match hs.sample.gpu {
+        .Some(g) => evotop_model.format_freq_ghz(g.freq_mhz),
+        .None => "",
+    }
+    let chart_ghz = if show_gpu_now { gpu_ghz } else { fghz }
+    let load_s = "Load ${evotop_model.format_2dp(hs.sample.load1)} ${evotop_model.format_2dp(hs.sample.load5)} ${evotop_model.format_2dp(hs.sample.load15)}"
 
     v.col_keyed("cpu_band", tui.Box {
         background: pal.bg,
@@ -264,16 +318,7 @@ priv fn draw_cpu_gpu_band(
         width: tui.Sizing.Fill,
         height: tui.Sizing.Fixed { cells: band_h },
     }) { mut v =>
-        if top_gap > 0u16 {
-            v.row(tui.Box {
-                background: pal.bg,
-                width: tui.Sizing.Fill,
-                height: tui.Sizing.Fixed { cells: 1u16 },
-            }) { mut v =>
-                v.text("", tui.TextOptions { background: pal.bg })
-            }
-        }
-        // Main CPU+GPU body row: left Braille chart, right summary & 2-col per-core meters
+        // Main CPU+GPU body row: left header + Braille chart, right 2-col dot meters (CT/GT, C0..C7, CP/GP, Load)
         v.row(tui.Box {
             background: pal.bg,
             width: tui.Sizing.Fill,
@@ -282,6 +327,40 @@ priv fn draw_cpu_gpu_band(
         }) { mut v =>
             if show_chart {
                 v.col(tui.Box { background: pal.bg, width: tui.Sizing.Fill, height: tui.Sizing.Fill }) { mut v =>
+                    v.row_keyed("cpu_chart_hdr", tui.Box {
+                        background: pal.bg,
+                        width: tui.Sizing.Fill,
+                        height: tui.Sizing.Fixed { cells: 1u16 },
+                        justify: tui.Justify.SpaceBetween,
+                        gap: 1u8,
+                    }) { mut v =>
+                        v.row(tui.Box { background: pal.bg, width: tui.Sizing.Hug, height: tui.Sizing.Fixed { cells: 1u16 }, gap: 0u8 }) { mut v =>
+                            v.box_keyed("cpu_tab", tui.Box {
+                                background: pal.bg,
+                                hover_background: evotui.hover_bg(pal),
+                                width: tui.Sizing.Hug,
+                                height: tui.Sizing.Fixed { cells: 1u16 },
+                            }) { mut v =>
+                                v.on_click(Msg.SetChartGpu { gpu: false })
+                                v.text("cpu", tui.TextOptions { foreground: cpu_tab_col, background: tui.Color.default(), bold: !show_gpu_now })
+                            }
+                            if has_gpu {
+                                v.text(" · ", tui.TextOptions { foreground: pal.faint, background: pal.bg })
+                                v.box_keyed("gpu_tab", tui.Box {
+                                    background: pal.bg,
+                                    hover_background: evotui.hover_bg(pal),
+                                    width: tui.Sizing.Hug,
+                                    height: tui.Sizing.Fixed { cells: 1u16 },
+                                }) { mut v =>
+                                    v.on_click(Msg.SetChartGpu { gpu: true })
+                                    v.text("gpu", tui.TextOptions { foreground: gpu_tab_col, background: tui.Color.default(), bold: show_gpu_now })
+                                }
+                            }
+                        }
+                        if chart_ghz.len() > 0u64 {
+                            v.text(chart_ghz, tui.TextOptions { foreground: evotui.muted_text(pal), background: pal.bg })
+                        }
+                    }
                     v.canvas("cpu_canvas", tui.CanvasOptions {
                         background: pal.bg,
                         tag: CANVAS_CPU,
@@ -291,46 +370,14 @@ priv fn draw_cpu_gpu_band(
                 }
             }
 
-            // Right summary column
+            // Right summary column: unified 2-column dot meters + GHz/Load footer
             v.col(tui.Box {
                 background: pal.bg,
                 width: if show_chart { tui.Sizing.Fixed { cells: right_w } } else { tui.Sizing.Fill },
                 height: tui.Sizing.Fill,
             }) { mut v =>
-                let agg_bar_w: u64 = if right_w >= 48u16 {
-                    18u64
-                } else if right_w >= 40u16 {
-                    14u64
-                } else if right_w >= 32u16 {
-                    10u64
-                } else {
-                    6u64
-                }
-
-                // Aggregate CPU meter row
-                v.row(tui.Box {
-                    background: pal.bg,
-                    width: tui.Sizing.Fill,
-                    height: tui.Sizing.Fixed { cells: 1u16 },
-                    justify: tui.Justify.SpaceBetween,
-                }) { mut v =>
-                    v.row(tui.Box { background: pal.bg, width: tui.Sizing.Hug, height: tui.Sizing.Fixed { cells: 1u16 }, gap: 1u8 }) { mut v =>
-                        v.text("CPU", tui.TextOptions { foreground: pal.fg, background: pal.bg, bold: true })
-                        draw_meter_bar_bg<Msg>(mut v, cpu.total_pct, agg_bar_w, cpu_col, pal.faint, pal.bg)
-                    }
-                    v.rich(tui.TextOptions { background: pal.bg }) { mut v =>
-                        v.span(pad_left(evotop_model.format_pct_int(cpu.total_pct), 4u64), tui.Style { foreground: cpu_col, background: pal.bg, bold: true })
-                        if t_str.len() > 0u64 {
-                            v.span(" ${t_str}", tui.Style { foreground: t_col, background: pal.bg, bold: true })
-                        }
-                        if w_str.len() > 0u64 && right_w >= 40u16 {
-                            v.span(" ${w_str}", tui.Style { foreground: pal.accent, background: pal.bg })
-                        }
-                    }
-                }
-
-                // Per-core 2-column meters (bounded to fit inside body_h)
-                let reserve_rows: u16 = 1u16 + (if has_gpu { 1u16 } else { 0u16 })
+                let show_meta_row = body_h >= 4u16
+                let reserve_rows: u16 = if show_meta_row { 3u16 } else { 2u16 }
                 let avail_core_rows: u64 = if body_h > reserve_rows { (body_h - reserve_rows).to_u64() } else { 0u64 }
                 let ncores = cpu.cores.len()
                 let total_core_rows = (ncores + 1u64) / 2u64
@@ -344,7 +391,33 @@ priv fn draw_cpu_gpu_band(
                 } else {
                     4u64
                 }
+                let metric_bar_w: u64 = if show_core_temp { core_bar_w + 5u64 } else { core_bar_w }
 
+                // Top row: CPU Temp (CT) + GPU Temp (GT) dot meters
+                let ct_pct = match cpu.pkg_temp_c { .Some(tc) => evotop_model.clamp_pct(tc), .None => 0.0 }
+                let ct_val = match cpu.pkg_temp_c { .Some(_) => evotop_model.format_temp_opt(cpu.pkg_temp_c), .None => "—" }
+                let ct_col = match cpu.pkg_temp_c { .Some(tc) => temp_color(tc, pal), .None => pal.muted }
+                let gt_opt: Option<f64> = if has_gpu {
+                    match hs.sample.gpu { .Some(g) => g.temp_c, .None => .None }
+                } else {
+                    .None
+                }
+                let gt_pct = match gt_opt { .Some(tc) => evotop_model.clamp_pct(tc), .None => 0.0 }
+                let gt_val = match gt_opt { .Some(_) => evotop_model.format_temp_opt(gt_opt), .None => "—" }
+                let gt_col = match gt_opt { .Some(tc) => temp_color(tc, pal), .None => pal.muted }
+
+                v.row(tui.Box {
+                    background: pal.bg,
+                    width: tui.Sizing.Fill,
+                    height: tui.Sizing.Fixed { cells: 1u16 },
+                    justify: tui.Justify.SpaceBetween,
+                    gap: 2u8,
+                }) { mut v =>
+                    draw_dot_metric_cell(mut v, "CT ", ct_pct, ct_val, ct_col, ct_pct >= 65.0, pal, metric_bar_w)
+                    draw_dot_metric_cell(mut v, "GT ", gt_pct, gt_val, gt_col, gt_pct >= 65.0, pal, metric_bar_w)
+                }
+
+                // Per-core 2-column meters (C0..C7)
                 for ri in 0u64..show_rows {
                     let left_i = ri
                     let right_i = ri + total_core_rows
@@ -364,35 +437,40 @@ priv fn draw_cpu_gpu_band(
                     }
                 }
 
-                // GPU row if present
-                if has_gpu {
-                    match hs.sample.gpu {
-                        .Some(g) => {
-                            let gt_s = evotop_model.format_temp_opt(g.temp_c)
-                            let gt_col = match g.temp_c { .Some(tc) => temp_color(tc, pal), .None => pal.muted }
-                            let gw_s = evotop_model.format_watts_opt(g.watts)
-                            v.row(tui.Box {
-                                background: pal.bg,
-                                width: tui.Sizing.Fill,
-                                height: tui.Sizing.Fixed { cells: 1u16 },
-                                justify: tui.Justify.SpaceBetween,
-                            }) { mut v =>
-                                v.row(tui.Box { background: pal.bg, width: tui.Sizing.Hug, height: tui.Sizing.Fixed { cells: 1u16 }, gap: 1u8 }) { mut v =>
-                                    v.text("GPU", tui.TextOptions { foreground: pal.magenta, background: pal.bg, bold: true })
-                                    draw_meter_bar_bg<Msg>(mut v, g.busy_pct, agg_bar_w, pal.magenta, pal.faint, pal.bg)
-                                }
-                                v.rich(tui.TextOptions { background: pal.bg }) { mut v =>
-                                    v.span(pad_left(evotop_model.format_pct_int(g.busy_pct), 4u64), tui.Style { foreground: pal.magenta, background: pal.bg, bold: true })
-                                    if gt_s.len() > 0u64 {
-                                        v.span(" ${gt_s}", tui.Style { foreground: gt_col, background: pal.bg })
-                                    }
-                                    if gw_s.len() > 0u64 && right_w >= 40u16 {
-                                        v.span(" ${gw_s}", tui.Style { foreground: pal.accent, background: pal.bg })
-                                    }
-                                }
-                            }
-                        },
-                        .None => {},
+                // Bottom row: CPU Power (CP) + GPU Power (GP) dot meters
+                let cp_pct = match cpu.watts { .Some(w) => evotop_model.clamp_pct((w / 125.0) * 100.0), .None => 0.0 }
+                let cp_val = format_watts_short(cpu.watts)
+                let cp_col = if cpu.watts.is_some() { pal.accent } else { pal.muted }
+                let gp_opt: Option<f64> = if has_gpu {
+                    match hs.sample.gpu { .Some(g) => g.watts, .None => .None }
+                } else {
+                    .None
+                }
+                let gp_pct = match gp_opt { .Some(w) => evotop_model.clamp_pct((w / 250.0) * 100.0), .None => 0.0 }
+                let gp_val = format_watts_short(gp_opt)
+                let gp_col = if gp_opt.is_some() { pal.magenta } else { pal.muted }
+
+                v.row(tui.Box {
+                    background: pal.bg,
+                    width: tui.Sizing.Fill,
+                    height: tui.Sizing.Fixed { cells: 1u16 },
+                    justify: tui.Justify.SpaceBetween,
+                    gap: 2u8,
+                }) { mut v =>
+                    draw_dot_metric_cell(mut v, "CP ", cp_pct, cp_val, cp_col, cp_pct >= 50.0, pal, metric_bar_w)
+                    draw_dot_metric_cell(mut v, "GP ", gp_pct, gp_val, gp_col, gp_pct >= 50.0, pal, metric_bar_w)
+                }
+
+                if show_meta_row {
+                    let meta_muted = evotui.muted_text(pal)
+                    let eff_w: u64 = if show_chart { right_w.to_u64() } else if cols > 4u16 { (cols - 4u16).to_u64() } else { 20u64 }
+                    v.row(tui.Box {
+                        background: pal.bg,
+                        width: tui.Sizing.Fill,
+                        height: tui.Sizing.Fixed { cells: 1u16 },
+                        justify: tui.Justify.End,
+                    }) { mut v =>
+                        v.text(evotui.truncate_width(load_s, eff_w), tui.TextOptions { foreground: meta_muted, background: pal.bg })
                     }
                 }
             }
@@ -442,8 +520,8 @@ priv fn draw_mem_panel(
     let pal = s.pal
     let mem = hs.sample.mem
     let inner_w: u16 = if est_w > 4u16 { est_w - 4u16 } else { 14u16 }
-    let right_w: u64 = if s.mem_show_bytes { 6u64 } else { 3u64 }
-    let reserved: u64 = 5u64 + 1u64 + right_w
+    let right_w: u64 = if s.mem_show_bytes { 7u64 } else { 4u64 }
+    let reserved: u64 = 5u64 + 2u64 + right_w
     let inner_u = inner_w.to_u64()
     let bar_w: u64 = if inner_u > reserved + 2u64 { inner_u - reserved } else { 0u64 }
     let inner_h: u16 = if max_rows > 2u16 { max_rows - 2u16 } else { 1u16 }
@@ -795,16 +873,16 @@ priv fn compute_procs_pane_h(s: AppState, cols: u16, rows: u16) -> u16 {
     let is_tall = cols >= 100u16 && rows * 2u16 > cols
     let has_gpu = hs.sample.gpu.is_some() && s.show_gpu
     let core_rows = ((hs.sample.cpu.cores.len() + 1u64) / 2u64).to_u16()
-    let want_cpu_h: u16 = core_rows + 6u16 + (if has_gpu { 1u16 } else { 0u16 })
+    let want_cpu_h: u16 = core_rows + 5u16
 
     if is_landscape {
-        let max_cpu_h: u16 = if body_h >= 34u16 { 13u16 } else if body_h >= 24u16 { 10u16 } else { 7u16 }
+        let max_cpu_h: u16 = if body_h >= 34u16 { 12u16 } else if body_h >= 24u16 { 9u16 } else { 7u16 }
         let min_cpu_h: u16 = if body_h >= 20u16 { 8u16 } else { 5u16 }
         let cpu_h = if want_cpu_h > max_cpu_h { max_cpu_h } else if want_cpu_h < min_cpu_h { min_cpu_h } else { want_cpu_h }
         if body_h > cpu_h { body_h - cpu_h } else { 6u16 }
     } else if is_tall {
-        let max_cpu_h: u16 = if body_h >= 44u16 { 14u16 } else { 11u16 }
-        let min_cpu_h: u16 = 9u16
+        let max_cpu_h: u16 = if body_h >= 44u16 { 13u16 } else { 10u16 }
+        let min_cpu_h: u16 = 8u16
         let cpu_h = if want_cpu_h > max_cpu_h { max_cpu_h } else if want_cpu_h < min_cpu_h { min_cpu_h } else { want_cpu_h }
         let mid_h: u16 = if body_h >= 40u16 { 9u16 } else { 8u16 }
         if body_h > cpu_h + mid_h { body_h - cpu_h - mid_h } else { 8u16 }
@@ -892,10 +970,10 @@ pub fn draw_tui(s: AppState, mut v: tui.View<Msg>) {
 
             let has_gpu = hs.sample.gpu.is_some() && s.show_gpu
             let core_rows = ((hs.sample.cpu.cores.len() + 1u64) / 2u64).to_u16()
-            let want_cpu_h: u16 = core_rows + 6u16 + (if has_gpu { 1u16 } else { 0u16 })
+            let want_cpu_h: u16 = core_rows + 5u16
 
             if is_landscape {
-                let max_cpu_h: u16 = if body_h >= 34u16 { 13u16 } else if body_h >= 24u16 { 10u16 } else { 7u16 }
+                let max_cpu_h: u16 = if body_h >= 34u16 { 12u16 } else if body_h >= 24u16 { 9u16 } else { 7u16 }
                 let min_cpu_h: u16 = if body_h >= 20u16 { 8u16 } else { 5u16 }
                 let cpu_h = if want_cpu_h > max_cpu_h { max_cpu_h } else if want_cpu_h < min_cpu_h { min_cpu_h } else { want_cpu_h }
                 let lower_h: u16 = if body_h > cpu_h { body_h - cpu_h } else { 6u16 }
@@ -929,8 +1007,8 @@ pub fn draw_tui(s: AppState, mut v: tui.View<Msg>) {
                     draw_procs_panel(mut v, s, hs, right_w, lower_h)
                 }
             } else if is_tall {
-                let max_cpu_h: u16 = if body_h >= 44u16 { 14u16 } else { 11u16 }
-                let min_cpu_h: u16 = 9u16
+                let max_cpu_h: u16 = if body_h >= 44u16 { 13u16 } else { 10u16 }
+                let min_cpu_h: u16 = 8u16
                 let cpu_h = if want_cpu_h > max_cpu_h { max_cpu_h } else if want_cpu_h < min_cpu_h { min_cpu_h } else { want_cpu_h }
                 let mid_h: u16 = if body_h >= 40u16 { 9u16 } else { 8u16 }
                 let proc_h: u16 = if body_h > cpu_h + mid_h { body_h - cpu_h - mid_h } else { 8u16 }

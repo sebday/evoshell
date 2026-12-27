@@ -51,396 +51,7 @@ priv fn slice_str(s: str, start: u64, end_excl: u64) -> str {
     v.to_owned()
 }
 
-// ---- 1. Network Panel (`PANEL_NETWORK`) ----
-
-priv struct NetIfaceInfo {
-    pub name: str,
-    pub operstate: str,
-    pub is_up: bool,
-    pub ipv4: str,
-    pub speed_mbps: i64,
-    pub is_wifi: bool,
-    pub is_virtual: bool,
-    pub is_default: bool,
-}
-
-priv fn read_net_bytes() -> (u64, u64) needs { std.sys.Fs } {
-    let raw = read_optional("/proc/net/dev")
-    let rx: u64 = 0u64
-    let tx: u64 = 0u64
-    for line_v in raw.lines() {
-        let line = line_v.trim_view()
-        if !line.contains(":") { continue }
-        let colon = try { line.find(":")? } catch { std.NotFound { .. } => continue }
-        let name = slice_str(line, 0u64, colon)
-        if name.trim_view() == "lo" { continue }
-        let rest = slice_str(line, colon + 1u64, line.len())
-        let nums: Vec<u64> = []
-        let cur = ""
-        for k in 0u64..rest.len() {
-            let b = rest.byte(k)
-            if b >= 48u8 && b <= 57u8 {
-                cur.push_byte(b)
-            } else if cur.len() > 0u64 {
-                nums.push(parse_u64(cur))
-                cur = ""
-            }
-        }
-        if cur.len() > 0u64 { nums.push(parse_u64(cur)) }
-        if nums.len() >= 9u64 {
-            rx += nums[0u64]
-            tx += nums[8u64]
-        }
-    }
-    (rx, tx)
-}
-
-priv fn read_default_route() -> (str, str) needs { std.sys.Process } {
-    let raw = capture("ip", ["-j", "-4", "route", "show", "default"], 4096u64, 1000u64)
-    let trimmed = raw.trim_view()
-    if trimmed.len() == 0u64 { return ("", "") }
-    let d_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
-    match d_opt {
-        .Some(d) => {
-            let arr = d.root()
-            if arr.is_array() {
-                let it = arr.elems()
-                while it.next(arr) is .Some(r) {
-                    let dev = config.plain_text(j_str(r, "dev"), 32u64)
-                    let gw = config.plain_text(j_str(r, "gateway"), 32u64)
-                    if dev.len() > 0u64 || gw.len() > 0u64 {
-                        return (dev, gw)
-                    }
-                }
-            }
-            ("", "")
-        },
-        .None => ("", ""),
-    }
-}
-
-priv fn read_dns_servers() -> str needs { std.sys.Fs } {
-    let raw = read_optional("/etc/resolv.conf")
-    let out = ""
-    let count: u64 = 0u64
-    for line_v in raw.lines() {
-        let line = line_v.trim_view()
-        if line.len() == 0u64 || line.starts_with("#") { continue }
-        if line.starts_with("nameserver") {
-            let rest = slice_str(line, 10u64, line.len())
-            let trimmed = rest.trim_view()
-            let end_i: u64 = 0u64
-            while end_i < trimmed.len() {
-                let b = trimmed.byte(end_i)
-                if b == 32u8 || b == 9u8 || b == 35u8 { break }
-                end_i += 1u64
-            }
-            let addr_v: view str = trimmed[0u64..end_i]
-            let addr = addr_v.to_owned()
-            let clean = config.plain_text(addr, 40u64)
-            if clean.len() > 0u64 {
-                if count > 0u64 { out.push(", ") }
-                out.push(clean)
-                count += 1u64
-                if count >= 2u64 { break }
-            }
-        }
-    }
-    out
-}
-
-priv fn format_link_speed(mbps: i64, compact: bool) -> str {
-    if mbps <= 0 { return "" }
-    if mbps == 2500 { return if compact { "2.5G" } else { "2.5 Gbps" } }
-    if mbps >= 1000 && mbps % 1000 == 0 {
-        let g = mbps / 1000
-        return if compact { "${g}G" } else { "${g} Gbps" }
-    }
-    if mbps >= 1000 {
-        let whole = mbps / 1000
-        let tenths = (mbps % 1000) / 100
-        return if compact { "${whole}.${tenths}G" } else { "${whole}.${tenths} Gbps" }
-    }
-    if compact { "${mbps}M" } else { "${mbps} Mbps" }
-}
-
-priv fn iface_is_virtual(name: str) -> bool {
-    name.starts_with("tun")
-        || name.starts_with("tap")
-        || name.starts_with("wg")
-        || name.starts_with("tailscale")
-        || name.starts_with("docker")
-        || name.starts_with("br-")
-        || name.starts_with("virbr")
-        || name.starts_with("veth")
-        || name.starts_with("podman")
-}
-
-priv fn read_iface_speed(name: str) -> i64 needs { std.sys.Fs } {
-    let raw = read_optional("/sys/class/net/${name}/speed")
-    let v = parse_sysfs_i64(raw) ?? -1
-    if v > 0 { v } else { 0 }
-}
-
-priv fn read_iface_is_wifi(name: str) -> bool needs { std.sys.Fs } {
-    fs_exists("/sys/class/net/${name}/wireless") || fs_exists("/sys/class/net/${name}/phy80211")
-}
-
-priv fn query_net_interfaces(default_dev: str) -> Vec<NetIfaceInfo> needs { std.sys.Fs, std.sys.Process } {
-    let out: Vec<NetIfaceInfo> = []
-    let raw = capture("ip", ["-j", "addr", "show"], 32768u64, 1200u64)
-    let trimmed = raw.trim_view()
-    if trimmed.len() > 0u64 {
-        let d_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
-        match d_opt {
-            .Some(d) => {
-                let arr = d.root()
-                if arr.is_array() {
-                    let it = arr.elems()
-                    while it.next(arr) is .Some(n) {
-                        let name = config.plain_text(j_str(n, "ifname"), 32u64)
-                        if name.len() == 0u64 || name == "lo" { continue }
-                        let oper = config.plain_text(j_str(n, "operstate"), 16u64)
-                        let ipv4 = ""
-                        match n.get("addr_info") {
-                            .Some(ai) => {
-                                if ai.is_array() {
-                                    let ait = ai.elems()
-                                    while ait.next(ai) is .Some(a) {
-                                        if j_str(a, "family") == "inet" {
-                                            let loc = config.plain_text(j_str(a, "local"), 32u64)
-                                            if loc.len() > 0u64 {
-                                                ipv4 = loc
-                                                break
-                                            }
-                                        }
-                                    }
-                                }
-                            },
-                            .None => {},
-                        }
-                        let is_up = oper == "UP" || (oper == "UNKNOWN" && ipv4.len() > 0u64)
-                        let speed = read_iface_speed(name)
-                        let is_wifi = read_iface_is_wifi(name)
-                        let is_virt = iface_is_virtual(name)
-                        out.push(NetIfaceInfo {
-                            name: name.clone(),
-                            operstate: if oper.len() > 0u64 { oper } else { "UNKNOWN" },
-                            is_up,
-                            ipv4,
-                            speed_mbps: speed,
-                            is_wifi,
-                            is_virtual: is_virt,
-                            is_default: default_dev.len() > 0u64 && name == default_dev,
-                        })
-                    }
-                }
-            },
-            .None => {},
-        }
-    }
-
-    if out.len() == 0u64 {
-        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list("/sys/class/net")? } catch { std.sys.IoError { .. } => [] }
-        for i in 0u64..entries.len() {
-            let name = config.plain_text(entries[i].name, 32u64)
-            if name.len() == 0u64 || name == "lo" { continue }
-            let oper = config.plain_text(read_optional("/sys/class/net/${name}/operstate").trim(), 16u64)
-            let is_up = oper == "up" || oper == "UP"
-            out.push(NetIfaceInfo {
-                name: name.clone(),
-                operstate: if is_up { "UP" } else { "DOWN" },
-                is_up,
-                ipv4: "",
-                speed_mbps: read_iface_speed(name),
-                is_wifi: read_iface_is_wifi(name),
-                is_virtual: iface_is_virtual(name),
-                is_default: default_dev.len() > 0u64 && name == default_dev,
-            })
-        }
-    }
-
-    out.sort_by { a, b =>
-        if a.is_default && !b.is_default {
-            .Less
-        } else if !a.is_default && b.is_default {
-            .Greater
-        } else if a.is_up && !b.is_up {
-            .Less
-        } else if !a.is_up && b.is_up {
-            .Greater
-        } else if !a.is_virtual && b.is_virtual {
-            .Less
-        } else if a.is_virtual && !b.is_virtual {
-            .Greater
-        } else {
-            .Equal
-        }
-    }
-    out
-}
-
-priv fn load_network(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
-    let (rx, tx) = read_net_bytes()
-    let (def_dev, gateway) = read_default_route()
-    let dns = read_dns_servers()
-    let ifaces = query_net_interfaces(def_dev)
-
-    let drx: u64 = 0u64
-    let dtx: u64 = 0u64
-    if s.extra_bool_a {
-        drx = if rx >= s.extra_u64_a { rx - s.extra_u64_a } else { 0u64 }
-        dtx = if tx >= s.extra_u64_b { tx - s.extra_u64_b } else { 0u64 }
-        push_chart_sample(mut s.chart_primary, drx.to_f64(), 60u64)
-        push_chart_sample(mut s.chart_secondary, dtx.to_f64(), 60u64)
-    } else {
-        if s.chart_primary.len() == 0u64 {
-            s.chart_primary.push(0.0)
-            s.chart_primary.push(0.0)
-            s.chart_secondary.push(0.0)
-            s.chart_secondary.push(0.0)
-        }
-    }
-    s.extra_u64_a = rx
-    s.extra_u64_b = tx
-    s.extra_bool_a = true
-
-    clear_panel_slots(mut s)
-    s.meter_show = false
-    s.chart_split = true
-    s.chart_tone = TONE_CYAN
-    s.chart_secondary_tone = TONE_ORANGE
-    s.chart_label_l = "▼ Down ${rate_label(drx)}/s"
-    s.chart_label_r = "▲ Up ${rate_label(dtx)}/s"
-
-    let active_dev = def_dev.clone()
-    let active_ip = ""
-    let active_speed: i64 = 0
-    let up_count: u64 = 0u64
-    for i in 0u64..ifaces.len() {
-        let f = ifaces[i]
-        if f.is_up { up_count += 1u64 }
-        if active_dev.len() == 0u64 && f.is_up {
-            active_dev = f.name.clone()
-        }
-        if f.name == active_dev {
-            if f.ipv4.len() > 0u64 { active_ip = f.ipv4.clone() }
-            if f.speed_mbps > 0 { active_speed = f.speed_mbps }
-        }
-    }
-    if active_ip.len() == 0u64 {
-        for i in 0u64..ifaces.len() {
-            if ifaces[i].ipv4.len() > 0u64 {
-                active_ip = ifaces[i].ipv4.clone()
-                break
-            }
-        }
-    }
-
-    s.extra_str_a = active_ip.clone()
-    s.extra_str_b = active_dev.clone()
-    let route_info = ""
-    if gateway.len() > 0u64 {
-        route_info.push("GW ${gateway}")
-    }
-    if dns.len() > 0u64 {
-        if route_info.len() > 0u64 { route_info.push("  ·  ") }
-        route_info.push("DNS ${dns}")
-    }
-    s.extra_str_c = route_info
-
-    let spd_short = format_link_speed(active_speed, true)
-    let link_val = if active_dev.len() > 0u64 {
-        if spd_short.len() > 0u64 { "${active_dev} ${spd_short}" } else { active_dev.clone() }
-    } else {
-        "Offline"
-    }
-    let link_tone = if active_dev.len() > 0u64 && up_count > 0u64 { TONE_GREEN } else { TONE_URGENT }
-
-    s.kpis.push(make_kpi("Link", link_val, link_tone))
-    s.kpis.push(make_kpi("IP", if active_ip.len() > 0u64 { active_ip.clone() } else { "—" }, if active_ip.len() > 0u64 { TONE_FG } else { TONE_MUTED }))
-    s.kpis.push(make_kpi("▼ Down", "${rate_label(drx)}/s", TONE_CYAN))
-    s.kpis.push(make_kpi("▲ Up", "${rate_label(dtx)}/s", TONE_ORANGE))
-
-    s.actions.push(make_action("net-copy-ip", "Copy IP", "c", false, TONE_CYAN, "copy"))
-    s.actions.push(make_action("net-toggle", "Toggle", "t", false, TONE_ORANGE, "toggle"))
-    s.actions.push(make_action("net-refresh", "Refresh", "r", false, TONE_BLUE, "refresh"))
-
-    let rows: Vec<RowItem> = []
-    for i in 0u64..ifaces.len() {
-        let f = ifaces[i]
-        let ico = if f.is_wifi { "󰖩" } else if f.is_virtual { "󰒍" } else { "󰈀" }
-        let spd = format_link_speed(f.speed_mbps, false)
-        let meta = ""
-        if f.ipv4.len() > 0u64 {
-            meta.push(f.ipv4.clone())
-        }
-        if spd.len() > 0u64 {
-            if meta.len() > 0u64 { meta.push(" · ") }
-            meta.push(spd)
-        }
-        if meta.len() == 0u64 {
-            meta = if f.is_up { "No IPv4" } else { "Disconnected" }
-        }
-        let badge = if f.is_default && f.is_up {
-            "Default"
-        } else if f.is_up {
-            "Up"
-        } else if f.operstate == "DORMANT" {
-            "Dormant"
-        } else {
-            "Down"
-        }
-        let btone = if f.is_up { TONE_GREEN } else if f.operstate == "DORMANT" { TONE_YELLOW } else { TONE_MUTED }
-        let up_flag = if f.is_up { "1" } else { "0" }
-        rows.push(make_row(
-            "${f.name}|${f.ipv4}|${up_flag}",
-            ico,
-            f.name,
-            meta,
-            badge,
-            btone,
-            "net-iface",
-            f.is_up,
-            !f.is_up,
-        ))
-    }
-
-    let sec_sub = if up_count > 0u64 { "${up_count}/${rows.len()} up" } else { "${rows.len()}" }
-    s.sections.push(make_section("Interfaces", sec_sub, TONE_CYAN, move rows))
-    s.subtitle = if active_dev.len() > 0u64 {
-        if spd_short.len() > 0u64 { "${active_dev} · ${spd_short}" } else { active_dev }
-    } else {
-        "Offline"
-    }
-    s.status = "Enter toggle · c copy IP · r sync · q quit"
-}
-
-priv fn toggle_net_interface(mut s: PanelState, ifname: str, is_up: bool) needs { std.sys.Fs, std.sys.Process } {
-    if ifname.len() == 0u64 { return }
-    let (nm_ok, nm_out, _) = capture_status("nmcli", ["-t", "-f", "DEVICE", "device"], 4096u64, 1000u64)
-    if nm_ok && nm_out.len() > 0u64 {
-        let verb = if is_up { "disconnect" } else { "connect" }
-        let (ok, _, _) = capture_status("nmcli", ["device", verb.clone(), ifname.clone()], 512u64, 2500u64)
-        load_network(mut s)
-        s.status = if ok {
-            if is_up { "Disconnected ${ifname}" } else { "Connected ${ifname}" }
-        } else {
-            "Failed to ${verb} ${ifname}"
-        }
-        return
-    }
-    let arg = if is_up { "down" } else { "up" }
-    let (ok, _, _) = capture_status("ip", ["link", "set", ifname.clone(), arg.clone()], 512u64, 1500u64)
-    load_network(mut s)
-    s.status = if ok {
-        "Set ${ifname} ${arg}"
-    } else {
-        "Need nmcli or root to set ${ifname} ${arg}"
-    }
-}
-
-// ---- 2. Wi-Fi Panel (`PANEL_WIFI`) ----
+// ---- 1. Wi-Fi Panel (`PANEL_WIFI`) ----
 
 pub fn wifi_signal_bars(signal: i64) -> str {
     if signal >= 75 { return "▂▄▆█" }
@@ -867,7 +478,7 @@ priv fn load_wifi(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
         s.actions.push(make_action("wifi-scan", "Refresh", "r", false, TONE_BLUE, "refresh"))
         let empty_rows: Vec<RowItem> = []
         s.sections.push(make_section("Networks", "0", TONE_BLUE, move empty_rows))
-        s.status = "No Wi-Fi adapter detected · q quit"
+        s.status = "No Wi-Fi adapter detected"
         return
     }
 
@@ -1126,12 +737,6 @@ priv fn load_bluetooth(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } 
     s.kpis.push(make_kpi("Connected", "${conn_count}", if conn_count > 0u64 { TONE_GREEN } else { TONE_MUTED }))
     s.kpis.push(make_kpi("Paired", "${paired_count}", if paired_count > 0u64 { TONE_BLUE } else { TONE_MUTED }))
 
-    s.actions.push(make_action("bt-power", "Power", "p", powered, if powered { TONE_GREEN } else { TONE_BLUE }, "power"))
-    if powered {
-        s.actions.push(make_action("bt-scan", if discovering { "Stop Scan" } else { "Scan" }, "s", discovering, TONE_CYAN, "scan"))
-    }
-    s.actions.push(make_action("bt-refresh", "Refresh", "r", false, TONE_BLUE, "refresh"))
-
     let rows: Vec<RowItem> = []
     for i in 0u64..devs.len() {
         let d = devs[i]
@@ -1161,23 +766,8 @@ priv fn load_bluetooth(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } 
         ))
     }
 
-    let sec_sub = if !powered {
-        "Off"
-    } else if discovering {
-        "Scanning · ${rows.len()}"
-    } else {
-        "${rows.len()} devices"
-    }
-    s.sections.push(make_section("Devices", sec_sub, TONE_BLUE, move rows))
-    s.subtitle = if !powered {
-        "Off"
-    } else if discoverable {
-        if ctrl_name.len() > 0u64 { "${ctrl_name} · Discoverable" } else { "Discoverable" }
-    } else if ctrl_name.len() > 0u64 {
-        "${ctrl_name} · ${conn_count} active"
-    } else {
-        "On · ${conn_count} active"
-    }
+    s.sections.push(make_section("Devices", "", TONE_BLUE, move rows))
+    s.subtitle = ""
     s.status = "p power · s scan · Enter connect · r sync"
 }
 
@@ -1240,24 +830,52 @@ priv fn step_monitor_scale(cur_pct: i64, dir: i64) -> str {
     "2.0"
 }
 
-priv fn read_bar_placement(config_dir: str) -> (str, str) needs { std.sys.Fs } {
+priv fn read_shell_placements(config_dir: str) -> (str, str, str, str) needs { std.sys.Fs } {
     let raw = read_optional("${config_dir}/shell.json")
     let trimmed = raw.trim_view()
-    if trimmed.len() == 0u64 { return ("", "bottom") }
-    let d = try { std.json.Doc.parse(trimmed)? } catch { std.json.Bad { .. } => return ("", "bottom") }
-    match d.root().get("bar") {
+    if trimmed.len() == 0u64 { return ("", "bottom", "", "bottom") }
+    let d = try { std.json.Doc.parse(trimmed)? } catch { std.json.Bad { .. } => return ("", "bottom", "", "bottom") }
+    let root = d.root()
+    let bar_out = ""
+    let bar_pos = "bottom"
+    let notif_out = ""
+    let notif_pos = "bottom"
+    match root.get("bar") {
         .Some(b) => {
-            let out = config.plain_text(j_str(b, "output"), 32u64)
-            let pos = j_str(b, "position")
-            (out, if pos == "top" { "top" } else { "bottom" })
+            bar_out = config.plain_text(j_str(b, "output"), 32u64)
+            let bp = j_str(b, "position")
+            if bp == "top" || bp == "bottom" { bar_pos = bp }
+            match b.get("notificationPlacements") {
+                .Some(arr) => if arr.is_array() {
+                    let it = arr.elems()
+                    if it.next(arr) is .Some(first) {
+                        let no = config.plain_text(j_str(first, "output"), 32u64)
+                        let np = j_str(first, "position")
+                        if no.len() > 0u64 { notif_out = no }
+                        if np == "top" || np == "bottom" { notif_pos = np }
+                    }
+                },
+                .None => {},
+            }
         },
-        .None => ("", "bottom"),
+        .None => {},
     }
+    match root.get("notifications") {
+        .Some(n) => {
+            let no = config.plain_text(j_str(n, "output"), 32u64)
+            let np = j_str(n, "position")
+            if no.len() > 0u64 { notif_out = no }
+            if np == "top" || np == "bottom" { notif_pos = np }
+        },
+        .None => {},
+    }
+    if notif_out.len() == 0u64 { notif_out = bar_out.clone() }
+    (bar_out, bar_pos, notif_out, notif_pos)
 }
 
 priv fn patch_shell_json(config_dir: str, bar_out: str, bar_pos: str, notif_out: str, notif_pos: str, notif_align: str) needs { std.sys.Process } {
     let path = "${config_dir}/shell.json"
-    let script = "import json,sys\np,bar_out,bar_pos,notif_out,notif_pos,notif_align=sys.argv[1:]\nd=json.load(open(p))\nbar=d.setdefault('bar',{})\nif bar_out:\n    bar['output']=bar_out\n    bar['position']=bar_pos or bar.get('position') or 'top'\n    bar['placements']=[{'output':bar_out,'position':bar['position']}]\nif notif_out:\n    places=bar.setdefault('notificationPlacements',[])\n    found=False\n    for item in places:\n        if item.get('output')==notif_out:\n            item['position']=notif_pos or 'bottom'\n            item['align']=notif_align or 'center'\n            found=True\n    if not found:\n        places.append({'output':notif_out,'position':notif_pos or 'bottom','align':notif_align or 'center'})\njson.dump(d, open(p,'w'), indent=2)\nopen(p,'a').write('\\n')\n"
+    let script = "import json,os,sys\np,bar_out,bar_pos,notif_out,notif_pos,notif_align=sys.argv[1:]\nos.makedirs(os.path.dirname(p) or '.', exist_ok=True)\ntry:\n    d=json.load(open(p))\n    if not isinstance(d, dict): d={}\nexcept Exception:\n    d={}\nbar=d.setdefault('bar',{})\nif bar_out or bar_pos:\n    out=bar_out or bar.get('output') or ''\n    pos=bar_pos or bar.get('position') or 'bottom'\n    if out: bar['output']=out\n    bar['position']=pos\n    if out: bar['placements']=[{'output':out,'position':pos}]\nif notif_out or notif_pos:\n    n=d.setdefault('notifications',{})\n    nout=notif_out or n.get('output') or bar.get('output') or ''\n    npos=notif_pos or n.get('position') or 'bottom'\n    naln=notif_align or n.get('align') or 'center'\n    if nout: n['output']=nout\n    n['position']=npos\n    n['align']=naln\n    if nout: bar['notificationPlacements']=[{'output':nout,'position':npos,'align':naln}]\ntmp=p+'.tmp.'+str(os.getpid())\nwith open(tmp,'w') as f:\n    json.dump(d, f, indent=2)\n    f.write('\\n')\nos.replace(tmp, p)\n"
     let _ = capture("/usr/bin/python3", ["-c", script, path, bar_out.clone(), bar_pos.clone(), notif_out.clone(), notif_pos.clone(), notif_align.clone()], 256u64, 1500u64)
 }
 
@@ -1266,14 +884,16 @@ priv fn load_display(mut s: PanelState) needs { std.sys.Process, std.sys.Fs } {
     if mons.trim_view().len() == 0u64 {
         mons = capture("hyprctl", ["monitors", "-j"], 65536u64, 1500u64)
     }
-    let (bar_out, bar_pos) = read_bar_placement(s.paths.config_dir)
+    let (bar_out, bar_pos, notif_out, notif_pos) = read_shell_placements(s.paths.config_dir)
 
     clear_panel_slots(mut s)
     s.meter_show = false
     s.extra_str_a = bar_out.clone()
     s.extra_str_b = bar_pos.clone()
+    s.extra_str_c = "${notif_out}|${notif_pos}"
 
-    let rows: Vec<RowItem> = []
+    let bar_rows: Vec<RowItem> = []
+    let notif_rows: Vec<RowItem> = []
     let active_cnt: i64 = 0
     let total_cnt: i64 = 0
     let focused_name = ""
@@ -1290,10 +910,6 @@ priv fn load_display(mut s: PanelState) needs { std.sys.Process, std.sys.Fs } {
                         let name = config.plain_text(j_str(m, "name"), 32u64)
                         if name.len() == 0u64 { continue }
                         total_cnt += 1
-                        let desc = config.plain_text(j_str(m, "description"), 48u64)
-                        if desc.len() == 0u64 {
-                            desc = config.plain_text(j_str(m, "model"), 40u64)
-                        }
                         let w = j_i64(m, "width")
                         let h = j_i64(m, "height")
                         let hz_f = j_f64(m, "refreshRate")
@@ -1313,27 +929,37 @@ priv fn load_display(mut s: PanelState) needs { std.sys.Process, std.sys.Fs } {
                         if !disabled { active_cnt += 1 }
                         if focused && !disabled { focused_name = name.clone() }
 
-                        let bar_here = if bar_out == name { bar_pos.clone() } else { "" }
+                        let has_bar = bar_out == name
+                        let has_notif = notif_out == name
+                        let bar_here = if has_bar { bar_pos.clone() } else { "" }
+                        let notif_here = if has_notif { notif_pos.clone() } else { "" }
                         let dis_c = if disabled { "1" } else { "0" }
                         let foc_c = if focused { "1" } else { "0" }
-                        let key = "${name}|${w}|${h}|${hz}|${x}|${y}|${scale_pct}|${dis_c}|${foc_c}|${ws_id}|${bar_here}"
-                        let ico = if disabled { "󰶐" } else if focused { "●" } else { "󰍹" }
-                        let (badge, btone) = if disabled {
-                            ("Off", TONE_URGENT)
-                        } else if focused {
-                            ("Focused", TONE_MAGENTA)
-                        } else {
-                            ("Active", TONE_GREEN)
-                        }
-                        rows.push(make_row(
-                            key,
-                            ico,
+                        let bar_key = "${name}|${w}|${h}|${hz}|${x}|${y}|${scale_pct}|${dis_c}|${foc_c}|${ws_id}|${bar_here}"
+                        let notif_key = "${name}|${w}|${h}|${hz}|${x}|${y}|${scale_pct}|${dis_c}|${foc_c}|${ws_id}|${notif_here}"
+                        let bar_ico = if disabled { "󰶐" } else if has_bar { "●" } else { "󰍹" }
+                        let notif_ico = if disabled { "󰶐" } else if has_notif { "●" } else { "󰍹" }
+
+                        bar_rows.push(make_row(
+                            bar_key,
+                            bar_ico,
+                            name.clone(),
+                            "${w}×${h}",
+                            bar_here,
+                            if has_bar { TONE_GREEN } else { TONE_MUTED },
+                            "disp-bar-mon",
+                            has_bar,
+                            disabled,
+                        ))
+                        notif_rows.push(make_row(
+                            notif_key,
+                            notif_ico,
                             name,
-                            desc,
-                            badge,
-                            btone,
-                            "disp-scale",
-                            focused && !disabled,
+                            "${w}×${h}",
+                            notif_here,
+                            if has_notif { TONE_CYAN } else { TONE_MUTED },
+                            "disp-notif-mon",
+                            has_notif,
                             disabled,
                         ))
                     }
@@ -1346,21 +972,81 @@ priv fn load_display(mut s: PanelState) needs { std.sys.Process, std.sys.Fs } {
     s.extra_i64_a = active_cnt
     s.extra_i64_b = total_cnt
 
-    s.kpis.push(make_kpi("Outputs", "${active_cnt}/${total_cnt} active", if active_cnt > 0 { TONE_MAGENTA } else { TONE_URGENT }))
-    s.kpis.push(make_kpi("Focused", if focused_name.len() > 0u64 { focused_name.clone() } else { "—" }, TONE_CYAN))
-    if bar_out.len() > 0u64 {
-        s.kpis.push(make_kpi("Bar", "${bar_out} ${bar_pos}", TONE_GREEN))
+    s.sections.push(make_section("Bar", "", TONE_GREEN, move bar_rows))
+    s.sections.push(make_section("Notifications", "", TONE_CYAN, move notif_rows))
+    s.subtitle = ""
+    s.status = "Click Top/Bottom · Enter assign · t/b edge"
+}
+
+priv fn apply_display_bar_target(mut s: PanelState, mon: str, pos: str) needs { std.sys.Process, std.sys.Fs } {
+    if mon.len() == 0u64 { return }
+    let eff_pos = if pos == "top" || pos == "bottom" {
+        pos.clone()
+    } else if s.extra_str_a == mon {
+        if s.extra_str_b == "top" { "bottom" } else { "top" }
+    } else if s.extra_str_b == "top" {
+        "top"
+    } else {
+        "bottom"
     }
+    patch_shell_json(s.paths.config_dir, mon.clone(), eff_pos.clone(), "", "", "")
+    load_display(mut s)
+    s.status = "Bar → ${mon} ${eff_pos}"
+}
 
-    s.actions.push(make_action("disp-scale", "Scale", "s", false, TONE_MAGENTA, "scale"))
-    s.actions.push(make_action("disp-toggle", "Toggle", "t", false, TONE_ORANGE, "toggle"))
-    s.actions.push(make_action("disp-bar", "Bar Edge", "b", false, TONE_CYAN, "bar"))
-    s.actions.push(make_action("disp-refresh", "Refresh", "r", false, TONE_BLUE, "refresh"))
+priv fn apply_display_notif_target(mut s: PanelState, mon: str, pos: str) needs { std.sys.Process, std.sys.Fs } {
+    if mon.len() == 0u64 { return }
+    let np_parts = split_pipe(s.extra_str_c)
+    let cur_n = if np_parts.len() > 0u64 { np_parts[0].clone() } else { "" }
+    let cur_pos = if np_parts.len() > 1u64 && np_parts[1] == "top" { "top" } else { "bottom" }
+    let eff_pos = if pos == "top" || pos == "bottom" {
+        pos.clone()
+    } else if cur_n == mon {
+        if cur_pos == "top" { "bottom" } else { "top" }
+    } else {
+        cur_pos
+    }
+    patch_shell_json(s.paths.config_dir, "", "", mon.clone(), eff_pos.clone(), "center")
+    load_display(mut s)
+    s.status = "Notifications → ${mon} ${eff_pos}"
+}
 
-    let sec_sub = if total_cnt == 1 { "1 display" } else { "${total_cnt} displays" }
-    s.sections.push(make_section("Outputs", sec_sub, TONE_MAGENTA, move rows))
-    s.subtitle = if focused_name.len() > 0u64 { "${active_cnt} active · ${focused_name}" } else { "${active_cnt} active" }
-    s.status = "Enter/s scale · t toggle · b bar · n alerts"
+priv fn selected_display_name(s: PanelState) -> str {
+    match row_at_flat(s, s.selected) {
+        .Some(it) => {
+            let info = decode_display_row_key(it.key)
+            if info.name.len() > 0u64 { return info.name }
+            ""
+        },
+        .None => "",
+    }
+}
+
+priv fn apply_display_select_mon(mut s: PanelState) needs { std.sys.Process, std.sys.Fs } {
+    let mon = selected_display_name(s)
+    if mon.len() == 0u64 { return }
+    let bar_pos = if s.extra_str_b == "top" { "top" } else { "bottom" }
+    let np_parts = split_pipe(s.extra_str_c)
+    let notif_pos = if np_parts.len() > 1u64 && np_parts[1] == "top" { "top" } else { "bottom" }
+    patch_shell_json(s.paths.config_dir, mon.clone(), bar_pos, mon.clone(), notif_pos, "center")
+    load_display(mut s)
+    s.status = "Bar & alerts → ${mon}"
+}
+
+priv fn apply_display_bar_pos(mut s: PanelState, pos: str) needs { std.sys.Process, std.sys.Fs } {
+    let mon = if s.extra_str_a.len() > 0u64 { s.extra_str_a.clone() } else { selected_display_name(s) }
+    patch_shell_json(s.paths.config_dir, mon.clone(), pos.clone(), "", "", "")
+    load_display(mut s)
+    s.status = "Bar → ${mon} ${pos}"
+}
+
+priv fn apply_display_notif_pos(mut s: PanelState, pos: str) needs { std.sys.Process, std.sys.Fs } {
+    let np_parts = split_pipe(s.extra_str_c)
+    let cur_n = if np_parts.len() > 0u64 && np_parts[0].len() > 0u64 { np_parts[0].clone() } else { s.extra_str_a.clone() }
+    let mon = if cur_n.len() > 0u64 { cur_n } else { selected_display_name(s) }
+    patch_shell_json(s.paths.config_dir, "", "", mon.clone(), pos.clone(), "center")
+    load_display(mut s)
+    s.status = "Alerts → ${mon} ${pos}"
 }
 
 priv fn apply_display_scale(mut s: PanelState, dir: i64) needs { std.sys.Process, std.sys.Fs } {
@@ -1692,7 +1378,7 @@ priv fn load_battery(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
         "${rows.len()}"
     }
     s.sections.push(make_section("Power Profile", sec_sub, TONE_GREEN, move rows))
-    s.status = if ppd_ok { "Enter switch profile · r sync · q quit" } else { "r sync · q quit" }
+    s.status = if ppd_ok { "Enter switch profile · r sync" } else { "r sync" }
 }
 
 priv fn apply_power_profile(mut s: PanelState, profile: str) needs { std.sys.Fs, std.sys.Process } {
@@ -1709,8 +1395,7 @@ priv fn apply_power_profile(mut s: PanelState, profile: str) needs { std.sys.Fs,
 // ---- System Domain Entrypoints ----
 
 pub fn refresh_system_panel(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
-    if s.panel == PANEL_NETWORK { load_network(mut s) }
-    else if s.panel == PANEL_WIFI { load_wifi(mut s) }
+    if s.panel == PANEL_WIFI { load_wifi(mut s) }
     else if s.panel == PANEL_BLUETOOTH { load_bluetooth(mut s) }
     else if s.panel == PANEL_DISPLAY { load_display(mut s) }
     else if s.panel == PANEL_BATTERY { load_battery(mut s) }
@@ -1724,12 +1409,7 @@ pub fn activate_system_row(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, s
     let action = item.action.clone()
     let key = item.key.clone()
 
-    if action == "net-iface" {
-        let p = split_pipe(key)
-        let ifname = if p.len() > 0u64 { p[0].clone() } else { "" }
-        let is_up = p.len() > 2u64 && p[2] == "1"
-        toggle_net_interface(mut s, ifname, is_up)
-    } else if action == "wifi-net" {
+    if action == "wifi-net" {
         let (active, saved, secured, _, ssid) = decode_wifi_row_key(key)
         if ssid.len() == 0u64 { return }
         if active {
@@ -1761,6 +1441,14 @@ pub fn activate_system_row(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, s
             proc.spawn_detached("/usr/bin/bash", ["-c", "bluetoothctl pair \"$1\" && bluetoothctl trust \"$1\" && bluetoothctl connect \"$1\"", "--", mac])
             s.status = "Pairing ${item.label}…"
         }
+    } else if action == "disp-bar-mon" {
+        let info = decode_display_row_key(key)
+        apply_display_bar_target(mut s, info.name, "")
+    } else if action == "disp-notif-mon" {
+        let info = decode_display_row_key(key)
+        apply_display_notif_target(mut s, info.name, "")
+    } else if action == "disp-select-mon" {
+        apply_display_select_mon(mut s)
     } else if action == "disp-scale" {
         apply_display_scale(mut s, 1)
     } else if action == "power-profile" {
@@ -1769,36 +1457,7 @@ pub fn activate_system_row(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, s
 }
 
 pub fn run_system_action(mut s: PanelState, id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
-    if id == "net-copy-ip" {
-        let ip = s.extra_str_a.clone()
-        match row_at_flat(s, s.selected) {
-            .Some(it) => {
-                let p = split_pipe(it.key)
-                if p.len() > 1u64 && p[1].len() > 0u64 {
-                    ip = p[1].clone()
-                }
-            },
-            .None => {},
-        }
-        if ip.len() > 0u64 {
-            proc.spawn_detached("wl-copy", [ip.clone()])
-            s.status = "Copied ${ip}"
-        } else {
-            s.status = "No IPv4 address to copy"
-        }
-    } else if id == "net-toggle" {
-        match row_at_flat(s, s.selected) {
-            .Some(it) => {
-                let p = split_pipe(it.key)
-                let ifname = if p.len() > 0u64 { p[0].clone() } else { "" }
-                let is_up = p.len() > 2u64 && p[2] == "1"
-                toggle_net_interface(mut s, ifname, is_up)
-            },
-            .None => {},
-        }
-    } else if id == "net-refresh" {
-        load_network(mut s)
-    } else if id == "wifi-toggle" {
+    if id == "wifi-toggle" {
         if s.extra_i64_a == 0 { return }
         let next_on = !s.extra_bool_a
         let arg = if next_on { "on" } else { "off" }
@@ -1846,6 +1505,26 @@ pub fn run_system_action(mut s: PanelState, id: str) needs { std.sys.Fs, std.sys
         }
     } else if id == "bt-refresh" {
         load_bluetooth(mut s)
+    } else if id.starts_with("disp-bar-set:") {
+        let rest = slice_str(id, 13u64, id.len())
+        let parts = split_pipe(rest)
+        if parts.len() >= 2u64 {
+            apply_display_bar_target(mut s, parts[0].clone(), parts[1].clone())
+        }
+    } else if id.starts_with("disp-notif-set:") {
+        let rest = slice_str(id, 15u64, id.len())
+        let parts = split_pipe(rest)
+        if parts.len() >= 2u64 {
+            apply_display_notif_target(mut s, parts[0].clone(), parts[1].clone())
+        }
+    } else if id == "disp-bar-top" {
+        apply_display_bar_pos(mut s, "top")
+    } else if id == "disp-bar-bottom" {
+        apply_display_bar_pos(mut s, "bottom")
+    } else if id == "disp-notif-top" {
+        apply_display_notif_pos(mut s, "top")
+    } else if id == "disp-notif-bottom" {
+        apply_display_notif_pos(mut s, "bottom")
     } else if id == "disp-scale" {
         apply_display_scale(mut s, 1)
     } else if id == "disp-toggle" {
@@ -1869,17 +1548,25 @@ pub fn run_system_action(mut s: PanelState, id: str) needs { std.sys.Fs, std.sys
 }
 
 pub fn system_hotkey(mut s: PanelState, code: u32) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
-    if s.panel == PANEL_DISPLAY && (code == 110u32 || code == 78u32) {
-        match row_at_flat(s, s.selected) {
-            .Some(it) => {
+    if s.panel == PANEL_DISPLAY {
+        if code == 116u32 || code == 84u32 || code == 98u32 || code == 66u32 {
+            let pos = if code == 116u32 || code == 84u32 { "top" } else { "bottom" }
+            if row_at_flat(s, s.selected) is .Some(it) {
                 let info = decode_display_row_key(it.key)
-                if info.name.len() > 0u64 {
-                    patch_shell_json(s.paths.config_dir, "", "", info.name.clone(), "bottom", "center")
-                    s.status = "Alerts moved to ${info.name}"
-                    return true
+                if it.action == "disp-notif-mon" {
+                    apply_display_notif_target(mut s, info.name, pos)
+                } else {
+                    apply_display_bar_target(mut s, info.name, pos)
                 }
-            },
-            .None => {},
+                return true
+            }
+        }
+        if code == 110u32 || code == 78u32 {
+            let np_parts = split_pipe(s.extra_str_c)
+            let cur_pos = if np_parts.len() > 1u64 { np_parts[1].clone() } else { "bottom" }
+            let next_pos = if cur_pos == "top" { "bottom" } else { "top" }
+            apply_display_notif_pos(mut s, next_pos)
+            return true
         }
     }
     false

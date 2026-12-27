@@ -230,7 +230,7 @@ priv fn secmon_sev_badge(sev: str, open_n: i64) -> (str, u8, str) {
     if sev == "critical" { return ("CRIT", TONE_URGENT, "󰀪") }
     if sev == "high" { return ("HIGH", TONE_URGENT, "󰀪") }
     if sev == "medium" { return ("WARN", TONE_YELLOW, "󰀦") }
-    if sev == "low" { return ("LOW", TONE_BLUE, "󰋽") }
+    if sev == "low" { return ("LOW", TONE_MUTED, "󰋽") }
     ("OK", TONE_GREEN, "󰄬")
 }
 
@@ -322,20 +322,21 @@ pub fn parse_radar_json(raw: str, fallback_lat: f64, fallback_lon: f64) -> Radar
 
 // ---- 1. Security (`PANEL_SECMON`) ----
 
+pub const SECMON_AGENT_ICON: str = "󰚩"
+pub const DEFAULT_SECMON_URL: str = "https://monitor.day.technology/security"
+
 priv fn load_secmon(mut s: PanelState) needs { std.sys.Fs } {
     clear_panel_slots(mut s)
     s.chart_primary = []
     s.chart_secondary = []
-    s.extra_str_a = ""
+    s.extra_str_a = DEFAULT_SECMON_URL
     s.extra_str_b = ""
 
     let raw = read_optional("${s.paths.cache_dir}/secmon/status.json")
     let trimmed = raw.trim_view()
     if trimmed.len() == 0u64 {
         s.subtitle = "No cache"
-        s.status = "o agent · r refresh · q quit"
-        s.actions.push(make_action("secmon-agent", "Open Agent", "o", false, TONE_URGENT, "agent"))
-        s.actions.push(make_action("secmon-refresh", "Refresh", "r", false, TONE_CYAN, "refresh"))
+        s.status = "o agent · w report · r refresh"
         s.kpis.push(make_kpi("Severe", "—", TONE_MUTED))
         s.kpis.push(make_kpi("Warn", "—", TONE_MUTED))
         s.kpis.push(make_kpi("Hosts", "0", TONE_MUTED))
@@ -350,7 +351,8 @@ priv fn load_secmon(mut s: PanelState) needs { std.sys.Fs } {
     let doc = d.root()
     let attacks = j_i64(doc, "attacks24h")
     let gen_at = format_iso_checked_short(j_str(doc, "generatedAt"))
-    let report_url = config.sanitize_https_url(j_str(doc, "reportUrl"))
+    let raw_report_url = config.sanitize_https_url(j_str(doc, "reportUrl"))
+    let report_url = if raw_report_url.len() > 0u64 { raw_report_url } else { DEFAULT_SECMON_URL }
     s.extra_str_a = report_url.clone()
 
     let low_c: i64 = 0
@@ -518,54 +520,45 @@ priv fn load_secmon(mut s: PanelState) needs { std.sys.Fs } {
 
     let hosts_scanned = target_rows.len() + app_rows.len()
     s.accent_hint = if sev_c > 0 { TONE_URGENT } else if med_c > 0 { TONE_YELLOW } else { TONE_GREEN }
-    s.subtitle = if attacks > 0 && gen_at.len() > 0u64 {
-        "${format_commas(attacks)} atk/24h · ${gen_at}"
-    } else if attacks > 0 {
-        "${format_commas(attacks)} attacks (24h)"
-    } else if gen_at.len() > 0u64 {
-        "Checked ${gen_at}"
-    } else {
-        "All clear"
-    }
+    s.subtitle = ""
+    s.extra_str_b = ""
 
+    // 2x4 Cloudflare-style summary grid (Severe/Warn, Low/Attacks, Hosts/Net, Audit/Checked)
     s.kpis.push(make_kpi("Severe", "${sev_c}", if sev_c > 0 { TONE_URGENT } else { TONE_GREEN }))
     s.kpis.push(make_kpi("Warn", "${med_c}", if med_c > 0 { TONE_YELLOW } else { TONE_GREEN }))
-    s.kpis.push(make_kpi("Hosts", "${hosts_scanned}", TONE_CYAN))
-    let (st_val, st_tone) = if sev_c > 0 {
-        ("ALERT", TONE_URGENT)
-    } else if !audit_ok {
-        ("AUDIT!", TONE_URGENT)
-    } else if med_c > 0 {
-        ("${low_c} low", TONE_BLUE)
+    s.kpis.push(make_kpi("Low", "${low_c}", if low_c > 0 { TONE_BLUE } else { TONE_MUTED }))
+    s.kpis.push(make_kpi("Attacks", "${format_commas(attacks)}/24h", if attacks > 0 { TONE_ORANGE } else { TONE_MUTED }))
+    s.kpis.push(make_kpi("Hosts", "${hosts_scanned}", TONE_FG))
+    let net_val = if has_net { "${net_on}/${net_tot}" } else { "—" }
+    let net_tone = if !has_net {
+        TONE_MUTED
+    } else if net_on == net_tot {
+        TONE_GREEN
     } else {
-        ("OK", TONE_GREEN)
+        TONE_CYAN
     }
-    s.kpis.push(make_kpi("Status", st_val, st_tone))
-
-    // Concise fleet/audit subtitle line in header
-    let meta_line = ""
-    if has_net {
-        meta_line.push("Net ${net_on}/${net_tot} online")
+    s.kpis.push(make_kpi("Net", net_val, net_tone))
+    let (au_val, au_tone) = if !has_audit {
+        ("—", TONE_MUTED)
+    } else if !audit_ok {
+        ("failed", TONE_URGENT)
+    } else if audit_fc > 0 {
+        ("${audit_fc} open", TONE_YELLOW)
+    } else {
+        ("clean", TONE_GREEN)
     }
-    if has_audit {
-        if meta_line.len() > 0u64 { meta_line.push(" · ") }
-        let au_s = if audit_ok { "Audit ${audit_fc} open" } else { "Audit failed" }
-        meta_line.push(au_s)
-        if audit_at.len() > 0u64 {
-            meta_line.push(" (${audit_at})")
-        }
+    s.kpis.push(make_kpi("Audit", au_val, au_tone))
+    let checked_val = if gen_at.len() > 0u64 {
+        gen_at
+    } else if audit_at.len() > 0u64 {
+        audit_at
+    } else {
+        "—"
     }
-    s.extra_str_b = meta_line
-
-    // Action chips (`[o] Open Agent`, `[r] Refresh`, `[w] Report`)
-    s.actions.push(make_action("secmon-agent", "Open Agent", "o", false, TONE_URGENT, "agent"))
-    s.actions.push(make_action("secmon-refresh", "Refresh", "r", false, TONE_CYAN, "refresh"))
-    if report_url.len() > 0u64 {
-        s.actions.push(make_action("secmon-report", "Report", "w", false, TONE_BLUE, report_url.clone()))
-    }
+    s.kpis.push(make_kpi("Checked", checked_val, TONE_MUTED))
 
     if finding_rows.len() > 0u64 {
-        let f_hue = if sev_c > 0 { TONE_URGENT } else if med_c > 0 { TONE_YELLOW } else { TONE_BLUE }
+        let f_hue = if sev_c > 0 { TONE_URGENT } else if med_c > 0 { TONE_YELLOW } else { TONE_MUTED }
         s.sections.push(make_section("Findings", "${finding_rows.len()}", f_hue, move finding_rows))
     }
     if target_rows.len() > 0u64 {
@@ -574,7 +567,7 @@ priv fn load_secmon(mut s: PanelState) needs { std.sys.Fs } {
     if app_rows.len() > 0u64 {
         s.sections.push(make_section("App Hosts", "${app_rows.len()}", TONE_BLUE, move app_rows))
     }
-    s.status = "Enter report · o agent · r sync · q quit"
+    s.status = "Enter report · o agent · r sync"
 }
 
 // ---- 2 & 3. BTC (`PANEL_BTC`) & SPCX (`PANEL_SPCX`) ----
@@ -914,47 +907,14 @@ priv fn load_market(mut s: PanelState, is_btc: bool) needs { std.sys.Fs, std.sys
         }
     }
 
-    // Stats / Position rows
-    let stat_rows: Vec<RowItem> = []
-    if has_pos {
-        let qty_lbl = if is_btc {
-            "${format_qty_fixed(pos_qty, if pos_qty < 0.1 { 4 } else { 3 })} BTC"
-        } else {
-            "${format_qty_fixed(pos_qty, 2)} shares"
-        }
-        let avg_meta = if pos_avg > 0.0 { "${qty_lbl} · avg ${format_usd_price(pos_avg, is_btc)}" } else { qty_lbl }
-        let pl_tone = if pos_upnl > 0.005 { TONE_GREEN } else if pos_upnl < -0.005 { TONE_URGENT } else { TONE_MUTED }
-        let val_bdg = if pos_upnl_gbp > 0.01 {
-            "${format_gbp(pos_val)} (+£${info_round_i64(pos_upnl_gbp)})"
-        } else if pos_upnl_gbp < -0.01 {
-            "${format_gbp(pos_val)} (-£${info_round_i64(-pos_upnl_gbp)})"
-        } else {
-            format_gbp(pos_val)
-        }
-        stat_rows.push(make_row("pos", if is_btc { "󰠓" } else { "󰘚" }, "Holdings", avg_meta, val_bdg, pl_tone, "none", false, false))
-    }
-    if high24 > 0.0 && low24 > 0.0 {
-        let vm = if vol24 > 0.0 { "Vol ${format_commas(info_round_i64(vol24))}" } else { "24h" }
-        stat_rows.push(make_row("r24", "󰄬", "24h Range", vm, "${format_usd_compact(low24, is_btc)}–${format_usd_compact(high24, is_btc)}", TONE_CYAN, "none", false, false))
-    }
-    if p_high > 0.0 && p_low > 0.0 {
-        let pt = if p_chg > 0.005 { TONE_GREEN } else if p_chg < -0.005 { TONE_URGENT } else { TONE_MUTED }
-        let pm = if has_p_chg { format_signed_pct(p_chg) } else { "${p_days}d" }
-        stat_rows.push(make_row("r30", "󰕮", "${p_days}d Range", pm, "${format_usd_compact(p_low, is_btc)}–${format_usd_compact(p_high, is_btc)}", pt, "none", false, false))
-    }
-
     if news_rows.len() > 0u64 {
         s.sections.push(make_section("News", "${news_rows.len()}", s.chart_tone, move news_rows))
     }
-    if stat_rows.len() > 0u64 {
-        s.sections.push(make_section("Position & Stats", "${stat_rows.len()}", base_accent, move stat_rows))
-    }
 
-    s.actions.push(make_action("market-refresh", "Refresh", "r", false, TONE_CYAN, "refresh"))
     if s.sections.len() > 0u64 && s.sections[0u64].title == "News" && s.sections[0u64].rows.len() > 0u64 {
         s.actions.push(make_action("market-open", "Open Article", "o", false, TONE_BLUE, "open"))
     }
-    s.status = "Enter open · r sync · q quit"
+    s.status = "Enter open · r sync"
 
     // Throttle background refresh script: run on initial load and every 6th poll (~30s)
     if !s.loaded || (s.extra_u64_a % 6u64 == 0u64) {
@@ -1031,7 +991,7 @@ priv fn load_weather(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
         s.kpis.push(make_kpi("Feels", "—", TONE_ORANGE))
         s.kpis.push(make_kpi("Wind", "—", TONE_CYAN))
         s.kpis.push(make_kpi("Hum", "—", TONE_BLUE))
-        s.status = "r refresh · q quit"
+        s.status = "r refresh"
         if !s.loaded {
             spawn_weather_hourly_refresh(s.paths.cache_dir, lat, lon)
         }
@@ -1119,7 +1079,7 @@ priv fn load_weather(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
                     if tarr.is_array() {
                         let n = tarr.len()
                         let i: u64 = 0u64
-                        while i < n && i < 7u64 {
+                        while i < n && i < 3u64 {
                             let d_raw = match tarr.at(i) { .Some(v) => v.as_str() ?? "", .None => "" }
                             let hi_f = match harr.at(i) { .Some(v) => v.as_f64() ?? (j_num_node(v).to_f64()), .None => 0.0 }
                             let lo_f = match larr.at(i) { .Some(v) => v.as_f64() ?? (j_num_node(v).to_f64()), .None => 0.0 }
@@ -1148,13 +1108,12 @@ priv fn load_weather(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
                                 format_iso_day_and_date(d_raw)
                             }
                             let d_cond = weather_condition_name(wc)
-                            let meta = if pp >= 0 { "${d_cond} · ☂ ${pp}%" } else { d_cond }
                             let b_tone = if hi >= 24 { TONE_ORANGE } else if hi >= 12 { TONE_YELLOW } else { TONE_CYAN }
                             rows.push(make_row(
                                 d_raw,
                                 weather_glyph(wc, true),
                                 day_lbl,
-                                meta,
+                                d_cond,
                                 "${lo}° / ${hi}°",
                                 b_tone,
                                 "none",
@@ -1247,7 +1206,7 @@ priv fn load_weather(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
     // Condition + sun + precip/UV summary line
     let info_line = "${glyph} ${cond}"
     if sunrise.len() > 0u64 && sunset.len() > 0u64 {
-        info_line.push("  ·  ☀ ${sunrise}  ☾ ${sunset}")
+        info_line.push("  ·  󰖙 ${sunrise}  󰖔 ${sunset}")
     }
     if today_precip >= 0 {
         info_line.push("  ·  ☂ ${today_precip}%")
@@ -1256,11 +1215,10 @@ priv fn load_weather(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
         info_line.push("  ·  UV ${today_uv}")
     }
     s.extra_str_a = info_line
-    s.extra_str_b = if sunrise.len() > 0u64 { "☀ ${sunrise} · ☾ ${sunset}" } else { "" }
+    s.extra_str_b = if sunrise.len() > 0u64 { "󰖙 ${sunrise} · 󰖔 ${sunset}" } else { "" }
 
     s.sections.push(make_section("Forecast", "${rows.len()}d", TONE_CYAN, move rows))
-    s.actions.push(make_action("weather-refresh", "Refresh", "r", false, TONE_CYAN, "refresh"))
-    s.status = "r refresh · q quit"
+    s.status = "r refresh"
 
     // Fetch enriched hourly/7-day Open-Meteo cache once on open if missing
     if !has_real_hourly && !s.loaded {
@@ -1308,7 +1266,7 @@ priv fn load_calendar(mut s: PanelState) needs { std.sys.Clock } {
     s.actions.push(make_action("cal-today", "Today", "t", s.cal_year == s.today_year && s.cal_month == s.today_month, TONE_ACCENT, "today"))
     s.actions.push(make_action("cal-next", "Next", "l", false, TONE_BLUE, "next"))
 
-    s.status = "←/→ month · ↑/↓ year · t today · q quit"
+    s.status = "←/→ month · ↑/↓ year · t today"
 }
 
 pub fn step_calendar(mut s: PanelState, delta: i64) needs { std.sys.Clock } {
@@ -1361,7 +1319,14 @@ pub fn run_info_action(mut s: PanelState, id: str) needs { std.sys.Fs, std.sys.E
     if id == "secmon-agent" {
         spawn_secmon_agent(s.paths.evoshell_root)
     } else if id == "secmon-report" {
-        open_url(s.extra_str_a)
+        let u = if s.extra_str_a.len() > 0u64 { s.extra_str_a.clone() } else { DEFAULT_SECMON_URL }
+        open_url(u)
+    } else if id == "secmon-net" {
+        let base = if s.extra_str_a.len() > 0u64 { s.extra_str_a.clone() } else { DEFAULT_SECMON_URL }
+        open_url("${base}#network")
+    } else if id == "secmon-audit" {
+        let base = if s.extra_str_a.len() > 0u64 { s.extra_str_a.clone() } else { DEFAULT_SECMON_URL }
+        open_url("${base}#audit")
     } else if id == "secmon-refresh" {
         load_secmon(mut s)
     } else if id == "market-refresh" {

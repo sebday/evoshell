@@ -1,5 +1,5 @@
 #!/bin/bash
-# To install, run: wget -qO- sebday.dev/installer | bash
+# To install, run: wget -qO- https://raw.githubusercontent.com/sebday/evoshell/blood/.install/installer.sh | bash
 
 set -euo pipefail
 
@@ -200,6 +200,154 @@ install_hypr_bin() {
     done
 }
 
+# Install Blood toolchain pinned in workspace.blood (verified against release SHA256SUMS.txt).
+install_blood_toolchain() {
+    local ver arch asset url sums_url root tc_dir tmp
+    ver="$(sed -n 's/^[[:space:]]*toolchain:[[:space:]]*"\([^"]*\)".*/\1/p' "${EVOSHELL_ROOT}/workspace.blood" | head -n 1)"
+    ver="${ver:-0.0.22}"
+    case "$(uname -m)" in
+        x86_64)  arch="linux-x86_64" ;;
+        aarch64) arch="linux-arm64" ;;
+        *)       echo "Unsupported architecture for Blood toolchain: $(uname -m)" >&2; exit 1 ;;
+    esac
+
+    root="${HOME}/.blood"
+    tc_dir="${root}/toolchains/v${ver}"
+    export PATH="${root}/bin:${PATH}"
+
+    if [[ -x "${tc_dir}/blood" ]]; then
+        log "Blood v${ver} already installed at ${tc_dir}"
+        mkdir -p "${root}/bin"
+        ln -sfn "toolchains/v${ver}" "${root}/default"
+        ln -sfn "../default/blood" "${root}/bin/blood"
+        [[ -x "${tc_dir}/blood-dev" ]] && ln -sfn "../default/blood-dev" "${root}/bin/blood-dev"
+        return 0
+    fi
+
+    asset="blood-${ver}-${arch}.tar.gz"
+    url="https://github.com/anomalyco/blood/releases/download/v${ver}/${asset}"
+    sums_url="https://github.com/anomalyco/blood/releases/download/v${ver}/SHA256SUMS.txt"
+
+    log "Installing Blood v${ver} (${arch})..."
+    tmp="$(mktemp -d)"
+    curl -fsSL --retry 3 "$url" -o "${tmp}/${asset}"
+    curl -fsSL --retry 3 "$sums_url" -o "${tmp}/SHA256SUMS.txt"
+    (
+        cd "$tmp"
+        grep "  ${asset}\$" SHA256SUMS.txt | sha256sum -c -
+    )
+
+    mkdir -p "${tc_dir}" "${root}/bin"
+    tar -xzf "${tmp}/${asset}" -C "${tc_dir}"
+    rm -rf "$tmp"
+
+    ln -sfn "toolchains/v${ver}" "${root}/default"
+    ln -sfn "../default/blood" "${root}/bin/blood"
+    [[ -x "${tc_dir}/blood-dev" ]] && ln -sfn "../default/blood-dev" "${root}/bin/blood-dev"
+}
+
+# Install wgpu-native v29.0.1.1 into /usr/local for GPU Blood apps (evobar, evodesk).
+install_wgpu_native() {
+    local wgpu_ver="29.0.1.1"
+    if [[ -f /usr/local/lib/libwgpu_native.so && -f /usr/local/include/webgpu/wgpu.h ]]; then
+        log "wgpu-native already installed in /usr/local"
+        return 0
+    fi
+    local arch_tag
+    case "$(uname -m)" in
+        x86_64)  arch_tag="linux-x86_64" ;;
+        aarch64) arch_tag="linux-aarch64" ;;
+        *)       echo "Unsupported architecture for wgpu-native: $(uname -m)" >&2; exit 1 ;;
+    esac
+    local url="https://github.com/gfx-rs/wgpu-native/releases/download/v${wgpu_ver}/wgpu-${arch_tag}-release.zip"
+    log "Installing wgpu-native v${wgpu_ver} into /usr/local..."
+    local tmp
+    tmp="$(mktemp -d)"
+    curl -fsSL --retry 3 "$url" -o "${tmp}/wgpu.zip"
+    unzip -q "${tmp}/wgpu.zip" -d "${tmp}/out"
+    sudo install -d /usr/local/lib /usr/local/include/webgpu
+    sudo install -m 0755 "${tmp}/out/lib/libwgpu_native.so" /usr/local/lib/libwgpu_native.so
+    sudo install -m 0644 "${tmp}/out/include/webgpu/webgpu.h" /usr/local/include/webgpu/webgpu.h
+    sudo install -m 0644 "${tmp}/out/include/webgpu/wgpu.h" /usr/local/include/webgpu/wgpu.h
+    sudo ldconfig
+    rm -rf "$tmp"
+}
+
+# Install Clang 19+ wrapper that strips -fno-gnu-inline-asm for pkg/ui Blood builds.
+install_blood_cc() {
+    local cc_dir="${HOME}/.local/libexec"
+    local cc_bin="${cc_dir}/blood-cc"
+    mkdir -p "$cc_dir"
+    cat >"$cc_bin" <<'EOF'
+#!/bin/sh
+args=""
+for a in "$@"; do
+    if [ "$a" != "-fno-gnu-inline-asm" ]; then
+        args="$args
+$a"
+    fi
+done
+# Preserve argument boundaries.
+set --
+while IFS= read -r a; do
+    [ -n "$a" ] || continue
+    set -- "$@" "$a"
+done <<INNER_EOF
+$args
+INNER_EOF
+exec /usr/bin/clang "$@"
+EOF
+    chmod 755 "$cc_bin"
+    export BLOOD_CC="$cc_bin"
+}
+
+# Compile all evoshell Blood release binaries and C desktop bridges into .build/.
+build_evoshell() {
+    log "Building evoshell Blood binaries and C desktop bridges..."
+    export PATH="${HOME}/.blood/bin:${PATH}"
+    export BLOOD_CC="${BLOOD_CC:-${HOME}/.local/libexec/blood-cc}"
+    mkdir -p "${EVOSHELL_ROOT}/.build"
+    (
+        cd "$EVOSHELL_ROOT"
+        blood pkg fetch || true
+        local entry target out
+        for entry in \
+            "bar.main:evobar" \
+            "overlays.main:evodesk" \
+            "lock.main:evolock" \
+            "evoctl.main:evoctl" \
+            "evodash.main:evodash" \
+            "evogit.main:evogit" \
+            "evopanel.main:evopanel" \
+            "evoplayer.main:evoplayer" \
+            "evotop.main:evotop" \
+            "evotop_tui.main:evotop-tui"
+        do
+            target="${entry%%:*}"
+            out="${entry#*:}"
+            log "blood build ${target} -> .build/${out}"
+            blood build --release --lto thin "$target" -o ".build/${out}.tmp"
+            mv -f ".build/${out}.tmp" ".build/${out}"
+        done
+
+        clang -O2 -Wall -Wextra bridges/idle_bridge.c bridges/protocols/ext-idle-notify-v1-protocol.c \
+            -Ibridges/protocols -o .build/evo-idle-bridge.tmp $(pkg-config --cflags --libs wayland-client)
+        mv -f .build/evo-idle-bridge.tmp .build/evo-idle-bridge
+
+        clang -O2 -Wall -Wextra bridges/notify_bridge.c \
+            -o .build/evo-notify-bridge.tmp $(pkg-config --cflags --libs dbus-1)
+        mv -f .build/evo-notify-bridge.tmp .build/evo-notify-bridge
+
+        clang -O2 -Wall -Wextra bridges/polkit_bridge.c \
+            -o .build/evo-polkit-bridge.tmp $(pkg-config --cflags --libs polkit-agent-1)
+        mv -f .build/evo-polkit-bridge.tmp .build/evo-polkit-bridge
+
+        clang -O2 -Wall -Wextra bridges/tray_bridge.c \
+            -o .build/evo-tray-bridge.tmp $(pkg-config --cflags --libs dbus-1)
+        mv -f .build/evo-tray-bridge.tmp .build/evo-tray-bridge
+    )
+}
+
 link_evoshell() {
     log "Linking dotfiles and evoshell..."
     if [[ ! -f "${EVOSHELL_ROOT}/workspace.blood" ]]; then
@@ -396,6 +544,10 @@ main() {
     install_yay
     install_aur_packages
     install_hypr_bin
+    install_blood_toolchain
+    install_wgpu_native
+    install_blood_cc
+    build_evoshell
     link_evoshell
     link_evoplayer
     link_evosync

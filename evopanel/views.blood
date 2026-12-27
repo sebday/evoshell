@@ -54,6 +54,16 @@ priv fn draw_kpi_pair(
     }
 }
 
+@budget(max_heap_allocs: 0)
+pub fn panel_shows_arrow(panel: u8) -> bool {
+    panel != PANEL_EVOSYNC
+        && panel != PANEL_WATCH
+        && panel != PANEL_SECMON
+        && panel != PANEL_DISPLAY
+        && panel != PANEL_BLUETOOTH
+        && panel != PANEL_AUDIO
+}
+
 /// Renders a responsive horizontal KPI strip (wrapping to 2 crisp lines on narrow panes).
 pub fn draw_kpi_strip(mut v: tui.View<Msg>, s: PanelState, inner_w: u16) {
     let n = s.kpis.len()
@@ -64,7 +74,8 @@ pub fn draw_kpi_strip(mut v: tui.View<Msg>, s: PanelState, inner_w: u16) {
     let arrow_c = evotui.title_color(pal, hue, s.focused_section == 0u8)
     let cell_bg = tui.Color.default()
 
-    let est_w: u64 = 2u64
+    let show_arrow = panel_shows_arrow(s.panel)
+    let est_w: u64 = if show_arrow { 2u64 } else { 0u64 }
     for i in 0u64..n {
         let k = s.kpis[i]
         if i > 0u64 { est_w += 2u64 }
@@ -87,7 +98,9 @@ pub fn draw_kpi_strip(mut v: tui.View<Msg>, s: PanelState, inner_w: u16) {
                 let vc = tone_color(pal, k.tone)
                 if i == 0u64 {
                     v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
-                        v.span("▸ ", tui.Style { foreground: arrow_c, background: cell_bg, bold: true })
+                        if show_arrow {
+                            v.span("▸ ", tui.Style { foreground: arrow_c, background: cell_bg, bold: true })
+                        }
                         if k.label.len() > 0u64 {
                             v.span("${k.label} ", tui.Style { foreground: muted, background: cell_bg })
                         }
@@ -107,7 +120,9 @@ pub fn draw_kpi_strip(mut v: tui.View<Msg>, s: PanelState, inner_w: u16) {
                     let vc = tone_color(pal, k.tone)
                     if i == 0u64 {
                         v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
-                            v.span("▸ ", tui.Style { foreground: arrow_c, background: cell_bg, bold: true })
+                            if show_arrow {
+                                v.span("▸ ", tui.Style { foreground: arrow_c, background: cell_bg, bold: true })
+                            }
                             if k.label.len() > 0u64 {
                                 v.span("${k.label} ", tui.Style { foreground: muted, background: cell_bg })
                             }
@@ -290,17 +305,26 @@ pub fn draw_item_row(
     let icon_w: u64 = if item.icon.len() > 0u64 { std.text.str_width(item.icon) + 1u64 } else { 0u64 }
     let iw = inner_w.to_u64()
 
+    let show_arrow = panel_shows_arrow(s.panel)
+    let prefix_w: u64 = if show_arrow { 2u64 } else { 0u64 }
     let right_budget = badge_w + meta_w
+    let left_natural = prefix_w + icon_w + std.text.str_width(item.label)
     let show_meta = item.meta.len() > 0u64 && iw > badge_w + 18u64
     let eff_meta = if show_meta {
-        let meta_cap: u64 = if iw > badge_w + 26u64 { (iw - badge_w) / 3u64 } else { 12u64 }
+        let base_cap: u64 = if iw > badge_w + 26u64 { (iw - badge_w) / 3u64 } else { 12u64 }
+        let slack_cap: u64 = if iw > left_natural + badge_w + 3u64 {
+            iw - left_natural - badge_w - 3u64
+        } else {
+            0u64
+        }
+        let meta_cap = if slack_cap > base_cap { slack_cap } else { base_cap }
         evotui.truncate_width(item.meta, meta_cap)
     } else {
         ""
     }
     let eff_right = badge_w + (if eff_meta.len() > 0u64 { std.text.str_width(eff_meta) + 1u64 } else { 0u64 })
-    let label_cap: u64 = if iw > 3u64 + icon_w + eff_right + 4u64 {
-        iw - 3u64 - icon_w - eff_right
+    let label_cap: u64 = if iw > prefix_w + 1u64 + icon_w + eff_right + 4u64 {
+        iw - (prefix_w + 1u64) - icon_w - eff_right
     } else {
         8u64
     }
@@ -317,6 +341,7 @@ pub fn draw_item_row(
     v.row_keyed("row_${flat_idx}", tui.Box {
         background: row_bg,
         hover_background: hbg,
+        padding: if s.panel == PANEL_WATCH || s.panel == PANEL_BLUETOOTH || s.panel == PANEL_AUDIO { tui.Insets.x(1u8) } else { tui.Insets.zero() },
         width: .Fill,
         height: .Fixed { cells: 1u16 },
         justify: .SpaceBetween,
@@ -326,7 +351,9 @@ pub fn draw_item_row(
         v.on_click(Msg.Select { idx: flat_idx })
 
         v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
-            v.span(if is_sel { "▸ " } else { "  " }, tui.Style { foreground: hue, background: cell_bg, bold: true })
+            if show_arrow {
+                v.span(if is_sel { "▸ " } else { "  " }, tui.Style { foreground: hue, background: cell_bg, bold: true })
+            }
             if item.icon.len() > 0u64 {
                 let ic_col = if item.active { hue } else if item.dim { muted } else { pal.cyan }
                 v.span("${item.icon} ", tui.Style { foreground: ic_col, background: cell_bg, bold: item.active })
@@ -579,20 +606,10 @@ pub fn paint_braille_chart(mut g: terminal.Grid, area: ui.tokens.Area, s: PanelS
     if s.chart_split && s.chart_secondary.len() > 0u64 && eff_h >= 2u64 {
         let (p_lo, p_hi) = compute_series_bounds(s.chart_primary, s.chart_min, s.chart_max)
         let (s_lo, s_hi) = compute_series_bounds(s.chart_secondary, 0.0, 0.0)
-        if eff_h == 2u64 {
-            paint_area_region(mut g, ax, ay, eff_w, 1u64, s.chart_primary, p_lo, p_hi, pri_col, pal.bg, grid_col, false)
-            paint_area_region(mut g, ax, ay + 1u64, eff_w, 1u64, s.chart_secondary, s_lo, s_hi, sec_col, pal.bg, grid_col, true)
-            return
-        }
-        let up_h = (eff_h - 1u64 + 1u64) / 2u64
-        let lo_h = eff_h - 1u64 - up_h
-        let div_y = ay + up_h
+        let up_h = (eff_h + 1u64) / 2u64
+        let lo_h = eff_h - up_h
         paint_area_region(mut g, ax, ay, eff_w, up_h, s.chart_primary, p_lo, p_hi, pri_col, pal.bg, grid_col, false)
-        let div_st = terminal.style_fg_bg(pal.border.to_term(), pal.bg.to_term())
-        for cx in 0u64..eff_w {
-            evotui.put_scalar_safe(mut g, ax + cx, div_y, 0x2500u32, div_st)
-        }
-        paint_area_region(mut g, ax, div_y + 1u64, eff_w, lo_h, s.chart_secondary, s_lo, s_hi, sec_col, pal.bg, grid_col, true)
+        paint_area_region(mut g, ax, ay + up_h, eff_w, lo_h, s.chart_secondary, s_lo, s_hi, sec_col, pal.bg, grid_col, true)
         return
     }
 
@@ -601,6 +618,48 @@ pub fn paint_braille_chart(mut g: terminal.Grid, area: ui.tokens.Area, s: PanelS
 }
 
 // ---- Shared Fieldset Border Painters (NO `? help` notch!) ----
+
+/// Appends ` · ← Esc` to a panel body fieldset title whenever drilled down (`subview_depth > 0`),
+/// truncating only the base title if needed so `← Esc` and the right summary stay visible.
+pub fn panel_body_notch_title(
+    decl: tui.engine.Decl,
+    laid: tui.engine.Laid,
+    key: str,
+    hotkey_num: u64,
+    base_title: str,
+    right: str,
+    subview_depth: u8,
+) -> str {
+    if subview_depth == 0u8 || base_title.ends_with("← Esc") {
+        return base_title.clone()
+    }
+    let suffix = " · ← Esc"
+    let suffix_w = std.text.str_width(suffix)
+    match evotui.find_keyed_node(decl, key) {
+        .Some(node) => {
+            let (_ix, _iy, area, _vis) = tui.engine.node_bounds(decl, laid, node)
+            let aw = area.w.to_u64()
+            let hk_w = std.text.str_width(evotui.superscript_digit(hotkey_num))
+            let avail_total: u64 = if aw > 8u64 + hk_w { aw - 8u64 - hk_w } else { 0u64 }
+            let right_res: u64 = if right.len() > 0u64 { evotui.notch_width("", right) + 2u64 } else { 0u64 }
+            let target_w: u64 = if right_res > 0u64 && avail_total > right_res + suffix_w + 6u64 {
+                avail_total - right_res
+            } else {
+                avail_total
+            }
+            if target_w > suffix_w + 2u64 {
+                let cap = target_w - suffix_w
+                let trimmed = evotui.truncate_width(base_title, cap)
+                "${trimmed}${suffix}"
+            } else if avail_total >= 5u64 {
+                "← Esc"
+            } else {
+                base_title.clone()
+            }
+        },
+        .None => "${base_title.clone()}${suffix}",
+    }
+}
 
 /// Paints a coloured rounded fieldset top border notch with superscript hotkey (`¹`/`²`) and right summary.
 pub fn paint_section_fieldset(
@@ -632,20 +691,41 @@ pub fn paint_section_fieldset(
     )
 }
 
-/// Paints bottom-right keybind cues on a rounded fieldset border (never `? help`).
-pub fn paint_footer_cues(
+/// Scroll-aware hit test returning the flat row index inside `panel_scroll` at `(col, row)`.
+pub fn hit_scroll_row_index(
     decl: tui.engine.Decl,
     laid: tui.engine.Laid,
-    mut grid: terminal.Grid,
-    key: str,
-    cues: str,
-    hue: tui.Color,
-    focused: bool,
-    pal: evotui.TuiPalette,
-) {
-    if cues.len() == 0u64 { return }
-    let bc = evotui.border_color(pal, hue, focused)
-    let _ = evotui.paint_right_notch(decl, laid, mut grid, key, true, cues, bc, evotui.muted_text(pal), pal.bg)
+    s: PanelState,
+    col: i16,
+    row: i16,
+) -> Option<u64> {
+    if col < 0i16 || row < 0i16 {
+        return .None
+    }
+    let n = total_row_count(s)
+    if n == 0u64 {
+        return .None
+    }
+    match evotui.find_keyed_node(decl, "panel_scroll") {
+        .Some(node) => {
+            if node >= laid.inner.len() {
+                return .None
+            }
+            let area = laid.inner[node]
+            let c = col.to_u64()
+            let r = row.to_u64()
+            let ax = area.x.to_u64()
+            let ay = area.y.to_u64()
+            let aw = area.w.to_u64()
+            let ah = area.h.to_u64()
+            if aw == 0u64 || ah == 0u64 || c < ax || c >= ax + aw || r < ay || r >= ay + ah {
+                return .None
+            }
+            let idx = s.scroll.to_u64() + (r - ay)
+            if idx < n { .Some(idx) } else { .None }
+        },
+        .None => .None,
+    }
 }
 
 // ---- Default `evogit`-Grade Two-Section Panel Layout ----
@@ -690,7 +770,7 @@ pub fn draw_default_panel(s: PanelState, mut v: tui.View<Msg>) {
                 }
                 if s.meter_show {
                     if s.kpis.len() > 0u64 {
-                        v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: pal.bg })
+                        v.spacer(.Fill, .Fixed { cells: 1u16 })
                     }
                     draw_meter_bar(mut v, s, inner_w)
                 }
@@ -703,18 +783,18 @@ pub fn draw_default_panel(s: PanelState, mut v: tui.View<Msg>) {
                         3u16
                     }
                     if s.kpis.len() > 0u64 || s.meter_show {
-                        v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: pal.bg })
+                        v.spacer(.Fill, .Fixed { cells: 1u16 })
                     }
                     draw_braille_chart_canvas(mut v, s, ch)
                 }
                 if s.actions.len() > 0u64 {
                     if s.kpis.len() > 0u64 || s.meter_show || s.chart_primary.len() > 1u64 {
-                        v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: pal.bg })
+                        v.spacer(.Fill, .Fixed { cells: 1u16 })
                     }
                     draw_action_chips(mut v, s, inner_w)
                 }
                 if s.input_active {
-                    v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: pal.bg })
+                    v.spacer(.Fill, .Fixed { cells: 1u16 })
                     draw_input_bar(mut v, s, inner_w)
                 }
             }
@@ -772,7 +852,7 @@ pub fn draw_default_panel(s: PanelState, mut v: tui.View<Msg>) {
                         for si in 0u64..s.sections.len() {
                             let sec = s.sections[si]
                             if si > 0u64 {
-                                v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: pal.bg })
+                                v.spacer(.Fill, .Fixed { cells: 1u16 })
                             }
                             if s.sections.len() > 1u64 && sec.title.len() > 0u64 {
                                 let sh = tone_color(pal, sec.hue_tone)
@@ -821,13 +901,11 @@ pub fn paint_default_fieldsets(
     if show_hdr {
         paint_section_fieldset(decl, laid, mut grid, "panel_header", 1u64, s.title.clone(), sub_right.clone(), hue, s.focused_section == 0u8, pal)
         if hdr_only {
-            let cues = if s.status.len() > 0u64 { s.status.clone() } else { "r sync · q quit" }
-            paint_footer_cues(decl, laid, mut grid, "panel_header", cues, hue, s.focused_section == 0u8, pal)
             return
         }
     }
 
-    let body_title = if s.sections.len() > 0u64 && s.sections[0u64].title.len() > 0u64 {
+    let raw_body_title = if s.sections.len() > 0u64 && s.sections[0u64].title.len() > 0u64 {
         s.sections[0u64].title.clone()
     } else if !show_hdr {
         s.title.clone()
@@ -844,10 +922,9 @@ pub fn paint_default_fieldsets(
     }
     let body_hk: u64 = if show_hdr { 2u64 } else { 1u64 }
     let body_focused = if show_hdr { s.focused_section == 1u8 } else { true }
+    let body_title = panel_body_notch_title(decl, laid, "panel_body", body_hk, raw_body_title, body_right.clone(), s.subview_depth)
 
     paint_section_fieldset(decl, laid, mut grid, "panel_body", body_hk, body_title, body_right, body_hue, body_focused, pal)
-    let cues = if s.status.len() > 0u64 { s.status.clone() } else { "Enter select · r sync · q quit" }
-    paint_footer_cues(decl, laid, mut grid, "panel_body", cues, body_hue, body_focused, pal)
 }
 
 // ---- Master View, Fieldset & Canvas Dispatchers ----
@@ -900,7 +977,8 @@ pub fn paint_panel_canvases(
     paint_panel_fieldset(decl, laid, mut grid, s)
 }
 
-/// Resolves clicks on top fieldset border notches (`panel_header` -> section 0, `panel_body` -> section 1).
+/// Resolves clicks on top fieldset border notches (`panel_header` -> section 0, `panel_body` -> section 1,
+/// or `Msg.Back` when clicking `panel_body` while drilled into a subview).
 pub fn hit_panel_fieldset_msg(
     decl: tui.engine.Decl,
     laid: tui.engine.Laid,
@@ -908,15 +986,36 @@ pub fn hit_panel_fieldset_msg(
     col: i16,
     row: i16,
 ) -> Option<Msg> {
-    if evotui.top_left_hit(decl, laid, evotui.NotchText { key: "panel_header", hotkey: "¹", left: s.title.clone(), right: s.subtitle.clone() }).contains_i16(col, row) {
+    if s.panel == PANEL_SECMON {
+        let hdr_l = evotui.NotchText { key: "panel_header", hotkey: "¹", left: "Security", right: SECMON_AGENT_ICON }
+        if evotui.top_left_hit(decl, laid, hdr_l).contains_i16(col, row) {
+            return .Some(Msg.RunAction { id: "secmon-report" })
+        }
+        let hdr_r = evotui.NotchText { key: "panel_header", hotkey: "¹", left: "Security", right: SECMON_AGENT_ICON }
+        if evotui.top_right_hit(decl, laid, hdr_r).contains_i16(col, row) {
+            return .Some(Msg.RunAction { id: "secmon-agent" })
+        }
+    } else if evotui.top_left_hit(decl, laid, evotui.NotchText { key: "panel_header", hotkey: "¹", left: s.title.clone(), right: s.subtitle.clone() }).contains_i16(col, row) {
         return .Some(Msg.FocusSection { idx: 0u8 })
     }
-    let body_title = if s.sections.len() > 0u64 && s.sections[0u64].title.len() > 0u64 {
+    let raw_body_title = if s.sections.len() > 0u64 && s.sections[0u64].title.len() > 0u64 {
         s.sections[0u64].title.clone()
     } else {
         "Items"
     }
-    if evotui.top_left_hit(decl, laid, evotui.NotchText { key: "panel_body", hotkey: "²", left: body_title, right: "" }).contains_i16(col, row) {
+    let body_right = if s.panel == PANEL_EVOSYNC || s.panel == PANEL_SECMON {
+        ""
+    } else if s.sections.len() > 0u64 && s.sections[0u64].subtitle.len() > 0u64 {
+        s.sections[0u64].subtitle.clone()
+    } else {
+        let cnt = total_row_count(s)
+        if cnt > 0u64 { "${cnt}" } else { "" }
+    }
+    let body_title = panel_body_notch_title(decl, laid, "panel_body", 2u64, raw_body_title, body_right.clone(), s.subview_depth)
+    if evotui.top_left_hit(decl, laid, evotui.NotchText { key: "panel_body", hotkey: "²", left: body_title, right: body_right }).contains_i16(col, row) {
+        if s.subview_depth > 0u8 {
+            return .Some(Msg.Back)
+        }
         return .Some(Msg.FocusSection { idx: 1u8 })
     }
     .None

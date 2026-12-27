@@ -11,17 +11,6 @@ priv fn clamp01(v: f64) -> f64 {
     v
 }
 
-@budget(max_heap_allocs: 0)
-priv fn popcount_u8(m: u8) -> u64 {
-    let x = m
-    let n: u64 = 0u64
-    while x != 0u8 {
-        n += (x & 1u8).to_u64()
-        x = x >> 1u8
-    }
-    n
-}
-
 /// Computes dynamic `(floor, peak_max)` across non-zero track waveform peaks so
 /// even compressed or quiet tracks render a sculpted silhouette.
 priv fn wave_dynamic_range(wave: Vec<i64>) -> (f64, f64) {
@@ -82,7 +71,7 @@ pub fn sample_wave_profile(s: Model, sub_w: u64) -> Vec<f64> {
                 s.wave[lo].to_f64() * (1.0 - frac) + s.wave[hi].to_f64() * frac
             }
             let norm = clamp01((raw - w_lo) / w_span)
-            base_amp = clamp01(0.08 + 0.92 * std.f64.pow(norm, 1.15))
+            base_amp = clamp01(0.08 + 0.92 * std.f64.pow(norm, 0.90))
         } else if s.state == PlayState.Playing && vn > 0u64 {
             if vn == 1u64 {
                 base_amp = clamp01(s.viz[0u64])
@@ -124,10 +113,11 @@ priv fn sample_viz_inside_wave(s: Model, sub_w: u64, wave_prof: Vec<f64>, has_wa
             clamp01(s.viz[lo]) * (1.0 - frac) + clamp01(s.viz[hi]) * frac
         }
         let shaped = std.f64.pow(v_raw, 0.78)
+        let cap = if has_wave { wave_prof[sx] * 0.85 } else { 1.0 }
         let clipped = if shaped < 0.03 {
             0.0
-        } else if has_wave && shaped > wave_prof[sx] {
-            wave_prof[sx]
+        } else if shaped > cap {
+            cap
         } else {
             shaped
         }
@@ -137,18 +127,36 @@ priv fn sample_viz_inside_wave(s: Model, sub_w: u64, wave_prof: Vec<f64>, has_wa
 }
 
 @budget(max_heap_allocs: 0)
+priv fn popcount_u8(m: u8) -> u64 {
+    let x = m
+    let n: u64 = 0u64
+    while x != 0u8 {
+        n += (x & 1u8).to_u64()
+        x = x >> 1u8
+    }
+    n
+}
+
+@budget(max_heap_allocs: 0)
+priv fn braille_reach(amp: f64, mid_sub: u64) -> u64 {
+    if amp <= 0.0 {
+        return 0u64
+    }
+    let r = (amp * mid_sub.to_f64() + 0.35).to_u64()
+    if r == 0u64 && amp > 0.02 {
+        1u64
+    } else if r > mid_sub {
+        mid_sub
+    } else {
+        r
+    }
+}
+
+@budget(max_heap_allocs: 0)
 priv fn braille_dot_filled(amp: f64, gy: u64, sub_h: u64, mid_sub: u64, mirrored: bool) -> bool {
     if amp <= 0.0 { return false }
     if mirrored {
-        let reach_f = amp * mid_sub.to_f64() + 0.35
-        let reach = reach_f.to_u64()
-        let r_clamped = if reach == 0u64 && amp > 0.02 {
-            1u64
-        } else if reach > mid_sub {
-            mid_sub
-        } else {
-            reach
-        }
+        let r_clamped = braille_reach(amp, mid_sub)
         if gy < mid_sub {
             (mid_sub - 1u64 - gy) < r_clamped
         } else {
@@ -167,10 +175,12 @@ priv fn braille_dot_filled(amp: f64, gy: u64, sub_h: u64, mid_sub: u64, mirrored
     }
 }
 
-/// Paints a two-layer audio waveform + live solid-bar spectrum canvas onto `pal.bg`:
-/// - Base layer: the fixed track waveform rendered as delicate muted gray 2x4 Braille dots.
-/// - Live viz layer: when playing, solid 8-level vertical bars (`▁`..`█` upper, inverted mirrored
-///   reflection lower) punch vividly *inside* the fixed gray waveform silhouette in `pal.accent` -> `pal.cyan`.
+/// Paints a two-layer 2x4 Braille audio waveform + live glowing Braille spectrum onto `pal.bg`:
+/// - Base layer: the fixed track waveform rendered as muted gray 2x4 Braille dots.
+/// - Live viz layer: uses the exact same 2x4 Braille dot grid (`viz_mask & wave_mask`) so the
+///   live spectrum illuminates the waveform's own dots from the center outward in vivid
+///   `pal.accent` -> `pal.cyan` -> luminous crest, with smooth sub-cell edge blending, zero
+///   dead space, and exact overlap that never draws outside the backing waveform.
 /// - Active playhead column (`cx == playhead`) renders a crisp vertical cursor in `pal.yellow`.
 pub fn paint_wave_canvas(mut g: terminal.Grid, area: ui.tokens.Area, s: Model) {
     let w = area.w.to_u64()
@@ -212,15 +222,13 @@ pub fn paint_wave_canvas(mut g: terminal.Grid, area: ui.tokens.Area, s: Model) {
     let dot_col = evotui.mix_color(pal.bg, pal.border, 0.55)
     let dot_st = terminal.style_fg_bg(dot_col.to_term(), term_bg)
     let head_st = tui.to_term_style(pal.yellow, pal.bg, 1u16)
-    let gray_played_hi = evotui.mix_color(pal.bg, pal.muted, 0.68)
-    let gray_played_lo = evotui.mix_color(pal.bg, pal.muted, 0.42)
-    let gray_unplayed_hi = evotui.mix_color(pal.bg, pal.muted, 0.46)
-    let gray_unplayed_lo = evotui.mix_color(pal.bg, pal.faint, 0.34)
+    let gray_played_hi = evotui.mix_color(pal.bg, pal.muted, 0.56)
+    let gray_played_lo = evotui.mix_color(pal.bg, pal.muted, 0.36)
+    let gray_unplayed_hi = evotui.mix_color(pal.bg, pal.muted, 0.38)
+    let gray_unplayed_lo = evotui.mix_color(pal.bg, pal.faint, 0.28)
     let mirrored = eff_h >= 2u64
     let mid_sub = sub_h / 2u64
     let mid_row = eff_h / 2u64
-    let upper_rows: u64 = if mirrored { mid_row } else { eff_h }
-    let lower_rows: u64 = if mirrored { eff_h - mid_row } else { 0u64 }
 
     let cy: u64 = 0u64
     while cy < eff_h {
@@ -232,20 +240,20 @@ pub fn paint_wave_canvas(mut g: terminal.Grid, area: ui.tokens.Area, s: Model) {
         } else {
             0.85
         }
-        let is_lower_half = mirrored && (cy >= mid_row)
+        let is_lower_half = mirrored && (cy > mid_row || (eff_h % 2u64 == 0u64 && cy == mid_row))
         let base_played_col = if is_lower_half { gray_played_lo } else { gray_played_hi }
         let base_unplayed_col = if is_lower_half { gray_unplayed_lo } else { gray_unplayed_hi }
         let played_gray_st = terminal.style_fg_bg(base_played_col.to_term(), term_bg)
         let unplayed_gray_st = terminal.style_fg_bg(base_unplayed_col.to_term(), term_bg)
 
-        // Vivid solid spectrum gradient: accent at center -> cyan mid -> bright highlight on outer peaks
-        let upper_grad = if dist_t < 0.6 {
-            evotui.mix_color(pal.accent, pal.cyan, dist_t / 0.6)
+        // Vivid glowing Braille spectrum gradient: accent core -> bright cyan -> crisp fg crest
+        let upper_grad = if dist_t < 0.55 {
+            evotui.mix_color(pal.accent, pal.cyan, dist_t / 0.55)
         } else {
-            evotui.mix_color(pal.cyan, pal.fg, (dist_t - 0.6) * 0.55)
+            evotui.mix_color(pal.cyan, pal.fg, (dist_t - 0.55) * 0.70)
         }
         let viz_col = if is_lower_half {
-            evotui.mix_color(pal.bg, upper_grad, 0.72)
+            evotui.mix_color(pal.bg, upper_grad, 0.78)
         } else {
             upper_grad
         }
@@ -258,68 +266,46 @@ pub fn paint_wave_canvas(mut g: terminal.Grid, area: ui.tokens.Area, s: Model) {
                 continue
             }
 
-            // Compute live solid-bar fill (0..8 eighths) inside this cell for the mirrored viz
-            let v_cell = (viz_prof[cx * 2u64] + viz_prof[cx * 2u64 + 1u64]) * 0.5
-            let viz_eighths: u64 = 0u64
-            if v_cell > 0.02 {
-                if !is_lower_half && upper_rows > 0u64 {
-                    let total_e = (v_cell * (upper_rows * 8u64).to_f64() + 0.5).to_u64()
-                    let row_from_mid = upper_rows - 1u64 - cy
-                    let row_lo = row_from_mid * 8u64
-                    if total_e > row_lo {
-                        let rem = total_e - row_lo
-                        viz_eighths = if rem > 8u64 { 8u64 } else { rem }
-                    }
-                } else if is_lower_half && lower_rows > 0u64 {
-                    // Reflection slightly tighter (85%) than upper bars for crisp visual weight
-                    let total_e = (v_cell * 0.85 * (lower_rows * 8u64).to_f64() + 0.5).to_u64()
-                    let row_from_mid = cy - mid_row
-                    let row_lo = row_from_mid * 8u64
-                    if total_e > row_lo {
-                        let rem = total_e - row_lo
-                        viz_eighths = if rem > 8u64 { 8u64 } else { rem }
-                    }
-                }
-            }
-
-            if viz_eighths > 0u64 {
-                let hot_col = if !is_lower_half && v_cell > 0.72 {
-                    evotui.mix_color(viz_col, pal.fg, (v_cell - 0.72) * 0.65)
-                } else {
-                    viz_col
-                }
-                let hot_t = hot_col.to_term()
-                if viz_eighths >= 8u64 {
-                    evotui.put_scalar_safe(mut g, ax + cx, ay + cy, 0x2588u32, terminal.style_fg_bg(hot_t, term_bg))
-                } else if !is_lower_half {
-                    // Upper half grows UP from bottom of cell: ▁..▇ (0x2581..0x2587)
-                    let cp = 0x2580u32 + viz_eighths.to_u32()
-                    evotui.put_scalar_safe(mut g, ax + cx, ay + cy, cp, terminal.style_fg_bg(hot_t, term_bg))
-                } else {
-                    // Lower half grows DOWN from top of cell: invert fg=bg, bg=hot using bottom mask (8 - eighths)
-                    let mask_e = 8u64 - viz_eighths
-                    let cp = 0x2580u32 + mask_e.to_u32()
-                    evotui.put_scalar_safe(mut g, ax + cx, ay + cy, cp, terminal.style_fg_bg(term_bg, hot_t))
-                }
-                cx += 1u64
-                continue
-            }
-
-            // Backing fixed gray Braille waveform silhouette wherever live viz doesn't reach
             let wave_mask: u8 = 0u8
+            let viz_mask: u8 = 0u8
             for dx in 0u64..2u64 {
                 let w_amp = wave_prof[cx * 2u64 + dx]
+                let v_amp = viz_prof[cx * 2u64 + dx]
                 for dy in 0u64..4u64 {
                     let gy = cy * 4u64 + dy
-                    if braille_dot_filled(w_amp, gy, sub_h, mid_sub, mirrored) {
-                        wave_mask = wave_mask | evotui.braille_dot_bit(dx, dy)
+                    let bit = evotui.braille_dot_bit(dx, dy)
+                    let in_wave = braille_dot_filled(w_amp, gy, sub_h, mid_sub, mirrored)
+                    if in_wave {
+                        wave_mask = wave_mask | bit
+                    }
+                    if v_amp > 0.02 && braille_dot_filled(v_amp, gy, sub_h, mid_sub, mirrored) {
+                        if !has_wave || in_wave {
+                            viz_mask = viz_mask | bit
+                        }
                     }
                 }
             }
 
-            if wave_mask != 0u8 {
-                let st = if has_pos && cx < playhead_col { played_gray_st } else { unplayed_gray_st }
-                evotui.put_braille_mask(mut g, ax + cx, ay + cy, wave_mask, st)
+            let paint_mask = if has_wave { wave_mask } else { viz_mask }
+            if paint_mask != 0u8 {
+                let gray_c = if has_pos && cx < playhead_col { base_played_col } else { base_unplayed_col }
+                if viz_mask != 0u8 {
+                    let w_cnt = popcount_u8(paint_mask)
+                    let v_cnt = popcount_u8(viz_mask)
+                    let frac = if w_cnt > 0u64 { clamp01(v_cnt.to_f64() / w_cnt.to_f64()) } else { 1.0 }
+                    let v_cell = (viz_prof[cx * 2u64] + viz_prof[cx * 2u64 + 1u64]) * 0.5
+                    let peak_c = if !is_lower_half && v_cell > 0.65 {
+                        evotui.mix_color(viz_col, pal.fg, (v_cell - 0.65) * 0.85)
+                    } else {
+                        viz_col
+                    }
+                    let lit_c = evotui.mix_color(gray_c, peak_c, 0.42 + 0.58 * frac)
+                    let lit_st = tui.to_term_style(lit_c, pal.bg, if frac >= 0.5 { 1u16 } else { 0u16 })
+                    evotui.put_braille_mask(mut g, ax + cx, ay + cy, paint_mask, lit_st)
+                } else {
+                    let st = if has_pos && cx < playhead_col { played_gray_st } else { unplayed_gray_st }
+                    evotui.put_braille_mask(mut g, ax + cx, ay + cy, paint_mask, st)
+                }
             } else if cy == mid_row && (cx % 2u64 == 0u64) {
                 evotui.put_scalar_safe(mut g, ax + cx, ay + cy, 0x00B7u32, dot_st)
             } else {
@@ -393,16 +379,7 @@ priv fn now_panel_title(s: Model) -> str {
     if t.len() == 0u64 {
         return "nothing playing"
     }
-    let out = t
-    let a = sanitize_inline(s.artist)
-    if a.len() > 0u64 {
-        out = "${out} · ${a}"
-    }
-    let y = sanitize_inline(s.year)
-    if y.len() > 0u64 {
-        out = "${out} · ${y}"
-    }
-    out
+    t
 }
 
 priv fn paint_col_notch_if_fits(
@@ -479,7 +456,7 @@ priv fn paint_list_panel_fieldset(
                     let min_col_x = left_end + 1u64
 
                     // Paint column headers directly in the top border above each track column
-                    if !showing_index(s) && list_len(s) > 0 && inner_w >= 20u64 {
+                    if s.view != ViewTab.Settings && !showing_index(s) && list_len(s) > 0 && inner_w >= 20u64 {
                         let hdr_c = pal.muted
                         let cur_max = right_limit
                         if max_right >= 5u64 {
@@ -501,16 +478,8 @@ priv fn paint_list_panel_fieldset(
     }
     evotui.restore_clip(mut g, saved)
 
-    // Bottom-right scroll position & track summary
-    let total = list_len(s)
-    let sum_txt = list_panel_summary(s)
-    let footer_right = if total > 0 && sum_txt.len() > 0u64 {
-        "${s.sel + 1}/${total} · ${sum_txt}"
-    } else if total > 0 {
-        "${s.sel + 1}/${total}"
-    } else {
-        sum_txt
-    }
+    // Bottom-right scroll position & track summary (e.g. `35/1774 tracks 473h 38m`)
+    let footer_right = list_panel_footer(s)
     let _ = evotui.paint_right_notch(decl, laid, mut g, "list_panel", true, footer_right, border_c, evotui.muted_text(pal), pal.bg)
 }
 
@@ -522,11 +491,33 @@ priv fn sum_track_seconds(tracks: Vec<TrackRow>) -> f64 {
     total
 }
 
-priv fn tracks_duration_summary(cnt: i64, secs: f64) -> str {
-    if secs > 0.0 {
-        "${cnt} tracks · ${long_clock(secs)}"
+priv fn list_panel_footer(s: Model) -> str {
+    if s.view == ViewTab.Settings && !is_search_active(s) {
+        let eq_s = if s.eq_enabled { "EQ ON" } else { "EQ OFF" }
+        let flt_s = if s.liked_only { "Only Likes" } else { "All Tracks" }
+        return "${eq_s} · ${flt_s}"
+    }
+    let total = list_len(s)
+    if showing_index(s) {
+        let noun = if s.view == ViewTab.Playlists { "playlists" } else { "genres" }
+        if total > 0 {
+            return "${s.sel + 1}/${total} ${noun}"
+        }
+        return "0 ${noun}"
+    }
+    let secs = if s.view == ViewTab.Queue && s.open_name.len() == 0u64 && !is_search_active(s) && s.queue_seconds > 0.0 {
+        s.queue_seconds
     } else {
-        "${cnt} tracks"
+        sum_track_seconds(s.tracks)
+    }
+    if total > 0 {
+        if secs > 0.0 {
+            "${s.sel + 1}/${total} tracks ${long_clock(secs)}"
+        } else {
+            "${s.sel + 1}/${total} tracks"
+        }
+    } else {
+        "0 tracks"
     }
 }
 
@@ -545,22 +536,7 @@ priv fn list_panel_title(s: Model) -> str {
         .Playlists => "Playlists",
         .Genres => "Genres",
         .Mixes => "Mixes",
-    }
-}
-
-priv fn list_panel_summary(s: Model) -> str {
-    if is_search_active(s) || s.open_name.len() > 0u64 {
-        return tracks_duration_summary(s.tracks.len().to_i64(), sum_track_seconds(s.tracks))
-    }
-    match s.view {
-        .Queue => {
-            let cnt = if s.queue_count > 0 { s.queue_count } else { s.tracks.len().to_i64() }
-            let secs = if s.queue_seconds > 0.0 { s.queue_seconds } else { sum_track_seconds(s.tracks) }
-            tracks_duration_summary(cnt, secs)
-        },
-        .Playlists => "${s.index_rows.len()} playlists",
-        .Genres => "${s.index_rows.len()} genres",
-        .Mixes => tracks_duration_summary(s.tracks.len().to_i64(), sum_track_seconds(s.tracks)),
+        .Settings => "Settings · ← Esc",
     }
 }
 
@@ -601,6 +577,8 @@ pub fn paint_all_canvases(decl: tui.engine.Decl, laid: tui.engine.Laid, mut grid
         }
         if slot.tag == CANVAS_WAVE {
             paint_wave_canvas(mut g, area, s)
+        } else if slot.tag == CANVAS_EQ {
+            paint_eq_canvas(mut g, area, s)
         }
     }
     paint_termui_fieldsets(decl, laid, mut grid, s)
@@ -791,7 +769,7 @@ pub fn hit_fieldset_msg(
     if fieldset_top_notch_hit(decl, laid, "now_panel", col, row) {
         return .Some(Msg.Toggle)
     }
-    if (s.open_name.len() > 0u64 || is_search_active(s)) && fieldset_top_notch_hit(decl, laid, "list_panel", col, row) {
+    if (s.view == ViewTab.Settings || s.open_name.len() > 0u64 || is_search_active(s)) && fieldset_top_notch_hit(decl, laid, "list_panel", col, row) {
         return .Some(Msg.Back)
     }
     .None
