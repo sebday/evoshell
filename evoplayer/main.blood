@@ -84,7 +84,7 @@ pub fn map_terminal_event(s: Model, ev: terminal.Event) -> Option<Msg> {
                 if has_ctrl || has_alt {
                     return .None
                 }
-                if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER || evotui.is_help_key(code, has_shift) {
+                if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER || code == 104u32 || evotui.is_help_key(code, has_shift) {
                     return .Some(Msg.CloseHelp)
                 }
                 if code == 113u32 || code == 81u32 {
@@ -146,14 +146,14 @@ pub fn map_terminal_event(s: Model, ev: terminal.Event) -> Option<Msg> {
             }
 
             if code == 113u32 || code == 81u32 { return .Some(Msg.Quit) }
-            if evotui.is_help_key(code, has_shift) { return .Some(Msg.ToggleHelp) }
+            if code == 104u32 || evotui.is_help_key(code, has_shift) { return .Some(Msg.ToggleHelp) }
+            if code == 115u32 && !has_shift { return .Some(Msg.ToggleSettings) }
             if code == terminal.KEY_ESCAPE { return .Some(Msg.Back) }
             if code == 47u32 { return .Some(Msg.OpenSearch) }
             if code == 32u32 { return .Some(Msg.Toggle) }
 
             // Settings page EQ fader navigation (←/→ select fader, ↑/↓/j/k adjust)
             if s.view == ViewTab.Settings && !is_search_active(s) {
-                if code == 104u32 { return .Some(Msg.ToggleSettings) }
                 if code == terminal.KEY_LEFT { return .Some(Msg.EqSelectFader { index: if s.eq_sel > 0 { s.eq_sel - 1 } else { 0 } }) }
                 if code == terminal.KEY_RIGHT { return .Some(Msg.EqSelectFader { index: if s.eq_sel < 11 { s.eq_sel + 1 } else { 11 } }) }
                 if code == terminal.KEY_UP || code == 107u32 { return .Some(Msg.EqStepFader { delta: 1 }) }
@@ -166,11 +166,8 @@ pub fn map_terminal_event(s: Model, ev: terminal.Event) -> Option<Msg> {
             let v_step = if showing_index(s) { index_grid_cols(s.cols) } else { 1 }
             if code == 106u32 || code == terminal.KEY_DOWN { return .Some(Msg.StepSel { delta: v_step }) }
             if code == 107u32 || code == terminal.KEY_UP { return .Some(Msg.StepSel { delta: -v_step }) }
-            if showing_index(s) && (code == terminal.KEY_LEFT || code == 104u32) {
+            if showing_index(s) && code == terminal.KEY_LEFT {
                 return .Some(Msg.StepSel { delta: -1 })
-            }
-            if !showing_index(s) && code == 104u32 {
-                return .Some(Msg.ToggleSettings)
             }
             if showing_index(s) && code == terminal.KEY_RIGHT {
                 return .Some(Msg.StepSel { delta: 1 })
@@ -210,7 +207,7 @@ pub fn map_terminal_event(s: Model, ev: terminal.Event) -> Option<Msg> {
             if code == 110u32 { return .Some(Msg.Next) }
             if code == 112u32 { return .Some(Msg.Prev) }
             if code == 108u32 { return .Some(Msg.Like) }
-            if code == 115u32 { return .Some(Msg.Shuffle) }
+            if code == 122u32 || code == 83u32 || (code == 115u32 && has_shift) { return .Some(Msg.Shuffle) }
             if code == 114u32 { return .Some(Msg.Repeat) }
             if code == 45u32 { return .Some(Msg.VolDown) }
             if code == 61u32 || code == 43u32 { return .Some(Msg.VolUp) }
@@ -459,6 +456,33 @@ priv fn sync_liked_rows(mut s: Model, path: str, liked: bool) {
             s.tracks[i].liked = liked
         }
     }
+}
+
+priv fn apply_pasted_text(mut s: Model, pasted: str) -> bool {
+    if pasted.len() == 0u64 {
+        return false
+    }
+    if s.tag_open {
+        return tag_push_paste(mut s, pasted)
+    }
+    if s.search_focus {
+        let cleaned = sanitize_inline(pasted).trim()
+        if detect_media_url_kind(cleaned).len() > 0u64 {
+            s.query = cleaned
+            return true
+        }
+        return search_push_paste(mut s, pasted)
+    }
+    if !s.help_open {
+        let cleaned = sanitize_inline(pasted).trim()
+        if detect_media_url_kind(cleaned).len() > 0u64 {
+            s.search_focus = true
+            s.query = cleaned
+            s.art_dirty = true
+            return true
+        }
+    }
+    false
 }
 
 priv fn handle_msg(mut s: Model, move msg: Msg) -> tui.Action needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -787,7 +811,9 @@ priv fn handle_msg(mut s: Model, move msg: Msg) -> tui.Action needs { std.sys.Un
                 params.push("import", std.json.Value.Bool(true))
                 let resp = call_daemon(s.socket, "job.download", params.finish())
                 if resp.ok {
-                    let _ = poll_settings_job(mut s)
+                    s.job_status = "running"
+                    s.job_name = "download-url"
+                    s.job_error = ""
                     s.status_msg = if url_kind == "youtube" { "↓ Downloading YouTube…" } else { "↓ Downloading SoundCloud…" }
                     s.error = ""
                 } else {
@@ -1326,40 +1352,25 @@ pub fn run_tui() -> u8 needs {
                         let rx = rt.rx.view_of()
                         if off <= rx.len() && slen <= rx.len() - off {
                             let pasted = std.text.from_utf8_lossy(rx[off..off + slen])
-                            if mut_state.tag_open {
-                                if tag_push_paste(mut mut_state, pasted) {
-                                    need_render = true
-                                }
-                            } else if mut_state.search_focus {
-                                let cleaned = sanitize_inline(pasted).trim()
-                                if detect_media_url_kind(cleaned).len() > 0u64 {
-                                    mut_state.query = cleaned
-                                    need_render = true
-                                } else if search_push_paste(mut mut_state, pasted) {
-                                    need_render = true
-                                }
-                            } else if !mut_state.help_open {
-                                let cleaned = sanitize_inline(pasted).trim()
-                                if detect_media_url_kind(cleaned).len() > 0u64 {
-                                    mut_state.search_focus = true
-                                    mut_state.query = cleaned
-                                    mut_state.art_dirty = true
-                                    need_render = true
-                                }
+                            if apply_pasted_text(mut mut_state, pasted) {
+                                need_render = true
                             }
                         }
                     },
                     .Key { .. } => {
                         let prev_status = mut_state.status_msg.clone()
+                        let modal_open = mut_state.search_focus || mut_state.tag_open || mut_state.help_open
                         if map_terminal_event(mut_state, ev) is .Some(kmsg) {
                             let act = handle_msg(mut mut_state, move kmsg)
                             if act is .Quit { quit = true }
                             if act is .Redraw { need_render = true }
-                        } else if rt.route_event(ev) is .Some(ix) {
-                            if rt.msg_at(ix) is .Some(rmsg) {
-                                let act = handle_msg(mut mut_state, move rmsg)
-                                if act is .Quit { quit = true }
-                                if act is .Redraw { need_render = true }
+                        } else if !modal_open {
+                            if rt.route_event(ev) is .Some(ix) {
+                                if rt.msg_at(ix) is .Some(rmsg) {
+                                    let act = handle_msg(mut mut_state, move rmsg)
+                                    if act is .Quit { quit = true }
+                                    if act is .Redraw { need_render = true }
+                                }
                             }
                         }
                         if mut_state.status_msg.len() > 0u64 && mut_state.status_msg != prev_status {
