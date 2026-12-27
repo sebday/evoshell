@@ -269,7 +269,7 @@ pub fn LooksState.default() -> LooksState {
 }
 
 pub struct RunnerItem {
-    pub kind: str,   // "app", "cmd", "theme", "math"
+    pub kind: str,   // "app", "cmd", "theme", "math", "place"
     pub id: str,
     pub name: str,
     pub subtitle: str,
@@ -466,17 +466,84 @@ priv fn fuzzy_match_score(haystack: str, needle: str) -> i64 {
     if ni == needle.len() { 100 + best * 20 } else { 0 }
 }
 
+priv struct RunnerPlace {
+    alias: str,
+    name: str,
+    rel: str,
+}
+
+priv fn runner_places() -> Vec<RunnerPlace> {
+    [
+        RunnerPlace { alias: "gh", name: "Home", rel: "" },
+        RunnerPlace { alias: "gd", name: "Downloads", rel: "Downloads" },
+        RunnerPlace { alias: "gp", name: "Projects", rel: "Projects" },
+        RunnerPlace { alias: "gw", name: "Work", rel: "Work" },
+        RunnerPlace { alias: "gg", name: "GoogleWork", rel: "GoogleWork" },
+    ]
+}
+
+priv fn runner_place_item(place: RunnerPlace, home: str, score: i64) -> RunnerItem {
+    let shown = if place.rel.len() == 0u64 { "~" } else { "~/${place.rel}" }
+    let path = if place.rel.len() == 0u64 { home.clone() } else { "${home}/${place.rel}" }
+    RunnerItem {
+        kind: "place",
+        id: "place_${place.alias}",
+        name: place.name.clone(),
+        subtitle: "${place.alias}  ${shown}",
+        icon: "󰉋",
+        icon_png_path: "",
+        exec_cmd: path,
+        terminal: false,
+        pinned: false,
+        score: score,
+    }
+}
+
+priv fn runner_exact_place(q: str, home: str) -> Option<RunnerItem> {
+    let places = runner_places()
+    for pi in 0u64..places.len() {
+        if q == places[pi].alias {
+            return Option.Some(runner_place_item(places[pi], home, 2600))
+        }
+    }
+    Option.None
+}
+
+priv fn runner_place_score(alias: str, name: str, shown: str, q: str) -> i64 {
+    if q.len() == 0u64 { return 0 }
+    if q == alias { return 2600 }
+    let name_lo = ascii_lower(name)
+    let shown_lo = ascii_lower(shown)
+    if q == name_lo || q == shown_lo { return 2200 }
+    if alias.starts_with(q) { return 1900 }
+    if name_lo.starts_with(q) || shown_lo.starts_with(q) { return 1600 }
+    if name_lo.contains(q) || shown_lo.contains(q) { return 1200 }
+    0
+}
+
 priv fn build_runner_results(
     query: str,
     apps: Vec<DesktopApp>,
     themes: Vec<ThemeItem>,
-    _home: str,
+    home: str,
     runs_json: str,
     pins: Vec<str>,
 ) -> Vec<RunnerItem> {
     let q_trim = query.trim()
     let q = ascii_lower(q_trim)
     let out: Vec<RunnerItem> = []
+
+    // Exact folder aliases win outright, so gp/gw/gg/gh/gd open that folder.
+    if home.len() > 0u64 {
+        let exact = runner_exact_place(q, home)
+        match exact {
+            .Some(item) => {
+                out.push(item)
+                return out
+            },
+            .None => {},
+        }
+    }
 
     // Inline math evaluation right in Runner!
     if q.len() >= 3u64 {
@@ -505,6 +572,19 @@ priv fn build_runner_results(
     let app_names_lo = Set.new<str>()
     for da in 0u64..apps.len() {
         let _ = app_names_lo.insert(ascii_lower(apps[da].name))
+    }
+
+    // Folder jumps, same keys as Yazi: gh home, gd Downloads, gp Projects, gw Work, gg GoogleWork.
+    if q.len() > 0u64 && home.len() > 0u64 {
+        let places = runner_places()
+        for pi in 0u64..places.len() {
+            let place = places[pi]
+            let shown = if place.rel.len() == 0u64 { "~" } else { "~/${place.rel}" }
+            let sc = runner_place_score(place.alias, place.name, shown, q)
+            if sc > 0 {
+                out.push(runner_place_item(place, home, sc))
+            }
+        }
     }
 
     // Built-in commands (dispatched directly by id without sh -c)
@@ -873,7 +953,7 @@ priv fn draw_runner(s: OverlayUiState, mut v: ui.View<Msg>) {
     v.col("run_card", ui.Box { style: v.style(theme.overlay_card_style(p, p.accent)), w: .Fill, h: .Fill, gap: theme.SECTION_GAP }) { mut v =>
         // Search box
         let run_q = if s.runner_query.len() > 0u64 { theme.truncate_utf8(s.runner_query, 42u64) } else { "" }
-        theme.text_input_box<Msg>(mut v, theme.TextInputText { key: "run_sb", icon: "", text: run_q, placeholder: "Search apps, commands, themes, or math…", error: "" }, 42.0, p.divider, p)
+        theme.text_input_box<Msg>(mut v, theme.TextInputText { key: "run_sb", icon: "", text: run_q, placeholder: "Search apps, folders, themes, or math…", error: "" }, 42.0, p.divider, p)
 
         let wrap_top = theme.fieldset_wrap_pad()
         let frame_pad = theme.fieldset_pad()

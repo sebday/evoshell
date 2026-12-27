@@ -40,7 +40,7 @@ Resolved in [`evoshell/bin/evo-paths-lib`](evoshell/bin/evo-paths-lib) and `conf
 
 ### Keybindings & UI behavior
 
-- `Super+Space` opens Thunar; `Super+Return` opens Ghostty; `Super+Alt+Return` opens Antigravity (`agy`).
+- `Super+Space` opens Yazi; `Super+Return` opens Ghostty; `Super+Alt+Return` opens Antigravity (`agy`).
 - `Super+R` opens Runner (`evo.sys.runner`, with inline math).
 - `Super+V` opens Clipboard & Emoji (`evo.sys.clipboard`).
 - `Super+D` opens Dock (`evo.dock`); `Super+Escape` opens Power (`evo.power`); `Super+L` locks via `evolock`.

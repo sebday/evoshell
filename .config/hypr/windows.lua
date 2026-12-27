@@ -56,18 +56,6 @@ hl.window_rule({
 	tag = "+floating-window",
 })
 
--- Thunar's transfer dialog is an xdg dialog (class "thunar", not "Thunar").
--- Keep it off the floating-window tag so it is not stretched to 1600x900.
-hl.window_rule({
-	name = "thunar-file-operation-progress",
-	match = {
-		class = "^[Tt]hunar$",
-		title = "^File Operation Progress$",
-	},
-	float = true,
-	center = true,
-})
-
 hl.window_rule({
 	name = "floating-window-float",
 	match = { tag = "floating-window" },
@@ -135,13 +123,31 @@ hl.window_rule({
 local TUI_POPOUT_W = 532      -- 50 cols
 local TUI_POPOUT_W_40 = 432   -- 40 cols
 
+local function shell_bar_is_top()
+	local home = os.getenv("HOME") or ""
+	local f = io.open(home .. "/.config/evoshell/shell.json", "r")
+	if not f then
+		return false
+	end
+	local content = f:read("*a") or ""
+	f:close()
+	local bar_block = content:match('"bar"%s*:%s*(%b{})')
+	if not bar_block then
+		return false
+	end
+	return bar_block:match('"position"%s*:%s*"top"') ~= nil
+end
+
+local POPOUT_MOVE_X = "min(max(cursor_x - window_w * 0.5, 12), monitor_w - window_w - 12)"
+local POPOUT_MOVE_Y = shell_bar_is_top() and "40" or "monitor_h - window_h - 40"
+
 hl.window_rule({
 	name = "evogit-tui-popout",
 	match = { class = "^(evo\\.git|evogit)$" },
 	float = true,
 	no_anim = true,
 	size = { TUI_POPOUT_W_40, 212 },
-	move = { "min(max(cursor_x - window_w * 0.5, 12), monitor_w - window_w - 12)", "monitor_h - window_h - 44" },
+	move = { POPOUT_MOVE_X, POPOUT_MOVE_Y },
 })
 
 -- Shared Ghostty instance (quake console) opens GitHub as a normal window.
@@ -155,7 +161,7 @@ hl.window_rule({
 	float = true,
 	no_anim = true,
 	size = { TUI_POPOUT_W_40, 212 },
-	move = { "min(max(cursor_x - window_w * 0.5, 12), monitor_w - window_w - 12)", "monitor_h - window_h - 44" },
+	move = { POPOUT_MOVE_X, POPOUT_MOVE_Y },
 })
 
 local EVOPANEL_POPOUT_SPECS = {
@@ -184,7 +190,7 @@ for _, spec in ipairs(EVOPANEL_POPOUT_SPECS) do
 		float = true,
 		no_anim = true,
 		size = spec.size,
-		move = { "min(max(cursor_x - window_w * 0.5, 12), monitor_w - window_w - 12)", "monitor_h - window_h - 44" },
+		move = { POPOUT_MOVE_X, POPOUT_MOVE_Y },
 	})
 end
 
@@ -472,6 +478,44 @@ local function clear_evogit_popout()
 	evogit_generation = evogit_generation + 1
 end
 
+local function position_evogit_popout(win)
+	if not win or not win.floating then
+		return
+	end
+	local mon = win.monitor or hl.get_active_monitor()
+	if not mon then
+		return
+	end
+	local scale = (mon.scale and mon.scale > 0) and mon.scale or 1
+	local mon_h = math.floor((mon.height or 1080) / scale + 0.5)
+	local mon_y = mon.y or 0
+	local res = mon.reserved or {}
+	local r_top = res.top or 0
+	local r_bot = res.bottom or 0
+	local is_top
+	if r_top > 0 and r_bot == 0 then
+		is_top = true
+	elseif r_bot > 0 and r_top == 0 then
+		is_top = false
+	else
+		is_top = shell_bar_is_top()
+	end
+	local cur_x, cur_y = window_pos(win)
+	local _, win_h = window_size(win)
+	if not cur_x or not cur_y or not win_h or win_h <= 0 then
+		return
+	end
+	local target_y
+	if is_top then
+		target_y = mon_y + (r_top > 0 and (r_top + 10) or 40)
+	else
+		target_y = mon_y + mon_h - win_h - (r_bot > 0 and (r_bot + 10) or 40)
+	end
+	if math.abs(cur_y - target_y) > 2 then
+		hl.dispatch(hl.dsp.window.move({ x = cur_x, y = target_y, relative = false, window = win }))
+	end
+end
+
 local function track_evogit_open(win)
 	if not is_evogit_window(win) then
 		return false
@@ -480,6 +524,7 @@ local function track_evogit_open(win)
 	if not addr or not win.floating then
 		return true
 	end
+	position_evogit_popout(win)
 	local prev_addr = evogit_popout_addr
 	if prev_addr and prev_addr ~= addr then
 		local prev_win = hl.get_window("address:" .. prev_addr)
