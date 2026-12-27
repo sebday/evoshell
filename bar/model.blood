@@ -1,0 +1,3299 @@
+namespace bar
+
+// ---- 1. Verified BarCtrl FSM ----
+
+pub const POPOUT_NONE: u8 = 0u8
+pub const POPOUT_STEAM: u8 = 1u8
+pub const POPOUT_EVOSYNC: u8 = 2u8
+pub const POPOUT_WATCH: u8 = 3u8
+pub const POPOUT_GITHUB: u8 = 4u8
+pub const POPOUT_SECMON: u8 = 5u8
+pub const POPOUT_BLUETOOTH: u8 = 6u8
+pub const POPOUT_DISPLAY: u8 = 7u8
+pub const POPOUT_AUDIO: u8 = 8u8
+pub const POPOUT_WEATHER: u8 = 9u8
+pub const POPOUT_NOWPLAYING: u8 = 10u8
+pub const POPOUT_BTC: u8 = 11u8
+pub const POPOUT_SPCX: u8 = 12u8
+pub const POPOUT_CALENDAR: u8 = 13u8
+pub const POPOUT_BATTERY: u8 = 14u8
+pub const POPOUT_WIFI: u8 = 15u8
+pub const POPOUT_MAX: u8 = 15u8
+
+pub fn popout_slug(id: u8) -> str {
+    if id == POPOUT_STEAM { return "steam" }
+    if id == POPOUT_EVOSYNC { return "evosync" }
+    if id == POPOUT_WATCH { return "watch" }
+    if id == POPOUT_GITHUB { return "github" }
+    if id == POPOUT_SECMON { return "secmon" }
+    if id == POPOUT_BLUETOOTH { return "bluetooth" }
+    if id == POPOUT_DISPLAY { return "display" }
+    if id == POPOUT_AUDIO { return "audio" }
+    if id == POPOUT_WEATHER { return "weather" }
+    if id == POPOUT_NOWPLAYING { return "nowplaying" }
+    if id == POPOUT_BTC { return "btc" }
+    if id == POPOUT_SPCX { return "spcx" }
+    if id == POPOUT_CALENDAR { return "calendar" }
+    if id == POPOUT_BATTERY { return "battery" }
+    if id == POPOUT_WIFI { return "wifi" }
+    ""
+}
+
+pub fn parse_popout_slug(slug: str) -> u8 {
+    if slug == "steam" { return POPOUT_STEAM }
+    if slug == "evosync" || slug == "cloudsync" { return POPOUT_EVOSYNC }
+    if slug == "watch" { return POPOUT_WATCH }
+    if slug == "github" { return POPOUT_GITHUB }
+    if slug == "secmon" || slug == "security" { return POPOUT_SECMON }
+    if slug == "bluetooth" { return POPOUT_BLUETOOTH }
+    if slug == "display" || slug == "displays" { return POPOUT_DISPLAY }
+    if slug == "audio" || slug == "volume" { return POPOUT_AUDIO }
+    if slug == "weather" { return POPOUT_WEATHER }
+    if slug == "nowplaying" || slug == "now-playing" { return POPOUT_NOWPLAYING }
+    if slug == "btc" { return POPOUT_BTC }
+    if slug == "spcx" { return POPOUT_SPCX }
+    if slug == "calendar" || slug == "clock" { return POPOUT_CALENDAR }
+    if slug == "battery" || slug == "evo.battery" { return POPOUT_BATTERY }
+    if slug == "wifi" || slug == "wi-fi" || slug == "evo.wifi" { return POPOUT_WIFI }
+    POPOUT_NONE
+}
+
+pub fn is_tui_panel(id: u8) -> bool {
+    if id == POPOUT_STEAM || id == POPOUT_EVOSYNC || id == POPOUT_WATCH { return true }
+    if id == POPOUT_SECMON || id == POPOUT_WIFI { return true }
+    if id == POPOUT_BLUETOOTH || id == POPOUT_DISPLAY || id == POPOUT_AUDIO { return true }
+    if id == POPOUT_BATTERY || id == POPOUT_WEATHER { return true }
+    if id == POPOUT_BTC || id == POPOUT_SPCX || id == POPOUT_CALENDAR { return true }
+    false
+}
+
+pub fn popout_title(id: u8) -> str {
+    if id == POPOUT_STEAM { return "Steam" }
+    if id == POPOUT_EVOSYNC { return "EvoSync" }
+    if id == POPOUT_WATCH { return "Watch" }
+    if id == POPOUT_GITHUB { return "GitHub" }
+    if id == POPOUT_SECMON { return "Security" }
+    if id == POPOUT_BLUETOOTH { return "Bluetooth" }
+    if id == POPOUT_DISPLAY { return "Displays" }
+    if id == POPOUT_AUDIO { return "Volume" }
+    if id == POPOUT_WEATHER { return "Weather" }
+    if id == POPOUT_NOWPLAYING { return "Now Playing" }
+    if id == POPOUT_BTC { return "BTC" }
+    if id == POPOUT_SPCX { return "SPCX" }
+    if id == POPOUT_CALENDAR { return "Calendar" }
+    if id == POPOUT_BATTERY { return "Battery" }
+    if id == POPOUT_WIFI { return "Wi-Fi" }
+    "Panel"
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct BarCtrl {
+    pub active_ws: u8,      // 1..=10
+    pub occupied_mask: u16, // bit (ws - 1) set when workspace has windows
+    pub active_popout: u8,  // 0 = none, 1..=POPOUT_MAX
+}
+
+@budget(max_heap_allocs: 0)
+pub fn BarCtrl.new() -> BarCtrl {
+    BarCtrl {
+        active_ws: 1u8,
+        occupied_mask: 1u16,
+        active_popout: POPOUT_NONE,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn BarCtrl.set_workspace(mut c: BarCtrl, ws: u8, occupied_mask: u16) -> bool {
+    if ws < 1u8 || ws > 10u8 {
+        return false
+    }
+    let bit: u16 = 1u16 << (ws - 1u8).to_u16()
+    c.active_ws = ws
+    c.occupied_mask = (occupied_mask & 0x03FFu16) | bit
+    c.active_popout = POPOUT_NONE
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn BarCtrl.toggle_popout(mut c: BarCtrl, id: u8) -> bool {
+    if id == POPOUT_NONE || id > POPOUT_MAX {
+        return false
+    }
+    if c.active_popout == id {
+        c.active_popout = POPOUT_NONE
+    } else {
+        c.active_popout = id
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn BarCtrl.dismiss_popout(mut c: BarCtrl) -> bool {
+    if c.active_popout == POPOUT_NONE {
+        return false
+    }
+    c.active_popout = POPOUT_NONE
+    true
+}
+
+// ---- 2. Bar & Popout Data Models ----
+
+pub struct StockQuote {
+    pub ok: bool,
+    pub symbol: str,
+    pub price_text: str,
+    pub delta_text: str,
+    pub tone: i8,
+}
+
+pub struct OhlcBar {
+    pub date: str,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+}
+
+pub struct NewsItem {
+    pub title: str,
+    pub source: str,
+    pub url: str,
+}
+
+pub struct MarketSnapshot {
+    pub ok: bool,
+    pub symbol: str,
+    pub source: str,
+    pub price: f64,
+    pub value_gbp: f64,
+    pub qty: f64,
+    pub upnl_pct: f64,
+    pub bars: Vec<OhlcBar>,
+    pub news: Vec<NewsItem>,
+}
+
+pub struct SteamGame {
+    pub appid: str,
+    pub name: str,
+    pub playtime_hrs: i64,
+    pub last_played: i64,
+    pub icon_path: str,
+}
+
+pub struct SteamSnapshot {
+    pub ok: bool,
+    pub running: bool,
+    pub installed_count: i64,
+    pub owned_count: i64,
+    pub total_playtime_hrs: i64,
+    pub download_bps: u64,
+    pub games: Vec<SteamGame>,
+}
+
+pub struct EvoSyncAccount {
+    pub id: str,
+    pub name: str,
+    pub email: str,
+    pub state: str,
+    pub local_path: str,
+    pub used_bytes: i64,
+    pub free_bytes: i64,
+    pub total_bytes: i64,
+    pub paused: bool,
+}
+
+pub struct EvoSyncFolder {
+    pub name: str,
+    pub path: str,
+    pub included: bool,
+}
+
+pub struct EvoSyncSnapshot {
+    pub ok: bool,
+    pub status: str,
+    pub paused: bool,
+    pub error_count: i64,
+    pub synced_files: i64,
+    pub syncing_count: i64,
+    pub synced_bytes: i64,
+    pub accounts: Vec<EvoSyncAccount>,
+}
+
+pub fn evosync_is_alert(e: EvoSyncSnapshot) -> bool {
+    e.paused || e.error_count > 0 || e.status == "Error" || e.status == "error"
+}
+
+pub fn evosync_is_active(e: EvoSyncSnapshot) -> bool {
+    e.ok && !e.paused && (e.syncing_count > 0 || e.status == "Syncing" || e.status == "syncing")
+}
+
+pub struct WatchEpisode {
+    pub name: str,
+    pub path: str,
+    pub thumb: str,
+}
+
+pub struct WatchSeason {
+    pub name: str,
+    pub path: str,
+    pub thumb: str,
+    pub episodes: Vec<WatchEpisode>,
+}
+
+pub struct WatchShow {
+    pub name: str,
+    pub path: str,
+    pub thumb: str,
+    pub seasons: Vec<WatchSeason>,
+    pub ep_count: i64,
+}
+
+pub struct WatchFilm {
+    pub name: str,
+    pub path: str,
+    pub thumb: str,
+}
+
+pub struct WatchSnapshot {
+    pub ok: bool,
+    pub tv_count: i64,
+    pub movie_count: i64,
+    pub shows: Vec<WatchShow>,
+    pub films: Vec<WatchFilm>,
+}
+
+pub struct DirtyRepo {
+    pub name: str,
+    pub path: str,
+    pub branch: str,
+    pub dirty_count: i64,
+    pub unpushed: i64,
+}
+
+pub const CELL_COLOR_DEFAULT: u32 = 0xFFFFFFFFu32
+
+pub struct GithubSnapshot {
+    pub ok: bool,
+    pub username: str,
+    pub profile_url: str,
+    pub today: i64,
+    pub streak: i64,
+    pub best: i64,
+    pub total_30: i64,
+    pub cell_colors: Vec<u32>,
+    pub cell_counts: Vec<i64> = [],
+    pub cell_dates: Vec<str> = [],
+    pub dirty_repos: Vec<DirtyRepo>,
+}
+
+pub struct SecmonHost {
+    pub name: str,
+    pub open: i64,
+    pub worst: str,
+}
+
+pub struct SecmonSnapshot {
+    pub ok: bool,
+    pub report_url: str,
+    pub attacks_24h: i64,
+    pub info_count: i64,
+    pub low_count: i64,
+    pub medium_count: i64,
+    pub severe_count: i64,
+    pub targets: Vec<SecmonHost>,
+    pub has_cf: bool,
+    pub cf_open: i64,
+    pub cf_worst: str,
+    pub has_network: bool,
+    pub net_online: i64,
+    pub net_total: i64,
+    pub net_radios: i64,
+    pub has_audit: bool,
+    pub audit_ok: bool,
+    pub audit_open: i64,
+    pub audit_worst: str,
+    pub audit_at: str,
+    pub hosts: Vec<SecmonHost>,
+}
+
+pub struct BtDevice {
+    pub mac: str,
+    pub name: str,
+    pub connected: bool,
+}
+
+pub struct BluetoothSnapshot {
+    pub powered: bool,
+    pub devices: Vec<BtDevice>,
+}
+
+pub struct MonitorItem {
+    pub name: str,
+    pub x: i64,
+    pub y: i64,
+    pub width: i64,
+    pub height: i64,
+    pub logical_w: i64,
+    pub logical_h: i64,
+    pub refresh_hz: i64,
+    pub scale_pct: i64,
+    pub active_ws: i64,
+    pub ws_ids: Vec<i64>,
+    pub focused: bool,
+    pub disabled: bool,
+}
+
+@derive(Copy)
+pub struct VolumeState {
+    pub percent: i64,
+    pub muted: bool,
+}
+
+pub struct NowPlaying {
+    pub connected: bool,
+    pub playing: bool,
+    pub title: str,
+    pub artist: str,
+    pub album: str,
+    pub path: str,
+    pub art_path: str,
+    pub position_sec: f64,
+    pub duration_sec: f64,
+    pub position_label: str,
+    pub duration_label: str,
+}
+
+pub struct HistoryRow {
+    pub artist: str,
+    pub title: str,
+    pub album: str,
+    pub when: str,
+    pub path: str,
+    pub art_path: str,
+}
+
+pub struct ScrobbleHistory {
+    pub ok: bool,
+    pub scrobbles: i64,
+    pub artists: i64,
+    pub albums: i64,
+    pub tracks: i64,
+    pub rows: Vec<HistoryRow>,
+}
+
+// ---- 3. JSON Helpers ----
+
+priv fn j_str(v: std.json.DocNode, k: str) -> str {
+    match v.get(k) {
+        .Some(x) => x.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn j_i64(v: std.json.DocNode, k: str) -> i64 {
+    match v.get(k) {
+        .Some(x) => match x.as_i64() {
+            .Some(n) => n,
+            .None => match x.as_f64() {
+                .Some(f) => (f + (if f >= 0.0 { 0.5 } else { -0.5 })).to_i64(),
+                .None => 0,
+            },
+        },
+        .None => 0,
+    }
+}
+
+priv fn j_bool(v: std.json.DocNode, k: str) -> bool {
+    match v.get(k) {
+        .Some(x) => x.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+priv fn j_f64(v: std.json.DocNode, k: str) -> f64 {
+    match v.get(k) {
+        .Some(x) => x.as_f64() ?? 0.0,
+        .None => 0.0,
+    }
+}
+
+// ---- 4. Pure In-Process Parsers & Formatters ----
+
+@budget(max_heap_allocs: 0)
+priv fn is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn parse_u64_at(s: str, start: u64) -> (u64, u64) {
+    let i = start
+    let n = s.len()
+    while i < n && is_space(s.byte(i)) {
+        i += 1u64
+    }
+    let acc: u64 = 0u64
+    let digits: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        acc = acc.wrapping_mul(10u64).wrapping_add((b - 48u8).to_u64())
+        digits += 1u64
+        i += 1u64
+    }
+    if digits == 0u64 { (0u64, n) } else { (acc, i) }
+}
+
+/// Parses `/proc/net/dev` in-process, summing RX and TX bytes across all non-loopback interfaces.
+pub fn parse_proc_net_dev(raw: str) -> (u64, u64) {
+    let total_rx: u64 = 0u64
+    let total_tx: u64 = 0u64
+    for line_v in raw.lines() {
+        let line = line_v.trim_view()
+        let colon = try {
+            line.find(":")?
+        } catch {
+            std.NotFound { .. } => continue,
+        }
+        if colon == 0u64 {
+            continue
+        }
+        if colon == 2u64 && line.byte(0u64) == 108u8 && line.byte(1u64) == 111u8 {
+            continue
+        }
+        let pos = colon + 1u64
+        let (rx_bytes, p1) = parse_u64_at(line, pos)
+        let p = p1
+        let skip: u64 = 0u64
+        while skip < 7u64 && p < line.len() {
+            let (_, next_p) = parse_u64_at(line, p)
+            p = next_p
+            skip += 1u64
+        }
+        let (tx_bytes, _) = parse_u64_at(line, p)
+        total_rx = total_rx.wrapping_add(rx_bytes)
+        total_tx = total_tx.wrapping_add(tx_bytes)
+    }
+    (total_rx, total_tx)
+}
+
+pub fn format_rate_bps(bps: u64) -> str {
+    if bps >= 1048576u64 {
+        let whole = bps / 1048576u64
+        let rem_tenths = ((bps % 1048576u64) * 10u64) / 1048576u64
+        return "${whole}.${rem_tenths}M"
+    }
+    if bps >= 1024u64 {
+        let kb = (bps + 512u64) / 1024u64
+        return "${kb}K"
+    }
+    "${bps}B"
+}
+
+pub fn format_storage_parts(b: i64) -> (str, str) {
+    if b <= 0 { return ("0", "B") }
+    let tb: f64 = 1099511627776.0
+    let gb: f64 = 1073741824.0
+    let mb: f64 = 1048576.0
+    let bf = b.to_f64()
+    if bf >= tb {
+        let h = ((bf / tb) * 100.0 + 0.5).to_i64()
+        let f = h % 100
+        let fs = if f < 10 { "0${f}" } else { "${f}" }
+        return ("${h / 100}.${fs}", "TB")
+    }
+    if bf >= gb {
+        let h = ((bf / gb) * 100.0 + 0.5).to_i64()
+        let f = h % 100
+        let fs = if f < 10 { "0${f}" } else { "${f}" }
+        return ("${h / 100}.${fs}", "GB")
+    }
+    if bf >= mb {
+        return ("${(b + 524288) / 1048576}", "MB")
+    }
+    ("${b / 1024}", "KB")
+}
+
+pub fn format_storage_bytes(b: i64) -> str {
+    let (num, unit) = format_storage_parts(b)
+    "${num} ${unit}"
+}
+
+pub fn format_compact_i64(n: i64) -> str {
+    let a = abs_i64(n)
+    if a >= 1000000 {
+        let t = a / 100000
+        return "${t / 10}.${t % 10}M"
+    }
+    if a >= 1000 {
+        let t = a / 100
+        return "${t / 10}.${t % 10}k"
+    }
+    "${a}"
+}
+
+priv fn format_stock_price(v: f64) -> str {
+    let a = if v < 0.0 { -v } else { v }
+    let sym = "$"
+    if a >= 10000.0 {
+        let tenths = ((a / 100.0) + 0.5).to_i64()
+        return "${sym}${tenths / 10}.${tenths % 10}k"
+    }
+    if a >= 1000.0 {
+        let whole = (a + 0.5).to_i64()
+        return "${sym}${whole}"
+    }
+    let tenths = (a * 10.0 + 0.5).to_i64()
+    "${sym}${tenths / 10}.${tenths % 10}"
+}
+
+pub fn parse_stock_quote(raw: str, sym: str) -> StockQuote {
+    let empty = StockQuote { ok: false, symbol: sym.clone(), price_text: "—", delta_text: "", tone: 0i8 }
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return empty }
+    let d = try { std.json.Doc.parse(trimmed)? } catch { std.json.Bad { .. } => return empty }
+    let doc = d.root()
+    if !doc.is_array() || doc.len() == 0u64 { return empty }
+    let n = doc.len()
+    let cur = match doc.at(n - 1u64) {
+        .Some(v) => match v.get("close") {
+            .Some(c) => c.as_f64() ?? 0.0,
+            .None => match v.get("value") { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 },
+        },
+        .None => return empty,
+    }
+    if cur <= 0.0 { return empty }
+    let prev: f64 = if n >= 2u64 {
+        match doc.at(n - 2u64) {
+            .Some(v) => match v.get("close") {
+                .Some(c) => c.as_f64() ?? 0.0,
+                .None => match v.get("value") { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 },
+            },
+            .None => 0.0,
+        }
+    } else { 0.0 }
+    let delta_s = ""
+    let tone: i8 = 0i8
+    if prev > 0.0 {
+        let pct = ((cur - prev) / prev) * 100.0
+        let tenths = (if pct >= 0.0 { pct * 10.0 + 0.5 } else { -pct * 10.0 + 0.5 }).to_i64()
+        let sign = if pct >= 0.0 { "+" } else { "-" }
+        delta_s = "${sign}${tenths / 10}.${tenths % 10}%"
+        tone = if tenths == 0 { 0i8 } else if pct > 0.0 { 1i8 } else { -1i8 }
+    }
+    StockQuote { ok: true, symbol: sym.clone(), price_text: format_stock_price(cur), delta_text: delta_s, tone }
+}
+
+pub struct MarketRaw {
+    pub quote: str,
+    pub news: str,
+    pub symbol: str,
+    pub fallback_src: str,
+}
+
+pub struct BluetoothRaw {
+    pub paired: str,
+    pub connected: str,
+    pub show: str,
+    pub hints_json: str,
+}
+
+pub struct WifiNmcliRaw {
+    pub radio: str,
+    pub dev: str,
+    pub list: str,
+    pub ip: str,
+    pub saved: str,
+}
+
+pub struct WifiIwdRaw {
+    pub device: str,
+    pub station: str,
+    pub networks: str,
+    pub known: str,
+    pub fallback_device: str,
+}
+
+pub fn parse_market_snapshot(raw: MarketRaw) -> MarketSnapshot {
+    let quote_raw = raw.quote
+    let news_raw = raw.news
+    let sym = raw.symbol
+    let fallback_src = raw.fallback_src
+    let empty = MarketSnapshot {
+        ok: false, symbol: sym.clone(), source: fallback_src.clone(),
+        price: 0.0, value_gbp: 0.0, qty: 0.0, upnl_pct: 0.0, bars: [], news: [],
+    }
+    let qt = quote_raw.trim_view()
+    let ok = false
+    let src = fallback_src.clone()
+    let price: f64 = 0.0
+    let val_gbp: f64 = 0.0
+    let qty: f64 = 0.0
+    let upnl: f64 = 0.0
+    let bars: Vec<OhlcBar> = []
+    if qt.len() > 0u64 {
+        let doc_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(qt)?) } catch { std.json.Bad { .. } => .None }
+        match doc_opt {
+            .Some(d) => {
+                let doc = d.root()
+                let s_read = config.plain_text(j_str(doc, "source"), 24u64)
+                if s_read.len() > 0u64 { src = s_read }
+                match doc.get("quote") {
+                    .Some(q) => { price = j_f64(q, "price") },
+                    .None => {},
+                }
+                match doc.get("position") {
+                    .Some(pos) => {
+                        val_gbp = j_f64(pos, "value")
+                        let q1 = j_f64(pos, "quantity")
+                        let q2 = j_f64(pos, "balance")
+                        qty = if q1 > 0.0 { q1 } else { q2 }
+                        upnl = j_f64(pos, "upnlPct")
+                    },
+                    .None => {},
+                }
+                match doc.get("bars") {
+                    .Some(arr) => {
+                        if arr.is_array() {
+                            let start = if arr.len() > 30u64 { arr.len() - 30u64 } else { 0u64 }
+                            let it = arr.elems()
+                            let idx: u64 = 0u64
+                            while it.next(arr) is .Some(b) {
+                                if idx >= start {
+                                    let cl = j_f64(b, "close")
+                                    let op_raw = j_f64(b, "open")
+                                    let hi_raw = j_f64(b, "high")
+                                    let lo_raw = j_f64(b, "low")
+                                    let op = if op_raw > 0.0 { op_raw } else { cl }
+                                    let hi = if hi_raw > 0.0 { hi_raw } else { if op > cl { op } else { cl } }
+                                    let lo = if lo_raw > 0.0 { lo_raw } else { if op < cl { op } else { cl } }
+                                    if cl > 0.0 {
+                                        bars.push(OhlcBar {
+                                            date: config.plain_text(j_str(b, "date"), 16u64),
+                                            open: op, high: hi, low: lo, close: cl,
+                                        })
+                                    }
+                                }
+                                idx += 1u64
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+                if price <= 0.0 && bars.len() > 0u64 {
+                    price = bars[bars.len() - 1u64].close
+                }
+                ok = price > 0.0 || bars.len() > 0u64
+            },
+            .None => {},
+        }
+    }
+    let news: Vec<NewsItem> = []
+    let nt = news_raw.trim_view()
+    if nt.len() > 0u64 {
+        let nd_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(nt)?) } catch { std.json.Bad { .. } => .None }
+        match nd_opt {
+            .Some(nd_doc) => match nd_doc.root().get("items") {
+                .Some(arr) => {
+                    if arr.is_array() {
+                        let it = arr.elems()
+                        let i: u64 = 0u64
+                        while it.next(arr) is .Some(item) {
+                            if i >= 3u64 { break }
+                            let title = config.plain_text(j_str(item, "title"), 88u64)
+                            let source = config.plain_text(j_str(item, "source"), 28u64)
+                            let url = config.sanitize_https_url(j_str(item, "url"))
+                            if title.len() > 0u64 {
+                                news.push(NewsItem { title, source, url })
+                            }
+                            i += 1u64
+                        }
+                    }
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    if !ok && news.len() == 0u64 { return empty }
+    MarketSnapshot { ok, symbol: sym.clone(), source: src, price, value_gbp: val_gbp, qty, upnl_pct: upnl, bars, news }
+}
+
+/// Formats `"YYYY-MM-DD"` as `"Nov 29"` / `"Dec 4"`.
+pub fn format_market_date(iso: str) -> str {
+    if iso.len() < 10u64 { return iso.clone() }
+    let mon = parse_2d_ascii(iso, 5u64)
+    let day = parse_2d_ascii(iso, 8u64)
+    if day <= 0 || mon < 1 || mon > 12 { return iso.clone() }
+    let mname = match mon {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        _ => "Dec",
+    }
+    "${mname} ${day}"
+}
+
+pub fn format_signed_pct2(v: f64) -> str {
+    let neg = v < 0.0
+    let mag = if neg { -v } else { v }
+    let h = (mag * 100.0 + 0.5).to_i64()
+    let f = h % 100
+    let fs = if f < 10 { "0${f}" } else { "${f}" }
+    let sign = if neg { "-" } else { "+" }
+    "${sign}${h / 100}.${fs}%"
+}
+
+pub fn format_qty_fixed(v: f64, decimals: i64) -> str {
+    let mag = if v < 0.0 { -v } else { v }
+    if decimals == 3 {
+        let th = (mag * 1000.0 + 0.5).to_i64()
+        let f = th % 1000
+        let fs = if f < 10 { "00${f}" } else if f < 100 { "0${f}" } else { "${f}" }
+        return "${th / 1000}.${fs}"
+    }
+    let h = (mag * 100.0 + 0.5).to_i64()
+    let f = h % 100
+    let fs = if f < 10 { "0${f}" } else { "${f}" }
+    "${h / 100}.${fs}"
+}
+
+@derive(std.Json)
+priv struct SteamGameWire {
+    appid: Option<str> = .None,
+    name: Option<str> = .None,
+    playtime_min: Option<i64> = .None,
+    last_played: Option<i64> = .None,
+    icon_path: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct SteamWire {
+    ok: Option<bool> = .None,
+    running: Option<bool> = .None,
+    installed_count: Option<i64> = .None,
+    owned_count: Option<i64> = .None,
+    total_playtime_min: Option<i64> = .None,
+    download_bps: Option<i64> = .None,
+    played_games: Option<Vec<SteamGameWire>> = .None,
+}
+
+pub fn parse_steam_snapshot(raw: str) -> SteamSnapshot {
+    let empty = SteamSnapshot { ok: false, running: false, installed_count: 0, owned_count: 0, total_playtime_hrs: 0, download_bps: 0u64, games: [] }
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return empty }
+    let parsed: Option<SteamWire> = try { Option.Some(std.json.decode<SteamWire>(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    let wire = match parsed { .Some(w) => w, .None => return empty }
+    if !(wire.ok ?? false) { return empty }
+    let games: Vec<SteamGame> = []
+    match wire.played_games {
+        .Some(arr) => {
+            for i in 0u64..arr.len() {
+                if games.len() >= 6u64 { break }
+                let g = arr[i]
+                let mins = g.playtime_min ?? 0
+                games.push(SteamGame {
+                    appid: config.plain_text(g.appid ?? "", 24u64),
+                    name: config.plain_text(g.name ?? "", 64u64),
+                    playtime_hrs: (mins + 30) / 60,
+                    last_played: g.last_played ?? 0,
+                    icon_path: (g.icon_path ?? "").clone(),
+                })
+            }
+        },
+        .None => {},
+    }
+    let dl = wire.download_bps ?? 0
+    let tot_min = wire.total_playtime_min ?? 0
+    SteamSnapshot {
+        ok: true,
+        running: wire.running ?? false,
+        installed_count: wire.installed_count ?? 0,
+        owned_count: wire.owned_count ?? 0,
+        total_playtime_hrs: (tot_min + 30) / 60,
+        download_bps: if dl > 0 { dl.to_u64() } else { 0u64 },
+        games,
+    }
+}
+
+/// Formats a Steam `last_played` Unix timestamp as `"2d ago"` (< 7 days) or `"6/12"` (day/month).
+pub fn format_last_played(ts_sec: i64, now_sec: i64) -> str {
+    if ts_sec <= 0 { return "" }
+    let diff = now_sec - ts_sec
+    if diff >= 0 && diff < 3600 { return "Just now" }
+    if diff >= 0 && diff < 86400 { return "${diff / 3600}h ago" }
+    if diff >= 0 && diff < 7 * 86400 { return "${diff / 86400}d ago" }
+    let z = (ts_sec / 86400) + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    "${d}/${m}"
+}
+
+@derive(std.Json)
+priv struct EvoSyncAccountWire {
+    id: Option<str> = .None,
+    name: Option<str> = .None,
+    email: Option<str> = .None,
+    state: Option<str> = .None,
+    local: Option<str> = .None,
+    usedBytes: Option<i64> = .None,
+    freeBytes: Option<i64> = .None,
+    totalBytes: Option<i64> = .None,
+    paused: Option<bool> = .None,
+}
+
+@derive(std.Json, Copy)
+priv struct JsonSkip {}
+
+@derive(std.Json)
+priv struct EvoSyncWire {
+    ok: Option<bool> = .None,
+    status: Option<str> = .None,
+    paused: Option<bool> = .None,
+    errors: Option<Vec<str>> = .None,
+    syncedFiles: Option<i64> = .None,
+    syncedBytes: Option<i64> = .None,
+    accounts: Option<Vec<EvoSyncAccountWire>> = .None,
+    files: Option<Vec<JsonSkip>> = .None,
+}
+
+pub fn parse_evosync_snapshot(raw: str) -> EvoSyncSnapshot {
+    let empty = EvoSyncSnapshot { ok: false, status: "Offline", paused: false, error_count: 0, synced_files: 0, syncing_count: 0, synced_bytes: 0, accounts: [] }
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return empty }
+    let parsed: Option<EvoSyncWire> = try { Option.Some(std.json.decode<EvoSyncWire>(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    let wire = match parsed { .Some(w) => w, .None => return empty }
+    if !(wire.ok ?? false) { return empty }
+    let accs: Vec<EvoSyncAccount> = []
+    match wire.accounts {
+        .Some(arr) => {
+            for i in 0u64..arr.len() {
+                if accs.len() >= 6u64 { break }
+                let a = arr[i]
+                let used_b = a.usedBytes ?? 0
+                let tot_b = a.totalBytes ?? 0
+                let free_raw = a.freeBytes ?? 0
+                let free_b = if free_raw > 0 { free_raw } else if tot_b > used_b { tot_b - used_b } else { 0 }
+                accs.push(EvoSyncAccount {
+                    id: config.plain_text(a.id ?? "", 32u64),
+                    name: config.plain_text(a.name ?? "", 32u64),
+                    email: config.plain_text(a.email ?? "", 48u64),
+                    state: config.plain_text(a.state ?? "", 24u64),
+                    local_path: (a.local ?? "").clone(),
+                    used_bytes: used_b,
+                    free_bytes: free_b,
+                    total_bytes: tot_b,
+                    paused: a.paused ?? false,
+                })
+            }
+        },
+        .None => {},
+    }
+    let paused = wire.paused ?? false
+    let syncing_n: i64 = if paused {
+        0
+    } else {
+        match wire.files {
+            .Some(farr) => farr.len().to_i64(),
+            .None => 0,
+        }
+    }
+    let error_n: i64 = match wire.errors {
+        .Some(earr) => earr.len().to_i64(),
+        .None => 0,
+    }
+    EvoSyncSnapshot {
+        ok: true,
+        status: config.plain_text(wire.status ?? "", 24u64),
+        paused,
+        error_count: error_n,
+        synced_files: wire.syncedFiles ?? 0,
+        syncing_count: syncing_n,
+        synced_bytes: wire.syncedBytes ?? 0,
+        accounts: accs,
+    }
+}
+
+@derive(std.Json)
+priv struct EvoSyncFolderWire {
+    name: Option<str> = .None,
+    path: Option<str> = .None,
+    included: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct EvoSyncFoldersWire {
+    folders: Option<Vec<EvoSyncFolderWire>> = .None,
+}
+
+pub fn parse_evosync_folders(raw: str) -> Vec<EvoSyncFolder> {
+    let out: Vec<EvoSyncFolder> = []
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return out }
+    let parsed: Option<EvoSyncFoldersWire> = try { Option.Some(std.json.decode<EvoSyncFoldersWire>(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    match parsed {
+        .Some(wire) => match wire.folders {
+            .Some(arr) => {
+                for i in 0u64..arr.len() {
+                    if out.len() >= 40u64 { break }
+                    let f = arr[i]
+                    let name = config.plain_text(f.name ?? "", 44u64)
+                    if name.len() > 0u64 {
+                        out.push(EvoSyncFolder {
+                            name,
+                            path: (f.path ?? "").clone(),
+                            included: f.included ?? false,
+                        })
+                    }
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    out
+}
+
+pub fn parse_watch_snapshot(raw: str) -> WatchSnapshot {
+    let empty = WatchSnapshot { ok: false, tv_count: 0, movie_count: 0, shows: [], films: [] }
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return empty }
+    let d = try { std.json.Doc.parse(trimmed)? } catch { std.json.Bad { .. } => return empty }
+    let doc = d.root()
+    if !j_bool(doc, "ok") { return empty }
+    let shows: Vec<WatchShow> = []
+    match doc.get("tv") {
+        .Some(arr) => {
+            if arr.is_array() {
+                let it = arr.elems()
+                while it.next(arr) is .Some(row) {
+                    if shows.len() >= 64u64 { break }
+                    let sname = config.plain_text(j_str(row, "name"), 48u64)
+                    let spath = j_str(row, "path")
+                    let sthumb = j_str(row, "thumb")
+                    let seasons: Vec<WatchSeason> = []
+                    let direct_eps: Vec<WatchEpisode> = []
+                    let ep_total: i64 = 0
+                    match row.get("entries") {
+                        .Some(earr) => {
+                            if earr.is_array() {
+                                let eit = earr.elems()
+                                while eit.next(earr) is .Some(ent) {
+                                    if seasons.len() >= 40u64 { break }
+                                    let kind = j_str(ent, "kind")
+                                    if kind == "file" {
+                                        let eth = j_str(ent, "thumb")
+                                        if sthumb.len() == 0u64 && eth.len() > 0u64 { sthumb = eth.clone() }
+                                        direct_eps.push(WatchEpisode {
+                                            name: config.plain_text(j_str(ent, "name"), 56u64),
+                                            path: j_str(ent, "path"),
+                                            thumb: eth,
+                                        })
+                                        ep_total += 1
+                                    } else {
+                                        let eps: Vec<WatchEpisode> = []
+                                        let seth = j_str(ent, "thumb")
+                                        match ent.get("entries") {
+                                            .Some(eparr) => {
+                                                if eparr.is_array() {
+                                                    let epit = eparr.elems()
+                                                    while epit.next(eparr) is .Some(ep) {
+                                                        if eps.len() >= 80u64 { break }
+                                                        let epth = j_str(ep, "thumb")
+                                                        if seth.len() == 0u64 && epth.len() > 0u64 { seth = epth.clone() }
+                                                        if sthumb.len() == 0u64 && epth.len() > 0u64 { sthumb = epth.clone() }
+                                                        eps.push(WatchEpisode {
+                                                            name: config.plain_text(j_str(ep, "name"), 56u64),
+                                                            path: j_str(ep, "path"),
+                                                            thumb: epth,
+                                                        })
+                                                    }
+                                                }
+                                            },
+                                            .None => {},
+                                        }
+                                        ep_total += eps.len().to_i64()
+                                        seasons.push(WatchSeason {
+                                            name: config.plain_text(j_str(ent, "name"), 44u64),
+                                            path: j_str(ent, "path"),
+                                            thumb: seth,
+                                            episodes: eps,
+                                        })
+                                    }
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                    if direct_eps.len() > 0u64 {
+                        let dth = direct_eps[0].thumb.clone()
+                        seasons.push(WatchSeason { name: "Episodes", path: spath.clone(), thumb: dth, episodes: direct_eps })
+                    }
+                    if sname.len() > 0u64 {
+                        shows.push(WatchShow { name: sname, path: spath, thumb: sthumb, seasons, ep_count: ep_total })
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    let films: Vec<WatchFilm> = []
+    let films_arr_opt: Option<std.json.DocNode> = match doc.get("films") {
+        .Some(a) => .Some(a),
+        .None => doc.get("movies"),
+    }
+    match films_arr_opt {
+        .Some(arr) => {
+            if arr.is_array() {
+                let it = arr.elems()
+                while it.next(arr) is .Some(row) {
+                    if films.len() >= 240u64 { break }
+                    let fname = config.plain_text(j_str(row, "name"), 56u64)
+                    if fname.len() > 0u64 {
+                        films.push(WatchFilm { name: fname, path: j_str(row, "path"), thumb: j_str(row, "thumb") })
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    WatchSnapshot {
+        ok: true,
+        tv_count: shows.len().to_i64(),
+        movie_count: films.len().to_i64(),
+        shows,
+        films,
+    }
+}
+
+priv fn parse_2d_ascii(s: str, off: u64) -> i64 {
+    if off + 2u64 > s.len() { return 0 }
+    let b0 = s.byte(off)
+    let b1 = s.byte(off + 1u64)
+    if b0 < 48u8 || b0 > 57u8 || b1 < 48u8 || b1 > 57u8 { return 0 }
+    ((b0 - 48u8).to_i64() * 10) + (b1 - 48u8).to_i64()
+}
+
+pub fn format_gh_cell_date(iso: str) -> str {
+    if iso.len() < 10u64 { return iso.clone() }
+    let mon = parse_2d_ascii(iso, 5u64)
+    let day = parse_2d_ascii(iso, 8u64)
+    if day <= 0 || mon < 1 || mon > 12 { return iso.clone() }
+    let mname = match mon {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        _ => "Dec",
+    }
+    "${day} ${mname}"
+}
+
+@derive(std.Json)
+priv struct GithubCellWire {
+    color: Option<str> = .None,
+    count: Option<i64> = .None,
+    date: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct GithubWire {
+    username: Option<str> = .None,
+    profileUrl: Option<str> = .None,
+    today: Option<i64> = .None,
+    streak: Option<i64> = .None,
+    best: Option<i64> = .None,
+    total30: Option<i64> = .None,
+    cells: Option<Vec<GithubCellWire>> = .None,
+}
+
+@derive(std.Json)
+priv struct DirtyRepoWire {
+    name: Option<str> = .None,
+    path: Option<str> = .None,
+    branch: Option<str> = .None,
+    dirtyCount: Option<i64> = .None,
+    unpushed: Option<i64> = .None,
+}
+
+@derive(std.Json)
+priv struct DirtyReposWire {
+    repos: Option<Vec<DirtyRepoWire>> = .None,
+}
+
+pub fn parse_github_snapshot(gh_raw: str, dirty_raw: str) -> GithubSnapshot {
+    let empty = GithubSnapshot {
+        ok: false, username: "", profile_url: "https://github.com",
+        today: 0, streak: 0, best: 0, total_30: 0, cell_colors: [], cell_counts: [], cell_dates: [], dirty_repos: [],
+    }
+    let trimmed = gh_raw.trim_view()
+    if trimmed.len() == 0u64 { return empty }
+    let parsed: Option<GithubWire> = try { Option.Some(std.json.decode<GithubWire>(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    let wire = match parsed { .Some(w) => w, .None => return empty }
+
+    let colors: Vec<u32> = []
+    let counts: Vec<i64> = []
+    let dates: Vec<str> = []
+    match wire.cells {
+        .Some(arr) => {
+            for i in 0u64..arr.len() {
+                if colors.len() >= 30u64 { break }
+                let cell = arr[i]
+                let rgb = theme.parse_hex_rgb(cell.color ?? "") ?? CELL_COLOR_DEFAULT
+                colors.push(rgb)
+                counts.push(cell.count ?? 0)
+                dates.push(config.plain_text(cell.date ?? "", 16u64))
+            }
+        },
+        .None => {},
+    }
+
+    let repos: Vec<DirtyRepo> = []
+    let dt = dirty_raw.trim_view()
+    if dt.len() > 0u64 {
+        let dirty_opt: Option<DirtyReposWire> = try { Option.Some(std.json.decode<DirtyReposWire>(dt)?) } catch { std.json.Bad { .. } => .None }
+        match dirty_opt {
+            .Some(dw) => match dw.repos {
+                .Some(arr) => {
+                    for i in 0u64..arr.len() {
+                        let r = arr[i]
+                        repos.push(DirtyRepo {
+                            name: config.plain_text(r.name ?? "", 36u64),
+                            path: (r.path ?? "").clone(),
+                            branch: config.plain_text(r.branch ?? "", 24u64),
+                            dirty_count: r.dirtyCount ?? 0,
+                            unpushed: r.unpushed ?? 0,
+                        })
+                    }
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+
+    let user = config.plain_text(wire.username ?? "", 40u64)
+    let prof = config.sanitize_https_url(wire.profileUrl ?? "")
+    let fallback_prof = if user.len() > 0u64 { "https://github.com/${user}" } else { "https://github.com" }
+    GithubSnapshot {
+        ok: user.len() > 0u64 || colors.len() > 0u64,
+        username: user,
+        profile_url: if prof.len() > 0u64 { prof } else { fallback_prof },
+        today: wire.today ?? 0,
+        streak: wire.streak ?? 0,
+        best: wire.best ?? 0,
+        total_30: wire.total30 ?? 0,
+        cell_colors: colors,
+        cell_counts: counts,
+        cell_dates: dates,
+        dirty_repos: repos,
+    }
+}
+
+pub fn parse_secmon_snapshot(raw: str) -> SecmonSnapshot {
+    let empty = SecmonSnapshot {
+        ok: false, report_url: "",
+        attacks_24h: 0, info_count: 0, low_count: 0, medium_count: 0, severe_count: 0,
+        targets: [],
+        has_cf: false, cf_open: 0, cf_worst: "info",
+        has_network: false, net_online: 0, net_total: 0, net_radios: 0,
+        has_audit: false, audit_ok: true, audit_open: 0, audit_worst: "info", audit_at: "",
+        hosts: [],
+    }
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return empty }
+    let d = try { std.json.Doc.parse(trimmed)? } catch { std.json.Bad { .. } => return empty }
+    let doc = d.root()
+    if !j_bool(doc, "ok") { return empty }
+    let attacks = j_i64(doc, "attacks24h")
+    let info_c: i64 = 0
+    let low_c: i64 = 0
+    let med_c: i64 = 0
+    let sev_c: i64 = 0
+    match doc.get("counts") {
+        .Some(c) => {
+            info_c = j_i64(c, "info")
+            low_c = j_i64(c, "low")
+            med_c = j_i64(c, "medium")
+            sev_c = j_i64(c, "high") + j_i64(c, "critical")
+        },
+        .None => {},
+    }
+    let targets: Vec<SecmonHost> = []
+    let has_cf = false
+    let cf_open: i64 = 0
+    let cf_worst = "info"
+    let has_audit = false
+    let audit_ok = true
+    let audit_open: i64 = 0
+    let audit_worst = "info"
+    let audit_at = ""
+    match doc.get("targets") {
+        .Some(arr) => {
+            if arr.is_array() {
+                let it = arr.elems()
+                while it.next(arr) is .Some(t) {
+                    let tn = config.plain_text(j_str(t, "name"), 24u64)
+                    let to = j_i64(t, "open")
+                    let tw = config.plain_text(j_str(t, "worst"), 16u64)
+                    if tn == "cloudflare" {
+                        has_cf = true
+                        cf_open = to
+                        cf_worst = tw
+                    } else if tn == "audit" {
+                        has_audit = true
+                        audit_open = to
+                        audit_worst = tw
+                    } else if tn != "network" && tn.len() > 0u64 && targets.len() < 4u64 {
+                        targets.push(SecmonHost { name: tn, open: to, worst: tw })
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    match doc.get("audit") {
+        .Some(au) => {
+            has_audit = true
+            audit_ok = j_bool(au, "ok")
+            let fc = j_i64(au, "findingCount")
+            if fc > 0 || audit_open == 0 { audit_open = fc }
+            audit_at = config.plain_text(j_str(au, "auditedAt"), 32u64)
+        },
+        .None => {},
+    }
+    let has_network = false
+    let net_online: i64 = 0
+    let net_total: i64 = 0
+    let net_radios: i64 = 0
+    match doc.get("network") {
+        .Some(net) => match net.get("summary") {
+            .Some(sm) => {
+                has_network = true
+                net_online = j_i64(sm, "online")
+                net_total = j_i64(sm, "total")
+                net_radios = j_i64(sm, "radioCount")
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    let hosts: Vec<SecmonHost> = []
+    match doc.get("apps") {
+        .Some(apps) => match apps.get("hosts") {
+            .Some(arr) => {
+                if arr.is_array() {
+                    let it = arr.elems()
+                    while it.next(arr) is .Some(h) {
+                        if hosts.len() >= 6u64 { break }
+                        hosts.push(SecmonHost {
+                            name: config.plain_text(j_str(h, "name"), 36u64),
+                            open: j_i64(h, "open"),
+                            worst: config.plain_text(j_str(h, "worst"), 16u64),
+                        })
+                    }
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    let url = config.sanitize_https_url(j_str(doc, "reportUrl"))
+    SecmonSnapshot {
+        ok: true,
+        report_url: url,
+        attacks_24h: if attacks < 0 { 0 } else { attacks },
+        info_count: info_c,
+        low_count: low_c,
+        medium_count: med_c,
+        severe_count: sev_c,
+        targets,
+        has_cf,
+        cf_open,
+        cf_worst,
+        has_network,
+        net_online,
+        net_total,
+        net_radios,
+        has_audit,
+        audit_ok,
+        audit_open,
+        audit_worst,
+        audit_at,
+        hosts,
+    }
+}
+
+priv fn parse_dec_slice(s: str, lo: u64, hi: u64) -> i64 {
+    let v: i64 = 0
+    let i = lo
+    while i < hi && i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return -1 }
+        v = v * 10 + (b - 48u8).to_i64()
+        i += 1u64
+    }
+    v
+}
+
+/// Formats an ISO-8601 UTC timestamp (`"2026-12-24T16:01:40.742Z"`) relative to `now_sec` as `"24m ago"`.
+pub fn format_iso_ago(iso: str, now_sec: i64) -> str {
+    if iso.len() < 19u64 || now_sec <= 0 { return "" }
+    let yr = parse_dec_slice(iso, 0u64, 4u64)
+    let mo = parse_dec_slice(iso, 5u64, 7u64)
+    let dy = parse_dec_slice(iso, 8u64, 10u64)
+    let hh = parse_dec_slice(iso, 11u64, 13u64)
+    let mm = parse_dec_slice(iso, 14u64, 16u64)
+    let ss = parse_dec_slice(iso, 17u64, 19u64)
+    if yr < 2000 || mo < 1 || mo > 12 || dy < 1 || dy > 31 || hh < 0 || mm < 0 || ss < 0 { return "" }
+    let y = if mo <= 2 { yr - 1 } else { yr }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = if mo > 2 { mo - 3 } else { mo + 9 }
+    let doy = (153 * mp + 2) / 5 + dy - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    let ts = days * 86400 + hh * 3600 + mm * 60 + ss
+    let diff = now_sec - ts
+    if diff < 60 { return "Just now" }
+    if diff < 3600 { return "${diff / 60}m ago" }
+    if diff < 86400 { return "${diff / 3600}h ago" }
+    "${diff / 86400}d ago"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_bt_addr_like(s: str) -> bool {
+    let t = s.trim_view()
+    if t.len() != 17u64 { return false }
+    for i in 0u64..17u64 {
+        let b = t.byte(i)
+        if i % 3u64 == 2u64 {
+            if b != 58u8 && b != 45u8 { return false }
+        } else {
+            if !is_hex_byte(b) { return false }
+        }
+    }
+    true
+}
+
+pub fn parse_bluetooth_devices(raw: BluetoothRaw) -> BluetoothSnapshot {
+    let paired_raw = raw.paired
+    let connected_raw = raw.connected
+    let show_raw = raw.show
+    let hints_json = raw.hints_json
+    let powered = if show_raw.len() == 0u64 { true } else { show_raw.contains("Powered: yes") }
+    let ht = hints_json.trim_view()
+    let hints_doc_opt: Option<std.json.Doc> = if ht.len() > 0u64 {
+        try { Option.Some(std.json.Doc.parse(ht)?) } catch { std.json.Bad { .. } => .None }
+    } else {
+        .None
+    }
+    let devs: Vec<BtDevice> = []
+    for line_v in paired_raw.lines() {
+        let line = line_v.trim_view()
+        if !line.starts_with("Device ") || line.len() < 25u64 {
+            continue
+        }
+        // "Device AA:BB:CC:DD:EE:FF Name..."
+        let mac = ""
+        let i: u64 = 7u64
+        while i < 24u64 && i < line.len() {
+            let b = line.byte(i)
+            if b < 128u8 { mac.push_byte(b) }
+            i += 1u64
+        }
+        let name_buf: Vec<u8> = []
+        let j: u64 = 25u64
+        while j < line.len() && name_buf.len() < 40u64 {
+            name_buf.push(line.byte(j))
+            j += 1u64
+        }
+        let raw_name = ((try { Option.Some(std.bytes.to_str(name_buf.view_of())?) } catch { std.Malformed { .. } => .None }) ?? "")
+        let clean_name = config.plain_text(raw_name, 40u64)
+        let hinted_label = ""
+        match hints_doc_opt {
+            .Some(doc) => match doc.root().get("devices") {
+                .Some(dmap) => match dmap.get(mac) {
+                    .Some(entry) => { hinted_label = config.plain_text(j_str(entry, "label"), 40u64) },
+                    .None => {},
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+        let final_name = if clean_name.len() > 0u64 && !is_bt_addr_like(clean_name) {
+            clean_name
+        } else if hinted_label.len() > 0u64 {
+            hinted_label
+        } else {
+            "Nearby device"
+        }
+        let conn = connected_raw.contains(mac)
+        devs.push(BtDevice { mac, name: final_name, connected: conn })
+        if devs.len() >= 8u64 { break }
+    }
+    BluetoothSnapshot { powered, devices: devs }
+}
+
+pub fn parse_hypr_monitors(raw: str, workspaces_raw: str) -> Vec<MonitorItem> {
+    let out: Vec<MonitorItem> = []
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return out }
+    let d = try { std.json.Doc.parse(trimmed)? } catch { std.json.Bad { .. } => return out }
+    let arr = d.root()
+    if !arr.is_array() { return out }
+    let wt = workspaces_raw.trim_view()
+    let ws_doc_opt: Option<std.json.Doc> = if wt.len() > 0u64 {
+        try { Option.Some(std.json.Doc.parse(wt)?) } catch { std.json.Bad { .. } => .None }
+    } else {
+        .None
+    }
+    let mit = arr.elems()
+    while mit.next(arr) is .Some(m) {
+        if out.len() >= 8u64 { break }
+        let name = config.plain_text(j_str(m, "name"), 32u64)
+        let scale_f = match m.get("scale") { .Some(v) => v.as_f64() ?? 1.0, .None => 1.0 }
+        let safe_sc = if scale_f > 0.25 { scale_f } else { 1.0 }
+        let pw = j_i64(m, "width")
+        let ph = j_i64(m, "height")
+        let active_ws = match m.get("activeWorkspace") {
+            .Some(aw) => j_i64(aw, "id"),
+            .None => 0,
+        }
+        let ws_ids: Vec<i64> = []
+        match ws_doc_opt {
+            .Some(wdoc) => {
+                let warr = wdoc.root()
+                if warr.is_array() {
+                    let wit = warr.elems()
+                    while wit.next(warr) is .Some(wo) {
+                        let wid = j_i64(wo, "id")
+                        if wid > 0 && j_str(wo, "monitor") == name {
+                            ws_ids.push(wid)
+                        }
+                    }
+                }
+            },
+            .None => {},
+        }
+        ws_ids.sort()
+        out.push(MonitorItem {
+            name,
+            x: j_i64(m, "x"),
+            y: j_i64(m, "y"),
+            width: pw,
+            height: ph,
+            logical_w: (pw.to_f64() / safe_sc + 0.5).to_i64(),
+            logical_h: (ph.to_f64() / safe_sc + 0.5).to_i64(),
+            refresh_hz: j_i64(m, "refreshRate"),
+            scale_pct: (scale_f * 100.0 + 0.5).to_i64(),
+            active_ws,
+            ws_ids,
+            focused: j_bool(m, "focused"),
+            disabled: j_bool(m, "disabled"),
+        })
+    }
+    out
+}
+
+/// Parses `wpctl get-volume @DEFAULT_AUDIO_SINK@` output (e.g. `"Volume: 0.20"` or `"Volume: 0.45 [MUTED]"`).
+pub fn parse_wpctl_volume(raw: str) -> VolumeState {
+    let muted = raw.contains("MUTED")
+    let trimmed = raw.trim_view()
+    let pos = try { trimmed.find("Volume:")? } catch { std.NotFound { .. } => return VolumeState { percent: 0, muted } }
+    let i = pos + 7u64
+    while i < trimmed.len() && is_space(trimmed.byte(i)) { i += 1u64 }
+    let whole: i64 = 0
+    while i < trimmed.len() && trimmed.byte(i) >= 48u8 && trimmed.byte(i) <= 57u8 {
+        if whole <= 150 {
+            whole = whole * 10 + (trimmed.byte(i) - 48u8).to_i64()
+        }
+        i += 1u64
+    }
+    let frac: i64 = 0
+    let frac_digits: i64 = 0
+    if i < trimmed.len() && trimmed.byte(i) == 46u8 {
+        i += 1u64
+        while i < trimmed.len() && trimmed.byte(i) >= 48u8 && trimmed.byte(i) <= 57u8 && frac_digits < 2 {
+            frac = frac * 10 + (trimmed.byte(i) - 48u8).to_i64()
+            frac_digits += 1
+            i += 1u64
+        }
+    }
+    if frac_digits == 1 { frac = frac * 10 }
+    let pct = whole * 100 + frac
+    let clamped = if pct < 0 { 0 } else if pct > 150 { 150 } else { pct }
+    VolumeState { percent: clamped, muted }
+}
+
+@derive(std.Json)
+priv struct EvoPlayerDataWire {
+    state: Option<str> = .None,
+    title: Option<str> = .None,
+    artist: Option<str> = .None,
+    album: Option<str> = .None,
+    path: Option<str> = .None,
+    art: Option<str> = .None,
+    position: Option<f64> = .None,
+    duration: Option<f64> = .None,
+    position_label: Option<str> = .None,
+    duration_label: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct EvoPlayerWire {
+    data: Option<EvoPlayerDataWire> = .None,
+    state: Option<str> = .None,
+    title: Option<str> = .None,
+    artist: Option<str> = .None,
+    album: Option<str> = .None,
+    path: Option<str> = .None,
+    art: Option<str> = .None,
+    position: Option<f64> = .None,
+    duration: Option<f64> = .None,
+    position_label: Option<str> = .None,
+    duration_label: Option<str> = .None,
+}
+
+pub fn parse_evoplayer_state(raw: str) -> NowPlaying {
+    let empty = NowPlaying {
+        connected: false, playing: false, title: "", artist: "", album: "", path: "", art_path: "",
+        position_sec: 0.0, duration_sec: 0.0, position_label: "", duration_label: "",
+    }
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return empty }
+    let parsed: Option<EvoPlayerWire> = try { Option.Some(std.json.decode<EvoPlayerWire>(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    let wire = match parsed { .Some(w) => w, .None => return empty }
+    let data = match wire.data {
+        .Some(inner) => inner,
+        .None => EvoPlayerDataWire {
+            state: wire.state,
+            title: wire.title,
+            artist: wire.artist,
+            album: wire.album,
+            path: wire.path,
+            art: wire.art,
+            position: wire.position,
+            duration: wire.duration,
+            position_label: wire.position_label,
+            duration_label: wire.duration_label,
+        },
+    }
+    NowPlaying {
+        connected: true,
+        playing: (data.state ?? "") == "playing",
+        title: config.plain_text(data.title ?? "", 48u64),
+        artist: config.plain_text(data.artist ?? "", 36u64),
+        album: config.plain_text(data.album ?? "", 42u64),
+        path: (data.path ?? "").clone(),
+        art_path: (data.art ?? "").clone(),
+        position_sec: data.position ?? 0.0,
+        duration_sec: data.duration ?? 0.0,
+        position_label: config.plain_text(data.position_label ?? "", 16u64),
+        duration_label: config.plain_text(data.duration_label ?? "", 16u64),
+    }
+}
+
+pub fn format_commas_i64(n: i64) -> str {
+    if n == std.i64.MIN { return "-9,223,372,036,854,775,808" }
+    let neg = n < 0
+    let v = if neg { -n } else { n }
+    let s = "${v}"
+    let len = s.len()
+    if len <= 3u64 { return if neg { "-${s}" } else { s } }
+    let out = if neg { "-" } else { "" }
+    let rem = len % 3u64
+    for i in 0u64..len {
+        if i > 0u64 && ((i >= rem && (i - rem) % 3u64 == 0u64) || (rem == 0u64 && i % 3u64 == 0u64)) {
+            out.push_byte(44u8)
+        }
+        let b = s.byte(i)
+        if b < 128u8 { out.push_byte(b) }
+    }
+    out
+}
+
+pub fn parse_scrobble_history(raw: str, playing_path: str, playing_title: str) -> ScrobbleHistory {
+    let empty = ScrobbleHistory { ok: false, scrobbles: 0, artists: 0, albums: 0, tracks: 0, rows: [] }
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return empty }
+    let d = try { std.json.Doc.parse(trimmed)? } catch { std.json.Bad { .. } => return empty }
+    let doc = d.root()
+    let art_dir = j_str(doc, "artDir")
+    let scrobbles: i64 = 0
+    let artists: i64 = 0
+    let albums: i64 = 0
+    let tracks: i64 = 0
+    match doc.get("totals") {
+        .Some(t) => {
+            scrobbles = j_i64(t, "scrobbles")
+            artists = j_i64(t, "artists")
+            albums = j_i64(t, "albums")
+            tracks = j_i64(t, "tracks")
+        },
+        .None => {},
+    }
+    let rows: Vec<HistoryRow> = []
+    match doc.get("recent") {
+        .Some(arr) => {
+            if arr.is_array() {
+                let it = arr.elems()
+                while it.next(arr) is .Some(r) {
+                    if rows.len() >= 4u64 { break }
+                    let r_path = j_str(r, "path")
+                    let r_title = config.plain_text(j_str(r, "title"), 48u64)
+                    let r_artist = config.plain_text(j_str(r, "artist"), 36u64)
+                    let r_album = config.plain_text(j_str(r, "album"), 42u64)
+                    let is_same = (playing_path.len() > 0u64 && r_path == playing_path)
+                        || (playing_title.len() > 0u64 && r_title == playing_title)
+                    if !is_same && (r_title.len() > 0u64 || r_artist.len() > 0u64) {
+                        let art_name = j_str(r, "art")
+                        let art_full = if art_name.len() > 0u64 && art_dir.len() > 0u64 {
+                            "${art_dir}/${art_name}"
+                        } else {
+                            ""
+                        }
+                        let when = extract_hhmm(j_str(r, "at"))
+                        rows.push(HistoryRow {
+                            artist: r_artist,
+                            title: r_title,
+                            album: r_album,
+                            when,
+                            path: r_path,
+                            art_path: art_full,
+                        })
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    ScrobbleHistory {
+        ok: scrobbles > 0 || rows.len() > 0u64,
+        scrobbles,
+        artists,
+        albums,
+        tracks,
+        rows,
+    }
+}
+
+/// Decodes, aspect-crops to `(w_px, h_px)`, and resizes a JPEG/PNG/WebP for `ui.Window.upload_image`.
+pub fn decode_thumb_rgba(bytes: [u8], w_px: u32, h_px: u32) -> Option<Vec<u8>> {
+    if bytes.len() == 0u64 || w_px == 0u32 || h_px == 0u32 { return .None }
+    let img_opt: Option<image.Image> = try {
+        .Some(image.decode(bytes, image.Caps.default())?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
+    }
+    let img = match move img_opt { .Some(im) => move im, .None => return .None }
+    if img.w == 0u32 || img.h == 0u32 { return .None }
+    let target_ar = w_px.to_f64() / h_px.to_f64()
+    let src_ar = img.w.to_f64() / img.h.to_f64()
+    let cw: u32 = if src_ar > target_ar + 0.02 {
+        let c = (img.h.to_f64() * target_ar + 0.5).to_u32()
+        if c > 0u32 && c <= img.w { c } else { img.w }
+    } else {
+        img.w
+    }
+    let ch: u32 = if src_ar < target_ar - 0.02 {
+        let c = (img.w.to_f64() / target_ar + 0.5).to_u32()
+        if c > 0u32 && c <= img.h { c } else { img.h }
+    } else {
+        img.h
+    }
+    let src = if cw != img.w || ch != img.h {
+        let sx = (img.w - cw) / 2u32
+        let sy = (img.h - ch) / 2u32
+        let cropped: Vec<u8> = Vec.with_capacity<u8>(cw.to_u64() * ch.to_u64() * 4u64)
+        let row: u32 = 0u32
+        while row < ch {
+            let base = ((sy + row).to_u64() * img.w.to_u64() + sx.to_u64()) * 4u64
+            let span = cw.to_u64() * 4u64
+            let col: u64 = 0u64
+            while col < span && base + col < img.pixels.len() {
+                cropped.push(img.pixels[base + col])
+                col += 1u64
+            }
+            row += 1u32
+        }
+        image.Image { w: cw, h: ch, pixels: cropped }
+    } else {
+        move img
+    }
+    let resized_opt: Option<image.Image> = try {
+        .Some(image.resize(src, w_px, h_px)?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
+    }
+    match move resized_opt {
+        .Some(r) => .Some(r.pixels),
+        .None => .None,
+    }
+}
+
+/// Decodes, aspect-crops to a square (upper-center bias for portrait posters), and resizes
+/// a JPEG/PNG/WebP into a square RGBA bitmap for `ui.Window.upload_image`.
+pub fn decode_art_rgba(bytes: [u8], size_px: u32) -> Option<Vec<u8>> {
+    if bytes.len() == 0u64 || size_px == 0u32 { return .None }
+    let img_opt: Option<image.Image> = try {
+        .Some(image.decode(bytes, image.Caps.default())?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
+    }
+    let img = match move img_opt { .Some(im) => move im, .None => return .None }
+    let src = if img.w != img.h && img.w > 0u32 && img.h > 0u32 {
+        let side = if img.w < img.h { img.w } else { img.h }
+        let sx = (img.w - side) / 2u32
+        let sy = if img.h > side { (img.h - side) / 4u32 } else { 0u32 }
+        let cropped: Vec<u8> = Vec.with_capacity<u8>(side.to_u64() * side.to_u64() * 4u64)
+        let row: u32 = 0u32
+        while row < side {
+            let base = ((sy + row).to_u64() * img.w.to_u64() + sx.to_u64()) * 4u64
+            let col: u64 = 0u64
+            let span = side.to_u64() * 4u64
+            while col < span && base + col < img.pixels.len() {
+                cropped.push(img.pixels[base + col])
+                col += 1u64
+            }
+            row += 1u32
+        }
+        image.Image { w: side, h: side, pixels: cropped }
+    } else {
+        move img
+    }
+    let resized_opt: Option<image.Image> = try {
+        .Some(image.resize(src, size_px, size_px)?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
+    }
+    match move resized_opt {
+        .Some(r) => .Some(r.pixels),
+        .None => .None,
+    }
+}
+
+pub fn parse_hypr_workspaces(active_json: str, list_json: str) -> (u8, u16) {
+    let active: u8 = 1u8
+    let mask: u16 = 0u16
+    let a_trim = active_json.trim_view()
+    if a_trim.len() > 0u64 {
+        let doc_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(a_trim)?) } catch { std.json.Bad { .. } => .None }
+        match doc_opt {
+            .Some(d) => {
+                let id = j_i64(d.root(), "id")
+                if id >= 1 && id <= 10 { active = id.to_u8() }
+            },
+            .None => {},
+        }
+    }
+    let l_trim = list_json.trim_view()
+    if l_trim.len() > 0u64 {
+        let arr_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(l_trim)?) } catch { std.json.Bad { .. } => .None }
+        match arr_opt {
+            .Some(ld) => {
+                let arr = ld.root()
+                if arr.is_array() {
+                    let it = arr.elems()
+                    while it.next(arr) is .Some(item) {
+                        let id = j_i64(item, "id")
+                        if id >= 1 && id <= 10 {
+                            mask = mask | (1u16 << (id - 1).to_u16())
+                        }
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    mask = mask | (1u16 << (active - 1u8).to_u16())
+    (active, mask)
+}
+
+@derive(Copy)
+pub struct CalDay {
+    pub day: i64,
+    pub in_month: bool,
+    pub is_today: bool,
+}
+
+pub struct CalWeek {
+    pub iso_week: i64,
+    pub days: Vec<CalDay>,
+}
+
+pub struct TodayInfo {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+    pub wday: i64,
+    pub doy: i64,
+    pub days_in_year: i64,
+    pub hhmm: str,
+}
+
+@budget(max_heap_allocs: 0)
+pub fn is_leap_year(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn days_in_month(y: i64, m: i64) -> i64 {
+    if m == 2 { return if is_leap_year(y) { 29 } else { 28 } }
+    if m == 4 || m == 6 || m == 9 || m == 11 { return 30 }
+    31
+}
+
+@budget(max_heap_allocs: 0)
+pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yr = if m <= 2 { y - 1 } else { y }
+    let era = if yr >= 0 { yr / 400 } else { (yr - 399) / 400 }
+    let yoe = yr - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+@budget(max_heap_allocs: 0)
+pub fn civil_from_days(z_in: i64) -> (i64, i64, i64) {
+    let z = z_in + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yr = if m <= 2 { y + 1 } else { y }
+    (yr, m, d)
+}
+
+/// Returns Monday=0 .. Sunday=6 for a Unix day count.
+@budget(max_heap_allocs: 0)
+pub fn monday_wday(unix_days: i64) -> i64 {
+    ((unix_days + 3) % 7 + 7) % 7
+}
+
+@budget(max_heap_allocs: 0)
+pub fn iso_week_from_days(unix_days: i64) -> i64 {
+    let wd = monday_wday(unix_days)
+    let thursday = unix_days + (3 - wd)
+    let (ty, _, _) = civil_from_days(thursday)
+    let jan1 = days_from_civil(ty, 1, 1)
+    let doy0 = thursday - jan1
+    (doy0 / 7) + 1
+}
+
+@budget(max_heap_allocs: 0)
+pub fn step_cal_month(year: i64, month: i64, delta: i64) -> (i64, i64) {
+    let total = year * 12 + (month - 1) + delta
+    let ny = if total >= 0 { total / 12 } else { (total - 11) / 12 }
+    let nm = (total - ny * 12) + 1
+    (ny, nm)
+}
+
+pub fn month_name(m: i64) -> str {
+    if m == 1 { return "January" }
+    if m == 2 { return "February" }
+    if m == 3 { return "March" }
+    if m == 4 { return "April" }
+    if m == 5 { return "May" }
+    if m == 6 { return "June" }
+    if m == 7 { return "July" }
+    if m == 8 { return "August" }
+    if m == 9 { return "September" }
+    if m == 10 { return "October" }
+    if m == 11 { return "November" }
+    "December"
+}
+
+pub fn weekday_name_long(mon0: i64) -> str {
+    if mon0 == 0 { return "Monday" }
+    if mon0 == 1 { return "Tuesday" }
+    if mon0 == 2 { return "Wednesday" }
+    if mon0 == 3 { return "Thursday" }
+    if mon0 == 4 { return "Friday" }
+    if mon0 == 5 { return "Saturday" }
+    "Sunday"
+}
+
+pub fn today_info_from_wall(wall_ns: i64, offset_sec: i64) -> TodayInfo {
+    let total_sec = (wall_ns / 1000000000) + offset_sec
+    let day_sec: i64 = 86400
+    let udays = total_sec / day_sec
+    let rem = total_sec % day_sec
+    if rem < 0 {
+        rem += day_sec
+        udays -= 1
+    }
+    let hh = rem / 3600
+    let mm = (rem % 3600) / 60
+    let hh_s = if hh < 10 { "0${hh}" } else { "${hh}" }
+    let mm_s = if mm < 10 { "0${mm}" } else { "${mm}" }
+    let (y, m, d) = civil_from_days(udays)
+    let jan1 = days_from_civil(y, 1, 1)
+    let diy = if is_leap_year(y) { 366 } else { 365 }
+    TodayInfo {
+        year: y,
+        month: m,
+        day: d,
+        wday: monday_wday(udays),
+        doy: (udays - jan1) + 1,
+        days_in_year: diy,
+        hhmm: "${hh_s}:${mm_s}",
+    }
+}
+
+pub fn build_calendar_weeks(view_y: i64, view_m: i64, today_y: i64, today_m: i64, today_d: i64) -> Vec<CalWeek> {
+    let first_days = days_from_civil(view_y, view_m, 1)
+    let lead = monday_wday(first_days)
+    let start_days = first_days - lead
+    let weeks: Vec<CalWeek> = []
+    let w: i64 = 0
+    while w < 6 {
+        let w_start = start_days + w * 7
+        let iso_w = iso_week_from_days(w_start)
+        let days: Vec<CalDay> = []
+        let d: i64 = 0
+        while d < 7 {
+            let (cy, cm, cd) = civil_from_days(w_start + d)
+            days.push(CalDay {
+                day: cd,
+                in_month: cy == view_y && cm == view_m,
+                is_today: cy == today_y && cm == today_m && cd == today_d,
+            })
+            d += 1
+        }
+        weeks.push(CalWeek { iso_week: iso_w, days })
+        w += 1
+    }
+    weeks
+}
+
+/// Formats UTC wall-clock nanoseconds + local offset seconds as `"ddd d HH:mm"` (e.g. `"Thu 24 03:35"`).
+pub fn format_bar_clock(wall_ns: i64, offset_sec: i64) -> str {
+    let total_sec = (wall_ns / 1000000000) + offset_sec
+    let day_sec: i64 = 86400
+    let mut_days = total_sec / day_sec
+    let mut_rem = total_sec % day_sec
+    if mut_rem < 0 {
+        mut_rem += day_sec
+        mut_days -= 1
+    }
+    let hh = mut_rem / 3600
+    let mm = (mut_rem % 3600) / 60
+    let wday = ((mut_days + 4) % 7 + 7) % 7
+    let ddd = match wday {
+        0 => "Sun",
+        1 => "Mon",
+        2 => "Tue",
+        3 => "Wed",
+        4 => "Thu",
+        5 => "Fri",
+        _ => "Sat",
+    }
+    let z = mut_days + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let hh_s = if hh < 10 { "0${hh}" } else { "${hh}" }
+    let mm_s = if mm < 10 { "0${mm}" } else { "${mm}" }
+    "${ddd} ${day} ${hh_s}:${mm_s}"
+}
+
+pub fn shorten_home_path(path: str, home: str) -> str {
+    if home.len() > 0u64 && path.starts_with(home) {
+        let rest: view str = path[home.len()..]
+        return "~${rest}"
+    }
+    path.clone()
+}
+
+// ---- Weather + Radar ----
+
+pub struct WeatherLocation {
+    pub name: str,
+    pub lat: f64,
+    pub lon: f64,
+    pub has_coords: bool,
+}
+
+pub struct WeatherDay {
+    pub day_name: str,
+    pub max_c: i64,
+    pub min_c: i64,
+    pub weather_code: i64,
+}
+
+pub struct WeatherSnapshot {
+    pub ok: bool,
+    pub location: str,
+    pub lat: f64,
+    pub lon: f64,
+    pub temp_c: i64,
+    pub feels_c: i64,
+    pub wind_kmh: i64,
+    pub humidity: i64,
+    pub sunrise: str,
+    pub sunset: str,
+    pub weather_code: i64,
+    pub is_day: bool,
+    pub days: Vec<WeatherDay>,
+}
+
+pub struct RadarSnapshot {
+    pub ok: bool,
+    pub time: i64,
+    pub grid: i64,
+    pub zoom: i64,
+    pub lat: f64,
+    pub lon: f64,
+    /// Packed `0xRRGGBBAA` per cell (length `grid * grid`, 0 = transparent).
+    pub cells: Vec<u32>,
+}
+
+@derive(std.Json)
+priv struct WeatherLocWire {
+    name: Option<str> = .None,
+    latitude: Option<f64> = .None,
+    longitude: Option<f64> = .None,
+}
+
+pub fn parse_weather_location(raw: str) -> WeatherLocation {
+    let fallback = WeatherLocation { name: "Derby", lat: 52.92277, lon: -1.47663, has_coords: true }
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return fallback }
+    let parsed: Option<WeatherLocWire> = try { Option.Some(std.json.decode<WeatherLocWire>(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    let wire = match parsed { .Some(w) => w, .None => return fallback }
+    let name = config.plain_text(wire.name ?? "", 32u64)
+    match (wire.latitude, wire.longitude) {
+        (.Some(lat), .Some(lon)) => WeatherLocation {
+            name: if name.len() > 0u64 { name } else { "Local" },
+            lat,
+            lon,
+            has_coords: true,
+        },
+        _ => WeatherLocation {
+            name: if name.len() > 0u64 { name } else { fallback.name },
+            lat: fallback.lat,
+            lon: fallback.lon,
+            has_coords: true,
+        },
+    }
+}
+
+priv fn round_i64(x: f64) -> i64 {
+    if x >= 0.0 { (x + 0.5).to_i64() } else { (x - 0.5).to_i64() }
+}
+
+priv fn extract_hhmm(iso: str) -> str {
+    let pos = try { iso.find("T")? } catch { std.NotFound { .. } => return "" }
+    let i = pos + 1u64
+    let out = ""
+    while i < iso.len() && out.len() < 5u64 {
+        let b = iso.byte(i)
+        if b < 128u8 { out.push_byte(b) }
+        i += 1u64
+    }
+    out
+}
+
+/// Converts `"YYYY-MM-DD"` to Title-Case weekday name (`"Friday"`, etc.) via Sakamoto's algorithm.
+pub fn iso_date_weekday(date: str) -> str {
+    if date.len() < 10u64 { return "" }
+    let y: i64 = 0
+    let m: i64 = 0
+    let d: i64 = 0
+    for i in 0u64..4u64 {
+        let b = date.byte(i)
+        if b < 48u8 || b > 57u8 { return "" }
+        y = y * 10 + (b - 48u8).to_i64()
+    }
+    for i in 5u64..7u64 {
+        let b = date.byte(i)
+        if b < 48u8 || b > 57u8 { return "" }
+        m = m * 10 + (b - 48u8).to_i64()
+    }
+    for i in 8u64..10u64 {
+        let b = date.byte(i)
+        if b < 48u8 || b > 57u8 { return "" }
+        d = d * 10 + (b - 48u8).to_i64()
+    }
+    if m < 1 || m > 12 || d < 1 || d > 31 { return "" }
+    let yy = if m < 3 { y - 1 } else { y }
+    let off = match m {
+        1 => 0, 2 => 3, 3 => 2, 4 => 5, 5 => 0, 6 => 3,
+        7 => 5, 8 => 1, 9 => 4, 10 => 6, 11 => 2, _ => 4,
+    }
+    let w = (yy + yy / 4 - yy / 100 + yy / 400 + off + d) % 7
+    let wn = (w + 7) % 7
+    match wn {
+        0 => "Sunday",
+        1 => "Monday",
+        2 => "Tuesday",
+        3 => "Wednesday",
+        4 => "Thursday",
+        5 => "Friday",
+        _ => "Saturday",
+    }
+}
+
+pub fn weather_icon(wmo_code: i64, is_day: bool) -> str {
+    if wmo_code == 0 { return if is_day { "" } else { "" } }
+    if wmo_code == 1 || wmo_code == 2 { return if is_day { "" } else { "" } }
+    if wmo_code == 3 { return "" }
+    if wmo_code == 45 || wmo_code == 48 { return if is_day { "" } else { "" } }
+    if (wmo_code >= 51 && wmo_code <= 67) || (wmo_code >= 80 && wmo_code <= 82) { return "" }
+    if (wmo_code >= 71 && wmo_code <= 77) || wmo_code == 85 || wmo_code == 86 { return "" }
+    if wmo_code == 95 || wmo_code == 96 || wmo_code == 99 { return "" }
+    ""
+}
+
+pub fn parse_open_meteo_weather(raw: str, loc: WeatherLocation) -> WeatherSnapshot {
+    let empty = WeatherSnapshot {
+        ok: false, location: loc.name.clone(), lat: loc.lat, lon: loc.lon,
+        temp_c: 0, feels_c: 0, wind_kmh: 0, humidity: 0,
+        sunrise: "", sunset: "", weather_code: 3, is_day: true, days: [],
+    }
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return empty }
+    let d = try { std.json.Doc.parse(trimmed)? } catch { std.json.Bad { .. } => return empty }
+    let doc = d.root()
+
+    let has_cur = false
+    let temp_c: i64 = 0
+    let feels_c: i64 = 0
+    let wind_kmh: i64 = 0
+    let humidity: i64 = 0
+    let code: i64 = 3
+    let is_day = true
+    match doc.get("current") {
+        .Some(c) => {
+            match c.get("temperature_2m") {
+                .Some(v) => match v.as_f64() {
+                    .Some(f) => { temp_c = round_i64(f); has_cur = true },
+                    .None => {},
+                },
+                .None => {},
+            }
+            feels_c = match c.get("apparent_temperature") {
+                .Some(v) => round_i64(v.as_f64() ?? temp_c.to_f64()),
+                .None => temp_c,
+            }
+            wind_kmh = match c.get("wind_speed_10m") {
+                .Some(v) => round_i64(v.as_f64() ?? 0.0),
+                .None => 0,
+            }
+            humidity = j_i64(c, "relative_humidity_2m")
+            code = j_i64(c, "weather_code")
+            is_day = j_i64(c, "is_day") != 0
+        },
+        .None => {},
+    }
+
+    let sunrise = ""
+    let sunset = ""
+    let days: Vec<WeatherDay> = []
+    match doc.get("daily") {
+        .Some(daily) => {
+            match daily.get("sunrise") {
+                .Some(arr) => match arr.at(0u64) {
+                    .Some(v) => { sunrise = extract_hhmm(v.as_str() ?? "") },
+                    .None => {},
+                },
+                .None => {},
+            }
+            match daily.get("sunset") {
+                .Some(arr) => match arr.at(0u64) {
+                    .Some(v) => { sunset = extract_hhmm(v.as_str() ?? "") },
+                    .None => {},
+                },
+                .None => {},
+            }
+            match daily.get("time") {
+                .Some(t_arr) => {
+                    if t_arr.is_array() {
+                        // Index 0 is today; indices 1..=3 are the next 3 forecast days.
+                        let i: u64 = 1u64
+                        while i < t_arr.len() && days.len() < 3u64 {
+                            let d_str = match t_arr.at(i) { .Some(v) => v.as_str() ?? "", .None => "" }
+                            let mx: i64 = match daily.get("temperature_2m_max") {
+                                .Some(a) => match a.at(i) { .Some(v) => round_i64(v.as_f64() ?? 0.0), .None => 0 },
+                                .None => 0,
+                            }
+                            let mn: i64 = match daily.get("temperature_2m_min") {
+                                .Some(a) => match a.at(i) { .Some(v) => round_i64(v.as_f64() ?? 0.0), .None => 0 },
+                                .None => 0,
+                            }
+                            let wc: i64 = match daily.get("weather_code") {
+                                .Some(a) => match a.at(i) { .Some(v) => v.as_i64() ?? 3, .None => 3 },
+                                .None => 3,
+                            }
+                            days.push(WeatherDay {
+                                day_name: iso_date_weekday(d_str),
+                                max_c: mx,
+                                min_c: mn,
+                                weather_code: wc,
+                            })
+                            i += 1u64
+                        }
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+
+    WeatherSnapshot {
+        ok: has_cur,
+        location: loc.name.clone(),
+        lat: loc.lat,
+        lon: loc.lon,
+        temp_c,
+        feels_c,
+        wind_kmh,
+        humidity,
+        sunrise,
+        sunset,
+        weather_code: code,
+        is_day,
+        days,
+    }
+}
+
+pub fn parse_radar_snapshot(raw: str) -> RadarSnapshot {
+    let empty = RadarSnapshot { ok: false, time: 0, grid: 64, zoom: 7, lat: 52.92277, lon: -1.47663, cells: [] }
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return empty }
+    let d = try { std.json.Doc.parse(trimmed)? } catch { std.json.Bad { .. } => return empty }
+    let doc = d.root()
+    if !j_bool(doc, "ok") { return empty }
+    let grid = j_i64(doc, "grid")
+    if grid < 16 || grid > 64 { return empty }
+    let zoom = j_i64(doc, "zoom")
+    let z = if zoom >= 3 && zoom <= 8 { zoom } else { 7 }
+    let lat = match doc.get("lat") { .Some(v) => v.as_f64() ?? 52.92277, .None => 52.92277 }
+    let lon = match doc.get("lon") { .Some(v) => v.as_f64() ?? -1.47663, .None => -1.47663 }
+    let time = j_i64(doc, "time")
+    let expected = (grid * grid).to_u64()
+    let out: Vec<u32> = Vec.with_capacity<u32>(expected)
+    match doc.get("cells") {
+        .Some(arr) => {
+            if !arr.is_array() || arr.len() != expected { return empty }
+            let it = arr.elems()
+            while it.next(arr) is .Some(c) {
+                let packed: u32 = 0u32
+                if c.is_array() && c.len() >= 4u64 {
+                    let cit = c.elems()
+                    let r = match cit.next(c) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+                    let g = match cit.next(c) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+                    let b = match cit.next(c) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+                    let a = match cit.next(c) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+                    if a > 0 && r >= 0 && r <= 255 && g >= 0 && g <= 255 && b >= 0 && b <= 255 && a <= 255 {
+                        packed = (r.to_u32() << 24u32) | (g.to_u32() << 16u32) | (b.to_u32() << 8u32) | a.to_u32()
+                    }
+                }
+                out.push(packed)
+            }
+        },
+        .None => return empty,
+    }
+    RadarSnapshot { ok: true, time, grid, zoom: z, lat, lon, cells: out }
+}
+
+/// Renders the radar grid into a crisp nearest-neighbor RGBA bitmap cropped vertically
+/// to match `(view_w, view_h)` (`view_h <= view_w`), keeping 1:1 Mercator scale with zero stretch.
+pub fn build_radar_rgba(radar: RadarSnapshot, view_w: f32, view_h: f32) -> (Vec<u8>, u64, u64) {
+    let g: u64 = if radar.grid >= 16 && radar.grid <= 64 { radar.grid.to_u64() } else { 64u64 }
+    let ratio = if view_w > 1.0 && view_h > 1.0 {
+        let r = view_h / view_w
+        if r < 0.25 { 0.25 } else if r > 1.0 { 1.0 } else { r }
+    } else {
+        0.75
+    }
+    let crop_f = (g.to_f32() * ratio) + 0.5
+    let crop_i = crop_f.to_u64()
+    let crop_h: u64 = if crop_i < 8u64 { 8u64 } else if crop_i > g { g } else { crop_i }
+    let y0: u64 = (g - crop_h) / 2u64
+    let scale: u64 = 4u64
+    let out_w: u64 = g * scale
+    let out_h: u64 = crop_h * scale
+    let total_bytes: u64 = out_w * out_h * 4u64
+    let buf: Vec<u8> = Vec.with_capacity<u8>(total_bytes)
+    let has_cells = radar.ok && radar.cells.len() == g * g
+
+    for py in 0u64..out_h {
+        let gy = y0 + (py / scale)
+        for px in 0u64..out_w {
+            let gx = px / scale
+            let rr: u8 = 0u8
+            let gg: u8 = 0u8
+            let bb: u8 = 0u8
+            let aa: u8 = 0u8
+            if has_cells {
+                let p = radar.cells[gy * g + gx]
+                let a = p & 0xFFu32
+                if a > 0u32 {
+                    rr = ((p >> 24u32) & 0xFFu32).to_u8()
+                    gg = ((p >> 16u32) & 0xFFu32).to_u8()
+                    bb = ((p >> 8u32) & 0xFFu32).to_u8()
+                    aa = a.to_u8()
+                }
+            }
+            buf.push(rr)
+            buf.push(gg)
+            buf.push(bb)
+            buf.push(aa)
+        }
+    }
+    (buf, out_w, out_h)
+}
+
+// ---- Wireframe Drag-to-Tile Drop Preview ----
+
+pub struct TiledClient {
+    pub addr: str,
+    pub ws_id: i64,
+    pub x: i64,
+    pub y: i64,
+    pub w: i64,
+    pub h: i64,
+}
+
+pub struct MonitorRect {
+    pub name: str,
+    pub ws_id: i64,
+    pub x: i64,
+    pub y: i64,
+    pub w: i64,
+    pub h: i64,
+    pub scale: f64,
+}
+
+pub struct DropPreview {
+    pub active: bool,
+    pub mon_name: str,
+    pub mon_w: f32,
+    pub mon_h: f32,
+    pub ws_id: i64,
+    pub target_addr: str,
+    /// Hyprland dwindle preselect direction: `"l"`, `"r"`, `"u"`, `"d"`, or `""` (empty workspace).
+    pub split_dir: str,
+    /// Wireframe rect in monitor-local logical coordinates (`0..mon_w`, `0..mon_h`).
+    pub rx: f32,
+    pub ry: f32,
+    pub rw: f32,
+    pub rh: f32,
+}
+
+pub fn empty_drop_preview() -> DropPreview {
+    DropPreview {
+        active: false, mon_name: "", mon_w: 0.0, mon_h: 0.0,
+        ws_id: 0, target_addr: "", split_dir: "",
+        rx: 0.0, ry: 0.0, rw: 0.0, rh: 0.0,
+    }
+}
+
+pub fn parse_monitor_rects(raw: str) -> Vec<MonitorRect> {
+    let out: Vec<MonitorRect> = []
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return out }
+    let d = try { std.json.Doc.parse(trimmed)? } catch { std.json.Bad { .. } => return out }
+    let arr = d.root()
+    if !arr.is_array() { return out }
+    let it = arr.elems()
+    while it.next(arr) is .Some(m) {
+        if j_bool(m, "disabled") { continue }
+        let sc = match m.get("scale") { .Some(v) => v.as_f64() ?? 1.0, .None => 1.0 }
+        let safe_sc = if sc > 0.25 { sc } else { 1.0 }
+        let ws_id = match m.get("activeWorkspace") {
+            .Some(aw) => j_i64(aw, "id"),
+            .None => 0,
+        }
+        let pw = j_i64(m, "width")
+        let ph = j_i64(m, "height")
+        let lw = (pw.to_f64() / safe_sc + 0.5).to_i64()
+        let lh = (ph.to_f64() / safe_sc + 0.5).to_i64()
+        out.push(MonitorRect {
+            name: config.plain_text(j_str(m, "name"), 32u64),
+            ws_id,
+            x: j_i64(m, "x"),
+            y: j_i64(m, "y"),
+            w: lw,
+            h: lh,
+            scale: safe_sc,
+        })
+    }
+    out
+}
+
+pub fn parse_tiled_clients(raw: str) -> Vec<TiledClient> {
+    let out: Vec<TiledClient> = []
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return out }
+    let d = try { std.json.Doc.parse(trimmed)? } catch { std.json.Bad { .. } => return out }
+    let arr = d.root()
+    if !arr.is_array() { return out }
+    let it = arr.elems()
+    while it.next(arr) is .Some(c) {
+        if !j_bool(c, "floating") && !j_bool(c, "hidden") {
+            let ws_id = match c.get("workspace") { .Some(w) => j_i64(w, "id"), .None => 0 }
+            let cx: i64 = 0
+            let cy: i64 = 0
+            let cw: i64 = 0
+            let ch: i64 = 0
+            match c.get("at") {
+                .Some(at) => {
+                    cx = match at.at(0u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+                    cy = match at.at(1u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+                },
+                .None => {},
+            }
+            match c.get("size") {
+                .Some(sz) => {
+                    cw = match sz.at(0u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+                    ch = match sz.at(1u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+                },
+                .None => {},
+            }
+            if cw > 10 && ch > 10 && ws_id > 0 {
+                out.push(TiledClient {
+                    addr: config.plain_text(j_str(c, "address"), 32u64),
+                    ws_id,
+                    x: cx,
+                    y: cy,
+                    w: cw,
+                    h: ch,
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Computes the exact wireframe drop rectangle and Hyprland dwindle `preselect` direction
+/// (`l`, `r`, `u`, `d`) for cursor `(cx, cy)` across all monitors and tiled clients.
+pub fn compute_drop_preview(
+    mons: Vec<MonitorRect>,
+    clients: Vec<TiledClient>,
+    cx: i64,
+    cy: i64,
+) -> DropPreview {
+    for mi in 0u64..mons.len() {
+        let m = mons[mi]
+        if cx >= m.x && cx < m.x + m.w && cy >= m.y && cy < m.y + m.h {
+            let mw = m.w.to_f32()
+            let mh = m.h.to_f32()
+            // Search tiled clients on this monitor's active workspace
+            for ci in 0u64..clients.len() {
+                let c = clients[ci]
+                if c.ws_id == m.ws_id && cx >= c.x && cx < c.x + c.w && cy >= c.y && cy < c.y + c.h {
+                    // Normalized position [0..1] inside the target tiled window
+                    let u = (cx - c.x).to_f64() / c.w.to_f64()
+                    let v = (cy - c.y).to_f64() / c.h.to_f64()
+                    let dl = u
+                    let dr = 1.0 - u
+                    let du = v
+                    let dd = 1.0 - v
+                    let lx = (c.x - m.x).to_f32()
+                    let ly = (c.y - m.y).to_f32()
+                    let lw = c.w.to_f32()
+                    let lh = c.h.to_f32()
+                    let dir = "r"
+                    let rx = lx + lw * 0.5
+                    let ry = ly
+                    let rw = lw * 0.5
+                    let rh = lh
+                    if dl <= dr && dl <= du && dl <= dd {
+                        dir = "l"
+                        rx = lx
+                        ry = ly
+                        rw = lw * 0.5
+                        rh = lh
+                    } else if dr <= dl && dr <= du && dr <= dd {
+                        dir = "r"
+                        rx = lx + lw * 0.5
+                        ry = ly
+                        rw = lw * 0.5
+                        rh = lh
+                    } else if du <= dl && du <= dr && du <= dd {
+                        dir = "u"
+                        rx = lx
+                        ry = ly
+                        rw = lw
+                        rh = lh * 0.5
+                    } else {
+                        dir = "d"
+                        rx = lx
+                        ry = ly + lh * 0.5
+                        rw = lw
+                        rh = lh * 0.5
+                    }
+                    return DropPreview {
+                        active: true,
+                        mon_name: m.name.clone(),
+                        mon_w: mw,
+                        mon_h: mh,
+                        ws_id: m.ws_id,
+                        target_addr: c.addr.clone(),
+                        split_dir: dir,
+                        rx, ry, rw, rh,
+                    }
+                }
+            }
+            // Empty workspace on this monitor: preview full workspace area with inset
+            let pad: f32 = 12.0
+            return DropPreview {
+                active: true,
+                mon_name: m.name.clone(),
+                mon_w: mw,
+                mon_h: mh,
+                ws_id: m.ws_id,
+                target_addr: "",
+                split_dir: "",
+                rx: pad,
+                ry: pad,
+                rw: if mw > pad * 2.0 { mw - pad * 2.0 } else { mw },
+                rh: if mh > pad * 2.0 { mh - pad * 2.0 } else { mh },
+            }
+        }
+    }
+    empty_drop_preview()
+}
+
+// ---- Window Mode & Default Monitor Helpers ----
+
+/// Parses `"windowMode"` boolean from `${config_dir}/hypr-looks.json` (defaults to `false`).
+pub fn parse_window_mode(raw: str) -> bool {
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return false }
+    let d = try { std.json.Doc.parse(trimmed)? } catch { std.json.Bad { .. } => return false }
+    let doc = d.root()
+    if !doc.is_object() { return false }
+    j_bool(doc, "windowMode")
+}
+
+/// Returns the first enabled (non-disabled) connected monitor name, or `""` if none.
+pub fn first_connected_monitor(mons: Vec<MonitorItem>) -> str {
+    for i in 0u64..mons.len() {
+        if !mons[i].disabled && mons[i].name.len() > 0u64 {
+            return mons[i].name.clone()
+        }
+    }
+    if mons.len() > 0u64 { return mons[0].name.clone() }
+    ""
+}
+
+// ---- Battery Model & Pure Sysfs Parser ----
+
+pub struct BatterySysfsRaw {
+    pub device_name: str,
+    pub present: str,
+    pub capacity: str,
+    pub status: str,
+    pub power_now: str,
+    pub energy_now: str,
+    pub energy_full: str,
+    pub energy_full_design: str,
+    pub charge_now: str,
+    pub charge_full: str,
+    pub charge_full_design: str,
+    pub current_now: str,
+    pub voltage_now: str,
+    pub cycle_count: str,
+    pub ac_online: bool,
+    pub power_profile: str,
+}
+
+pub struct BatterySnapshot {
+    pub present: bool,
+    pub device_name: str,
+    pub capacity: i64,
+    pub status: str,
+    pub ac_online: bool,
+    pub power_uw: i64,
+    pub power_watts_tenths: i64,
+    pub energy_now_uwh: i64,
+    pub energy_full_uwh: i64,
+    pub energy_design_uwh: i64,
+    pub minutes_remaining: i64,
+    pub health_pct: i64,
+    pub cycle_count: i64,
+    pub power_profile: str,
+}
+
+pub fn BatterySnapshot.absent() -> BatterySnapshot {
+    BatterySnapshot {
+        present: false,
+        device_name: "",
+        capacity: 0,
+        status: "",
+        ac_online: false,
+        power_uw: 0,
+        power_watts_tenths: 0,
+        energy_now_uwh: 0,
+        energy_full_uwh: 0,
+        energy_design_uwh: 0,
+        minutes_remaining: 0,
+        health_pct: 0,
+        cycle_count: 0,
+        power_profile: "",
+    }
+}
+
+priv fn parse_sysfs_i64(raw: str) -> Option<i64> {
+    let t = raw.trim_view()
+    if t.len() == 0u64 { return .None }
+    try { Option.Some(t.parse_i64()?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+priv fn abs_i64(v: i64) -> i64 {
+    if v == std.i64.MIN { std.i64.MAX } else if v < 0 { -v } else { v }
+}
+
+priv fn clamp_sysfs(v: i64, max_v: i64) -> i64 {
+    let a = abs_i64(v)
+    if a > max_v { max_v } else { a }
+}
+
+/// Parses Linux `/sys/class/power_supply/BAT*` files into a `BatterySnapshot`.
+/// Supports both energy-based (`energy_*`/`power_now`) and charge-based (`charge_*`/`current_now`/`voltage_now`) kernels.
+pub fn parse_battery_sysfs(raw: BatterySysfsRaw) -> BatterySnapshot {
+    let dev = config.plain_text(raw.device_name, 32u64)
+    if dev.len() == 0u64 {
+        return BatterySnapshot.absent()
+    }
+    let pres_s = raw.present.trim_view()
+    if pres_s == "0" {
+        return BatterySnapshot.absent()
+    }
+
+    let max_cv: i64 = 1000000000
+    let max_ep: i64 = 10000000000000
+    let volt_uv = clamp_sysfs(parse_sysfs_i64(raw.voltage_now) ?? 0, max_cv)
+    let e_now = clamp_sysfs(parse_sysfs_i64(raw.energy_now) ?? 0, max_ep)
+    let e_full = clamp_sysfs(parse_sysfs_i64(raw.energy_full) ?? 0, max_ep)
+    let e_des = clamp_sysfs(parse_sysfs_i64(raw.energy_full_design) ?? 0, max_ep)
+    if e_now <= 0 && volt_uv > 0 {
+        let c_now = clamp_sysfs(parse_sysfs_i64(raw.charge_now) ?? 0, max_cv)
+        if c_now > 0 { e_now = (c_now / 1000) * (volt_uv / 1000) }
+    }
+    if e_full <= 0 && volt_uv > 0 {
+        let c_full = clamp_sysfs(parse_sysfs_i64(raw.charge_full) ?? 0, max_cv)
+        if c_full > 0 { e_full = (c_full / 1000) * (volt_uv / 1000) }
+    }
+    if e_des <= 0 && volt_uv > 0 {
+        let c_des = clamp_sysfs(parse_sysfs_i64(raw.charge_full_design) ?? 0, max_cv)
+        if c_des > 0 { e_des = (c_des / 1000) * (volt_uv / 1000) }
+    }
+
+    let p_uw = clamp_sysfs(parse_sysfs_i64(raw.power_now) ?? 0, max_ep)
+    if p_uw <= 0 && volt_uv > 0 {
+        let cur_ua = clamp_sysfs(parse_sysfs_i64(raw.current_now) ?? 0, max_cv)
+        if cur_ua > 0 { p_uw = (cur_ua / 1000) * (volt_uv / 1000) }
+    }
+    let watts_tenths = if p_uw >= 50000 { (p_uw + 50000) / 100000 } else { 0 }
+
+    let cap_raw = match parse_sysfs_i64(raw.capacity) {
+        .Some(c) => c,
+        .None => if e_full > 0 { (e_now * 100 + e_full / 2) / e_full } else { 0 },
+    }
+    let cap = if cap_raw < 0 { 0 } else if cap_raw > 100 { 100 } else { cap_raw }
+
+    let st_clean = config.plain_text(raw.status, 24u64)
+    let status = if st_clean.len() > 0u64 { st_clean } else { "Unknown" }
+
+    let mins: i64 = 0
+    if p_uw >= 100000 {
+        if status == "Discharging" && e_now > 0 {
+            let m = (e_now * 60 + p_uw / 2) / p_uw
+            mins = if m > 6000 { 6000 } else { m }
+        } else if status == "Charging" && e_full > e_now {
+            let m = ((e_full - e_now) * 60 + p_uw / 2) / p_uw
+            mins = if m > 6000 { 6000 } else { m }
+        }
+    }
+
+    let health: i64 = if e_full > 0 && e_des > 0 {
+        let h = (e_full * 100 + e_des / 2) / e_des
+        if h < 1 { 1 } else if h > 100 { 100 } else { h }
+    } else {
+        0
+    }
+
+    let cyc_raw = parse_sysfs_i64(raw.cycle_count) ?? 0
+    let cycles = if cyc_raw > 0 { cyc_raw } else { 0 }
+
+    let prof_raw = config.plain_text(raw.power_profile, 24u64)
+    let profile = if prof_raw == "power-saver" || prof_raw == "balanced" || prof_raw == "performance" {
+        prof_raw
+    } else {
+        ""
+    }
+
+    BatterySnapshot {
+        present: true,
+        device_name: dev,
+        capacity: cap,
+        status,
+        ac_online: raw.ac_online,
+        power_uw: p_uw,
+        power_watts_tenths: watts_tenths,
+        energy_now_uwh: e_now,
+        energy_full_uwh: e_full,
+        energy_design_uwh: e_des,
+        minutes_remaining: mins,
+        health_pct: health,
+        cycle_count: cycles,
+        power_profile: profile,
+    }
+}
+
+pub fn battery_is_charging(b: BatterySnapshot) -> bool {
+    b.status == "Charging" || (b.status == "Full" && b.ac_online)
+}
+
+pub fn battery_is_urgent(b: BatterySnapshot) -> bool {
+    b.present && b.status == "Discharging" && b.capacity < 15
+}
+
+pub fn battery_icon(b: BatterySnapshot) -> str {
+    if !b.present { return "󰂑" }
+    if battery_is_charging(b) { return "󰂄" }
+    if b.status == "Discharging" && b.capacity < 15 { return "󰂃" }
+    if b.capacity >= 95 { return "󰁹" }
+    if b.capacity >= 85 { return "󰂂" }
+    if b.capacity >= 75 { return "󰂁" }
+    if b.capacity >= 65 { return "󰂀" }
+    if b.capacity >= 55 { return "󰁿" }
+    if b.capacity >= 45 { return "󰁾" }
+    if b.capacity >= 35 { return "󰁽" }
+    if b.capacity >= 25 { return "󰁼" }
+    if b.capacity >= 15 { return "󰁻" }
+    "󰁺"
+}
+
+pub fn format_battery_watts(tenths: i64) -> str {
+    if tenths <= 0 { return "—" }
+    let rem = tenths % 10
+    if rem == 0 { "${tenths / 10} W" } else { "${tenths / 10}.${rem} W" }
+}
+
+pub fn format_battery_duration(minutes: i64) -> str {
+    if minutes <= 0 { return "—" }
+    let h = minutes / 60
+    let m = minutes % 60
+    if h <= 0 { return "${m}m" }
+    if m == 0 { return "${h}h" }
+    "${h}h ${m}m"
+}
+
+// ---- Wi-Fi Model & Pure nmcli Parser ----
+
+pub struct WifiNetwork {
+    pub ssid: str,
+    pub signal: i64,
+    pub freq: str,
+    pub security: str,
+    pub active: bool,
+    pub saved: bool,
+}
+
+pub struct WifiSnapshot {
+    pub has_device: bool,
+    pub device: str,
+    pub radio_on: bool,
+    pub active_ssid: str,
+    pub active_signal: i64,
+    pub active_freq: str,
+    pub active_ip: str,
+    pub networks: Vec<WifiNetwork>,
+}
+
+pub fn WifiSnapshot.absent() -> WifiSnapshot {
+    WifiSnapshot {
+        has_device: false,
+        device: "",
+        radio_on: false,
+        active_ssid: "",
+        active_signal: 0,
+        active_freq: "",
+        active_ip: "",
+        networks: [],
+    }
+}
+
+/// Splits a single `nmcli -t` (terse colon-delimited) line, unescaping `\:` and `\\`.
+pub fn split_nmcli_terse_line(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: Vec<u8> = []
+    let i: u64 = 0u64
+    let n = line.len()
+    while i < n {
+        let b = line.byte(i)
+        if b == 92u8 && i + 1u64 < n {
+            cur.push(line.byte(i + 1u64))
+            i += 2u64
+        } else if b == 58u8 {
+            let s = ((try { Option.Some(std.bytes.to_str(cur.view_of())?) } catch { std.Malformed { .. } => .None }) ?? "")
+            out.push(s)
+            cur = []
+            i += 1u64
+        } else {
+            cur.push(b)
+            i += 1u64
+        }
+    }
+    let last = ((try { Option.Some(std.bytes.to_str(cur.view_of())?) } catch { std.Malformed { .. } => .None }) ?? "")
+    out.push(last)
+    out
+}
+
+pub fn wifi_network_is_secured(sec: str) -> bool {
+    let t = sec.trim_view()
+    t.len() > 0u64 && t != "--" && t != "Open" && t != "open"
+}
+
+/// Parses terse `nmcli` outputs into a `WifiSnapshot`:
+/// - `radio_raw`: `nmcli radio wifi`
+/// - `dev_raw`: `nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device`
+/// - `list_raw`: `nmcli -t -f IN-USE,SSID,SIGNAL,FREQ,SECURITY device wifi list`
+/// - `ip_raw`: `nmcli -t -f IP4.ADDRESS device show <dev>`
+/// - `saved_raw`: `nmcli -t -f NAME,TYPE connection show`
+pub fn parse_wifi_nmcli(raw: WifiNmcliRaw) -> WifiSnapshot {
+    let radio_raw = raw.radio
+    let dev_raw = raw.dev
+    let list_raw = raw.list
+    let ip_raw = raw.ip
+    let saved_raw = raw.saved
+    let radio_t = radio_raw.trim_view()
+    let radio_on = radio_t == "enabled" || radio_t == "ENABLED"
+
+    let has_dev = false
+    let device = ""
+    let dev_conn = ""
+    for line_v in dev_raw.lines() {
+        let line = line_v.trim_view()
+        if line.len() == 0u64 { continue }
+        let parts = split_nmcli_terse_line(line)
+        if parts.len() >= 2u64 && parts[1] == "wifi" && parts[0].len() > 0u64 {
+            has_dev = true
+            device = config.plain_text(parts[0], 32u64)
+            if parts.len() >= 4u64 && parts[2] == "connected" && parts[3].len() > 0u64 {
+                dev_conn = config.plain_text(parts[3], 48u64)
+            }
+            break
+        }
+    }
+    if !has_dev {
+        return WifiSnapshot.absent()
+    }
+
+    let active_ip = ""
+    for line_v in ip_raw.lines() {
+        let line = line_v.trim_view()
+        if line.starts_with("IP4.ADDRESS") {
+            let parts = split_nmcli_terse_line(line)
+            if parts.len() >= 2u64 {
+                let raw_ip = parts[1].trim_view()
+                let slash = try { raw_ip.find("/")? } catch { std.NotFound { .. } => raw_ip.len() }
+                let ip_slice: view str = raw_ip[0u64..slash]
+                let ip_only = ip_slice.trim_view()
+                if ip_only.len() > 0u64 {
+                    active_ip = config.plain_text(ip_only, 32u64)
+                    break
+                }
+            }
+        }
+    }
+
+    let saved_names: Set<str> = Set.new<str>()
+    for line_v in saved_raw.lines() {
+        let line = line_v.trim_view()
+        if line.len() == 0u64 { continue }
+        let parts = split_nmcli_terse_line(line)
+        if parts.len() >= 2u64 && parts[1] == "802-11-wireless" && parts[0].len() > 0u64 {
+            let _ = saved_names.insert(config.plain_text(parts[0], 48u64))
+        }
+    }
+
+    let nets: Vec<WifiNetwork> = []
+    let active_ssid = if radio_on { dev_conn } else { "" }
+    let active_signal: i64 = 0
+    let active_freq = ""
+
+    if radio_on {
+        for line_v in list_raw.lines() {
+            if line_v.trim_view().len() == 0u64 { continue }
+            let parts = split_nmcli_terse_line(line_v)
+            if parts.len() < 3u64 { continue }
+            let in_use = parts[0].trim_view() == "*"
+            let ssid = config.plain_text(parts[1], 48u64)
+            if ssid.len() == 0u64 || ssid == "--" { continue }
+            let sig_raw = parse_sysfs_i64(parts[2]) ?? 0
+            let signal = if sig_raw < 0 { 0 } else if sig_raw > 100 { 100 } else { sig_raw }
+            let freq = if parts.len() >= 4u64 { config.plain_text(parts[3], 20u64) } else { "" }
+            let sec_raw = if parts.len() >= 5u64 { config.plain_text(parts[4], 24u64) } else { "" }
+            let security = if !wifi_network_is_secured(sec_raw) { "Open" } else { sec_raw }
+
+            let is_saved = in_use || saved_names.contains_str(ssid)
+
+            if in_use {
+                active_ssid = ssid.clone()
+                active_signal = signal
+                active_freq = freq.clone()
+            }
+
+            // Deduplicate by SSID (keep active entry or strongest BSSID)
+            let found_idx: i64 = -1
+            for ni in 0u64..nets.len() {
+                if nets[ni].ssid == ssid {
+                    found_idx = ni.to_i64()
+                    break
+                }
+            }
+            if found_idx >= 0 {
+                let fi = found_idx.to_u64()
+                if in_use || (!nets[fi].active && signal > nets[fi].signal) {
+                    nets[fi] = WifiNetwork {
+                        ssid,
+                        signal,
+                        freq,
+                        security,
+                        active: in_use || nets[fi].active,
+                        saved: is_saved || nets[fi].saved,
+                    }
+                }
+            } else {
+                nets.push(WifiNetwork {
+                    ssid,
+                    signal,
+                    freq,
+                    security,
+                    active: in_use,
+                    saved: is_saved,
+                })
+            }
+        }
+    }
+
+    sort_wifi_networks(mut nets)
+
+    WifiSnapshot {
+        has_device: true,
+        device,
+        radio_on,
+        active_ssid,
+        active_signal,
+        active_freq,
+        active_ip,
+        networks: nets,
+    }
+}
+
+/// Drops ANSI CSI color sequences that `iwctl` writes even when stdout is not a TTY.
+pub fn strip_ansi(raw: str) -> str {
+    let n = raw.len()
+    let buf = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == 27u8 {
+            i += 1u64
+            if i < n && raw.byte(i) == 91u8 {
+                i += 1u64
+                while i < n {
+                    let c = raw.byte(i)
+                    i += 1u64
+                    if c >= 64u8 && c <= 126u8 { break }
+                }
+            }
+            continue
+        }
+        buf.push_byte(b)
+        i += 1u64
+    }
+    try { std.bytes.Bytes.into_str(move buf)? } catch { std.Malformed { .. } => raw.clone() }
+}
+
+/// Splits an `iwctl` table row on runs of two or more spaces.
+pub fn split_iwctl_columns(line: str) -> Vec<str> {
+    let clean = strip_ansi(line)
+    let out: Vec<str> = []
+    let cur: Vec<u8> = []
+    let i: u64 = 0u64
+    let n = clean.len()
+    while i < n {
+        let b = clean.byte(i)
+        if b == 32u8 {
+            let start = i
+            while i < n && clean.byte(i) == 32u8 {
+                i += 1u64
+            }
+            let spaces = i - start
+            if spaces >= 2u64 {
+                if cur.len() > 0u64 {
+                    let s = ((try { Option.Some(std.bytes.to_str(cur.view_of())?) } catch { std.Malformed { .. } => .None }) ?? "")
+                    out.push(s)
+                    cur.clear()
+                }
+            } else if cur.len() > 0u64 {
+                cur.push(32u8)
+            }
+        } else {
+            cur.push(b)
+            i += 1u64
+        }
+    }
+    if cur.len() > 0u64 {
+        let s = ((try { Option.Some(std.bytes.to_str(cur.view_of())?) } catch { std.Malformed { .. } => .None }) ?? "")
+        out.push(s)
+    }
+    out
+}
+
+priv fn iwctl_show_value(raw: str, key: str) -> str {
+    for line_v in raw.lines() {
+        let cleaned = strip_ansi(line_v)
+        let line = cleaned.trim_view()
+        if line.starts_with(key) {
+            let rest: view str = line[key.len()..]
+            return rest.trim_view().to_owned()
+        }
+    }
+    ""
+}
+
+priv fn wifi_percent_from_iwd_signal(raw: str) -> i64 {
+    let t = raw.trim_view()
+    if t.len() == 0u64 { return 0 }
+    if t.starts_with("*") {
+        let stars: i64 = 0
+        for i in 0u64..t.len() {
+            if t.byte(i) == 42u8 { stars += 1 }
+        }
+        let pct = stars * 25
+        if pct > 100 { return 100 }
+        return pct
+    }
+    let num = ""
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if (b >= 48u8 && b <= 57u8) || b == 45u8 {
+            num.push_byte(b)
+        } else if num.len() > 0u64 {
+            break
+        }
+    }
+    let n = parse_sysfs_i64(num) ?? 0
+    let dbm = if n <= -200 || n >= 200 { n / 100 } else { n }
+    let pct = 2 * (dbm + 100)
+    if pct < 0 { return 0 }
+    if pct > 100 { return 100 }
+    pct
+}
+
+priv fn sort_wifi_networks(mut nets: Vec<WifiNetwork>) {
+    nets.sort_by { a, b =>
+        if a.active && !b.active {
+            .Less
+        } else if !a.active && b.active {
+            .Greater
+        } else if a.signal > b.signal {
+            .Less
+        } else if a.signal < b.signal {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    if nets.len() > 10u64 {
+        nets.truncate(10u64)
+    }
+}
+
+/// Parses `iwctl` device, station, scan, and known-network tables into a `WifiSnapshot`.
+pub fn parse_wifi_iwd(raw: WifiIwdRaw) -> WifiSnapshot {
+    let device_raw = raw.device
+    let station_raw = raw.station
+    let networks_raw = raw.networks
+    let known_raw = raw.known
+    let fallback_device = raw.fallback_device
+    let device = config.plain_text(fallback_device, 32u64)
+    let radio_on = true
+    let found_device = device.len() > 0u64
+    for line_v in device_raw.lines() {
+        let cols = split_iwctl_columns(line_v.trim_view())
+        if cols.len() >= 5u64 && cols[4] == "station" && cols[0].len() > 0u64 && cols[0] != "Name" {
+            device = config.plain_text(cols[0], 32u64)
+            radio_on = cols[2] == "on"
+            found_device = true
+            break
+        }
+    }
+    if !found_device {
+        return WifiSnapshot.absent()
+    }
+
+    let state = iwctl_show_value(station_raw, "State")
+    let active_ssid = config.plain_text(iwctl_show_value(station_raw, "Connected network"), 48u64)
+    let active_ip = config.plain_text(iwctl_show_value(station_raw, "IPv4 address"), 32u64)
+    let freq_raw = iwctl_show_value(station_raw, "Frequency")
+    let active_freq = if freq_raw.len() > 0u64 { config.plain_text("${freq_raw} MHz", 20u64) } else { "" }
+    let rssi_raw = iwctl_show_value(station_raw, "RSSI")
+    let active_signal = wifi_percent_from_iwd_signal(rssi_raw)
+    if state != "connected" {
+        active_ssid = ""
+    }
+
+    let saved_sec: Map<str, str> = Map.new<str, str>()
+    for line_v in known_raw.lines() {
+        let cols = split_iwctl_columns(line_v.trim_view())
+        if cols.len() >= 2u64 && cols[0] != "Name" && cols[1] != "Security" && !cols[0].starts_with("-") {
+            let kn = config.plain_text(cols[0], 48u64)
+            let ks_raw = config.plain_text(cols[1], 24u64)
+            let ks = if !wifi_network_is_secured(ks_raw) || ks_raw == "open" { "Open" } else { ks_raw }
+            if kn.len() > 0u64 {
+                saved_sec.insert(kn, ks)
+            }
+        }
+    }
+
+    let nets: Vec<WifiNetwork> = []
+    if radio_on {
+        for line_v in networks_raw.lines() {
+            let cols = split_iwctl_columns(line_v.trim_view())
+            if cols.len() < 3u64 { continue }
+            let active = cols[0] == ">"
+            let ssid_idx = if active { 1u64 } else { 0u64 }
+            if cols.len() < ssid_idx + 3u64 { continue }
+            let ssid = config.plain_text(cols[ssid_idx], 48u64)
+            let sec_raw = config.plain_text(cols[ssid_idx + 1u64], 24u64)
+            if ssid.len() == 0u64 || ssid == "Network name" || ssid.starts_with("-") || sec_raw == "Security" { continue }
+            let security = if !wifi_network_is_secured(sec_raw) || sec_raw == "open" { "Open" } else { sec_raw }
+            let signal = wifi_percent_from_iwd_signal(cols[ssid_idx + 2u64])
+            let saved = active || saved_sec.contains_str(ssid)
+            if active {
+                active_ssid = ssid.clone()
+                if signal > 0 { active_signal = signal }
+            }
+            // Deduplicate multi-band SSIDs (keep active entry or strongest signal)
+            let found_idx: i64 = -1
+            for ni in 0u64..nets.len() {
+                if nets[ni].ssid == ssid {
+                    found_idx = ni.to_i64()
+                    break
+                }
+            }
+            if found_idx >= 0 {
+                let fi = found_idx.to_u64()
+                if active || (!nets[fi].active && signal > nets[fi].signal) {
+                    nets[fi] = WifiNetwork {
+                        ssid,
+                        signal,
+                        freq: if active { active_freq.clone() } else { nets[fi].freq.clone() },
+                        security,
+                        active: active || nets[fi].active,
+                        saved: saved || nets[fi].saved,
+                    }
+                }
+            } else {
+                nets.push(WifiNetwork {
+                    ssid,
+                    signal,
+                    freq: if active { active_freq.clone() } else { "" },
+                    security,
+                    active,
+                    saved,
+                })
+            }
+        }
+    }
+
+    if active_ssid.len() > 0u64 && radio_on {
+        let seen = for ni in 0u64..nets.len() {
+            if nets[ni].ssid == active_ssid { break true }
+        } else { false }
+        if !seen {
+            let active_sec = match saved_sec.get_view_str(active_ssid) {
+                .Some(sv) => sv.to_owned(),
+                .None => "",
+            }
+            nets.push(WifiNetwork {
+                ssid: active_ssid.clone(),
+                signal: active_signal,
+                freq: active_freq.clone(),
+                security: active_sec,
+                active: true,
+                saved: true,
+            })
+        }
+    }
+
+    sort_wifi_networks(mut nets)
+
+    WifiSnapshot {
+        has_device: true,
+        device,
+        radio_on,
+        active_ssid,
+        active_signal,
+        active_freq,
+        active_ip,
+        networks: nets,
+    }
+}
+
+pub fn wifi_icon(w: WifiSnapshot) -> str {
+    if !w.has_device || !w.radio_on { return "󰤮" }
+    if w.active_ssid.len() == 0u64 { return "󰤯" }
+    if w.active_signal >= 75 { return "󰤨" }
+    if w.active_signal >= 50 { return "󰤥" }
+    if w.active_signal >= 25 { return "󰤢" }
+    "󰤟"
+}
+
+pub fn wifi_signal_icon(signal: i64, secured: bool) -> str {
+    if secured {
+        if signal >= 75 { return "󰤪" }
+        if signal >= 50 { return "󰤧" }
+        if signal >= 25 { return "󰤤" }
+        return "󰤡"
+    }
+    if signal >= 75 { return "󰤨" }
+    if signal >= 50 { return "󰤥" }
+    if signal >= 25 { return "󰤢" }
+    "󰤟"
+}

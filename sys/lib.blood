@@ -22,6 +22,13 @@ pub shareable extern service SysHost {
     fn ensure_private_dir_raw(path: [u8]) -> i32 = "evo_sys_ensure_private_dir"
     fn prepare_unix_socket_raw(path: [u8]) -> i32 = "evo_sys_prepare_unix_socket"
 
+    fn https_get(
+        url: [u8],
+        bearer: [u8],
+        timeout_ms: u64,
+        mut out_buf: [u8],
+        mut out_status: [i32],
+    ) -> i64 = "evo_sys_https_get"
     fn wl_output_index(name: [u8]) -> i32 = "evo_sys_wl_output_index"
 }
 
@@ -271,6 +278,40 @@ pub fn check_peercred(fd: std.os.Fd) -> bool needs { std.sys.Unix } {
         peer.uid() == my_uid
     } catch {
         std.sys.IoError { .. } => false,
+    }
+}
+
+pub struct HttpResponse {
+    pub ok: bool,
+    pub status: i32,
+    pub body: str,
+}
+
+/// Performs a bounded HTTPS GET via system `libcurl` (OpenSSL TLS, Bearer token off argv).
+pub fn https_get(url: str, bearer: str, timeout_ms: u64, max_bytes: u64) -> HttpResponse needs { SysHost } {
+    let cap = if max_bytes == 0u64 { 65536u64 } else if max_bytes > 4194304u64 { 4194304u64 } else { max_bytes }
+    if !url.starts_with("https://") {
+        return HttpResponse { ok: false, status: 0, body: "" }
+    }
+    let buf: Vec<u8> = std.bytes.Bytes.zeroed(cap).into_vec()
+    let status_arr: Vec<i32> = [0]
+    let ub: [u8] = url
+    let bb: [u8] = bearer
+    let n = SysHost.https_get(ub, bb, timeout_ms, mut buf, mut status_arr)
+    let status = status_arr[0]
+    if n < 0 {
+        return HttpResponse { ok: false, status, body: "" }
+    }
+    let got_raw = n.to_u64()
+    let got = if got_raw > buf.len() { buf.len() } else { got_raw }
+    let decoded: Option<str> = try {
+        .Some(std.bytes.to_str(buf.view_of()[0u64..got])?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match decoded {
+        .Some(body) => HttpResponse { ok: status >= 200 && status < 300, status, body },
+        .None => HttpResponse { ok: false, status, body: "" },
     }
 }
 

@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+# Toggle, open, or close a bar panel TUI in the shared Ghostty instance.
+
+set -euo pipefail
+
+ROOT="${EVOSHELL_REPO:-${HOME}/Projects/evoshell}"
+BIN="${EVOPANEL_BIN:-${HOME}/.local/bin/evopanel-tui}"
+if [[ ! -x "$BIN" ]] && [[ -x "${ROOT}/.build/evopanel" ]]; then
+	BIN="${ROOT}/.build/evopanel"
+fi
+DISMISS_STAMP="${XDG_RUNTIME_DIR:-/tmp}/evopanel-dismissed"
+DISMISS_DEBOUNCE_MS="${EVOPANEL_DISMISS_DEBOUNCE_MS:-350}"
+
+panel_title() {
+	case "$1" in
+	steam) echo Steam ;;
+	evosync) echo EvoSync ;;
+	watch) echo Watch ;;
+	secmon) echo Security ;;
+	wifi) echo Wi-Fi ;;
+	bluetooth) echo Bluetooth ;;
+	display) echo Displays ;;
+	audio) echo Volume ;;
+	battery) echo Battery ;;
+	btc) echo BTC ;;
+	spcx) echo SPCX ;;
+	weather) echo Weather ;;
+	calendar) echo Calendar ;;
+	*) return 1 ;;
+	esac
+}
+
+panel_slug() {
+	case "$1" in
+	volume) echo audio ;;
+	clock) echo calendar ;;
+	cloudsync) echo evosync ;;
+	evosec|security) echo secmon ;;
+	displays) echo display ;;
+	wi-fi|evo.wifi) echo wifi ;;
+	evo.battery) echo battery ;;
+	*) echo "$1" ;;
+	esac
+}
+
+monotonic_ms() {
+	local up _ sec frac
+	read -r up _ </proc/uptime || return 1
+	sec="${up%%.*}"
+	frac="${up#*.}"
+	frac="${frac}000"
+	echo $((10#${sec} * 1000 + 10#${frac:0:3}))
+}
+
+recently_dismissed() {
+	local want="$1"
+	[[ -f "$DISMISS_STAMP" ]] || return 1
+	local slug="" stamp="" now delta
+	read -r slug stamp <"$DISMISS_STAMP" 2>/dev/null || true
+	rm -f "$DISMISS_STAMP" 2>/dev/null || true
+	[[ "$slug" == "$want" ]] || return 1
+	[[ "$stamp" =~ ^[0-9]+$ ]] || return 1
+	now="$(monotonic_ms)" || return 1
+	delta=$((now - stamp))
+	((delta >= 0 && delta < DISMISS_DEBOUNCE_MS))
+}
+
+panel_addrs() {
+	local title="$1"
+	hyprctl clients -j 2>/dev/null | jq -r --arg title "$title" '
+		.[]
+		| select(
+			(
+				.class == "com.mitchellh.ghostty"
+				or .initialClass == "com.mitchellh.ghostty"
+				or .class == "evo.panel"
+				or .initialClass == "evo.panel"
+			)
+			and (.title == $title or .initialTitle == $title)
+		)
+		| .address
+	' 2>/dev/null || true
+}
+
+all_panel_addrs() {
+	local exclude="${1:-}"
+	hyprctl clients -j 2>/dev/null | jq -r --arg exclude "$exclude" '
+		[
+			"GitHub", "Steam", "EvoSync", "Watch", "Security",
+			"Wi-Fi", "Bluetooth", "Displays", "Volume",
+			"Battery", "BTC", "SPCX", "Weather", "Calendar"
+		] as $titles
+		| .[]
+		| .title as $t
+		| .initialTitle as $it
+		| select(
+			(
+				.class == "evo.git"
+				or .initialClass == "evo.git"
+				or .class == "evogit"
+				or .initialClass == "evogit"
+			)
+			or (
+				(
+					.class == "com.mitchellh.ghostty"
+					or .initialClass == "com.mitchellh.ghostty"
+					or .class == "evo.panel"
+					or .initialClass == "evo.panel"
+				)
+				and (
+					(($titles | index($t)) != null)
+					or (($titles | index($it)) != null)
+				)
+			)
+		)
+		| select($exclude == "" or (.floating == true and $t != $exclude and $it != $exclude))
+		| .address
+	' 2>/dev/null || true
+}
+
+close_addrs() {
+	local addr
+	local found=0
+	while IFS= read -r addr; do
+		[[ -n "$addr" ]] || continue
+		found=1
+		hyprctl dispatch "hl.dsp.window.close({ window = \"address:${addr}\" })" >/dev/null 2>&1 || true
+	done
+	[[ "$found" -eq 1 ]]
+}
+
+close_panel() {
+	local title="$1"
+	if close_addrs < <(panel_addrs "$title"); then
+		rm -f "$DISMISS_STAMP" 2>/dev/null || true
+		return 0
+	fi
+	return 1
+}
+
+close_other_panels() {
+	local keep="$1"
+	close_addrs < <(all_panel_addrs "$keep") || true
+}
+
+open_panel() {
+	local slug="$1"
+	local title
+	title="$(panel_title "$slug")" || return 1
+	if [[ ! -x "$BIN" ]]; then
+		echo "evopanel: missing ${BIN}" >&2
+		return 1
+	fi
+	rm -f "$DISMISS_STAMP" 2>/dev/null || true
+	if [[ -n "$(panel_addrs "$title")" ]]; then
+		return 0
+	fi
+	close_other_panels "$title"
+	if /usr/bin/ghostty +new-window \
+		--working-directory="$ROOT" \
+		--title="$title" \
+		-e "$BIN" "$slug" >/dev/null 2>&1; then
+		return 0
+	fi
+	(
+		cd "$ROOT" 2>/dev/null || true
+		setsid /usr/bin/ghostty \
+			--gtk-single-instance=false \
+			--class=evo.panel \
+			--title="$title" \
+			-e "$BIN" "$slug" >/dev/null 2>&1 </dev/null &
+	)
+}
+
+cmd="${1:-}"
+slug="$(panel_slug "${2:-}")"
+if [[ "$cmd" == "toggle" || "$cmd" == "open" || "$cmd" == "close" ]]; then
+	:
+else
+	slug="$(panel_slug "$cmd")"
+	cmd="toggle"
+fi
+
+title="$(panel_title "$slug")" || {
+	echo "usage: evopanel [toggle|open|close] <panel>" >&2
+	exit 1
+}
+
+case "$cmd" in
+open)
+	open_panel "$slug"
+	;;
+close)
+	close_panel "$title" || true
+	;;
+toggle)
+	if close_panel "$title"; then
+		exit 0
+	fi
+	if recently_dismissed "$slug"; then
+		exit 0
+	fi
+	open_panel "$slug"
+	;;
+esac

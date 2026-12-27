@@ -60,7 +60,31 @@ local function work_area_for(win)
 	return { x = mx, y = my, w = math.max(300, mw), h = math.max(200, mh) }
 end
 
-local function hyprbar_height(_win)
+local POPOUT_TITLES = {
+	GitHub = true, Steam = true, EvoSync = true, Watch = true, Security = true,
+	["Wi-Fi"] = true, Bluetooth = true, Displays = true,
+	Audio = true, Volume = true, Battery = true, BTC = true, SPCX = true,
+	["Now Playing"] = true, Weather = true, Calendar = true,
+}
+
+local function is_evoshell_popout(win)
+	if not win then
+		return false
+	end
+	local cls = win.class or ""
+	if cls == "evo.git" or cls == "evogit" or cls == "evo.panel" or cls == "evobar" then
+		return true
+	end
+	if cls == "com.mitchellh.ghostty" and POPOUT_TITLES[win.title or ""] then
+		return true
+	end
+	return false
+end
+
+local function hyprbar_height(win)
+	if is_evoshell_popout(win) then
+		return 0
+	end
 	return 28
 end
 
@@ -158,7 +182,7 @@ function hl_elena_is_managed(win)
 	end
 	local class = class_of(win)
 	local title = title_of(win)
-	if class == "xdg-desktop-portal-gtk" then
+	if is_evoshell_popout(win) or class == "xdg-desktop-portal-gtk" then
 		return false
 	end
 	if class:match("^TUI%.float") or class:match("floating%-window") then
@@ -308,6 +332,9 @@ end
 
 function hl_elena_raise_window(win)
 	if not win or not win.address then
+		return
+	end
+	if is_evoshell_popout(win) then
 		return
 	end
 	hl.dispatch(hl.dsp.focus({ window = win }))
@@ -658,7 +685,7 @@ function hl_elena_cycle_windows(prev)
 	local ws_id = (ws and ws.id and ws.id > 0) and ws.id or 1
 	local wins = {}
 	for _, win in ipairs(hl.get_windows() or {}) do
-		if win and win.mapped then
+		if win and win.mapped and not is_evoshell_popout(win) then
 			local ws_name = win.workspace and win.workspace.name or ""
 			local win_ws = win.workspace and win.workspace.id
 			if ws_name == "special:minimized" or win_ws == ws_id then

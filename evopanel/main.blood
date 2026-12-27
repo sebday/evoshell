@@ -1,0 +1,816 @@
+namespace evopanel
+
+priv const THEME_POLL_WATCH_NS: u64 = 45_000_000_000u64
+priv const THEME_POLL_FALLBACK_NS: u64 = 2_000_000_000u64
+priv const SPINNER_TICK_NS: u64 = 100_000_000u64
+
+// ---- Scroll & Layout Ceiling Helpers ----
+
+pub fn max_scroll_y(decl: tui.engine.Decl, laid: tui.engine.Laid) -> u32 {
+    if decl.scrolls.len() == 0u64 {
+        return 0u32
+    }
+    let best: u64 = 0u64
+    for si in 0u64..decl.scrolls.len() {
+        let node = decl.scrolls[si].node.to_u64()
+        if node < laid.content_h.len() && node < laid.inner.len() {
+            let ch = laid.content_h[node]
+            let ih = laid.inner[node].h.to_u64()
+            if ch > ih {
+                let lim = ch - ih
+                if lim > best {
+                    best = lim
+                }
+            }
+        }
+    }
+    if best > 100000u64 { 100000u32 } else { best.to_u32() }
+}
+
+priv fn scroll_viewport_h(decl: tui.engine.Decl, laid: tui.engine.Laid) -> u64 {
+    if decl.scrolls.len() == 0u64 {
+        return 10u64
+    }
+    let node = decl.scrolls[0u64].node.to_u64()
+    if node < laid.inner.len() && laid.inner[node].h > 0u16 {
+        laid.inner[node].h.to_u64()
+    } else {
+        10u64
+    }
+}
+
+pub fn apply_scroll_by(mut s: PanelState, delta: i32, max_y: u32) -> tui.Action {
+    let cur = s.scroll.to_i64()
+    let next_i = cur + delta.to_i64()
+    let limit = max_y.to_i64()
+    let clamped: u32 = if next_i <= 0 || limit <= 0 {
+        0u32
+    } else if next_i > limit {
+        max_y
+    } else {
+        next_i.to_u32()
+    }
+    if clamped != s.scroll {
+        s.scroll = clamped
+        tui.Action.Redraw
+    } else {
+        tui.Action.None
+    }
+}
+
+priv fn visual_row_for_selected(s: PanelState) -> u64 {
+    if s.sections.len() <= 1u64 {
+        return s.selected
+    }
+    let rem = s.selected
+    let vis_y: u64 = 0u64
+    for i in 0u64..s.sections.len() {
+        if i > 0u64 {
+            vis_y += 2u64
+        }
+        let n = s.sections[i].rows.len()
+        if rem < n {
+            return vis_y + rem
+        }
+        rem -= n
+        vis_y += n
+    }
+    vis_y
+}
+
+priv fn ensure_selected_visible(mut s: PanelState, view_h: u64, max_y: u32) {
+    let n = total_row_count(s)
+    if n == 0u64 || view_h == 0u64 {
+        return
+    }
+    let cur = s.scroll.to_u64()
+    let target = visual_row_for_selected(s)
+    let next = cur
+    if target < cur {
+        next = target
+    } else if target + 1u64 > cur + view_h {
+        next = (target + 1u64) - view_h
+    }
+    let lim = max_y.to_u64()
+    if next > lim { next = lim }
+    s.scroll = next.to_u32()
+}
+
+// ---- Pure UI State Transitions (headless-testable) ----
+
+pub fn apply_ui_msg(mut s: PanelState, move msg: Msg) -> tui.Action {
+    match msg {
+        .Jump { idx } => {
+            let n = total_row_count(s)
+            if idx < n && s.selected != idx {
+                s.selected = idx
+                tui.Action.Redraw
+            } else {
+                tui.Action.None
+            }
+        },
+        .Hover { idx } => {
+            let n = total_row_count(s)
+            let next_h = if idx < n { idx.to_i64() } else { -1 }
+            if next_h != s.hovered {
+                s.hovered = next_h
+                tui.Action.Redraw
+            } else {
+                tui.Action.None
+            }
+        },
+        .Step { delta } => {
+            let n = total_row_count(s)
+            if n == 0u64 { return tui.Action.None }
+            let cur = s.selected.to_i64() + delta.to_i64()
+            let last = (n - 1u64).to_i64()
+            let next = if cur < 0 { 0 } else if cur > last { last } else { cur }
+            let next_u = next.to_u64()
+            if next_u != s.selected {
+                s.selected = next_u
+                tui.Action.Redraw
+            } else {
+                tui.Action.None
+            }
+        },
+        .Scroll { delta } => apply_scroll_by(mut s, delta, 2000u32),
+        .FocusSection { idx } => {
+            let clamped = if idx > 1u8 { 1u8 } else { idx }
+            if s.focused_section != clamped {
+                s.focused_section = clamped
+                tui.Action.Redraw
+            } else {
+                tui.Action.None
+            }
+        },
+        .StartInput { prompt, masked, ctx } => {
+            s.input_active = true
+            s.input_prompt = prompt
+            s.input_masked = masked
+            s.input_ctx = ctx
+            s.input_text = ""
+            s.input_cursor = 0u64
+            tui.Action.Redraw
+        },
+        .TypeChar { ch } => {
+            if s.input_active && input_insert_char(mut s, ch) {
+                tui.Action.Redraw
+            } else {
+                tui.Action.None
+            }
+        },
+        .Backspace => {
+            if s.input_active && input_backspace(mut s) {
+                tui.Action.Redraw
+            } else {
+                tui.Action.None
+            }
+        },
+        .CancelInput => {
+            if s.input_active {
+                s.input_active = false
+                s.input_text = ""
+                s.input_prompt = ""
+                s.input_masked = false
+                s.input_cursor = 0u64
+                s.input_ctx = ""
+                tui.Action.Redraw
+            } else {
+                tui.Action.None
+            }
+        },
+        .Quit => tui.Action.Quit,
+        _ => tui.Action.None,
+    }
+}
+
+// ---- Live Message Dispatcher ----
+
+pub fn apply_msg(mut s: PanelState, move msg: Msg) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    match msg {
+        .Refresh => {
+            refresh_panel(mut s)
+            tui.Action.Redraw
+        },
+        .Select { idx } => {
+            let n = total_row_count(s)
+            if idx < n {
+                if s.panel == PANEL_SECMON {
+                    s.selected = idx
+                    activate_selected(mut s)
+                } else if s.selected == idx {
+                    activate_selected(mut s)
+                } else {
+                    s.selected = idx
+                }
+                tui.Action.Redraw
+            } else {
+                tui.Action.None
+            }
+        },
+        .Activate => {
+            activate_selected(mut s)
+            tui.Action.Redraw
+        },
+        .RunAction { id } => {
+            run_panel_action(mut s, id)
+            tui.Action.Redraw
+        },
+        .Back => {
+            if handle_panel_back(mut s) {
+                tui.Action.Redraw
+            } else {
+                tui.Action.None
+            }
+        },
+        .AdjustDelta { delta } => {
+            handle_panel_adjust(mut s, delta)
+            tui.Action.Redraw
+        },
+        .SetMeterPct { pct } => {
+            handle_panel_set_meter(mut s, pct)
+            tui.Action.Redraw
+        },
+        .ToggleMute => {
+            handle_panel_toggle_mute(mut s)
+            tui.Action.Redraw
+        },
+        .CalStep { delta } => {
+            handle_panel_cal_step(mut s, delta)
+            tui.Action.Redraw
+        },
+        .CalToday => {
+            handle_panel_cal_today(mut s)
+            tui.Action.Redraw
+        },
+        .SubmitInput => {
+            if s.input_active {
+                handle_panel_submit_input(mut s)
+                tui.Action.Redraw
+            } else {
+                tui.Action.None
+            }
+        },
+        other => apply_ui_msg(mut s, move other),
+    }
+}
+
+priv fn dispatch_live_msg(
+    mut state: PanelState,
+    rt: tui.Runtime<Msg>,
+    move msg: Msg,
+) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    match msg {
+        .Scroll { delta } => apply_scroll_by(mut state, delta, max_scroll_y(rt.view.decl, rt.laid)),
+        .Step { delta } => {
+            let act = apply_ui_msg(mut state, Msg.Step { delta })
+            ensure_selected_visible(mut state, scroll_viewport_h(rt.view.decl, rt.laid), max_scroll_y(rt.view.decl, rt.laid))
+            act
+        },
+        .Select { idx } => {
+            let act = apply_msg(mut state, Msg.Select { idx })
+            ensure_selected_visible(mut state, scroll_viewport_h(rt.view.decl, rt.laid), max_scroll_y(rt.view.decl, rt.laid))
+            act
+        },
+        other => apply_msg(mut state, move other),
+    }
+}
+
+// ---- Keyboard Mapping (with Kitty PUA filtering & input/subview Escape precedence) ----
+
+pub fn key_to_msg(code: u32, mods: u8, kind: u8, s: PanelState) -> Option<Msg> {
+    if kind == terminal.KEY_RELEASE {
+        return .None
+    }
+    let is_press = kind == terminal.KEY_PRESS
+    let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    let has_alt = (mods & terminal.MOD_ALT) != 0u8
+    let has_shift = (mods & terminal.MOD_SHIFT) != 0u8
+
+    // Ctrl+C always quits
+    if has_ctrl && (code == 99u32 || code == 67u32) {
+        return .Some(Msg.Quit)
+    }
+
+    // Active inline text/password input captures all text & editing keys
+    if s.input_active {
+        if code == terminal.KEY_ESCAPE {
+            return .Some(Msg.CancelInput)
+        }
+        if code == terminal.KEY_ENTER {
+            return .Some(Msg.SubmitInput)
+        }
+        if code == terminal.KEY_BACKSPACE {
+            return .Some(Msg.Backspace)
+        }
+        if !has_ctrl && !has_alt && is_text_input_code(code) {
+            return .Some(Msg.TypeChar { ch: code })
+        }
+        return .None
+    }
+
+    // Escape goes back from sub-view before quitting
+    if code == terminal.KEY_ESCAPE {
+        if s.subview_depth > 0u8 {
+            return .Some(Msg.Back)
+        }
+        return .Some(Msg.Quit)
+    }
+    if is_press && !has_ctrl && !has_alt && (code == 113u32 || code == 81u32) {
+        return .Some(Msg.Quit)
+    }
+
+    // Section focus switching (Watch uses Tab to swap TV Shows <-> Films)
+    if code == terminal.KEY_TAB && !has_ctrl && !has_alt {
+        if s.panel == PANEL_WATCH {
+            return .Some(Msg.RunAction { id: "watch-tab-toggle" })
+        }
+        let next: u8 = if s.focused_section == 0u8 { 1u8 } else { 0u8 }
+        return .Some(Msg.FocusSection { idx: next })
+    }
+    if is_press && !has_ctrl && !has_alt && !has_shift {
+        if code == 49u32 { return .Some(Msg.FocusSection { idx: 0u8 }) }
+        if code == 50u32 { return .Some(Msg.FocusSection { idx: 1u8 }) }
+        if code == 114u32 || code == 82u32 { return .Some(Msg.Refresh) }
+    }
+
+    // Navigation & scroll (supports key repeat)
+    if !has_ctrl && !has_alt {
+        if code == terminal.KEY_ENTER {
+            return .Some(Msg.Activate)
+        }
+        if code == terminal.KEY_UP || code == 107u32 {
+            if s.panel == PANEL_CALENDAR { return .Some(Msg.CalStep { delta: -12 }) }
+            return .Some(Msg.Step { delta: -1i32 })
+        }
+        if code == terminal.KEY_DOWN || code == 106u32 {
+            if s.panel == PANEL_CALENDAR { return .Some(Msg.CalStep { delta: 12 }) }
+            return .Some(Msg.Step { delta: 1i32 })
+        }
+        if code == terminal.KEY_LEFT || code == 104u32 || code == 45u32 {
+            if s.panel == PANEL_AUDIO || (s.meter_show && s.panel != PANEL_BATTERY) {
+                return .Some(Msg.AdjustDelta { delta: -5 })
+            }
+            if s.panel == PANEL_CALENDAR { return .Some(Msg.CalStep { delta: -1 }) }
+            return .Some(Msg.Step { delta: -1i32 })
+        }
+        if code == terminal.KEY_RIGHT || code == 108u32 || code == 43u32 || code == 61u32 {
+            if s.panel == PANEL_AUDIO || (s.meter_show && s.panel != PANEL_BATTERY) {
+                return .Some(Msg.AdjustDelta { delta: 5 })
+            }
+            if s.panel == PANEL_CALENDAR { return .Some(Msg.CalStep { delta: 1 }) }
+            return .Some(Msg.Step { delta: 1i32 })
+        }
+        if code == terminal.KEY_PAGE_DOWN {
+            return .Some(Msg.Scroll { delta: 6i32 })
+        }
+        if code == terminal.KEY_PAGE_UP {
+            return .Some(Msg.Scroll { delta: -6i32 })
+        }
+        if code == terminal.KEY_HOME {
+            return .Some(Msg.Jump { idx: 0u64 })
+        }
+        if code == terminal.KEY_END {
+            let n = total_row_count(s)
+            if n > 0u64 { return .Some(Msg.Jump { idx: n - 1u64 }) }
+        }
+        if code == terminal.KEY_BACKSPACE && s.subview_depth > 0u8 {
+            return .Some(Msg.Back)
+        }
+    }
+    if has_ctrl && !has_alt {
+        if code == 100u32 { return .Some(Msg.Scroll { delta: 6i32 }) }
+        if code == 117u32 { return .Some(Msg.Scroll { delta: -6i32 }) }
+    }
+
+    // Discrete panel shortcuts
+    if !is_press || has_ctrl || has_alt {
+        return .None
+    }
+    if code == 116u32 && s.panel == PANEL_CALENDAR {
+        return .Some(Msg.CalToday)
+    }
+    if (code == 109u32 || code == 77u32) && s.panel == PANEL_AUDIO {
+        return .Some(Msg.ToggleMute)
+    }
+    if code == 98u32 && s.subview_depth > 0u8 {
+        return .Some(Msg.Back)
+    }
+    .None
+}
+
+// ---- ThemeWatcher & Live Runtime Helpers ----
+
+priv fn setup_theme_watcher(p: config.Paths) -> evotui.ThemeWatcher needs { sys.SysHost } {
+    let themes_root = if p.home.len() > 0u64 { "${p.home}/.themes" } else { "" }
+    evotui.ThemeWatcher.open_dirs(themes_root, p.theme_dir, p.state_dir, [])
+}
+
+priv fn sync_runtime_theme(mut rt: tui.Runtime<Msg>, pal: evotui.TuiPalette) {
+    let mode = if pal.is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    rt.set_mode(mode)
+    rt.set_theme(evotui.to_tui_theme(pal, rt.caps.color))
+    rt.mark_dirty()
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn sync_panel_window_height(
+    s: PanelState,
+    cols: u16,
+    cur_rows: u16,
+    mut last_rows: u16,
+) needs { std.sys.Env, std.sys.Process } {
+    if !s.loaded || (s.panel != PANEL_EVOSYNC && s.panel != PANEL_WATCH && s.panel != PANEL_BLUETOOTH && s.panel != PANEL_DISPLAY && s.panel != PANEL_AUDIO) {
+        return
+    }
+    let want = if s.panel == PANEL_EVOSYNC {
+        evosync_desired_rows(s, cols)
+    } else if s.panel == PANEL_WATCH {
+        watch_desired_rows(s, cols)
+    } else if s.panel == PANEL_BLUETOOTH {
+        bluetooth_desired_rows(s)
+    } else if s.panel == PANEL_DISPLAY {
+        display_desired_rows(s)
+    } else {
+        audio_desired_rows(s)
+    }
+    if want == last_rows {
+        return
+    }
+    last_rows = want
+    if want == cur_rows {
+        return
+    }
+    let sig = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? ""
+    if sig.len() == 0u64 {
+        return
+    }
+    let win_title = panel_title(s.panel)
+    let target_h = want.to_u64() * 20u64 + 32u64
+    proc.spawn_detached("/usr/bin/bash", [
+        "-c",
+        "win_title=\"$$1\"; target_h=\"$$2\"; info=\"$$(hyprctl clients -j 2>/dev/null | jq -r --arg t \"$$win_title\" '.[] | select(.floating == true and (.class == \"com.mitchellh.ghostty\" or .class == \"evo.panel\") and (.title == $$t or .initialTitle == $$t)) | \"\\(.address) \\(.at[0]) \\(.at[1]) \\(.size[0]) \\(.size[1])\"' | head -n1)\"; [[ -n \"$$info\" ]] || exit 0; read -r addr x y w h <<<\"$$info\"; [[ \"$$h\" =~ ^[0-9]+$$ ]] || exit 0; (( h == target_h )) && exit 0; bar_pos=\"$$(jq -r '.bar.position // \"bottom\"' \"$$HOME/.config/evoshell/shell.json\" 2>/dev/null || echo bottom)\"; hyprctl dispatch \"hl.dsp.window.resize({ x = $${w}, y = $${target_h}, relative = false, window = \\\"address:$${addr}\\\" })\" >/dev/null 2>&1 || true; if [[ \"$$bar_pos\" != \"top\" ]]; then new_y=$$(( y + h - target_h )); hyprctl dispatch \"hl.dsp.window.move({ x = $${x}, y = $${new_y}, relative = false, window = \\\"address:$${addr}\\\" })\" >/dev/null 2>&1 || true; fi",
+        "_",
+        win_title,
+        "${target_h}",
+    ])
+}
+
+priv fn want_kitty() -> bool needs { std.sys.Env } {
+    if (std.sys.Env.var("TMUX") ?? "").len() > 0u64 { return false }
+    if (std.sys.Env.var("ZELLIJ") ?? "").len() > 0u64 { return false }
+    if (std.sys.Env.var("STY") ?? "").len() > 0u64 { return false }
+    let term = std.sys.Env.var("TERM") ?? ""
+    let prog = std.sys.Env.var("TERM_PROGRAM") ?? ""
+    prog == "ghostty"
+        || prog == "kitty"
+        || term.contains("ghostty")
+        || term.contains("kitty")
+        || (std.sys.Env.var("KITTY_WINDOW_ID") ?? "").len() > 0u64
+}
+
+priv fn sync_weather_radar_kitty(
+    s: PanelState,
+    rt: tui.Runtime<Msg>,
+    mut host: terminal.Host,
+    mut last_sig: str,
+    mut placed: bool,
+) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if !s.radar_kitty {
+        return
+    }
+    match evotui.find_keyed_node(rt.view.decl, "weather_radar") {
+        .Some(node) => {
+            if node >= rt.laid.inner.len() { return }
+            let area = rt.laid.inner[node]
+            if area.w < 4u16 || area.h < 2u16 {
+                if placed {
+                    let _ = host.write(std.bytes.of_str("\u{1b}[?2026h\u{1b}7${kitty_clear_radar()}\u{1b}8\u{1b}[?2026l").view_of())
+                    placed = false
+                    last_sig = ""
+                }
+                return
+            }
+            let bg_rgb = evotui.color_rgb(s.pal.bg)
+            let sig = "${s.radar.time}|${s.radar_png.len()}|${area.x}|${area.y}|${area.w}|${area.h}|${bg_rgb.0}|${bg_rgb.1}|${bg_rgb.2}"
+            if sig != last_sig {
+                let b64 = build_radar_kitty_png_b64(s, area.w, area.h)
+                if b64.len() > 0u64 {
+                    let seq = "\u{1b}[?2026h\u{1b}7${kitty_clear_radar()}${kitty_transmit_radar(777u32, b64)}${kitty_place_radar(777u32, area.x, area.y, area.w, area.h)}\u{1b}8\u{1b}[?2026l"
+                    let _ = host.write(std.bytes.of_str(seq).view_of())
+                    last_sig = sig
+                    placed = true
+                }
+            } else if placed {
+                let seq = "\u{1b}[?2026h\u{1b}7${kitty_place_radar(777u32, area.x, area.y, area.w, area.h)}\u{1b}8\u{1b}[?2026l"
+                let _ = host.write(std.bytes.of_str(seq).view_of())
+            }
+        },
+        .None => {
+            if placed {
+                let _ = host.write(std.bytes.of_str("\u{1b}[?2026h\u{1b}7${kitty_clear_radar()}\u{1b}8\u{1b}[?2026l").view_of())
+                placed = false
+                last_sig = ""
+            }
+        },
+    }
+}
+
+priv fn run_tui(panel: u8) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    sys.SysHost,
+} {
+    std.sys.Process.ignore_sigpipe()
+    let title = panel_title(panel)
+    let run_cfg = tui.RunConfig {
+        alt_screen: true,
+        mouse: true,
+        kitty: true,
+        probes: false,
+        title: title.clone(),
+        init_cap: 256u64,
+    }
+
+    let host = tui.open_host(run_cfg)
+    if !host.is_tty() {
+        std.sys.Stdio.eprintln("evopanel: stdout/stdin must be an interactive TTY")
+        let _ = host.close()
+        return 1u8
+    }
+
+    let paths = config.load_paths()
+    let pal = evotui.load_live_palette_dirs(paths.theme_dir, paths.state_dir)
+    let state = empty_state(panel, move paths, pal)
+    state.radar_kitty = (panel == PANEL_WEATHER) && want_kitty()
+    let wch = terminal.WakeChannel.open()
+    let watcher = setup_theme_watcher(state.paths)
+
+    let ws = host.size()
+    let cols = if ws.ws_col > 0u16 { ws.ws_col } else { 58u16 }
+    let rows = if ws.ws_row > 0u16 { ws.ws_row } else { 24u16 }
+    let caps = terminal.caps_from_env()
+    let mode = if state.pal.is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+
+    let rt = tui.Runtime.new<Msg>(cols, rows, mode, caps, run_cfg)
+    rt.set_ground_follow(false)
+    rt.set_theme(evotui.to_tui_theme(state.pal, caps.color))
+    rt.set_title(title)
+
+    let now_start = host.now()
+    let refresh_every = panel_refresh_ns(panel)
+    let theme_poll_ns = if watcher.is_open() { THEME_POLL_WATCH_NS } else { THEME_POLL_FALLBACK_NS }
+    let next_refresh = now_start + refresh_every
+    let next_theme_ns = now_start + theme_poll_ns
+    let next_spinner_ns = now_start + SPINNER_TICK_NS
+
+    let scratch: Vec<u8> = Vec.with_capacity<u8>(4096u64)
+    for _ in 0u64..4096u64 {
+        scratch.push(0u8)
+    }
+    let events: Vec<terminal.Event> = []
+    let painted_once = false
+    let initial_refresh_done = false
+    let last_evosync_rows: u16 = 0u16
+    let radar_sent_sig = ""
+    let radar_placed = false
+    let running = true
+
+    while running {
+        let frame_now = host.now()
+        if rt.is_dirty() || !painted_once {
+            let _ = rt.render_with_canvas(frame_now, { mut v =>
+                draw_panel(state, mut v)
+            }, { decl, laid, mut grid =>
+                paint_panel_canvases(decl, laid, mut grid, state)
+            })
+            let lim = max_scroll_y(rt.view.decl, rt.laid)
+            if state.scroll > lim {
+                state.scroll = lim
+                rt.mark_dirty()
+                continue
+            }
+            let _ = host.apply(mut rt.modes)
+            if !rt.flush(mut host) {
+                break
+            }
+            sync_weather_radar_kitty(state, rt, mut host, mut radar_sent_sig, mut radar_placed)
+            painted_once = true
+        }
+
+        // Fast-open pattern: first frame paints instantaneously, then initial data loads immediately.
+        if painted_once && !initial_refresh_done {
+            initial_refresh_done = true
+            refresh_panel(mut state)
+            sync_panel_window_height(state, rt.cols, rt.rows, mut last_evosync_rows)
+            next_refresh = host.now() + refresh_every
+            rt.mark_dirty()
+            continue
+        }
+
+        let poll_now = host.now()
+        let next_due = min_u64(next_refresh, next_theme_ns)
+        if state.loading || state.refreshing {
+            next_due = min_u64(next_due, next_spinner_ns)
+        }
+        next_due = rt.keys.wait_deadline(next_due)
+        let wait_ns: i64 = if next_due > poll_now {
+            let diff = next_due - poll_now
+            if diff > theme_poll_ns { theme_poll_ns.to_i64() } else { diff.to_i64() }
+        } else {
+            0
+        }
+
+        host.sync_input_deadline(rt.keys.deadline)
+        let watch_fd = watcher.raw_fd()
+        let ready = wch.wait_host(mut host, watch_fd, wait_ns)
+        if ready == -std.os.EINTR {
+            continue
+        }
+        if ready < 0 {
+            break
+        }
+        let wake_now = host.now()
+
+        if (ready & terminal.WAIT_RESIZE) != 0 {
+            rt.note_host_size(host.size())
+            rt.mark_dirty()
+        }
+
+        if (ready & terminal.WAIT_RESUMED) != 0 {
+            rt.note_host_size(host.size())
+            rt.enc.note_resume()
+            terminal.redraw(mut rt.grid, mut rt.enc)
+            rt.mark_dirty()
+        }
+
+        if (ready & terminal.WAIT_EXTRA) != 0 {
+            match watcher.poll_reload(state.pal) {
+                .Some(fresh) => {
+                    state.pal = fresh
+                    sync_runtime_theme(mut rt, state.pal)
+                },
+                .None => {},
+            }
+        }
+
+        if (ready & terminal.WAIT_INPUT) != 0 || (rt.keys.deadline != 0u64 && wake_now >= rt.keys.deadline) {
+            let read_n = host.read(wake_now, mut scratch)
+            if read_n < 0 {
+                break
+            }
+            events.clear()
+            if read_n > 0 {
+                let is_rep = host.last_read_was_report()
+                let slice = scratch.view_of()
+                rt.step_host_bytes(slice[0u64..read_n.to_u64()], is_rep, host.now(), mut events)
+            } else if rt.keys.deadline != 0u64 && wake_now >= rt.keys.deadline {
+                let slice = scratch.view_of()
+                rt.step_host_bytes(slice[0u64..0u64], false, wake_now, mut events)
+            }
+            rt.compact_rx()
+
+            for ei in 0u64..events.len() {
+                let ev = events[ei]
+                match ev {
+                    .Resize { cols: rc, rows: rr, .. } => {
+                        if rc > 0u32 && rr > 0u32 {
+                            rt.resize(rc.to_u16(), rr.to_u16())
+                            rt.mark_dirty()
+                        }
+                    },
+                    .Key { code, mods, kind, .. } => {
+                        if key_to_msg(code, mods, kind, state) is .Some(m) {
+                            let act = dispatch_live_msg(mut state, rt, move m)
+                            sync_panel_window_height(state, rt.cols, rt.rows, mut last_evosync_rows)
+                            match act {
+                                .Quit => { running = false },
+                                .Redraw => { rt.mark_dirty() },
+                                .None => {},
+                            }
+                        } else if kind == terminal.KEY_PRESS && !state.input_active && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0u8 {
+                            if handle_panel_hotkey(mut state, code) {
+                                sync_panel_window_height(state, rt.cols, rt.rows, mut last_evosync_rows)
+                                rt.mark_dirty()
+                            }
+                        }
+                    },
+                    .Mouse { kind: mk, button: btn, col: mc, row: mr, .. } => {
+                        if mk == terminal.MOUSE_SCROLL_DOWN {
+                            let act = dispatch_live_msg(mut state, rt, Msg.Scroll { delta: 2i32 })
+                            if act is tui.Action.Redraw { rt.mark_dirty() }
+                        } else if mk == terminal.MOUSE_SCROLL_UP {
+                            let act = dispatch_live_msg(mut state, rt, Msg.Scroll { delta: -2i32 })
+                            if act is tui.Action.Redraw { rt.mark_dirty() }
+                        }
+                        if mk == terminal.MOUSE_PRESS && btn == 2u8 && state.panel == PANEL_WATCH {
+                            if hit_scroll_row_index(rt.view.decl, rt.laid, state, mc.to_i16(), mr.to_i16()) is .Some(row_idx) {
+                                state.selected = row_idx
+                                let act = dispatch_live_msg(mut state, rt, Msg.RunAction { id: "watch-open-sel" })
+                                sync_panel_window_height(state, rt.cols, rt.rows, mut last_evosync_rows)
+                                match act {
+                                    .Quit => { running = false },
+                                    .Redraw => { rt.mark_dirty() },
+                                    .None => { rt.mark_dirty() },
+                                }
+                            }
+                        } else if rt.route_event(ev) is .Some(ix) {
+                            if rt.msg_at(ix) is .Some(m) {
+                                let act = dispatch_live_msg(mut state, rt, move m)
+                                sync_panel_window_height(state, rt.cols, rt.rows, mut last_evosync_rows)
+                                match act {
+                                    .Quit => { running = false },
+                                    .Redraw => { rt.mark_dirty() },
+                                    .None => {},
+                                }
+                            }
+                        } else if mk == terminal.MOUSE_PRESS && btn == 0u8 {
+                            if hit_panel_fieldset_msg(rt.view.decl, rt.laid, state, rt.mouse_col, rt.mouse_row) is .Some(m) {
+                                let act = dispatch_live_msg(mut state, rt, move m)
+                                sync_panel_window_height(state, rt.cols, rt.rows, mut last_evosync_rows)
+                                match act {
+                                    .Quit => { running = false },
+                                    .Redraw => { rt.mark_dirty() },
+                                    .None => {},
+                                }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+                if !running {
+                    break
+                }
+            }
+        }
+
+        if !running {
+            break
+        }
+
+        let tick_now = host.now()
+        if state.loading || state.refreshing {
+            if tick_now >= next_spinner_ns {
+                next_spinner_ns = tick_now + SPINNER_TICK_NS
+                state.spinner_tick = state.spinner_tick.wrapping_add(1u64)
+                rt.mark_dirty()
+            }
+        } else {
+            next_spinner_ns = tick_now + SPINNER_TICK_NS
+        }
+
+        if tick_now >= next_theme_ns {
+            next_theme_ns = tick_now + theme_poll_ns
+            if reload_theme(mut state) {
+                let _ = watcher.drain_and_rearm()
+                sync_runtime_theme(mut rt, state.pal)
+            }
+        }
+
+        if tick_now >= next_refresh {
+            next_refresh = tick_now + refresh_every
+            if !state.input_active {
+                refresh_panel(mut state)
+                sync_panel_window_height(state, rt.cols, rt.rows, mut last_evosync_rows)
+                rt.mark_dirty()
+            }
+        }
+    }
+
+    if radar_placed {
+        let _ = host.write(std.bytes.of_str(kitty_clear_radar()).view_of())
+    }
+    watcher.close()
+    wch.close()
+    let _ = host.close()
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        sys.SysHost,
+    } {
+        let slug = std.sys.Env.arg(0u64) ?? ""
+        let panel = parse_panel(slug)
+        if panel == 0u8 {
+            std.sys.Stdio.eprintln("usage: evopanel <steam|evosync|watch|secmon|wifi|bluetooth|display|audio|battery|btc|spcx|nowplaying|weather|calendar>")
+            return 1u8
+        }
+        run_tui(panel)
+    }
+}

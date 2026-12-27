@@ -1,0 +1,680 @@
+namespace bar
+
+priv fn format_scale_pct(scale_pct: i64) -> str {
+    let sp = if scale_pct <= 0 { 100 } else { scale_pct }
+    let whole = sp / 100
+    let rem = sp % 100
+    if rem == 0 {
+        "${whole}×"
+    } else if rem % 10 == 0 {
+        "${whole}.${rem / 10}×"
+    } else if rem < 10 {
+        "${whole}.0${rem}×"
+    } else {
+        "${whole}.${rem}×"
+    }
+}
+
+priv fn draw_bluetooth_popout(mut v: ui.View<Msg>, s: BarState) {
+    let pal = s.pal
+    let muted_st = v.style(theme.muted_style(pal, theme.TYPE_BODY))
+    let row_st = v.style(theme.tui_row_style(pal, false))
+    let row_conn_st = v.style(theme.tui_row_style(pal, true))
+    let name_st = v.style(theme.body_style(pal, true))
+    let conn_ind_st = v.style(theme.text_style(pal.green, theme.TYPE_BODY, true))
+    let idle_ind_st = v.style(theme.text_style(pal.muted, theme.TYPE_BODY, true))
+    let dev_ico_conn = v.style(theme.icon_style(pal.green, theme.ICON_XS))
+    let dev_ico_idle = v.style(theme.icon_style(pal.magenta, theme.ICON_XS))
+
+    let conn_cnt: u64 = 0u64
+    for i in 0u64..s.bt.devices.len() {
+        if s.bt.devices[i].connected { conn_cnt += 1u64 }
+    }
+    let bt_meta = if s.bt.powered { "On · ${s.bt.devices.len()}" } else { "Off" }
+
+    v.key(ui.KeyIn.Char { ch: 'p' }, ui.Mods {}, Msg.ToggleBluetooth)
+
+    v.col("bt_pop", ui.Box { w: .Fill, h: .Hug, gap: theme.CARD_GAP }) { mut v =>
+        let g_bt = theme.open_fieldset_hue<Msg>(mut v, "bt_hdr_fs", theme.SPACE_SM, false, pal.blue, s.bt.powered, pal)
+        v.row("bt_top", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: theme.SPACE_SM }) { mut v =>
+            v.row("bt_kpi", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_MD, align: .Center }) { mut v =>
+                theme.tui_kpi_lead<Msg>(
+                    mut v, "k_pwr", if s.bt.powered { pal.blue } else { pal.muted },
+                    "Radio", if s.bt.powered { "On" } else { "Off" },
+                    if s.bt.powered { pal.green } else { pal.muted }, pal,
+                )
+                if s.bt.powered {
+                    theme.tui_kpi_pair<Msg>(
+                        mut v, "k_con", "Active", "${conn_cnt}",
+                        if conn_cnt > 0u64 { pal.green } else { pal.muted }, pal,
+                    )
+                }
+            }
+            theme.tui_action_chip<Msg>(
+                mut v, "c_pwr", "p", if s.bt.powered { "Power" } else { "Power On" },
+                if s.bt.powered { pal.blue } else { pal.green }, s.bt.powered,
+                Msg.ToggleBluetooth, pal,
+            )
+        }
+        if !s.bt.powered || s.bt.devices.len() == 0u64 {
+            theme.tui_divider<Msg>(mut v, "bd_emp", pal)
+            v.text(
+                "emp",
+                if !s.bt.powered { "Bluetooth radio is off" } else { "No paired Bluetooth devices" },
+                muted_st,
+            )
+        }
+        theme.close_fieldset_tui<Msg>(mut v, move g_bt, theme.superscript_digit(1u64), "Bluetooth", bt_meta, pal.blue, s.bt.powered, pal)
+
+        if s.bt.powered && s.bt.devices.len() > 0u64 {
+            let g_dev = theme.open_fieldset_hue<Msg>(mut v, "bt_dev_fs", theme.SPACE_XXS, false, pal.magenta, false, pal)
+            for bi in 0u64..s.bt.devices.len() {
+                let d = s.bt.devices[bi]
+                let dmac = d.mac.clone()
+                let dconn = d.connected
+                v.row_at("bt_", bi, ui.Box {
+                    style: if d.connected { row_conn_st } else { row_st },
+                    w: .Fill,
+                    h: .Hug,
+                    justify: .SpaceBetween,
+                    align: .Center,
+                    gap: theme.SPACE_XS,
+                }) { mut v =>
+                    v.on_click(Msg.ToggleBtDevice { mac: dmac, connected: dconn })
+                    v.row("bl", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_XS, align: .Center }) { mut v =>
+                        v.text("ind", if d.connected { "●" } else { "▸" }, if d.connected { conn_ind_st } else { idle_ind_st })
+                        v.text("di", "󰂯", if d.connected { dev_ico_conn } else { dev_ico_idle })
+                        v.text("dn", theme.truncate_utf8(d.name, 20u64), name_st)
+                    }
+                    theme.tui_badge<Msg>(
+                        mut v, "ds",
+                        if d.connected { "Connected" } else { "Paired" },
+                        if d.connected { pal.green } else { pal.magenta },
+                        pal,
+                    )
+                }
+            }
+            theme.close_fieldset_tui<Msg>(
+                mut v, move g_dev, theme.superscript_digit(2u64), "Devices",
+                "${conn_cnt}/${s.bt.devices.len()} active", pal.magenta, false, pal,
+            )
+        }
+    }
+}
+
+priv fn draw_display_popout(mut v: ui.View<Msg>, s: BarState) {
+    let pal = s.pal
+    let notif_col = pal.cyan
+    let bar_col = pal.accent
+    let muted_st = v.style(theme.muted_style(pal, theme.TYPE_BODY))
+    let name_st = v.style(theme.body_style(pal, true))
+    let row_st = v.style(theme.tui_row_style(pal, false))
+    let row_foc_st = v.style(theme.tui_row_style(pal, true))
+    let foc_ind_st = v.style(theme.text_style(pal.magenta, theme.TYPE_BODY, true))
+    let idle_ind_st = v.style(theme.text_style(pal.muted, theme.TYPE_BODY, true))
+
+    let mon_cnt = s.monitors.len()
+    let mon_meta = if mon_cnt == 1u64 { "1 output" } else { "${mon_cnt} outputs" }
+    let max_out_rows: u64 = if v.height() >= 355.0 { 3u64 } else if v.height() >= 275.0 { 2u64 } else { 1u64 }
+    let shown_outs = if mon_cnt < max_out_rows { mon_cnt } else { max_out_rows }
+    let out_section_h: f32 = if shown_outs == 0u64 {
+        48.0
+    } else {
+        32.0 + shown_outs.to_f32() * 30.0 + (shown_outs - 1u64).to_f32() * theme.SPACE_XXS
+    }
+
+    let min_x: i64 = 1000000
+    let min_y: i64 = 1000000
+    let max_x: i64 = -1000000
+    let max_y: i64 = -1000000
+    let min_mh: i64 = 1000000
+    for mi in 0u64..mon_cnt {
+        let m = s.monitors[mi]
+        if m.x < min_x { min_x = m.x }
+        if m.y < min_y { min_y = m.y }
+        if m.x + m.logical_w > max_x { max_x = m.x + m.logical_w }
+        if m.y + m.logical_h > max_y { max_y = m.y + m.logical_h }
+        if m.logical_h > 0 && m.logical_h < min_mh { min_mh = m.logical_h }
+    }
+    let span_w = if max_x > min_x { (max_x - min_x).to_f32() } else { 2560.0 }
+    let span_h = if max_y > min_y { (max_y - min_y).to_f32() } else { 1440.0 }
+    let min_mhf = if min_mh < 1000000 { min_mh.to_f32() } else { span_h }
+
+    let avail_w = v.width() - (theme.PANEL_PAD * 2.0) - (theme.SPACE_MD * 2.0) - 8.0
+    let avail_h = v.height() - (theme.PANEL_PAD * 2.0) - out_section_h - theme.CARD_GAP - 64.0
+    let area_w: f32 = if avail_w > 180.0 { avail_w } else { 180.0 }
+    let area_h: f32 = if avail_h > 88.0 { avail_h } else { 88.0 }
+    let sx = area_w / span_w
+    let sy = area_h / span_h
+    let sc = if sx < sy { sx } else { sy }
+    let need_sy = 84.0 / min_mhf
+    let sc_y_raw = if sc > need_sy { sc } else { need_sy }
+    let sc_y = if sc_y_raw < sy { sc_y_raw } else { sy }
+    let used_w = span_w * sc
+    let used_h = span_h * sc_y
+    let off_x = (area_w - used_w) * 0.5
+    let off_y = (area_h - used_h) * 0.5
+
+    let ref_h = if mon_cnt > 0u64 { min_mhf * sc_y } else { 88.0 }
+    let name_pt_raw = ref_h * 0.13
+    let name_pt = if name_pt_raw < 9.0 { 9.0 } else if name_pt_raw > 16.0 { 16.0 } else { name_pt_raw }
+    let ws_pt_raw = ref_h * 0.105
+    let ws_pt = if ws_pt_raw < 7.5 { 7.5 } else if ws_pt_raw > 13.0 { 13.0 } else { ws_pt_raw }
+    let edge_h_raw = ref_h * 0.095
+    let edge_h = if edge_h_raw < 6.0 { 6.0 } else if edge_h_raw > 12.0 { 12.0 } else { edge_h_raw }
+    let np_h_raw = ref_h * 0.08
+    let np_h = if np_h_raw < 5.0 { 5.0 } else if np_h_raw > 10.0 { 10.0 } else { np_h_raw }
+    let np_w_raw = ref_h * 0.28
+    let np_w = if np_w_raw < 16.0 { 16.0 } else if np_w_raw > 40.0 { 40.0 } else { np_w_raw }
+    let ws_pad_x = if ref_h > 130.0 { theme.CARD_GAP } else { theme.SPACE_XS }
+    let ws_pad_y = if ref_h > 130.0 { theme.SPACE_XXS } else { theme.SPACE_1 }
+
+    let mon_name_st = v.style(theme.text_style(pal.fg, name_pt, true))
+    let ws_pill_st = v.style(ui.Style {
+        pad: ui.Insets.xy(ws_pad_x, ws_pad_y),
+        radius: theme.RADIUS_XS,
+        bg: .Some(theme.hover_bar_surface(pal.bg, pal)),
+    })
+    let ws_act_st = v.style(ui.Style {
+        pad: ui.Insets.xy(ws_pad_x, ws_pad_y),
+        radius: theme.RADIUS_XS,
+        bg: .Some(theme.tui_chip_bg(pal, pal.magenta, true)),
+        border_w: theme.BORDER_THIN,
+        border: .Some(pal.magenta),
+    })
+    let ws_txt = v.style(theme.text_style(pal.fg, ws_pt, true))
+    let ws_act_txt = v.style(theme.text_style(pal.magenta, ws_pt, true))
+    let bar_strip_st = v.style(ui.Style { radius: theme.RADIUS_XS, bg: .Some(bar_col) })
+    let edge_hit_st = v.style(ui.Style {
+        radius: theme.RADIUS_XS,
+        bg: .Some(ui.Color.over_srgb(pal.bg, pal.fg, theme.ALPHA_SURFACE_SUBTLE)),
+        hover_bg: .Some(ui.Color.with_alpha(bar_col, theme.ALPHA_SCRIM_BORDER)),
+    })
+    let notif_on_st = v.style(ui.Style { radius: theme.RADIUS_XS, bg: .Some(notif_col) })
+    let notif_off_st = v.style(ui.Style {
+        radius: theme.RADIUS_XS,
+        bg: .Some(theme.hover_surface(pal.bg, pal)),
+        hover_bg: .Some(ui.Color.with_alpha(notif_col, theme.ALPHA_SCRIM_BORDER)),
+    })
+    let mon_card_st = v.style(ui.Style {
+        pad: ui.Insets.all(theme.SPACE_XS),
+        radius: theme.RADIUS_SM,
+        bg: .Some(ui.Color.over_srgb(pal.bg, pal.fg, theme.ALPHA_SURFACE_SUBTLE)),
+        border_w: theme.BORDER_THIN,
+        border: .Some(theme.tui_border_color(pal, pal.magenta, false)),
+        clip_children: true,
+    })
+    let mon_card_foc_st = v.style(ui.Style {
+        pad: ui.Insets.all(theme.SPACE_XS),
+        radius: theme.RADIUS_SM,
+        bg: .Some(theme.tui_chip_bg(pal, pal.magenta, false)),
+        border_w: theme.BORDER_THIN,
+        border: .Some(theme.tui_border_color(pal, pal.magenta, true)),
+        clip_children: true,
+    })
+
+    let bar_out_s = if s.bar_output.len() > 0u64 { theme.truncate_utf8(s.bar_output, 10u64) } else { "—" }
+    let ntf_out_s = if s.notif_output.len() > 0u64 { theme.truncate_utf8(s.notif_output, 10u64) } else { "—" }
+
+    v.col("dsp_pop", ui.Box { w: .Fill, h: .Fill, gap: theme.CARD_GAP }) { mut v =>
+        let g_ly = theme.open_fieldset_hue<Msg>(mut v, "lay_fs", theme.SPACE_XS, true, pal.magenta, true, pal)
+        v.row("d_kpi", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: theme.SPACE_SM }) { mut v =>
+            theme.tui_kpi_lead<Msg>(mut v, "k_bar", bar_col, "Bar", "${bar_out_s} · ${s.bar_pos}", bar_col, pal)
+            theme.tui_kpi_pair<Msg>(mut v, "k_ntf", "Alerts", "${ntf_out_s} · ${s.notif_pos}/${s.notif_align}", notif_col, pal)
+        }
+        theme.tui_divider<Msg>(mut v, "dd1", pal)
+        v.col("mwrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.stack("mmap", ui.Box { w: .Fixed(area_w), h: .Fixed(area_h) }) { mut v =>
+                for j in 0u64..mon_cnt {
+                    let m = s.monitors[j]
+                    let rx = off_x + (m.x - min_x).to_f32() * sc
+                    let ry = off_y + (m.y - min_y).to_f32() * sc_y
+                    let rw_raw = m.logical_w.to_f32() * sc - theme.SPACE_XS
+                    let rh_raw = m.logical_h.to_f32() * sc_y - theme.SPACE_XS
+                    let rw = if rw_raw > 54.0 { rw_raw } else { 54.0 }
+                    let rh = if rh_raw > 68.0 { rh_raw } else { 68.0 }
+                    let is_bar_mon = m.name == s.bar_output
+                    let is_notif_mon = m.name == s.notif_output
+                    let mname_bt = m.name.clone()
+                    let mname_bb = m.name.clone()
+                    let mn_tl = m.name.clone()
+                    let mn_tc = m.name.clone()
+                    let mn_tr = m.name.clone()
+                    let mn_bl = m.name.clone()
+                    let mn_bc = m.name.clone()
+                    let mn_br = m.name.clone()
+                    v.row_at("mp_", j, ui.Box {
+                        w: .Hug,
+                        h: .Hug,
+                        pad: ui.Insets { left: rx + theme.SPACE_XXS, top: ry + theme.SPACE_XXS, right: 0.0, bottom: 0.0, specified: true },
+                    }) { mut v =>
+                        v.col("mc", ui.Box { style: if m.focused { mon_card_foc_st } else { mon_card_st }, w: .Fixed(rw), h: .Fixed(rh), justify: .SpaceBetween, align: .Center }) { mut v =>
+                            v.col("top_z", ui.Box { w: .Fill, h: .Hug, gap: theme.SPACE_XXS }) { mut v =>
+                                v.row("et", ui.Box { style: if is_bar_mon && s.bar_pos == "top" { bar_strip_st } else { edge_hit_st }, w: .Fill, h: .Fixed(edge_h) }) { mut v =>
+                                    v.on_click(Msg.MoveBarPlacement { output: mname_bt, pos: "top" })
+                                }
+                                v.row("nt", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                                    let on_tl = is_notif_mon && s.notif_pos == "top" && s.notif_align == "left"
+                                    let on_tc = is_notif_mon && s.notif_pos == "top" && s.notif_align == "center"
+                                    let on_tr = is_notif_mon && s.notif_pos == "top" && s.notif_align == "right"
+                                    v.row("ntl", ui.Box { style: if on_tl { notif_on_st } else { notif_off_st }, w: .Fixed(np_w), h: .Fixed(np_h) }) { mut v =>
+                                        v.on_click(Msg.MoveNotifPlacement { output: mn_tl, pos: "top", align: "left" })
+                                    }
+                                    v.row("ntc", ui.Box { style: if on_tc { notif_on_st } else { notif_off_st }, w: .Fixed(np_w), h: .Fixed(np_h) }) { mut v =>
+                                        v.on_click(Msg.MoveNotifPlacement { output: mn_tc, pos: "top", align: "center" })
+                                    }
+                                    v.row("ntr", ui.Box { style: if on_tr { notif_on_st } else { notif_off_st }, w: .Fixed(np_w), h: .Fixed(np_h) }) { mut v =>
+                                        v.on_click(Msg.MoveNotifPlacement { output: mn_tr, pos: "top", align: "right" })
+                                    }
+                                }
+                            }
+                            v.col("mid", ui.Box { w: .Fill, h: .Fill, gap: theme.SPACE_3, align: .Center, justify: .Center }) { mut v =>
+                                v.text("mn", m.name.clone(), mon_name_st)
+                                if m.ws_ids.len() > 0u64 {
+                                    v.row("wsr", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_3, align: .Center, justify: .Center }) { mut v =>
+                                        let wlim = if m.ws_ids.len() > 6u64 { 6u64 } else { m.ws_ids.len() }
+                                        for wi in 0u64..wlim {
+                                            let wid = m.ws_ids[wi]
+                                            let is_act = wid == m.active_ws
+                                            v.row_at("w_", wi, ui.Box { style: if is_act { ws_act_st } else { ws_pill_st }, w: .Hug, h: .Hug }) { mut v =>
+                                                v.text("n", "${wid}", if is_act { ws_act_txt } else { ws_txt })
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            v.col("bot_z", ui.Box { w: .Fill, h: .Hug, gap: theme.SPACE_XXS }) { mut v =>
+                                v.row("nb", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                                    let on_bl = is_notif_mon && s.notif_pos != "top" && s.notif_align == "left"
+                                    let on_bc = is_notif_mon && s.notif_pos != "top" && s.notif_align == "center"
+                                    let on_br = is_notif_mon && s.notif_pos != "top" && s.notif_align == "right"
+                                    v.row("nbl", ui.Box { style: if on_bl { notif_on_st } else { notif_off_st }, w: .Fixed(np_w), h: .Fixed(np_h) }) { mut v =>
+                                        v.on_click(Msg.MoveNotifPlacement { output: mn_bl, pos: "bottom", align: "left" })
+                                    }
+                                    v.row("nbc", ui.Box { style: if on_bc { notif_on_st } else { notif_off_st }, w: .Fixed(np_w), h: .Fixed(np_h) }) { mut v =>
+                                        v.on_click(Msg.MoveNotifPlacement { output: mn_bc, pos: "bottom", align: "center" })
+                                    }
+                                    v.row("nbr", ui.Box { style: if on_br { notif_on_st } else { notif_off_st }, w: .Fixed(np_w), h: .Fixed(np_h) }) { mut v =>
+                                        v.on_click(Msg.MoveNotifPlacement { output: mn_br, pos: "bottom", align: "right" })
+                                    }
+                                }
+                                v.row("eb", ui.Box { style: if is_bar_mon && s.bar_pos != "top" { bar_strip_st } else { edge_hit_st }, w: .Fill, h: .Fixed(edge_h) }) { mut v =>
+                                    v.on_click(Msg.MoveBarPlacement { output: mname_bb, pos: "bottom" })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        theme.close_fieldset_tui<Msg>(mut v, move g_ly, theme.superscript_digit(1u64), "Displays", mon_meta, pal.magenta, true, pal)
+
+        let g_out = theme.open_fieldset_hue<Msg>(mut v, "out_fs", theme.SPACE_XXS, false, pal.cyan, false, pal)
+        if shown_outs == 0u64 {
+            v.text("no_mon", "No active Hyprland outputs", muted_st)
+        } else {
+            for oi in 0u64..shown_outs {
+                let m = s.monitors[oi]
+                let is_bar = m.name == s.bar_output
+                let is_ntf = m.name == s.notif_output
+                let next_bar_pos = if is_bar && s.bar_pos == "top" { "bottom" } else { "top" }
+                let next_ntf_pos = if is_ntf && s.notif_pos == "top" { "bottom" } else { "top" }
+                let m_bar_out = m.name.clone()
+                let m_ntf_out = m.name.clone()
+                let cur_align = if s.notif_align.len() > 0u64 { s.notif_align.clone() } else { "right" }
+                v.row_at("mo_", oi, ui.Box {
+                    style: if m.focused { row_foc_st } else { row_st },
+                    w: .Fill,
+                    h: .Hug,
+                    justify: .SpaceBetween,
+                    align: .Center,
+                    gap: theme.SPACE_XS,
+                }) { mut v =>
+                    v.row("mol", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_XS, align: .Center }) { mut v =>
+                        v.text("ind", if m.focused { "●" } else { "▸" }, if m.focused { foc_ind_st } else { idle_ind_st })
+                        v.text("nm", theme.truncate_utf8(m.name, 10u64), name_st)
+                        if m.width > 0 && m.height > 0 {
+                            theme.tui_badge<Msg>(mut v, "res", "${m.width}×${m.height}", pal.cyan, pal)
+                        }
+                        if m.refresh_hz > 0 {
+                            theme.tui_badge<Msg>(mut v, "hz", "${m.refresh_hz}Hz", pal.blue, pal)
+                        }
+                        theme.tui_badge<Msg>(mut v, "sc", format_scale_pct(m.scale_pct), pal.yellow, pal)
+                    }
+                    v.row("mor", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_XS, align: .Center }) { mut v =>
+                        theme.tui_action_chip<Msg>(
+                            mut v, "cb", "", "Bar",
+                            bar_col, is_bar,
+                            Msg.MoveBarPlacement { output: m_bar_out, pos: next_bar_pos }, pal,
+                        )
+                        theme.tui_action_chip<Msg>(
+                            mut v, "cn", "", "Alerts",
+                            notif_col, is_ntf,
+                            Msg.MoveNotifPlacement { output: m_ntf_out, pos: next_ntf_pos, align: cur_align }, pal,
+                        )
+                    }
+                }
+            }
+        }
+        let out_meta = if mon_cnt > shown_outs { "${shown_outs}/${mon_cnt} shown" } else { "Bar · Alerts" }
+        theme.close_fieldset_tui<Msg>(mut v, move g_out, theme.superscript_digit(2u64), "Outputs", out_meta, pal.cyan, false, pal)
+    }
+}
+
+priv fn draw_audio_popout(mut v: ui.View<Msg>, s: BarState) {
+    let pal = s.pal
+    let muted = s.volume.muted
+    let vol_hue = if muted { pal.urgent } else { pal.accent }
+    let fill_col = if muted { pal.muted } else { pal.accent }
+    let right_meta = if muted { "Muted" } else { "${s.volume.percent}%" }
+    let pct_st = v.style(theme.text_style(vol_hue, theme.TYPE_SUB, true))
+    let avail_w = v.width() - (theme.PANEL_PAD * 2.0) - (theme.SPACE_MD * 2.0) - 52.0
+    let slider_w = if avail_w > 120.0 { avail_w } else { 120.0 }
+
+    v.key(ui.KeyIn.Char { ch: 'm' }, ui.Mods {}, Msg.ToggleMute)
+    v.key(ui.KeyIn.Char { ch: '-' }, ui.Mods {}, Msg.StepVolume { delta: -5 })
+    v.key(ui.KeyIn.Char { ch: '=' }, ui.Mods {}, Msg.StepVolume { delta: 5 })
+    v.key(ui.KeyIn.Char { ch: '+' }, ui.Mods {}, Msg.StepVolume { delta: 5 })
+
+    v.col("aud_pop", ui.Box { w: .Fill, h: .Hug, gap: theme.CARD_GAP }) { mut v =>
+        let g_vol = theme.open_fieldset_hue<Msg>(mut v, "vol_fs", theme.SPACE_SM, false, vol_hue, true, pal)
+        v.row("kpi", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: theme.SPACE_SM }) { mut v =>
+            theme.tui_kpi_lead<Msg>(
+                mut v, "k_lv", vol_hue, "Level",
+                if muted { "Muted" } else { "${s.volume.percent}%" }, vol_hue, pal,
+            )
+            theme.tui_kpi_pair<Msg>(
+                mut v, "k_st", "State",
+                if muted { "Muted" } else { "Active" },
+                if muted { pal.urgent } else { pal.green }, pal,
+            )
+            theme.tui_badge<Msg>(mut v, "b_pw", "PipeWire", pal.cyan, pal)
+        }
+        theme.tui_divider<Msg>(mut v, "ad1", pal)
+        v.row("vol_bar", ui.Box { w: .Fill, h: .Hug, gap: theme.SPACE_SM, align: .Center, justify: .SpaceBetween }) { mut v =>
+            theme.slider<Msg>(mut v, "vol_sl", s.volume.percent, 0, 100, slider_w, fill_col, pal, { pct =>
+                Msg.SetVolume { percent: pct }
+            })
+            v.row("pct_box", ui.Box { w: .Fixed(40.0), h: .Hug, justify: .End, align: .Center }) { mut v =>
+                v.text("pv", if muted { "Mute" } else { "${s.volume.percent}%" }, pct_st)
+            }
+        }
+        theme.tui_divider<Msg>(mut v, "ad2", pal)
+        v.row("chips", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: theme.SPACE_SM }) { mut v =>
+            theme.tui_action_chip<Msg>(
+                mut v, "v_mt", "m", if muted { "Unmute" } else { "Mute" },
+                if muted { pal.urgent } else { pal.accent }, muted,
+                Msg.ToggleMute, pal,
+            )
+            v.row("steps", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_XS, align: .Center }) { mut v =>
+                theme.tui_action_chip<Msg>(mut v, "v_dn", "-", "5%", pal.cyan, false, Msg.StepVolume { delta: -5 }, pal)
+                theme.tui_action_chip<Msg>(mut v, "v_up", "+", "5%", pal.cyan, false, Msg.StepVolume { delta: 5 }, pal)
+            }
+        }
+        theme.close_fieldset_tui<Msg>(mut v, move g_vol, theme.superscript_digit(1u64), "Volume", right_meta, vol_hue, true, pal)
+
+        let g_out = theme.open_fieldset_hue<Msg>(mut v, "out_fs", theme.SPACE_XS, false, pal.cyan, false, pal)
+        v.row("pre_r", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: theme.SPACE_XS }) { mut v =>
+            theme.tui_action_chip<Msg>(mut v, "p25", "", "25%", pal.cyan, !muted && s.volume.percent == 25, Msg.SetVolume { percent: 25 }, pal)
+            theme.tui_action_chip<Msg>(mut v, "p50", "", "50%", pal.cyan, !muted && s.volume.percent == 50, Msg.SetVolume { percent: 50 }, pal)
+            theme.tui_action_chip<Msg>(mut v, "p75", "", "75%", pal.cyan, !muted && s.volume.percent == 75, Msg.SetVolume { percent: 75 }, pal)
+            theme.tui_action_chip<Msg>(mut v, "p100", "", "100%", pal.accent, !muted && s.volume.percent == 100, Msg.SetVolume { percent: 100 }, pal)
+        }
+        theme.close_fieldset_tui<Msg>(mut v, move g_out, theme.superscript_digit(2u64), "Output", "Default · Presets", pal.cyan, false, pal)
+    }
+}
+
+priv fn draw_profile_row(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    desc: str,
+    profile_id: str,
+    active: bool,
+    hue: ui.Color,
+    pal: theme.Palette,
+) {
+    let row_st = v.style(theme.tui_row_style(pal, active))
+    let ind_st = v.style(theme.text_style(if active { hue } else { pal.muted }, theme.TYPE_BODY, true))
+    let title_st = v.style(theme.text_style(if active { hue } else { pal.fg }, theme.TYPE_BODY, true))
+    let desc_st = v.style(theme.muted_style(pal, theme.TYPE_BODY))
+    v.row(key, ui.Box { style: row_st, w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: theme.SPACE_SM }) { mut v =>
+        v.on_click(Msg.SetPowerProfile { profile: profile_id.clone() })
+        v.row("l", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_XS, align: .Center }) { mut v =>
+            v.text("ind", if active { "●" } else { "▸" }, ind_st)
+            v.text("t", title, title_st)
+        }
+        if active {
+            theme.tui_badge<Msg>(mut v, "act", "● active", hue, pal)
+        } else {
+            v.text("d", desc, desc_st)
+        }
+    }
+}
+
+priv fn draw_battery_popout(mut v: ui.View<Msg>, s: BarState) {
+    let pal = s.pal
+    let b = s.battery
+    let muted_st = v.style(theme.muted_style(pal, theme.TYPE_BODY))
+
+    let bat_hue = if !b.present {
+        pal.muted
+    } else if battery_is_urgent(b) || b.capacity < 20 {
+        pal.urgent
+    } else if battery_is_charging(b) || b.capacity >= 60 {
+        pal.green
+    } else {
+        pal.yellow
+    }
+    let right_meta = if !b.present {
+        "No battery"
+    } else if b.ac_online {
+        "${b.capacity}% · AC"
+    } else {
+        "${b.capacity}%"
+    }
+    let avail_bar = v.width() - (theme.PANEL_PAD * 2.0) - (theme.SPACE_MD * 2.0) - 4.0
+    let bar_w = if avail_bar > 120.0 { avail_bar } else { 120.0 }
+
+    v.col("bat_pop", ui.Box { w: .Fill, h: .Hug, gap: theme.CARD_GAP }) { mut v =>
+        let g_bat = theme.open_fieldset_hue<Msg>(mut v, "bat_fs", theme.SPACE_SM, false, bat_hue, true, pal)
+        if !b.present {
+            v.text("none", "No battery detected on this host", muted_st)
+        } else {
+            let pwr_lbl = if b.status == "Charging" { "In" } else { "Draw" }
+            let pwr_col = if b.status == "Charging" { pal.green } else { pal.accent }
+            let tm_lbl = if b.status == "Charging" { "Full" } else { "Left" }
+            let tm_col = if battery_is_urgent(b) { pal.urgent } else { pal.fg }
+            let health_s = if b.health_pct > 0 { "${b.health_pct}%" } else { "—" }
+            let health_col = if b.health_pct >= 80 { pal.green } else if b.health_pct >= 60 { pal.yellow } else if b.health_pct > 0 { pal.urgent } else { pal.muted }
+            let cycles_s = if b.cycle_count > 0 { "${b.cycle_count}" } else { "—" }
+            let cap_frac = b.capacity.to_f32() / 100.0
+
+            v.row("kpi1", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: theme.SPACE_XS }) { mut v =>
+                theme.tui_kpi_lead<Msg>(mut v, "k_st", bat_hue, b.status.clone(), "${b.capacity}%", bat_hue, pal)
+                theme.tui_kpi_pair<Msg>(mut v, "k_pw", pwr_lbl, format_battery_watts(b.power_watts_tenths), pwr_col, pal)
+                theme.tui_kpi_pair<Msg>(mut v, "k_tm", tm_lbl, format_battery_duration(b.minutes_remaining), tm_col, pal)
+            }
+            theme.progress_bar<Msg>(mut v, "bat_prog", cap_frac, bar_w, 8.0, bat_hue, pal)
+            theme.tui_divider<Msg>(mut v, "bd1", pal)
+            v.row("kpi2", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: theme.SPACE_XS }) { mut v =>
+                theme.tui_kpi_pair<Msg>(mut v, "k_hl", "Health", health_s, health_col, pal)
+                theme.tui_kpi_pair<Msg>(mut v, "k_cy", "Cycles", cycles_s, pal.fg, pal)
+                theme.tui_badge<Msg>(
+                    mut v, "b_dev",
+                    if b.device_name.len() > 0u64 { b.device_name.clone() } else { "BAT" },
+                    bat_hue, pal,
+                )
+            }
+        }
+        theme.close_fieldset_tui<Msg>(mut v, move g_bat, theme.superscript_digit(1u64), "Battery", right_meta, bat_hue, true, pal)
+
+        if b.present {
+            let prof_meta = if b.power_profile == "power-saver" {
+                "Saver"
+            } else if b.power_profile == "performance" {
+                "Performance"
+            } else if b.power_profile == "balanced" {
+                "Balanced"
+            } else {
+                "—"
+            }
+            let g_pf = theme.open_fieldset_hue<Msg>(mut v, "pf_fs", theme.SPACE_XXS, false, pal.cyan, false, pal)
+            draw_profile_row(mut v, "pf_sv", "Power Saver", "Max battery life", "power-saver", b.power_profile == "power-saver", pal.green, pal)
+            draw_profile_row(mut v, "pf_bl", "Balanced", "Adaptive thermal", "balanced", b.power_profile == "balanced", pal.cyan, pal)
+            draw_profile_row(mut v, "pf_pf", "Performance", "Full CPU boost", "performance", b.power_profile == "performance", pal.urgent, pal)
+            theme.close_fieldset_tui<Msg>(mut v, move g_pf, theme.superscript_digit(2u64), "Power Profile", prof_meta, pal.cyan, false, pal)
+        }
+    }
+}
+
+priv fn mask_passphrase(pass: str) -> str {
+    let chars: u64 = 0u64
+    for i in 0u64..pass.len() {
+        if (pass.byte(i) & 0xC0u8) != 0x80u8 {
+            chars += 1u64
+        }
+    }
+    let lim = if chars > 28u64 { 28u64 } else { chars }
+    let out = ""
+    for k in 0u64..lim {
+        out.push("•")
+    }
+    out
+}
+
+priv fn draw_wifi_network_row(mut v: ui.View<Msg>, idx: u64, net: WifiNetwork, pal: theme.Palette) {
+    let secured = wifi_network_is_secured(net.security)
+    let needs_pass = secured && !net.saved
+    let n_ssid = net.ssid.clone()
+    let sig_ico = wifi_signal_icon(net.signal, secured)
+    let sig_col = if net.active { pal.green } else if net.signal >= 65 { pal.green } else if net.signal >= 35 { pal.yellow } else { pal.urgent }
+    let row_st = v.style(theme.tui_row_style(pal, net.active))
+    let ind_st = v.style(theme.text_style(if net.active { pal.green } else if net.saved { pal.cyan } else { pal.muted }, theme.TYPE_BODY, true))
+    let name_st = v.style(theme.text_style(if net.active { pal.green } else { pal.fg }, theme.TYPE_BODY, true))
+    let sig_pct_st = v.style(theme.muted_style(pal, theme.TYPE_BODY))
+
+    v.row_at("wn_", idx, ui.Box { style: row_st, w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: theme.SPACE_XS }) { mut v =>
+        if !net.active {
+            v.on_click(Msg.WifiSelectNetwork { ssid: n_ssid, needs_pass })
+        }
+        v.row("wl", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_XS, align: .Center }) { mut v =>
+            v.text("ind", if net.active { "●" } else { "▸" }, ind_st)
+            v.text("wi", sig_ico, v.style(theme.icon_style(sig_col, theme.ICON_XS)))
+            v.text("ws", theme.truncate_utf8(net.ssid, 16u64), name_st)
+        }
+        v.row("wr", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_XS, align: .Center }) { mut v =>
+            if net.active {
+                theme.tui_badge<Msg>(mut v, "st", "Connected", pal.green, pal)
+            } else if net.saved {
+                theme.tui_badge<Msg>(mut v, "st", "Saved", pal.blue, pal)
+            } else if secured {
+                theme.tui_badge<Msg>(mut v, "st", theme.truncate_utf8(net.security, 6u64), pal.yellow, pal)
+            } else {
+                theme.tui_badge<Msg>(mut v, "st", "Open", pal.muted, pal)
+            }
+            v.text("sg", "${net.signal}%", sig_pct_st)
+        }
+    }
+}
+
+priv fn draw_wifi_popout(mut v: ui.View<Msg>, s: BarState) {
+    let pal = s.pal
+    let w = s.wifi
+    let muted_st = v.style(theme.muted_style(pal, theme.TYPE_BODY))
+    let prompt_lbl_st = v.style(theme.text_style(pal.yellow, theme.TYPE_BODY, true))
+    let typing_pw = s.wifi_prompt_ssid.len() > 0u64
+
+    let wifi_meta = if !w.has_device {
+        "No adapter"
+    } else if !w.radio_on {
+        "Off"
+    } else if w.active_ssid.len() > 0u64 {
+        theme.truncate_utf8(w.active_ssid, 18u64)
+    } else {
+        "Idle"
+    }
+
+    if !typing_pw && w.has_device {
+        v.key(ui.KeyIn.Char { ch: 't' }, ui.Mods {}, Msg.ToggleWifi)
+        if w.radio_on {
+            v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods {}, Msg.WifiRescan)
+            if w.active_ssid.len() > 0u64 {
+                v.key(ui.KeyIn.Char { ch: 'd' }, ui.Mods {}, Msg.WifiDisconnect)
+            }
+        }
+    }
+
+    v.col("wifi_pop", ui.Box { w: .Fill, h: .Hug, gap: theme.CARD_GAP }) { mut v =>
+        let g_wf = theme.open_fieldset_hue<Msg>(mut v, "wf_fs", theme.SPACE_SM, false, pal.blue, w.radio_on, pal)
+        if !w.has_device {
+            theme.tui_kpi_lead<Msg>(mut v, "k_nd", pal.urgent, "Status", "No Wi-Fi adapter", pal.urgent, pal)
+        } else if !w.radio_on {
+            v.row("wf_off", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: theme.SPACE_SM }) { mut v =>
+                theme.tui_kpi_lead<Msg>(mut v, "k_off", pal.muted, "Radio", "Off", pal.muted, pal)
+                theme.tui_action_chip<Msg>(mut v, "c_on", "t", "Radio", pal.green, false, Msg.ToggleWifi, pal)
+            }
+        } else {
+            v.row("wf_kpi", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: theme.SPACE_XS }) { mut v =>
+                if w.active_ssid.len() > 0u64 {
+                    let sig_c = if w.active_signal >= 65 { pal.green } else if w.active_signal >= 35 { pal.yellow } else { pal.urgent }
+                    theme.tui_kpi_lead<Msg>(mut v, "k_sg", pal.green, "Sig", "${w.active_signal}%", sig_c, pal)
+                    if w.active_ip.len() > 0u64 {
+                        theme.tui_kpi_pair<Msg>(mut v, "k_ip", "IP", w.active_ip.clone(), pal.fg, pal)
+                    } else if w.active_freq.len() > 0u64 {
+                        theme.tui_kpi_pair<Msg>(mut v, "k_fr", "Band", w.active_freq.clone(), pal.cyan, pal)
+                    }
+                } else {
+                    theme.tui_kpi_lead<Msg>(mut v, "k_st", pal.yellow, "State", "Disconnected", pal.yellow, pal)
+                    theme.tui_kpi_pair<Msg>(mut v, "k_cnt", "Found", "${w.networks.len()}", pal.cyan, pal)
+                }
+            }
+            theme.tui_divider<Msg>(mut v, "wd1", pal)
+            v.row("wf_act", ui.Box { w: .Fill, h: .Hug, gap: theme.SPACE_XS, align: .Center }) { mut v =>
+                theme.tui_action_chip<Msg>(mut v, "c_rad", "t", "Radio", pal.green, true, Msg.ToggleWifi, pal)
+                theme.tui_action_chip<Msg>(mut v, "c_scn", "s", "Scan", pal.cyan, false, Msg.WifiRescan, pal)
+                if w.active_ssid.len() > 0u64 {
+                    theme.tui_action_chip<Msg>(mut v, "c_dsc", "d", "Disconnect", pal.urgent, false, Msg.WifiDisconnect, pal)
+                }
+            }
+
+            if typing_pw {
+                theme.tui_divider<Msg>(mut v, "wd_pw", pal)
+                v.text("pw_lbl", "▸ Password for ${theme.truncate_utf8(s.wifi_prompt_ssid, 20u64)}", prompt_lbl_st)
+                let masked = if s.wifi_prompt_pass.len() > 0u64 { mask_passphrase(s.wifi_prompt_pass) } else { "" }
+                theme.text_input_box<Msg>(
+                    mut v,
+                    theme.TextInputText { key: "pw_inp", icon: "󰌾", text: masked, placeholder: "Type password, press Enter…", error: "" },
+                    32.0, pal.blue, pal,
+                )
+                v.row("pw_act", ui.Box { w: .Fill, h: .Hug, gap: theme.SPACE_SM, justify: .End, align: .Center }) { mut v =>
+                    theme.tui_action_chip<Msg>(mut v, "pw_c", "Esc", "Cancel", pal.muted, false, Msg.WifiCancelPrompt, pal)
+                    theme.tui_action_chip<Msg>(mut v, "pw_ok", "Enter", "Connect", pal.green, true, Msg.WifiSubmitPassword, pal)
+                }
+            }
+        }
+        theme.close_fieldset_tui<Msg>(mut v, move g_wf, theme.superscript_digit(1u64), "Wi-Fi", wifi_meta, pal.blue, w.radio_on, pal)
+
+        if w.has_device && w.radio_on {
+            let net_cnt = w.networks.len()
+            let g_av = theme.open_fieldset_hue<Msg>(mut v, "av_fs", theme.SPACE_XXS, false, pal.cyan, false, pal)
+            if net_cnt == 0u64 {
+                v.text("empty", "No networks in range", muted_st)
+            } else if net_cnt > 6u64 {
+                v.scroll("wn_sc", ui.Box { w: .Fill, h: .Fixed(172.0), gap: theme.SPACE_XXS }) { mut v =>
+                    for ni in 0u64..net_cnt {
+                        draw_wifi_network_row(mut v, ni, w.networks[ni], pal)
+                    }
+                }
+            } else {
+                for ni in 0u64..net_cnt {
+                    draw_wifi_network_row(mut v, ni, w.networks[ni], pal)
+                }
+            }
+            theme.close_fieldset_tui<Msg>(
+                mut v, move g_av, theme.superscript_digit(2u64), "Networks",
+                "${net_cnt} found", pal.cyan, false, pal,
+            )
+        }
+    }
+}

@@ -16,9 +16,44 @@ local function bindd(keys, description, dispatcher, flags)
 	hl.bind(keys, dispatcher, flags)
 end
 
+-- While an evobar popout ("evo-popout") is open, unbind SUPER+LMB so Super+Drag
+-- detaches the popout into a tiled window instead of grabbing the window behind it.
+local super_drag_bound = false
+local function popout_layer_open()
+	for _, layer in ipairs(hl.get_layers() or {}) do
+		if layer.namespace == "evo-popout" then
+			return true
+		end
+	end
+	return false
+end
+
+local function set_super_drag_bound(want)
+	if want == super_drag_bound then
+		return
+	end
+	super_drag_bound = want
+	if want then
+		bindd("SUPER + mouse:272", "Move window with mouse", hl.dsp.window.drag(), { mouse = true })
+	else
+		hl.unbind("SUPER + mouse:272")
+	end
+end
+
 local function install_super_mouse_binds()
-	bindd("SUPER + mouse:272", "Move window with mouse", hl.dsp.window.drag(), { mouse = true })
+	super_drag_bound = false
+	set_super_drag_bound(not popout_layer_open())
 	bindd("SUPER + mouse:273", "Resize window with mouse", hl.dsp.window.resize(), { mouse = true })
+	hl.on("layer.opened", function(layer)
+		if layer and layer.namespace == "evo-popout" then
+			set_super_drag_bound(false)
+		end
+	end)
+	hl.on("layer.closed", function(layer)
+		if layer and layer.namespace == "evo-popout" then
+			set_super_drag_bound(true)
+		end
+	end)
 end
 
 -- Hardware, media, and screenshot keys shared by both window and tiling modes.
