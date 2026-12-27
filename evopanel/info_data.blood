@@ -234,6 +234,108 @@ priv fn secmon_sev_badge(sev: str, open_n: i64) -> (str, u8, str) {
     ("OK", TONE_GREEN, "󰄬")
 }
 
+priv fn str_find_at(s: str, needle: str) -> i64 {
+    if needle.len() == 0u64 || s.len() < needle.len() { return -1 }
+    let last = s.len() - needle.len()
+    for i in 0u64..(last + 1u64) {
+        let hit = true
+        for j in 0u64..needle.len() {
+            if s.byte(i + j) != needle.byte(j) {
+                hit = false
+                break
+            }
+        }
+        if hit { return i.to_i64() }
+    }
+    -1
+}
+
+priv fn secmon_change_target_facet(fp: str) -> Option<(str, str)> {
+    let at = str_find_at(fp, ":change:")
+    if at <= 0 { return .None }
+    let target_v: view str = fp[0u64..at.to_u64()]
+    let rest_at = at.to_u64() + 8u64
+    if rest_at >= fp.len() { return .None }
+    let facet_end = fp.len()
+    for i in rest_at..fp.len() {
+        if fp.byte(i) == 58u8 {
+            facet_end = i
+            break
+        }
+    }
+    if facet_end <= rest_at { return .None }
+    let facet_v: view str = fp[rest_at..facet_end]
+    .Some((target_v.to_owned(), facet_v.to_owned()))
+}
+
+priv fn secmon_is_changed(fp: str, first: str, last: str) -> bool {
+    if fp.contains(":change:") { return true }
+    first.len() > 0u64 && first == last
+}
+
+priv fn spawn_secmon_collect(home: str) needs { std.sys.Process } {
+    if home.len() == 0u64 { return }
+    proc.spawn_detached("${home}/.local/bin/evocollect", ["secmon"])
+}
+
+priv fn spawn_secmon_tty(script: str, args: Vec<str>) needs { std.sys.Process } {
+    let cmd: Vec<str> = [
+        "--gtk-single-instance=false",
+        "--class=TUI.float",
+        "-e",
+        "/usr/bin/bash",
+        "-lc",
+        "\"$0\" \"$@\"; printf '\\npress Enter to close\\n'; read -r _",
+        script.clone(),
+    ]
+    for i in 0u64..args.len() { cmd.push(args[i].clone()) }
+    proc.spawn_detached("/usr/bin/ghostty", cmd)
+}
+
+priv fn run_secmon_clear(mut s: PanelState, action: str, key: str) needs { std.sys.Fs, std.sys.Process } {
+    if action == "secmon-hide" {
+        let tab = str_find_at(key, "\t")
+        if tab <= 0 { return }
+        let fp_v: view str = key[0u64..tab.to_u64()]
+        let first_v: view str = key[(tab.to_u64() + 1u64)..key.len()]
+        let (ok, out, _) = capture_status("${s.paths.home}/.local/bin/evocollect", ["secmon", "hide", fp_v.to_owned(), first_v.to_owned()], 4096u64, 25000u64)
+        if ok && out.contains("\"ok\":true") {
+            let _ = capture("${s.paths.home}/.local/bin/evocollect", ["secmon"], 524288u64, 30000u64)
+            load_secmon(mut s)
+        } else {
+            s.error = "Couldn't hide that finding"
+        }
+        return
+    }
+    let script = "${s.paths.evoshell_root}/modules/secmon/bin/secmon-clear"
+    if action == "secmon-accept" {
+        let tab = str_find_at(key, "\t")
+        if tab <= 0 { return }
+        let target_v: view str = key[0u64..tab.to_u64()]
+        let facet_v: view str = key[(tab.to_u64() + 1u64)..key.len()]
+        let (ok, _, err) = capture_status("/usr/bin/bash", [script.clone(), "accept", target_v.to_owned(), facet_v.to_owned()], 4096u64, 20000u64)
+        if ok {
+            let _ = capture("${s.paths.home}/.local/bin/evocollect", ["secmon"], 524288u64, 30000u64)
+            load_secmon(mut s)
+        } else if err.contains("password") {
+            spawn_secmon_tty(script, ["--tty", "accept", target_v.to_owned(), facet_v.to_owned()])
+        } else {
+            s.error = "Couldn't accept that baseline facet"
+        }
+        return
+    }
+    if action == "secmon-audit-run" {
+        let (ok, _, err) = capture_status("/usr/bin/bash", [script.clone(), "audit"], 4096u64, 20000u64)
+        if ok {
+            s.status = "Audit started"
+        } else if err.contains("password") {
+            spawn_secmon_tty(script, ["--tty", "audit"])
+        } else {
+            s.error = "Couldn't start the audit"
+        }
+    }
+}
+
 priv fn spawn_secmon_agent(evoshell_root: str) needs { std.sys.Process } {
     let script = "${evoshell_root}/modules/secmon/bin/secmon-baseline-agent"
     proc.spawn_detached("/usr/bin/ghostty", [
@@ -386,12 +488,14 @@ priv fn load_secmon(mut s: PanelState) needs { std.sys.Fs } {
     let audit_ok = true
     let audit_fc: i64 = 0
     let audit_at = ""
+    let audit_err = ""
     match doc.get("audit") {
         .Some(au) => {
             has_audit = true
             audit_ok = j_bool(au, "ok")
             audit_fc = j_i64(au, "findingCount")
             audit_at = format_iso_checked_short(j_str(au, "auditedAt"))
+            audit_err = config.plain_text(j_str(au, "error"), 72u64)
         },
         .None => {},
     }
@@ -465,12 +569,26 @@ priv fn load_secmon(mut s: PanelState) needs { std.sys.Fs } {
         .None => {},
     }
 
-    // Collect findings sorted by severity (critical -> high -> medium -> low -> info)
-    let finding_crit: Vec<RowItem> = []
-    let finding_high: Vec<RowItem> = []
-    let finding_med: Vec<RowItem> = []
-    let finding_low: Vec<RowItem> = []
-    let finding_info: Vec<RowItem> = []
+    let changed_rows: Vec<RowItem> = []
+    let open_crit: Vec<RowItem> = []
+    let open_high: Vec<RowItem> = []
+    let open_med: Vec<RowItem> = []
+    let open_low: Vec<RowItem> = []
+    let open_info: Vec<RowItem> = []
+    if has_audit && !audit_ok {
+        let title = if audit_err.len() > 0u64 { audit_err.clone() } else { "Audit failed" }
+        changed_rows.push(make_row(
+            "audit",
+            "󰀪",
+            title,
+            "audit",
+            "AUDIT",
+            TONE_URGENT,
+            "secmon-audit-run",
+            true,
+            false,
+        ))
+    }
     match doc.get("findings") {
         .Some(arr) => {
             if arr.is_array() {
@@ -480,29 +598,42 @@ priv fn load_secmon(mut s: PanelState) needs { std.sys.Fs } {
                     if title.len() == 0u64 { continue }
                     let target = config.plain_text(j_str(f, "target"), 18u64)
                     let sev = config.plain_text(j_str(f, "severity"), 12u64)
+                    let fp = j_str(f, "fingerprint")
+                    let first = j_str(f, "firstSeen")
+                    let last = j_str(f, "lastSeen")
                     let (bdg, btone, ic) = secmon_sev_badge(sev, 1)
-                    let furl = if report_url.len() > 0u64 && target.len() > 0u64 {
-                        "${report_url}#${target}"
-                    } else {
-                        report_url.clone()
+                    let changed = secmon_is_changed(fp, first, last)
+                    let action = "secmon-hide"
+                    let key = "${fp}\t${first}"
+                    let badge = if changed && fp.contains(":change:") { "ACCEPT" } else if changed { "NEW" } else { bdg }
+                    if fp.contains(":change:") {
+                        if secmon_change_target_facet(fp) is .Some((ct, facet)) {
+                            action = "secmon-accept"
+                            key = "${ct}\t${facet}"
+                        }
                     }
+                    let meta = if target.len() > 0u64 { target } else { sev }
                     let row = make_row(
-                        furl.clone(),
+                        key,
                         ic,
                         title,
-                        target,
-                        bdg,
-                        btone,
-                        if furl.len() > 0u64 { "url" } else { "none" },
-                        sev == "critical" || sev == "high",
+                        meta,
+                        badge,
+                        if badge == "ACCEPT" || badge == "NEW" { TONE_YELLOW } else { btone },
+                        action,
+                        sev == "critical" || sev == "high" || changed,
                         false,
                     )
-                    let r = secmon_sev_rank(sev)
-                    if r == 4 { finding_crit.push(move row) }
-                    else if r == 3 { finding_high.push(move row) }
-                    else if r == 2 { finding_med.push(move row) }
-                    else if r == 1 { finding_low.push(move row) }
-                    else { finding_info.push(move row) }
+                    if changed {
+                        changed_rows.push(move row)
+                    } else {
+                        let r = secmon_sev_rank(sev)
+                        if r == 4 { open_crit.push(move row) }
+                        else if r == 3 { open_high.push(move row) }
+                        else if r == 2 { open_med.push(move row) }
+                        else if r == 1 { open_low.push(move row) }
+                        else { open_info.push(move row) }
+                    }
                 }
             }
         },
@@ -510,11 +641,11 @@ priv fn load_secmon(mut s: PanelState) needs { std.sys.Fs } {
     }
 
     let finding_rows: Vec<RowItem> = []
-    for i in 0u64..finding_crit.len() { finding_rows.push(finding_crit[i].clone()) }
-    for i in 0u64..finding_high.len() { finding_rows.push(finding_high[i].clone()) }
-    for i in 0u64..finding_med.len() { finding_rows.push(finding_med[i].clone()) }
-    for i in 0u64..finding_low.len() { finding_rows.push(finding_low[i].clone()) }
-    for i in 0u64..finding_info.len() { finding_rows.push(finding_info[i].clone()) }
+    for i in 0u64..open_crit.len() { finding_rows.push(open_crit[i].clone()) }
+    for i in 0u64..open_high.len() { finding_rows.push(open_high[i].clone()) }
+    for i in 0u64..open_med.len() { finding_rows.push(open_med[i].clone()) }
+    for i in 0u64..open_low.len() { finding_rows.push(open_low[i].clone()) }
+    for i in 0u64..open_info.len() { finding_rows.push(open_info[i].clone()) }
 
     let hosts_scanned = target_rows.len() + app_rows.len()
     s.accent_hint = if sev_c > 0 { TONE_URGENT } else if med_c > 0 { TONE_YELLOW } else { TONE_GREEN }
@@ -555,11 +686,12 @@ priv fn load_secmon(mut s: PanelState) needs { std.sys.Fs } {
     }
     s.kpis.push(make_kpi("Checked", checked_val, TONE_MUTED))
 
+    let c_hue = if changed_rows.len() > 0u64 { TONE_YELLOW } else { TONE_GREEN }
+    s.sections.push(make_section("Changed", "${changed_rows.len()}", c_hue, move changed_rows))
     s.sections.push(make_section("Fleet Targets", "${target_rows.len()}", TONE_CYAN, move target_rows))
-    s.sections.push(make_section("App Hosts", "${app_rows.len()}", TONE_BLUE, move app_rows))
     let f_hue = if sev_c > 0 { TONE_URGENT } else if med_c > 0 { TONE_YELLOW } else { TONE_GREEN }
-    s.sections.push(make_section("Findings", "${finding_rows.len()}", f_hue, move finding_rows))
-    s.status = "Enter report · o agent · r sync"
+    s.sections.push(make_section("Open", "${finding_rows.len()}", f_hue, move finding_rows))
+    s.status = "Enter clear · o agent · w report · r sync"
 }
 
 // ---- 2 & 3. BTC (`PANEL_BTC`) & SPCX (`PANEL_SPCX`) ----
@@ -1272,7 +1404,10 @@ pub fn calendar_today(mut s: PanelState) needs { std.sys.Clock } {
 // ---- Info Domain Entrypoints ----
 
 pub fn refresh_info_panel(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
-    if s.panel == PANEL_SECMON { load_secmon(mut s) }
+    if s.panel == PANEL_SECMON {
+        spawn_secmon_collect(s.paths.home)
+        load_secmon(mut s)
+    }
     else if s.panel == PANEL_BTC { load_market(mut s, true) }
     else if s.panel == PANEL_SPCX { load_market(mut s, false) }
     else if s.panel == PANEL_WEATHER { load_weather(mut s) }
@@ -1288,6 +1423,8 @@ pub fn activate_info_row(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, std
         open_url(item.key)
     } else if item.action == "secmon-agent" {
         spawn_secmon_agent(s.paths.evoshell_root)
+    } else if item.action == "secmon-hide" || item.action == "secmon-accept" || item.action == "secmon-audit-run" {
+        run_secmon_clear(mut s, item.action, item.key)
     }
 }
 
@@ -1304,6 +1441,7 @@ pub fn run_info_action(mut s: PanelState, id: str) needs { std.sys.Fs, std.sys.E
         let base = if s.extra_str_a.len() > 0u64 { s.extra_str_a.clone() } else { DEFAULT_SECMON_URL }
         open_url("${base}#audit")
     } else if id == "secmon-refresh" {
+        spawn_secmon_collect(s.paths.home)
         load_secmon(mut s)
     } else if id == "market-refresh" {
         let is_btc = s.panel == PANEL_BTC

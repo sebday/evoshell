@@ -1,0 +1,94 @@
+namespace evocollect
+
+// ---- secmon status cache, fetched from the monitor security API ----
+
+priv fn secmon_host_ok(host: str) -> bool {
+    if host.len() == 0u64 || host.len() > 64u64 { return false }
+    let b0 = host.byte(0u64)
+    let alnum0 = (b0 >= 48u8 && b0 <= 57u8) || (b0 >= 65u8 && b0 <= 90u8) || (b0 >= 97u8 && b0 <= 122u8)
+    if !alnum0 { return false }
+    for i in 0u64..host.len() {
+        let c = host.byte(i)
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 45u8 || c == 46u8 || c == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn secmon_first_seen_ok(first: str) -> bool {
+    if first.len() < 20u64 || first.len() > 24u64 { return false }
+    if first.byte(4u64) != 45u8 || first.byte(7u64) != 45u8 || first.byte(10u64) != 84u8 { return false }
+    if first.byte(13u64) != 58u8 || first.byte(16u64) != 58u8 { return false }
+    if first.byte(first.len() - 1u64) != 90u8 { return false }
+    true
+}
+
+pub fn secmon_hide_payload(fp: str, first: str) -> str {
+    "{\"items\":[{\"fingerprint\":${j_esc(fp)},\"firstSeen\":${j_esc(first)}}]}"
+}
+
+priv fn publish_secmon() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let host = secret_get("SECMON_HOST")
+    if host.len() == 0u64 {
+        host = env_file_lookup("SECMON_HOST", config.load_paths())
+    }
+    if !secmon_host_ok(host) { return }
+    let _ = capture_cmd("/usr/bin/ssh", [
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=5",
+        "--",
+        host,
+        "secmon publish",
+    ], 4096u64, 20000u64)
+}
+
+pub fn run_secmon(mode: str, rest: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, sys.SysHost } {
+    let paths = config.load_paths()
+    let cache = "${paths.cache_dir}/secmon/status.json"
+    if mode == "hide" {
+        if rest.len() < 2u64 {
+            println_out("{\"ok\":false,\"error\":\"Invalid finding\"}")
+            return 1u8
+        }
+        let fp = rest[0u64].clone()
+        let first = rest[1u64].clone()
+        if fp.len() == 0u64 || fp.len() > 500u64 || fp.contains("\n") || !secmon_first_seen_ok(first) {
+            println_out("{\"ok\":false,\"error\":\"Invalid finding\"}")
+            return 1u8
+        }
+        let resp = monitor_request(paths, true, "/api/security/hide", secmon_hide_payload(fp, first))
+        if !resp.ok {
+            println_out("{\"ok\":false,\"error\":\"Couldn't hide that finding\"}")
+            return 1u8
+        }
+        let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(resp.body)?) } catch { std.json.Bad { .. } => .None }
+        if d_opt is .Some(doc) {
+            if j_bool(doc.root(), "ok") {
+                println_out("{\"ok\":true}")
+                return 0u8
+            }
+        }
+        println_out("{\"ok\":false,\"error\":\"Couldn't hide that finding\"}")
+        return 1u8
+    }
+
+    publish_secmon()
+    let resp = monitor_get(paths, "/api/security")
+    if resp.ok {
+        let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(resp.body)?) } catch { std.json.Bad { .. } => .None }
+        if d_opt is .Some(doc) {
+            if j_bool(doc.root(), "ok") {
+                let compact = resp.body.trim_view().to_owned()
+                let _ = atomic_write_text(cache, "${compact}\n", 384u32)
+                println_out(compact)
+                return 0u8
+            }
+        }
+    }
+    if read_text_opt(cache) is .Some(raw) {
+        println_out(raw.trim_view().to_owned())
+        return 0u8
+    }
+    println_out("{\"ok\":false,\"error\":\"Can't reach monitor security API\"}")
+    1u8
+}

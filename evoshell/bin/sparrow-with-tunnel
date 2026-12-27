@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Start the pie Bitcoin RPC forward, run Sparrow, then stop the forward.
+set -euo pipefail
+
+SPARROW=/opt/sparrow-wallet/bin/Sparrow
+started=0
+tunnel_pid=""
+
+notify_fail() {
+  local msg="$1"
+  if command -v notify-send >/dev/null; then
+    notify-send "Sparrow" "$msg"
+  fi
+  printf '%s\n' "$msg" >&2
+}
+
+port_open() {
+  ss -lnt | grep -q '127.0.0.1:8332'
+}
+
+sparrow_running() {
+  pgrep -f '/opt/sparrow-wallet/bin/Sparrow|/opt/sparrow-wallet/lib/runtime/bin/sparrow' >/dev/null
+}
+
+stop_tunnel() {
+  if [[ "$started" -eq 1 && -n "$tunnel_pid" ]]; then
+    kill "$tunnel_pid" 2>/dev/null || true
+    wait "$tunnel_pid" 2>/dev/null || true
+  fi
+}
+
+trap stop_tunnel EXIT
+
+if ! port_open; then
+  ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+    -L 127.0.0.1:8332:127.0.0.1:8332 pie &
+  tunnel_pid=$!
+  started=1
+  for _ in $(seq 1 50); do
+    if port_open; then
+      break
+    fi
+    if ! kill -0 "$tunnel_pid" 2>/dev/null; then
+      notify_fail "Could not open the Bitcoin RPC tunnel to pie."
+      exit 1
+    fi
+    sleep 0.1
+  done
+  if ! port_open; then
+    notify_fail "Bitcoin RPC tunnel to pie did not come up."
+    exit 1
+  fi
+fi
+
+set +e
+"$SPARROW" "$@"
+status=$?
+set -e
+
+# A second launch can exit after handing off to the open Sparrow window.
+if sparrow_running; then
+  started=0
+fi
+
+exit "$status"

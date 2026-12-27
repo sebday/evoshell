@@ -101,6 +101,7 @@ pub service BarFeed {
     fn fetch_open_meteo(lat: f64, lon: f64) -> str
     fn trigger_radar_refresh(evoshell_root: str, lat: f64, lon: f64)
     fn trigger_market_refresh(evoshell_root: str, is_btc: bool)
+    fn trigger_secmon_refresh(home: str)
     fn cursor_pos() -> (i64, i64, bool)
     fn is_super_down() -> bool
     fn detach_panel_into_target(slug: str, ws_id: i64, target_addr: str, split_dir: str)
@@ -999,6 +1000,11 @@ pub layer LiveBarFeed: BarFeed needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
         proc.spawn_detached("${home}/.local/bin/evocollect", [sub])
     }
 
+    fn trigger_secmon_refresh(home: str) {
+        if home.len() == 0u64 { return }
+        proc.spawn_detached("${home}/.local/bin/evocollect", ["secmon"])
+    }
+
     fn cursor_pos() -> (i64, i64, bool) {
         let sp = hypr_sock1_path()
         if sp.len() == 0u64 { return (0, 0, false) }
@@ -1408,6 +1414,7 @@ pub fn refresh_popout_data(mut s: BarState, id: u8) needs { BarFeed } {
         BarFeed.trigger_watch_refresh(s.paths.evoshell_root, s.paths.home)
     } else if id == POPOUT_SECMON {
         s.secmon = parse_secmon_snapshot(BarFeed.read_optional("${s.paths.cache_dir}/secmon/status.json") ?? "")
+        BarFeed.trigger_secmon_refresh(s.paths.home)
     } else if id == POPOUT_BLUETOOTH {
         let (p, c, sh, hints) = BarFeed.query_bluetooth(s.paths.evoshell_root)
         s.bt = parse_bluetooth_devices(BluetoothRaw { paired: p, connected: c, show: sh, hints_json: hints })
@@ -1628,7 +1635,7 @@ pub fn refresh_bar(mut s: BarState) needs { BarFeed } {
     let prev_wx_temp = s.weather.temp_c
     let prev_vol_muted = s.volume.muted
     let prev_gh_dirty = has_dirty_github_repo(s.github)
-    let prev_sec_sev = s.secmon.severe_count > 0
+    let prev_sec_alert = secmon_needs_attention(s.secmon)
     let prev_evosync_alert = evosync_is_alert(s.evosync)
     let prev_evosync_active = evosync_is_active(s.evosync)
     let prev_bat_pres = s.battery.present
@@ -1684,6 +1691,9 @@ pub fn refresh_bar(mut s: BarState) needs { BarFeed } {
             BarFeed.read_optional("${s.paths.cache_dir}/github/repo-dirty.json") ?? "",
         )
         s.secmon = parse_secmon_snapshot(BarFeed.read_optional("${s.paths.cache_dir}/secmon/status.json") ?? "")
+        if s.tick_count == 5u64 || s.tick_count % 60u64 == 0u64 {
+            BarFeed.trigger_secmon_refresh(s.paths.home)
+        }
         s.volume = parse_wpctl_volume(BarFeed.query_wpctl_volume())
         let bat_open = s.ctrl.active_popout == POPOUT_BATTERY
         let prev_prof = s.battery.power_profile.clone()
@@ -1751,7 +1761,7 @@ pub fn refresh_bar(mut s: BarState) needs { BarFeed } {
         || s.weather.temp_c != prev_wx_temp
         || s.volume.muted != prev_vol_muted
         || has_dirty_github_repo(s.github) != prev_gh_dirty
-        || (s.secmon.severe_count > 0) != prev_sec_sev
+        || secmon_needs_attention(s.secmon) != prev_sec_alert
         || evosync_is_alert(s.evosync) != prev_evosync_alert
         || evosync_is_active(s.evosync) != prev_evosync_active
         || s.battery.present != prev_bat_pres
@@ -2314,7 +2324,7 @@ priv fn draw_tray_icons(mut v: ui.View<Msg>, s: BarState) {
             } else if slug == "github" {
                 draw_tray_icon_msg(mut v, "tr_gh", "", false, has_dirty_github_repo(s.github), Msg.ToggleGithubTui, s.pal)
             } else if slug == "secmon" {
-                draw_tray_icon(mut v, "tr_sec", "󰒃", POPOUT_SECMON, ap, s.secmon.severe_count > 0, s.pal)
+                draw_tray_icon(mut v, "tr_sec", "󰒃", POPOUT_SECMON, ap, secmon_needs_attention(s.secmon), s.pal)
             } else if slug == "wifi" {
                 if s.wifi.has_device {
                     draw_tray_icon(mut v, "tr_wifi", wifi_icon(s.wifi), POPOUT_WIFI, ap, false, s.pal)
@@ -2344,8 +2354,6 @@ pub fn draw_bar(s: BarState, mut v: ui.View<Msg>) {
     let pill_st = v.style(theme.bar_pill_style(s.pal, theme.BarPillFlags { active: false, window_mode: s.window_mode }))
     let pill_act_st = v.style(theme.bar_pill_style(s.pal, theme.BarPillFlags { active: true, window_mode: s.window_mode }))
     let fg_st = v.style(theme.text_style(s.pal.fg, theme.TYPE_SUB, true))
-    let muted_st = v.style(theme.muted_style(s.pal, theme.TYPE_SUB))
-    let green_st = v.style(theme.text_style(s.pal.green, theme.TYPE_SUB, true))
     let np_play_ico_st = v.style(theme.icon_style(s.pal.green, theme.TYPE_SUB))
     let np_pause_ico_st = v.style(theme.icon_style(s.pal.muted, theme.TYPE_SUB))
 
