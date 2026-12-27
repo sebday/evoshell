@@ -1,0 +1,724 @@
+namespace evocollect
+
+// ---- 9. shopify, monitor, cloudflare (replaces shopify-status, monitor-status, cloudflare-status) ----
+
+priv struct ShopStoreCfg {
+    key: str,
+    title: str,
+}
+
+priv struct ShopConfig {
+    api_url: str,
+    tz: str,
+    stores: Vec<ShopStoreCfg>,
+}
+
+priv fn shop_slug(url: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(url.len())
+    for i in 0u64..url.len() {
+        let c = url.byte(i)
+        if c == 47u8 || c == 58u8 || c == 64u8 || c == 126u8 || c == 32u8 {
+            b.push_byte(95u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "default" }
+}
+
+priv fn shop_parse_block(node: std.json.DocNode, mut cfg: ShopConfig) {
+    let tz = j_str(node, "timezone").trim_view().to_owned()
+    if tz.len() > 0u64 { cfg.tz = tz }
+    let au = j_str(node, "apiUrl").trim_view().to_owned()
+    if au.len() > 0u64 { cfg.api_url = au }
+    if node.get("stores") is .Some(sarr) {
+        if sarr.is_array() {
+            let next: Vec<ShopStoreCfg> = []
+            let it = sarr.elems()
+            while it.next(sarr) is .Some(st) {
+                let k = j_str(st, "key")
+                let t = j_str(st, "title")
+                if k.len() > 0u64 {
+                    next.push(ShopStoreCfg { key: k.clone(), title: if t.len() > 0u64 { t } else { k } })
+                }
+            }
+            if next.len() > 0u64 { cfg.stores = next }
+        }
+    }
+}
+
+priv fn shop_resolve_config(paths: config.Paths) -> ShopConfig needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cfg = ShopConfig { api_url: "", tz: "", stores: [] }
+    let env_cfg = std.sys.Env.var("EVO_SHOPIFY_CONFIG") ?? ""
+    if env_cfg.len() > 0u64 {
+        let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(env_cfg)?) } catch { std.json.Bad { .. } => .None }
+        if d_opt is .Some(doc) {
+            if doc.root().get("shopify") is .Some(sn) { shop_parse_block(sn, mut cfg) }
+        }
+    } else {
+        let files: Vec<str> = ["${paths.evoshell_root}/shell.json", "${paths.config_dir}/shell.json"]
+        for fi in 0u64..files.len() {
+            if read_text_opt(files[fi]) is .Some(txt) {
+                let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(txt)?) } catch { std.json.Bad { .. } => .None }
+                if d_opt is .Some(doc) {
+                    if doc.root().get("shopify") is .Some(sn) { shop_parse_block(sn, mut cfg) }
+                }
+            }
+        }
+    }
+    if cfg.tz.len() == 0u64 {
+        let etz = (std.sys.Env.var("EVO_SHOPIFY_TZ") ?? "").trim_view().to_owned()
+        cfg.tz = if etz.len() > 0u64 { etz } else { "UTC" }
+    }
+    if cfg.api_url.len() == 0u64 {
+        let u = std.sys.Env.var("ECOMMERCE_API_URL") ?? ""
+        if u.len() == 0u64 { u = std.sys.Env.var("CLOUD_STORE_URL") ?? "" }
+        if u.len() == 0u64 { u = secret_get("ECOMMERCE_API_URL") }
+        cfg.api_url = u.trim_view().to_owned()
+    }
+    if cfg.api_url.starts_with("https://") {
+        while cfg.api_url.len() > 0u64 && cfg.api_url.byte(cfg.api_url.len() - 1u64) == 47u8 {
+            let v: view str = cfg.api_url[0u64..(cfg.api_url.len() - 1u64)]
+            cfg.api_url = v.to_owned()
+        }
+    } else {
+        cfg.api_url = ""
+    }
+    cfg
+}
+
+priv fn money_s(v: f64) -> str {
+    fmt_f64_fixed(v, 2u8)
+}
+
+priv fn ratio_s(pct: f64) -> str {
+    fmt_f64_fixed(pct / 100.0, 4u8)
+}
+
+priv fn cos_str(pct: f64) -> str {
+    if pct == 0.0 { return "0%" }
+    "${fmt_f64_fixed(pct, 2u8)}%"
+}
+
+priv fn j_is_null(node: std.json.DocNode, key: str) -> bool {
+    match node.get(key) {
+        .Some(c) => c.is_null(),
+        .None => true,
+    }
+}
+
+priv fn push_series_pts(mut out: std.bytes.Bytes, arr_opt: Option<std.json.DocNode>, field: str, mode: u8) {
+    // mode: 0 = money, 1 = raw num, 2 = ratio (/100)
+    out.push_byte(91u8)
+    if arr_opt is .Some(arr) {
+        if arr.is_array() {
+            let first = true
+            let it = arr.elems()
+            while it.next(arr) is .Some(row) {
+                if !first { out.push_byte(44u8) }
+                first = false
+                let dt = j_str(row, "dt")
+                let val = j_f64(row, field)
+                out.push_str("{\"date\":")
+                out.push_str(j_esc(dt))
+                out.push_str(",\"value\":")
+                if mode == 0u8 { out.push_str(money_s(val)) }
+                else if mode == 1u8 { out.push_str(fmt_f64_fixed(val, 2u8)) }
+                else { out.push_str(ratio_s(val)) }
+                out.push_byte(125u8)
+            }
+        }
+    }
+    out.push_byte(93u8)
+}
+
+priv fn push_site_payload(mut out: std.bytes.Bytes, site: std.json.DocNode, today: str, ch_json: str) {
+    let t_opt = site.get("today")
+    let rev = match t_opt { .Some(t) => j_f64(t, "revenue"), .None => 0.0 }
+    let ord = match t_opt { .Some(t) => j_f64(t, "orders"), .None => 0.0 }
+    let ses = match t_opt { .Some(t) => j_f64(t, "sessions"), .None => 0.0 }
+    let spn = match t_opt { .Some(t) => j_f64(t, "spend"), .None => 0.0 }
+    let cos_p = match t_opt { .Some(t) => j_f64(t, "cos_pct"), .None => 0.0 }
+    let cvr_p = match t_opt { .Some(t) => j_f64(t, "cvr_pct"), .None => 0.0 }
+    let aov = match t_opt { .Some(t) => j_f64(t, "aov"), .None => 0.0 }
+    let t_to = match t_opt { .Some(t) => j_str(t, "to"), .None => "" }
+    let eff_date = if t_to.len() > 0u64 { t_to } else { today.clone() }
+    let has_gm = match t_opt { .Some(t) => !j_is_null(t, "gross_margin_pct"), .None => false }
+    let gm_p = match t_opt { .Some(t) => j_f64(t, "gross_margin_pct"), .None => 0.0 }
+    let has_ref = match t_opt { .Some(t) => !j_is_null(t, "refunds"), .None => false }
+    let ref_v = match t_opt { .Some(t) => j_f64(t, "refunds"), .None => 0.0 }
+
+    let has_prev = false
+    let prev_rev: f64 = 0.0
+    let prev_ord: f64 = 0.0
+    let prev_ses: f64 = 0.0
+    let prev_spn: f64 = 0.0
+    let prev_cos_p: f64 = 0.0
+    let prev_cvr_p: f64 = 0.0
+    let prev_aov: f64 = 0.0
+    let prev_has_gm = false
+    let prev_gm_p: f64 = 0.0
+    let prev_has_ref = false
+    let prev_ref: f64 = 0.0
+    if t_opt is .Some(t) {
+        if t.get("prev") is .Some(pv) {
+            if pv.is_object() {
+                has_prev = true
+                prev_rev = j_f64(pv, "revenue")
+                prev_ord = j_f64(pv, "orders")
+                prev_ses = j_f64(pv, "sessions")
+                prev_spn = j_f64(pv, "spend")
+                prev_cos_p = j_f64(pv, "cos_pct")
+                prev_cvr_p = j_f64(pv, "cvr_pct")
+                prev_aov = j_f64(pv, "aov")
+                prev_has_gm = !j_is_null(pv, "gross_margin_pct")
+                prev_gm_p = j_f64(pv, "gross_margin_pct")
+                prev_has_ref = !j_is_null(pv, "refunds")
+                prev_ref = j_f64(pv, "refunds")
+            }
+        }
+    }
+
+    let daily_opt: Option<std.json.DocNode> = match site.get("series") {
+        .Some(ser) => ser.get("daily"),
+        .None => .None,
+    }
+    let prev_opt: Option<std.json.DocNode> = match site.get("series") {
+        .Some(ser) => ser.get("prev_daily"),
+        .None => .None,
+    }
+
+    out.push_str("{\"symbol\":\"£\",\"revenue\":")
+    out.push_str(money_s(rev))
+    out.push_str(",\"orders\":")
+    out.push_str(fmt_f64_fixed(ord, 0u8))
+    out.push_str(",\"cos\":")
+    out.push_str(j_esc(cos_str(cos_p)))
+    out.push_str(",\"todayDetail\":{\"date\":")
+    out.push_str(j_esc(eff_date))
+    out.push_str(",\"calendarDate\":")
+    out.push_str(j_esc(today))
+    out.push_str(",\"revenue\":")
+    out.push_str(money_s(rev))
+    out.push_str(",\"orders\":")
+    out.push_str(fmt_f64_fixed(ord, 0u8))
+    out.push_str(",\"sessions\":")
+    out.push_str(fmt_f64_fixed(ses, 0u8))
+    out.push_str(",\"cos\":")
+    out.push_str(j_esc(cos_str(cos_p)))
+    out.push_str(",\"spend\":")
+    out.push_str(money_s(spn))
+    out.push_str(",\"cvr\":")
+    out.push_str(ratio_s(cvr_p))
+    out.push_str(",\"aov\":")
+    out.push_str(money_s(aov))
+    out.push_str(",\"grossMargin\":")
+    out.push_str(if has_gm { ratio_s(gm_p) } else { "null" })
+    out.push_str(",\"refunds\":")
+    out.push_str(if has_ref { money_s(ref_v) } else { "null" })
+    out.push_str(",\"prev\":")
+    if has_prev {
+        out.push_str("{\"revenue\":")
+        out.push_str(money_s(prev_rev))
+        out.push_str(",\"orders\":")
+        out.push_str(fmt_f64_fixed(prev_ord, 0u8))
+        out.push_str(",\"sessions\":")
+        out.push_str(fmt_f64_fixed(prev_ses, 0u8))
+        out.push_str(",\"spend\":")
+        out.push_str(money_s(prev_spn))
+        out.push_str(",\"refunds\":")
+        out.push_str(if prev_has_ref { money_s(prev_ref) } else { "null" })
+        out.push_str(",\"cos\":")
+        out.push_str(ratio_s(prev_cos_p))
+        out.push_str(",\"cvr\":")
+        out.push_str(ratio_s(prev_cvr_p))
+        out.push_str(",\"aov\":")
+        out.push_str(money_s(prev_aov))
+        out.push_str(",\"grossMargin\":")
+        out.push_str(if prev_has_gm { ratio_s(prev_gm_p) } else { "null" })
+        out.push_byte(125u8)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str("},\"period\":{\"days\":1,\"revenue\":")
+    out.push_str(money_s(rev))
+    out.push_str(",\"prevRevenue\":")
+    out.push_str(if has_prev { money_s(prev_rev) } else { "0" })
+    out.push_str(",\"orders\":")
+    out.push_str(fmt_f64_fixed(ord, 0u8))
+    out.push_str(",\"sessions\":")
+    out.push_str(fmt_f64_fixed(ses, 0u8))
+    out.push_str(",\"spend\":")
+    out.push_str(money_s(spn))
+    out.push_str(",\"refunds\":")
+    out.push_str(if has_ref { money_s(ref_v) } else { "null" })
+    out.push_str(",\"prevRefunds\":")
+    out.push_str(if has_prev && prev_has_ref { money_s(prev_ref) } else { "null" })
+    out.push_str("},\"bars\":")
+    push_series_pts(mut out, daily_opt, "revenue", 0u8)
+    out.push_str(",\"orderBars\":")
+    push_series_pts(mut out, daily_opt, "orders", 1u8)
+    out.push_str(",\"sessionBars\":")
+    push_series_pts(mut out, daily_opt, "sessions", 1u8)
+    out.push_str(",\"spendBars\":")
+    push_series_pts(mut out, daily_opt, "spend", 0u8)
+    out.push_str(",\"cvrBars\":")
+    push_series_pts(mut out, daily_opt, "cvr_pct", 2u8)
+    out.push_str(",\"aovBars\":")
+    push_series_pts(mut out, daily_opt, "aov", 0u8)
+    out.push_str(",\"cosBars\":")
+    push_series_pts(mut out, daily_opt, "cos_pct", 2u8)
+    out.push_str(",\"refundBars\":[],\"prevDaily\":{\"revenue\":")
+    push_series_pts(mut out, prev_opt, "revenue", 0u8)
+    out.push_str(",\"orders\":")
+    push_series_pts(mut out, prev_opt, "orders", 1u8)
+    out.push_str(",\"sessions\":")
+    push_series_pts(mut out, prev_opt, "sessions", 1u8)
+    out.push_str(",\"spend\":")
+    push_series_pts(mut out, prev_opt, "spend", 0u8)
+    out.push_str(",\"cvr\":")
+    push_series_pts(mut out, prev_opt, "cvr_pct", 2u8)
+    out.push_str(",\"aov\":")
+    push_series_pts(mut out, prev_opt, "aov", 0u8)
+    out.push_str(",\"cos\":")
+    push_series_pts(mut out, prev_opt, "cos_pct", 2u8)
+    out.push_str(",\"refunds\":[]}")
+    if ch_json.len() > 0u64 {
+        out.push_str(",\"channels\":")
+        out.push_str(ch_json)
+    }
+    out.push_byte(125u8)
+}
+
+priv fn fetch_store_channels(api_url: str, token: str, key_lower: str, today: str, tz_enc: str) -> str needs { sys.SysHost } {
+    if today.len() == 0u64 { return "" }
+    let url = "${api_url}/v1/sites/${key_lower}/kpi/summary?from=${today}&to=${today}&tz=${tz_enc}"
+    let resp = sys.http_request(false, url, ["Authorization: Bearer ${token}", "Accept: application/json"], "", 15000u64, 0u32, 262144u64)
+    if !resp.ok { return "" }
+    let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(resp.body)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = d_opt else { return "" }
+    let root = doc.root()
+    let ch_opt: Option<std.json.DocNode> = match root.get("channels") {
+        .Some(c) => if c.is_object() { .Some(c) } else { .None },
+        .None => match root.get("period") {
+            .Some(p) => match p.get("channels") { .Some(c) => if c.is_object() { .Some(c) } else { .None }, .None => .None },
+            .None => .None,
+        },
+    }
+    match ch_opt {
+        .Some(ch) => "{\"paid\":${fmt_f64_fixed(j_f64(ch, "paid"), 2u8)},\"organic\":${fmt_f64_fixed(j_f64(ch, "organic"), 2u8)},\"direct\":${fmt_f64_fixed(j_f64(ch, "direct"), 2u8)},\"email\":${fmt_f64_fixed(j_f64(ch, "email"), 2u8)}}",
+        .None => "",
+    }
+}
+
+pub fn run_shopify(mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, sys.SysHost } {
+    let paths = config.load_paths()
+    let cfg = shop_resolve_config(paths)
+    let cdir = std.sys.Env.var("EVO_BAR_CACHE_DIR") ?? "${paths.cache_dir}/shopify/bar"
+    let slug = shop_slug(cfg.api_url.clone())
+    let snap_path = "${cdir}/shopify-${slug}-dashboard.json"
+    let sync_path = "${cdir}/shopify-${slug}-sync-today.json"
+
+    if mode == "cache" {
+        if read_text_opt(snap_path) is .Some(raw) {
+            println_out(raw.trim_view().to_owned())
+            return 0u8
+        }
+        println_out("{\"stores\":[],\"payloads\":{},\"cached\":false}")
+        return 0u8
+    }
+
+    let token = secret_get("ECOMMERCE_API_TOKEN")
+    if cfg.api_url.len() == 0u64 || token.len() == 0u64 {
+        if read_text_opt(snap_path) is .Some(raw) {
+            println_out(raw.trim_view().to_owned())
+            return 0u8
+        }
+        println_out("{\"stores\":[],\"payloads\":{},\"error\":\"Shopify: set shopify.apiUrl and pass insert apps/daymarketing-data/api-token\",\"cached\":false}")
+        return 0u8
+    }
+
+    // Throttled POST /v1/sync/today (every 240s)
+    let now_s = now_epoch_sec()
+    let sync_st = sys.stat_meta(sync_path, false)
+    if !sys.is_regular_file(sync_st) || (now_s - sync_st.mtime) >= 240 {
+        let sresp = sys.http_request(
+            true,
+            "${cfg.api_url}/v1/sync/today",
+            ["Authorization: Bearer ${token}", "Content-Type: application/json"],
+            "",
+            120000u64,
+            0u32,
+            65536u64,
+        )
+        if sresp.ok {
+            let _ = atomic_write_text(sync_path, "{}\n", 384u32)
+        }
+    }
+
+    let tz_enc = uri_encode(cfg.tz)
+    let dresp = sys.http_request(
+        false,
+        "${cfg.api_url}/v1/dashboard?tz=${tz_enc}&days=30",
+        ["Authorization: Bearer ${token}", "Accept: application/json"],
+        "",
+        25000u64,
+        0u32,
+        1048576u64,
+    )
+    if dresp.ok {
+        let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(dresp.body)?) } catch { std.json.Bad { .. } => .None }
+        if d_opt is .Some(doc) {
+            let root = doc.root()
+            let today = j_str(root, "today")
+            if root.get("sites") is .Some(sarr) {
+                if sarr.is_array() {
+                    let matched_keys: Vec<str> = []
+                    let matched_titles: Vec<str> = []
+                    let matched_nodes: Vec<std.json.DocNode> = []
+
+                    if cfg.stores.len() > 0u64 {
+                        for ci in 0u64..cfg.stores.len() {
+                            let want_l = ascii_lower(cfg.stores[ci].key.clone())
+                            let it = sarr.elems()
+                            while it.next(sarr) is .Some(site) {
+                                if ascii_lower(j_str(site, "key")) == want_l {
+                                    let st_title = if cfg.stores[ci].title.len() > 0u64 {
+                                        cfg.stores[ci].title.clone()
+                                    } else {
+                                        let stt = j_str(site, "title")
+                                        if stt.len() > 0u64 { stt } else { cfg.stores[ci].key.clone() }
+                                    }
+                                    matched_keys.push(cfg.stores[ci].key.clone())
+                                    matched_titles.push(st_title)
+                                    matched_nodes.push(site)
+                                    break
+                                }
+                            }
+                        }
+                    } else {
+                        let it = sarr.elems()
+                        while it.next(sarr) is .Some(site) {
+                            let k = j_str(site, "key")
+                            if k.len() == 0u64 { continue }
+                            let ku = ascii_upper(k)
+                            let stt = j_str(site, "title")
+                            matched_keys.push(ku.clone())
+                            matched_titles.push(if stt.len() > 0u64 { stt } else { ku })
+                            matched_nodes.push(site)
+                        }
+                    }
+
+                    if matched_keys.len() > 0u64 {
+                        let out = std.bytes.Bytes.with_capacity(65536u64)
+                        out.push_str("{\"stores\":[")
+                        for i in 0u64..matched_keys.len() {
+                            if i > 0u64 { out.push_byte(44u8) }
+                            out.push_str("{\"key\":")
+                            out.push_str(j_esc(matched_keys[i]))
+                            out.push_str(",\"title\":")
+                            out.push_str(j_esc(matched_titles[i]))
+                            out.push_byte(125u8)
+                        }
+                        out.push_str("],\"payloads\":{")
+                        for i in 0u64..matched_keys.len() {
+                            if i > 0u64 { out.push_byte(44u8) }
+                            let site = matched_nodes[i]
+                            let eff_d = match site.get("today") {
+                                .Some(t) => { let td = j_str(t, "to"); if td.len() > 0u64 { td } else { today.clone() } },
+                                .None => today.clone(),
+                            }
+                            let ch_j = fetch_store_channels(cfg.api_url.clone(), token.clone(), ascii_lower(matched_keys[i].clone()), eff_d, tz_enc.clone())
+                            out.push_str(j_esc(matched_keys[i]))
+                            out.push_byte(58u8)
+                            push_site_payload(mut out, site, today.clone(), ch_j)
+                        }
+                        out.push_str("},\"cached\":false}")
+                        let snap_opt: Option<str> = try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+                        if snap_opt is .Some(snap_s) {
+                            let _ = atomic_write_text(snap_path, "${snap_s}\n", 384u32)
+                            println_out(snap_s)
+                            return 0u8
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if read_text_opt(snap_path) is .Some(raw) {
+        println_out(raw.trim_view().to_owned())
+        return 0u8
+    }
+    println_out("{\"stores\":[],\"payloads\":{},\"cached\":false}")
+    0u8
+}
+
+pub fn run_monitor_status(mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, sys.SysHost } {
+    let paths = config.load_paths()
+    let cdir = std.sys.Env.var("EVO_BAR_CACHE_DIR") ?? "${paths.cache_dir}/shopify/bar"
+    let cfile = "${cdir}/monitor-status.json"
+    if mode == "cache" {
+        if read_text_opt(cfile) is .Some(raw) {
+            println_out(raw.trim_view().to_owned())
+            return 0u8
+        }
+    }
+    let resp = monitor_get(paths, "/api/summary")
+    if resp.ok {
+        let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(resp.body)?) } catch { std.json.Bad { .. } => .None }
+        if d_opt is .Some(doc) {
+            if j_bool(doc.root(), "ok") {
+                let compact = resp.body.trim_view().to_owned()
+                let _ = atomic_write_text(cfile, "${compact}\n", 384u32)
+                println_out(compact)
+                return 0u8
+            }
+        }
+    }
+    println_out("{\"ok\":false,\"error\":\"Could not read the monitor\",\"cached\":false}")
+    0u8
+}
+
+priv fn cf_is_hex32(s: str) -> bool {
+    if s.len() != 32u64 { return false }
+    for i in 0u64..32u64 {
+        let c = s.byte(i)
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn cf_api_get(token: str, url: str) -> sys.HttpResponse needs { sys.SysHost } {
+    sys.http_request(false, url, ["Authorization: Bearer ${token}", "Accept: application/json"], "", 20000u64, 0u32, 1048576u64)
+}
+
+priv fn cf_api_post(token: str, url: str, body: str) -> sys.HttpResponse needs { sys.SysHost } {
+    sys.http_request(true, url, ["Authorization: Bearer ${token}", "Accept: application/json", "Content-Type: application/json"], body, 15000u64, 0u32, 1048576u64)
+}
+
+pub fn run_cloudflare(mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, sys.SysHost } {
+    let paths = config.load_paths()
+    let cache_path = std.sys.Env.var("CLOUDFLARE_CACHE") ?? "${paths.cache_dir}/cloudflare/status.json"
+    if mode == "cache" {
+        if read_text_opt(cache_path) is .Some(raw) {
+            println_out(raw.trim_view().to_owned())
+            return 0u8
+        }
+        return 1u8
+    }
+    let req_p = if mode == "--fresh" || mode == "fresh" { "/api/cloudflare?fresh=1&wait=1" } else { "/api/cloudflare?wait=1" }
+    let resp = monitor_get(paths, req_p)
+    let ok_base = false
+    if resp.ok {
+        let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(resp.body)?) } catch { std.json.Bad { .. } => .None }
+        if d_opt is .Some(doc) { ok_base = j_bool(doc.root(), "ok") }
+    }
+    if !ok_base {
+        let err = "Could not reach monitor Cloudflare API"
+        let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(resp.body)?) } catch { std.json.Bad { .. } => .None }
+        if d_opt is .Some(doc) {
+            let e = j_str(doc.root(), "error")
+            if e.len() > 0u64 { err = e }
+        }
+        println_out("{\"ok\":false,\"error\":${j_esc(err)}}")
+        return 0u8
+    }
+
+    let base_body = resp.body.trim_view().to_owned()
+    let cf_tok = secret_get("CLOUDFLARE_API_TOKEN")
+    let cf_acc = secret_get("CLOUDFLARE_ACCOUNT_ID")
+    if !cf_is_hex32(cf_acc) { cf_acc = "" }
+
+    // Enrich .account object by splicing before final '}' (preserving every monitor field untouched!)
+    let acc_b = std.bytes.Bytes.with_capacity(1024u64)
+    acc_b.push_str("{\"id\":")
+    acc_b.push_str(j_esc(cf_acc.clone()))
+    acc_b.push_str(",\"aiFreeNeurons\":10000")
+
+    if cf_tok.len() > 0u64 && cf_acc.len() > 0u64 {
+        let now_s = now_epoch_sec()
+        let day = utc_ymd_str(now_s)
+        let since = utc_ymd_str(now_s - 6 * 86400)
+
+        // 1. AI neurons today
+        let nq = "{\"query\":\"query{viewer{accounts(filter:{accountTag:\\\"${cf_acc}\\\"}){aiInferenceAdaptiveGroups(limit:50,filter:{date:\\\"${day}\\\"}){sum{totalNeurons}}}}}\"}"
+        let nresp = cf_api_post(cf_tok.clone(), "https://api.cloudflare.com/client/v4/graphql", nq)
+        if nresp.ok {
+            let nd: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(nresp.body)?) } catch { std.json.Bad { .. } => .None }
+            if nd is .Some(doc) {
+                let neurons: f64 = 0.0
+                if doc.root().get("data") is .Some(dn) {
+                    if dn.get("viewer") is .Some(vn) {
+                        if vn.get("accounts") is .Some(aarr) {
+                            let ait = aarr.elems()
+                            if ait.next(aarr) is .Some(a0) {
+                                if a0.get("aiInferenceAdaptiveGroups") is .Some(garr) {
+                                    let git = garr.elems()
+                                    while git.next(garr) is .Some(g) {
+                                        if g.get("sum") is .Some(sn) { neurons += j_f64(sn, "totalNeurons") }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                acc_b.push_str(",\"aiNeurons\":")
+                acc_b.push_str(fmt_f64_fixed(neurons, 0u8))
+            }
+        }
+
+        // 2. Spend policies + billing period start
+        let from_date = day.clone()
+        let presp = cf_api_get(cf_tok.clone(), "https://api.cloudflare.com/client/v4/accounts/${cf_acc}/billing/spend-policies")
+        if presp.ok {
+            let pd: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(presp.body)?) } catch { std.json.Bad { .. } => .None }
+            if pd is .Some(doc) {
+                let pr = doc.root()
+                if j_bool(pr, "success") {
+                    let w_lim: f64 = -1.0
+                    let d_lim: f64 = -1.0
+                    if pr.get("result") is .Some(rarr) {
+                        let rit = rarr.elems()
+                        while rit.next(rarr) is .Some(pol) {
+                            if pol.get("current_state") is .Some(cs) {
+                                let bps = j_str(cs, "billing_period_start")
+                                if bps.len() >= 10u64 && from_date == day {
+                                    let v10: view str = bps[0u64..10u64]
+                                    from_date = v10.to_owned()
+                                }
+                            }
+                            let enabled = match pol.get("enabled") { .Some(e) => e.as_bool() ?? true, .None => true }
+                            if enabled && j_str(pol, "action") == "usage_block" {
+                                let pid = j_str(pol, "product_id")
+                                let usd = j_f64(pol, "threshold_cents") / 100.0
+                                if usd > 0.0 {
+                                    if pid == "workers" && w_lim < 0.0 { w_lim = usd }
+                                    if pid == "durable_objects" && d_lim < 0.0 { d_lim = usd }
+                                }
+                            }
+                        }
+                    }
+                    acc_b.push_str(",\"workersLimitUsd\":")
+                    acc_b.push_str(if w_lim > 0.0 { fmt_f64_fixed(w_lim, 2u8) } else { "null" })
+                    acc_b.push_str(",\"durableLimitUsd\":")
+                    acc_b.push_str(if d_lim > 0.0 { fmt_f64_fixed(d_lim, 2u8) } else { "null" })
+                }
+            }
+        }
+
+        // 3. Billable usage spend
+        let uresp = cf_api_get(cf_tok.clone(), "https://api.cloudflare.com/client/v4/accounts/${cf_acc}/billable-usage?from=${from_date}&to=${day}")
+        if uresp.ok {
+            let ud: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(uresp.body)?) } catch { std.json.Bad { .. } => .None }
+            if ud is .Some(doc) {
+                let ur = doc.root()
+                if j_bool(ur, "success") {
+                    if ur.get("result") is .Some(rarr) {
+                        if rarr.is_array() {
+                            let spend: f64 = 0.0
+                            let rit = rarr.elems()
+                            while rit.next(rarr) is .Some(it_u) { spend += j_f64(it_u, "BilledCost") }
+                            acc_b.push_str(",\"spendUsd\":")
+                            acc_b.push_str(fmt_f64_fixed(spend, 4u8))
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Daily zone requests across 7 days
+        let zresp = cf_api_get(cf_tok.clone(), "https://api.cloudflare.com/client/v4/zones?account.id=${cf_acc}&per_page=50")
+        if zresp.ok {
+            let zd: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(zresp.body)?) } catch { std.json.Bad { .. } => .None }
+            if zd is .Some(doc) {
+                let zids = std.bytes.Bytes.with_capacity(256u64)
+                zids.push_byte(91u8)
+                let zcount: u64 = 0u64
+                if doc.root().get("result") is .Some(rarr) {
+                    let rit = rarr.elems()
+                    while rit.next(rarr) is .Some(z) {
+                        let zid = j_str(z, "id")
+                        if zid.len() > 0u64 {
+                            if zcount > 0u64 { zids.push_byte(44u8) }
+                            zids.push_str(j_esc(zid))
+                            zcount += 1u64
+                        }
+                    }
+                }
+                zids.push_byte(93u8)
+                if zcount > 0u64 {
+                    let z_str = try { zids.to_str()? } catch { std.Malformed { .. } => "[]" }
+                    let gq = "{\"query\":\"query($$z:[String!],$$s:Date!,$$u:Date!){viewer{zones(filter:{zoneTag_in:$$z}){httpRequests1dGroups(limit:10,orderBy:[date_ASC],filter:{date_geq:$$s,date_leq:$$u}){dimensions{date} sum{requests}}}}}\",\"variables\":{\"z\":${z_str},\"s\":${j_esc(since)},\"u\":${j_esc(day)}}}"
+                    let gresp = cf_api_post(cf_tok, "https://api.cloudflare.com/client/v4/graphql", gq)
+                    if gresp.ok {
+                        let gd: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(gresp.body)?) } catch { std.json.Bad { .. } => .None }
+                        if gd is .Some(gdoc) {
+                            let by_d = Map.new<str, i64>()
+                            if gdoc.root().get("data") is .Some(dn) {
+                                if dn.get("viewer") is .Some(vn) {
+                                    if vn.get("zones") is .Some(zarr) {
+                                        let zit = zarr.elems()
+                                        while zit.next(zarr) is .Some(zn) {
+                                            if zn.get("httpRequests1dGroups") is .Some(grps) {
+                                                let git = grps.elems()
+                                                while git.next(grps) is .Some(gr) {
+                                                    let dt = match gr.get("dimensions") { .Some(dm) => j_str(dm, "date"), .None => "" }
+                                                    let rq = match gr.get("sum") { .Some(sm) => j_i64(sm, "requests"), .None => 0 }
+                                                    if dt.len() > 0u64 {
+                                                        let prev = by_d.lookup(dt.clone()) ?? 0
+                                                        by_d.insert(dt, prev + rq)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if by_d.len() > 0u64 {
+                                let dkeys: Vec<str> = []
+                                let kv = by_d.keys_view()
+                                for ki in 0u64..kv.len { dkeys.push(kv[ki].clone()) }
+                                for i in 1u64..dkeys.len() {
+                                    let j = i
+                                    while j > 0u64 && dkeys[j - 1u64] > dkeys[j] {
+                                        let a = dkeys[j - 1u64].clone()
+                                        let b = dkeys[j].clone()
+                                        dkeys[j - 1u64] = b
+                                        dkeys[j] = a
+                                        j -= 1u64
+                                    }
+                                }
+                                acc_b.push_str(",\"dailyRequests\":[")
+                                for i in 0u64..dkeys.len() {
+                                    if i > 0u64 { acc_b.push_byte(44u8) }
+                                    let rk = by_d.lookup(dkeys[i]) ?? 0
+                                    acc_b.push_str("{\"date\":")
+                                    acc_b.push_str(j_esc(dkeys[i]))
+                                    acc_b.push_str(",\"requests\":")
+                                    acc_b.push_i64(rk)
+                                    acc_b.push_byte(125u8)
+                                }
+                                acc_b.push_byte(93u8)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    acc_b.push_byte(125u8)
+    let acc_json = try { acc_b.to_str()? } catch { std.Malformed { .. } => "{}" }
+
+    // Splice "account":<acc_json> into base_body (if base_body already had no top-level account or replace cleanly)
+    let final_json = if base_body.len() >= 2u64 && base_body.byte(base_body.len() - 1u64) == 125u8 {
+        let head_v: view str = base_body[0u64..(base_body.len() - 1u64)]
+        "${head_v.to_owned()},\"account\":${acc_json}}"
+    } else {
+        base_body
+    }
+    let _ = atomic_write_text(cache_path, "${final_json}\n", 384u32)
+    println_out(final_json)
+    0u8
+}

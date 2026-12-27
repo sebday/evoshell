@@ -72,183 +72,512 @@ priv fn write_out(msg: str) needs { std.sys.Stdio } {
     let _ = try { std.sys.Stdio.write_out(b)?; true } catch { std.sys.IoError { .. } => false }
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        std.sys.Process.ignore_sigpipe()
-        let cmd = std.sys.Env.arg(0u64) ?? "ping"
-        let arg1 = std.sys.Env.arg(1u64) ?? ""
-        let arg2 = std.sys.Env.arg(2u64) ?? ""
-        let req = build_request(cmd, arg1, arg2)
-        if req.len() == 0u64 {
-            write_err("usage: evoctl [ping|status|summon <panel> [payload]|hide [panel]|toggle <panel> [payload]|osd <payload>|audio <stepUp|stepDown|toggleMute>|wallpaper <path>|polkit_expect <program> <label>|lock|unlock|shutdown]")
-            return 2u8
-        }
+priv fn send_ipc_request(req: str, err_prefix: str) -> (bool, str) needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let sock_path = config.ipc_socket_path()
+    let fd = try {
+        std.sys.Unix.connect(sock_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            write_err("${err_prefix}: daemon not reachable at ${sock_path}")
+            return (false, "")
+        },
+    }
+    defer std.sys.Net.close_quiet(move fd)
 
-        let sock_path = config.ipc_socket_path()
-        let fd = try {
-            std.sys.Unix.connect(sock_path)?
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !nb_ok {
+        write_err("${err_prefix}: socket setup failed")
+        return (false, "")
+    }
+
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => {
+            write_err("${err_prefix}: poll open failed")
+            return (false, "")
+        },
+    }
+    defer {
+        let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let reg_w = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg_w {
+        write_err("${err_prefix}: poll register failed")
+        return (false, "")
+    }
+
+    let tx = std.bytes.Bytes.with_capacity(req.len())
+    tx.push_str(req)
+    let sent: u64 = 0u64
+    let write_deadline = std.sys.Clock.now() + 2_000_000_000u64
+    while sent < tx.len() {
+        let step: i32 = try {
+            let n = std.sys.Net.send_from(fd, tx, sent)?
+            if n == 0u64 {
+                0i32
+            } else {
+                sent += n
+                1i32
+            }
         } catch {
-            std.sys.IoError { .. } => {
-                write_err("evoctl: daemon not reachable at ${sock_path}")
-                return 1u8
+            std.sys.IoError { kind, .. } => match kind {
+                .WouldBlock => 2i32,
+                _ => 0i32,
             },
         }
-        defer std.sys.Net.close_quiet(move fd)
-
-        let nb_ok = try {
-            std.sys.Net.set_nonblocking(fd, true)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        if !nb_ok {
-            write_err("evoctl: socket setup failed")
-            return 1u8
-        }
-
-        let poller = try {
-            std.sys.Poll.open()?
-        } catch {
-            std.sys.IoError { .. } => {
-                write_err("evoctl: poll open failed")
-                return 1u8
-            },
-        }
-        defer {
-            let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
-        }
-
-        let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
-        let reg_w = try {
-            std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        if !reg_w {
-            write_err("evoctl: poll register failed")
-            return 1u8
-        }
-
-        let tx = std.bytes.Bytes.with_capacity(req.len())
-        tx.push_str(req)
-        let sent: u64 = 0u64
-        let write_deadline = std.sys.Clock.now() + 2_000_000_000u64
-        while sent < tx.len() {
-            let step: i32 = try {
-                let n = std.sys.Net.send_from(fd, tx, sent)?
-                if n == 0u64 {
-                    0i32
-                } else {
-                    sent += n
-                    1i32
-                }
+        if step == 0i32 { break }
+        if step == 2i32 {
+            let now = std.sys.Clock.now()
+            if now >= write_deadline { break }
+            events.clear()
+            let waited = try {
+                std.sys.Poll.wait(mut poller, mut events, .Some(write_deadline - now))?
             } catch {
-                std.sys.IoError { kind, .. } => match kind {
-                    .WouldBlock => 2i32,
-                    _ => 0i32,
+                std.sys.IoError { .. } => 0u64,
+            }
+            if waited == 0u64 { break }
+        }
+    }
+    if sent < tx.len() {
+        write_err("${err_prefix}: write failed")
+        return (false, "")
+    }
+
+    let reg_r = try {
+        std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg_r {
+        write_err("${err_prefix}: poll modify failed")
+        return (false, "")
+    }
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(512u64)
+    let chunk = std.bytes.Bytes.with_capacity(512u64)
+    let read_deadline = std.sys.Clock.now() + 5_000_000_000u64
+    let timed_out = false
+    loop {
+        chunk.clear()
+        let step: i32 = try {
+            let n = std.sys.Net.recv(fd, mut chunk)?
+            if n == 0u64 { 0i32 } else { 1i32 }
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .WouldBlock => 2i32,
+                _ => 0i32,
+            },
+        }
+        if step == 0i32 { break }
+        if step == 2i32 {
+            let now = std.sys.Clock.now()
+            if now >= read_deadline {
+                timed_out = true
+                break
+            }
+            events.clear()
+            let waited = try {
+                std.sys.Poll.wait(mut poller, mut events, .Some(read_deadline - now))?
+            } catch {
+                std.sys.IoError { .. } => 0u64,
+            }
+            if waited == 0u64 {
+                timed_out = true
+                break
+            }
+            continue
+        }
+        let saw_nl = false
+        for i in 0u64..chunk.len() {
+            let b = chunk.view_of()[i]
+            out.push(b)
+            if b == 10u8 { saw_nl = true }
+        }
+        if saw_nl || out.len() >= 16384u64 { break }
+    }
+    if timed_out && out.len() == 0u64 {
+        write_err("${err_prefix}: reply timed out")
+        return (false, "")
+    }
+
+    let reply: Option<str> = try {
+        .Some(std.bytes.to_str(out.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match reply {
+        .Some(txt) => (txt.contains("\"ok\":true"), txt),
+        .None => {
+            write_err("${err_prefix}: invalid utf8 reply")
+            (false, "")
+        },
+    }
+}
+
+priv fn path_basename(p: str) -> str {
+    let last_slash: u64 = 0u64
+    let found = false
+    for i in 0u64..p.len() {
+        if p.byte(i) == 47u8 {
+            last_slash = i + 1u64
+            found = true
+        }
+    }
+    if found { p[last_slash..p.len()].clone() } else { p.clone() }
+}
+
+priv fn trim_trailing_slash(p: str) -> str {
+    let end = p.len()
+    while end > 1u64 && p.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    p[0u64..end].clone()
+}
+
+priv fn non_empty_env(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => if v.len() > 0u64 { v } else { fallback },
+        .None => fallback,
+    }
+}
+
+priv struct EvoPaths {
+    home: str,
+    evoshell_root: str,
+    evoshell_bin: str,
+    evoshell_lib: str,
+    evoplayer_lib: str,
+    evoshell_config: str,
+    evoshell_state: str,
+    evoshell_cache: str,
+}
+
+priv fn resolve_evo_paths() -> EvoPaths needs { std.sys.Env } {
+    let home = non_empty_env("HOME", "")
+    let xdg_cfg = non_empty_env("XDG_CONFIG_HOME", "${home}/.config")
+    let xdg_state = non_empty_env("XDG_STATE_HOME", "${home}/.local/state")
+    let xdg_cache = non_empty_env("XDG_CACHE_HOME", "${home}/.cache")
+    let root = trim_trailing_slash(non_empty_env("EVOSHELL_ROOT", "${home}/Projects/evoshell/evoshell"))
+    let lib = trim_trailing_slash(non_empty_env("EVOSHELL_LIB", "${home}/.local/lib/evoshell/bin"))
+    let bin = trim_trailing_slash(non_empty_env("EVOSHELL_BIN", "${root}/bin"))
+    let player_lib = trim_trailing_slash(non_empty_env("EVOPLAYER_LIB", "${home}/.local/lib/evoplayer"))
+    EvoPaths {
+        home,
+        evoshell_root: root,
+        evoshell_bin: bin,
+        evoshell_lib: lib,
+        evoplayer_lib: player_lib,
+        evoshell_config: non_empty_env("EVOSHELL_CONFIG", "${xdg_cfg}/evoshell"),
+        evoshell_state: non_empty_env("EVOSHELL_STATE", "${xdg_state}/evoshell"),
+        evoshell_cache: non_empty_env("EVOSHELL_CACHE", "${xdg_cache}/evoshell"),
+    }
+}
+
+priv fn resolve_lib(p: EvoPaths, name: str) -> Option<str> needs { std.sys.Fs } {
+    let c1 = "${p.evoshell_bin}/${name}"
+    if std.sys.Fs.exists(c1) ?? false { return .Some(c1) }
+    let c2 = "${p.evoshell_lib}/${name}"
+    if std.sys.Fs.exists(c2) ?? false { return .Some(c2) }
+    .None
+}
+
+priv fn resolve_player(p: EvoPaths) -> Option<str> needs { std.sys.Fs } {
+    let c1 = "${p.evoplayer_lib}/evoplayer"
+    if std.sys.Fs.exists(c1) ?? false { return .Some(c1) }
+    let c2 = "${p.evoshell_root}/vendor/evoplayer/.build/evoplayer"
+    if std.sys.Fs.exists(c2) ?? false { return .Some(c2) }
+    let c3 = "${p.home}/.local/bin/evoplayer"
+    if std.sys.Fs.exists(c3) ?? false { return .Some(c3) }
+    .None
+}
+
+priv fn set_env_default(move env: std.sys.EnvMap, key: str, val: str) -> std.sys.EnvMap {
+    let need = match env.get(key) {
+        .Some(v) => v.len() == 0u64,
+        .None => true,
+    }
+    if !need { return move env }
+    let fallback = env.clone()
+    try {
+        env.set(key, val)?
+    } catch {
+        std.Malformed { .. } => move fallback,
+    }
+}
+
+priv fn exec_prog(prog: str, tail_args: Vec<str>, p: EvoPaths) -> u8 needs { std.sys.Env, std.sys.ProcSys, std.sys.Stdio } {
+    let env = std.sys.Env.snapshot()
+    env = set_env_default(move env, "EVOSHELL_LIB", p.evoshell_lib.clone())
+    env = set_env_default(move env, "EVOPLAYER_LIB", p.evoplayer_lib.clone())
+    env = set_env_default(move env, "EVOSHELL_BIN", p.evoshell_bin.clone())
+    env = set_env_default(move env, "EVOSHELL_ROOT", p.evoshell_root.clone())
+    env = set_env_default(move env, "EVOSHELL_CONFIG", p.evoshell_config.clone())
+    env = set_env_default(move env, "EVOSHELL_STATE", p.evoshell_state.clone())
+    env = set_env_default(move env, "EVOSHELL_CACHE", p.evoshell_cache.clone())
+
+    let argv: Vec<str> = [prog.clone()]
+    for a in tail_args {
+        argv.push(a.clone())
+    }
+    let _ = try {
+        std.sys.exec_replace(prog, argv, env)?
+        true
+    } catch {
+        std.os.Errno { code } => {
+            write_err("evo: exec ${prog} failed (errno ${code})")
+            false
+        },
+    }
+    127u8
+}
+
+priv fn evo_usage_text() -> str {
+    "usage: evo <group> <command> [args...]\n\ngroups:\n  player    music library and playback\n  system    shell supervisor, lock, restart, power\n  ipc       evoshell IPC wrapper\n  notify    desktop notifications (send)\n"
+}
+
+priv fn run_evo_ipc(args: Vec<str>, p: EvoPaths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio } {
+    let target = if args.len() > 1u64 { args[1].clone() } else { "shell" }
+    let method = if args.len() > 2u64 { args[2].clone() } else { "ping" }
+    let arg1 = if args.len() > 3u64 { args[3].clone() } else { "" }
+    let arg2 = if args.len() > 4u64 { args[4].clone() } else { "" }
+
+    if target == "evo.sys.media.audio" {
+        if method == "stepUp" || method == "stepDown" || method == "toggleMute" {
+            let (ok, _) = send_ipc_request(build_request("audio", method, ""), "evo ipc")
+            return if ok { 0u8 } else { 1u8 }
+        }
+        if method == "step" {
+            let (ok, _) = send_ipc_request(build_request("audio", arg1, ""), "evo ipc")
+            return if ok { 0u8 } else { 1u8 }
+        }
+    } else if target == "evo.osd" {
+        if method == "show" {
+            let (ok, _) = send_ipc_request(build_request("osd", arg1, ""), "evo ipc")
+            return if ok { 0u8 } else { 1u8 }
+        }
+        if method == "close" {
+            let (ok, _) = send_ipc_request(build_request("hide", "evo.osd", ""), "evo ipc")
+            return if ok { 0u8 } else { 1u8 }
+        }
+        if method == "ping" {
+            let (ok, _) = send_ipc_request(build_request("ping", "", ""), "evo ipc")
+            if ok {
+                write_out("ok\n")
+                return 0u8
+            }
+            return 1u8
+        }
+    } else if target == "evo.sys.wallpaper" {
+        if method == "set" {
+            let (ok, _) = send_ipc_request(build_request("wallpaper", arg1, ""), "evo ipc")
+            return if ok { 0u8 } else { 1u8 }
+        }
+    } else if target == "evo.sys.polkit" {
+        if method == "expect" {
+            let (ok, _) = send_ipc_request(build_request("polkit_expect", arg1, arg2), "evo ipc")
+            return if ok { 0u8 } else { 1u8 }
+        }
+        if method == "ping" {
+            let (ok, _) = send_ipc_request(build_request("ping", "", ""), "evo ipc")
+            if ok {
+                write_out("ok\n")
+                return 0u8
+            }
+            return 1u8
+        }
+    } else if target == "evo.sys.lock-screen.lock" {
+        if method == "lock" {
+            match resolve_lib(p, "_system") {
+                .Some(sys_bin) => return exec_prog(sys_bin, ["lock"], p),
+                .None => {
+                    write_err("evo ipc: system backend not found")
+                    return 1u8
                 },
             }
-            if step == 0i32 {
-                break
-            }
-            if step == 2i32 {
-                let now = std.sys.Clock.now()
-                if now >= write_deadline {
-                    break
-                }
-                events.clear()
-                let waited = try {
-                    std.sys.Poll.wait(mut poller, mut events, .Some(write_deadline - now))?
-                } catch {
-                    std.sys.IoError { .. } => 0u64,
-                }
-                if waited == 0u64 {
-                    break
-                }
-            }
         }
-        if sent < tx.len() {
-            write_err("evoctl: write failed")
+        if method == "status" {
+            let (ok, txt) = send_ipc_request(build_request("status", "", ""), "evo ipc")
+            if txt.len() > 0u64 { write_out(txt) }
+            return if ok { 0u8 } else { 1u8 }
+        }
+    } else if target == "shell" {
+        if method == "ping" {
+            let (ok, _) = send_ipc_request(build_request("ping", "", ""), "evo ipc")
+            if ok {
+                write_out("ok\n")
+                return 0u8
+            }
             return 1u8
         }
-
-        let reg_r = try {
-            std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
+        if method == "status" {
+            let (ok, txt) = send_ipc_request(build_request("status", "", ""), "evo ipc")
+            if txt.len() > 0u64 { write_out(txt) }
+            return if ok { 0u8 } else { 1u8 }
         }
-        if !reg_r {
-            write_err("evoctl: poll modify failed")
-            return 1u8
-        }
-
-        let out: Vec<u8> = Vec.with_capacity<u8>(512u64)
-        let chunk = std.bytes.Bytes.with_capacity(512u64)
-        let read_deadline = std.sys.Clock.now() + 5_000_000_000u64
-        let timed_out = false
-        loop {
-            chunk.clear()
-            let step: i32 = try {
-                let n = std.sys.Net.recv(fd, mut chunk)?
-                if n == 0u64 { 0i32 } else { 1i32 }
-            } catch {
-                std.sys.IoError { kind, .. } => match kind {
-                    .WouldBlock => 2i32,
-                    _ => 0i32,
+        if method == "reloadConfig" {
+            match resolve_lib(p, "_system") {
+                .Some(sys_bin) => return exec_prog(sys_bin, ["restart"], p),
+                .None => {
+                    write_err("evo ipc: system backend not found")
+                    return 1u8
                 },
             }
-            if step == 0i32 {
-                break
+        }
+        if method == "toggle" || method == "summon" || method == "hide" {
+            let panel_action = if method == "summon" { "open" } else if method == "hide" { "close" } else { "toggle" }
+            let helper: Option<str> = if arg1 == "evo.panels.player" || arg1 == "evo.player" {
+                .Some("evoplayer")
+            } else if arg1 == "evo.panels.top" || arg1 == "evo.top" {
+                .Some("evotop")
+            } else if arg1 == "evo.shopify" || arg1 == "evo.dash" || arg1 == "evo.dashw" || arg1 == "evo.panels.dash" {
+                .Some("evodashw")
+            } else if arg1 == "evo.git" || arg1 == "evo.github" || arg1 == "evo.panels.github" {
+                .Some("evogit")
+            } else {
+                .None
             }
-            if step == 2i32 {
-                let now = std.sys.Clock.now()
-                if now >= read_deadline {
-                    timed_out = true
-                    break
-                }
-                events.clear()
-                let waited = try {
-                    std.sys.Poll.wait(mut poller, mut events, .Some(read_deadline - now))?
-                } catch {
-                    std.sys.IoError { .. } => 0u64,
-                }
-                if waited == 0u64 {
-                    timed_out = true
-                    break
-                }
-                continue
-            }
-            let saw_nl = false
-            for i in 0u64..chunk.len() {
-                let b = chunk.view_of()[i]
-                out.push(b)
-                if b == 10u8 { saw_nl = true }
-            }
-            if saw_nl || out.len() >= 16384u64 {
-                break
+            match helper {
+                .Some(h) => match resolve_lib(p, h) {
+                    .Some(h_bin) => return exec_prog(h_bin, [panel_action], p),
+                    .None => {
+                        write_err("evo ipc: panel helper not found: ${h}")
+                        return 1u8
+                    },
+                },
+                .None => {
+                    let (ok, _) = send_ipc_request(build_request(method, arg1, arg2), "evo ipc")
+                    return if ok { 0u8 } else { 1u8 }
+                },
             }
         }
-        if timed_out && out.len() == 0u64 {
-            write_err("evoctl: reply timed out")
-            return 1u8
-        }
+    }
 
-        let reply: Option<str> = try {
-            .Some(std.bytes.to_str(out.view_of())?)
-        } catch {
-            std.Malformed { .. } => .None,
-        }
-        match reply {
-            .Some(txt) => {
-                write_out(txt)
-                if txt.contains("\"ok\":true") { 0u8 } else { 1u8 }
-            },
+    write_err("evo ipc: unsupported call: ${target} ${method} ${arg1}")
+    1u8
+}
+
+priv fn run_evo_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 0u64 {
+        let u = evo_usage_text()
+        let b: [u8] = u
+        let _ = try { std.sys.Stdio.write_err_bytes(b)?; true } catch { std.sys.IoError { .. } => false }
+        return 1u8
+    }
+    let group = args[0].clone()
+    if group == "-h" || group == "--help" || group == "help" {
+        write_out(evo_usage_text())
+        return 0u8
+    }
+
+    let p = resolve_evo_paths()
+    if group == "ipc" {
+        return run_evo_ipc(args, p)
+    }
+
+    let tail: Vec<str> = []
+    for i in 1u64..args.len() {
+        tail.push(args[i].clone())
+    }
+
+    if group == "player" {
+        match resolve_player(p) {
+            .Some(bin) => return exec_prog(bin, tail, p),
             .None => {
-                write_err("evoctl: invalid utf8 reply")
-                1u8
+                write_err("evo: player binary not found")
+                return 1u8
             },
         }
     }
+    if group == "system" {
+        match resolve_lib(p, "_system") {
+            .Some(bin) => return exec_prog(bin, tail, p),
+            .None => {
+                write_err("evo: system backend not found")
+                return 1u8
+            },
+        }
+    }
+    if group == "notify" {
+        let sub = if tail.len() > 0u64 { tail[0].clone() } else { "" }
+        if sub == "send" {
+            let ntail: Vec<str> = []
+            for i in 1u64..tail.len() {
+                ntail.push(tail[i].clone())
+            }
+            match resolve_lib(p, "evo-notification-send") {
+                .Some(bin) => return exec_prog(bin, ntail, p),
+                .None => {
+                    write_err("evo: notify backend not found")
+                    return 1u8
+                },
+            }
+        }
+        if sub.len() == 0u64 || sub == "-h" || sub == "--help" || sub == "help" {
+            write_out("usage: evo notify send [evo-notification-send options] HEADLINE [BODY]\n\nSee: evo-notification-send --help\n")
+            return 0u8
+        }
+        write_err("evo: unknown notify command: ${sub}")
+        return 1u8
+    }
+
+    write_err("evo: unknown group: ${group}")
+    let u = evo_usage_text()
+    let b: [u8] = u
+    let _ = try { std.sys.Stdio.write_err_bytes(b)?; true } catch { std.sys.IoError { .. } => false }
+    1u8
+}
+
+priv fn run_evoctl_cli() -> u8 needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let cmd = std.sys.Env.arg(0u64) ?? "ping"
+    let arg1 = std.sys.Env.arg(1u64) ?? ""
+    let arg2 = std.sys.Env.arg(2u64) ?? ""
+    let req = build_request(cmd, arg1, arg2)
+    if req.len() == 0u64 {
+        write_err("usage: evoctl [ping|status|summon <panel> [payload]|hide [panel]|toggle <panel> [payload]|osd <payload>|audio <stepUp|stepDown|toggleMute>|wallpaper <path>|polkit_expect <program> <label>|lock|unlock|shutdown]")
+        return 2u8
+    }
+    let (ok, txt) = send_ipc_request(req, "evoctl")
+    if txt.len() > 0u64 {
+        write_out(txt)
+    }
+    if ok { 0u8 } else { 1u8 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        std.sys.Process.ignore_sigpipe()
+        let prog_name = match std.os.argv0_bytes() {
+            .Some(b) => path_basename(std.bytes.Bytes.into_str_lossy(move b)),
+            .None => "evoctl",
+        }
+        if prog_name == "evo" {
+            run_evo_cli()
+        } else {
+            run_evoctl_cli()
+        }
+    }
+}
+
+test "path_basename and build_request" {
+    assert path_basename("/home/seb/.local/bin/evo") == "evo"
+    assert path_basename("evo") == "evo"
+    assert path_basename("/home/seb/.local/bin/evoctl") == "evoctl"
+    assert build_request("ping", "", "") == "{\"cmd\":\"ping\"}\n"
+    assert build_request("audio", "stepUp", "") == "{\"cmd\":\"audio\",\"action\":\"stepUp\"}\n"
+    assert build_request("bogus", "", "") == ""
 }

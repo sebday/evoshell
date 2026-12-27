@@ -1,0 +1,147 @@
+namespace evocollect
+
+// ---- 5. emoji-cache (replaces Python+ctypes evoshell/bin/evo-emoji-cache) ----
+
+priv fn be_u16(b: [u8], off: u64) -> u64 {
+    if off + 2u64 > b.len { return 0u64 }
+    (b[off].to_u64() << 8u64) | b[off + 1u64].to_u64()
+}
+
+priv fn be_u32(b: [u8], off: u64) -> u64 {
+    if off + 4u64 > b.len { return 0u64 }
+    (b[off].to_u64() << 24u64)
+        | (b[off + 1u64].to_u64() << 16u64)
+        | (b[off + 2u64].to_u64() << 8u64)
+        | b[off + 3u64].to_u64()
+}
+
+priv fn tag_eq(b: [u8], off: u64, t0: u8, t1: u8, t2: u8, t3: u8) -> bool {
+    if off + 4u64 > b.len { return false }
+    b[off] == t0 && b[off + 1u64] == t1 && b[off + 2u64] == t2 && b[off + 3u64] == t3
+}
+
+priv fn find_emoji_font() -> str needs { std.sys.Process, sys.SysHost } {
+    let cands: Vec<str> = [
+        "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+        "/usr/share/fonts/TTF/NotoColorEmoji.ttf",
+        "/usr/share/fonts/google-noto-emoji-color-fonts/NotoColorEmoji.ttf",
+    ]
+    for i in 0u64..cands.len() {
+        if sys.is_regular_file(sys.stat_meta(cands[i], true)) { return cands[i].clone() }
+    }
+    let (ok, out) = capture_cmd("fc-match", ["-f", "%{file}", "Noto Color Emoji"], 1024u64, 2000u64)
+    if ok {
+        let p = out.trim_view().to_owned()
+        if p.len() > 0u64 && sys.is_regular_file(sys.stat_meta(p, true)) { return p }
+    }
+    ""
+}
+
+priv struct CbdtLoc {
+    img_fmt: u64,
+    off: u64,
+}
+
+priv fn parse_cbdt_index(font: [u8]) -> Map<u32, CbdtLoc> {
+    let out = Map.new<u32, CbdtLoc>()
+    if font.len < 12u64 { return out }
+    let ntab = be_u16(font, 4u64)
+    let cblc_off: u64 = 0u64
+    let cbdt_off: u64 = 0u64
+    let has_cblc = false
+    let has_cbdt = false
+    for i in 0u64..ntab {
+        let rec = 12u64 + i * 16u64
+        if rec + 16u64 > font.len { break }
+        // CBLC = 67,66,76,67 ; CBDT = 67,66,68,84
+        if tag_eq(font, rec, 67u8, 66u8, 76u8, 67u8) {
+            cblc_off = be_u32(font, rec + 8u64)
+            has_cblc = true
+        } else if tag_eq(font, rec, 67u8, 66u8, 68u8, 84u8) {
+            cbdt_off = be_u32(font, rec + 8u64)
+            has_cbdt = true
+        }
+    }
+    if !has_cblc || !has_cbdt || cblc_off + 24u64 > font.len { return out }
+    let idx_sub_off = be_u32(font, cblc_off + 8u64)
+    let num_sub = be_u32(font, cblc_off + 16u64)
+    for s in 0u64..num_sub {
+        let arr_pos = cblc_off + idx_sub_off + s * 8u64
+        if arr_pos + 8u64 > font.len { break }
+        let first_g = be_u16(font, arr_pos)
+        let last_g = be_u16(font, arr_pos + 2u64)
+        let add_off = be_u32(font, arr_pos + 4u64)
+        if last_g < first_g { continue }
+        let st = cblc_off + idx_sub_off + add_off
+        if st + 8u64 > font.len { continue }
+        let idx_fmt = be_u16(font, st)
+        let img_fmt = be_u16(font, st + 2u64)
+        let img_data_off = be_u32(font, st + 4u64)
+        let count = last_g - first_g + 1u64
+        if idx_fmt == 1u64 {
+            for k in 0u64..count {
+                let o0 = be_u32(font, st + 8u64 + k * 4u64)
+                let o1 = be_u32(font, st + 8u64 + (k + 1u64) * 4u64)
+                if o1 > o0 {
+                    out.insert((first_g + k).to_u32(), CbdtLoc { img_fmt, off: cbdt_off + img_data_off + o0 })
+                }
+            }
+        } else if idx_fmt == 3u64 {
+            for k in 0u64..count {
+                let o0 = be_u16(font, st + 8u64 + k * 2u64)
+                let o1 = be_u16(font, st + 8u64 + (k + 1u64) * 2u64)
+                if o1 > o0 {
+                    out.insert((first_g + k).to_u32(), CbdtLoc { img_fmt, off: cbdt_off + img_data_off + o0 })
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn run_emoji_cache(cache_dir: str, hex_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, sys.SysHost, CollectHost } {
+    if cache_dir.len() == 0u64 || hex_args.len() == 0u64 { return 0u8 }
+    let _ = try { std.sys.Fs.make_dir_all(cache_dir)?; true } catch { std.sys.IoError { .. } => false }
+
+    let seen = Set.new<str>()
+    let missing_hex: Vec<str> = []
+    let missing_out: Vec<str> = []
+    for i in 0u64..hex_args.len() {
+        let h = hex_args[i]
+        if h.len() == 0u64 || seen.contains(h) { continue }
+        let _ = seen.insert(h.clone())
+        let out_p = "${cache_dir}/${h}.png"
+        if !sys.is_regular_file(sys.stat_meta(out_p, true)) {
+            missing_hex.push(h.clone())
+            missing_out.push(out_p)
+        }
+    }
+    if missing_hex.len() == 0u64 { return 0u8 }
+
+    let font_path = find_emoji_font()
+    if font_path.len() == 0u64 { return 1u8 }
+    let .Some(font_data) = read_bytes_opt(font_path.clone()) else { return 1u8 }
+    let fslice = font_data.view_of()
+    let gid_map = parse_cbdt_index(fslice)
+    if gid_map.len() == 0u64 { return 1u8 }
+
+    for i in 0u64..missing_hex.len() {
+        let .Some(raw_utf8) = hex_decode(missing_hex[i]) else { continue }
+        let .Some(gid) = emoji_shape_glyph(font_path, raw_utf8.view_of()) else { continue }
+        let .Some(loc) = gid_map.lookup(gid) else { continue }
+        let hdr_sz: u64 = if loc.img_fmt == 17u64 { 5u64 } else if loc.img_fmt == 18u64 { 8u64 } else { 0u64 }
+        let len_pos = loc.off + hdr_sz
+        if len_pos + 4u64 > fslice.len { continue }
+        let png_len = be_u32(fslice, len_pos)
+        let png_start = len_pos + 4u64
+        let png_end = png_start + png_len
+        if png_len < 8u64 || png_end > fslice.len { continue }
+        // Verify PNG magic \x89PNG\r\n\x1a\n
+        if fslice[png_start] != 0x89u8 || fslice[png_start + 1u64] != 80u8
+            || fslice[png_start + 2u64] != 78u8 || fslice[png_start + 3u64] != 71u8 {
+            continue
+        }
+        let _ = atomic_write_bytes(missing_out[i], fslice[png_start..png_end], 420u32)
+    }
+    0u8
+}

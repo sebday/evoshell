@@ -1,0 +1,310 @@
+namespace evocollect
+
+// ---- 1. history-dash (replaces evoshell/modules/now-playing/bin/history-dash) ----
+
+priv const HIST_MAX_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const HIST_RECENT_LIMIT: u64 = 4u64
+priv const HIST_TEXT_MAX: u64 = 180u64
+priv const HIST_PATH_MAX: u64 = 1024u64
+
+priv struct ScrobbleRow {
+    artist: str,
+    title: str,
+    album: str,
+    at: str,
+    path: str,
+}
+
+priv fn hist_clean_text(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let chars: u64 = 0u64
+    for ch in s.chars() {
+        if ch < 32u32 || ch == 127u32 { continue }
+        if chars >= HIST_TEXT_MAX { break }
+        // Encode UTF-8
+        if ch < 0x80u32 {
+            b.push_byte(ch.to_u8())
+        } else if ch < 0x800u32 {
+            b.push_byte((0xC0u32 | (ch >> 6u32)).to_u8())
+            b.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+        } else if ch < 0x10000u32 {
+            b.push_byte((0xE0u32 | (ch >> 12u32)).to_u8())
+            b.push_byte((0x80u32 | ((ch >> 6u32) & 0x3Fu32)).to_u8())
+            b.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+        } else {
+            b.push_byte((0xF0u32 | (ch >> 18u32)).to_u8())
+            b.push_byte((0x80u32 | ((ch >> 12u32) & 0x3Fu32)).to_u8())
+            b.push_byte((0x80u32 | ((ch >> 6u32) & 0x3Fu32)).to_u8())
+            b.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+        }
+        chars += 1u64
+    }
+    let out = try { b.to_str()? } catch { std.Malformed { .. } => "" }
+    out.trim_view().to_owned()
+}
+
+priv fn hist_clean_path(s: str) -> str {
+    if !s.starts_with("/") || s.len() > HIST_PATH_MAX { return "" }
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c == 10u8 || c == 13u8 || c == 0u8 { return "" }
+    }
+    s.clone()
+}
+
+priv fn hist_art_slug(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for ch in s.chars() {
+        let ok = (ch >= 48u32 && ch <= 57u32)
+            || (ch >= 65u32 && ch <= 90u32)
+            || (ch >= 97u32 && ch <= 122u32)
+            || ch == 38u32 || ch == 95u32 || ch == 45u32
+            || ch >= 128u32
+        if ok {
+            if ch < 0x80u32 {
+                b.push_byte(ch.to_u8())
+            } else if ch < 0x800u32 {
+                b.push_byte((0xC0u32 | (ch >> 6u32)).to_u8())
+                b.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+            } else if ch < 0x10000u32 {
+                b.push_byte((0xE0u32 | (ch >> 12u32)).to_u8())
+                b.push_byte((0x80u32 | ((ch >> 6u32) & 0x3Fu32)).to_u8())
+                b.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+            } else {
+                b.push_byte((0xF0u32 | (ch >> 18u32)).to_u8())
+                b.push_byte((0x80u32 | ((ch >> 12u32) & 0x3Fu32)).to_u8())
+                b.push_byte((0x80u32 | ((ch >> 6u32) & 0x3Fu32)).to_u8())
+                b.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+            }
+        } else {
+            b.push_byte(95u8)
+        }
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn hist_music_root(toml_text: str, fallback: str) -> str {
+    let section = ""
+    for line in toml_text.lines() {
+        let t = line.trim_view()
+        if t.starts_with("[") && t.ends_with("]") && t.len() >= 2u64 {
+            let inner: view str = t[1u64..(t.len() - 1u64)]
+            section = inner.trim_view().to_owned()
+            continue
+        }
+        if section != "paths" { continue }
+        if t.starts_with("root") {
+            let rest_v: view str = t[4u64..t.len()]
+            let r = rest_v.trim_view()
+            if r.starts_with("=") {
+                let rv: view str = r[1u64..r.len()]
+                let val = rv.trim_view()
+                if val.len() >= 2u64 && val.byte(0u64) == 34u8 && val.byte(val.len() - 1u64) == 34u8 {
+                    let inner: view str = val[1u64..(val.len() - 1u64)]
+                    let cand = inner.to_owned()
+                    if cand.starts_with("/") && !cand.contains("..") {
+                        return cand
+                    }
+                }
+            }
+        }
+    }
+    fallback.clone()
+}
+
+priv fn hist_rel_under_root(root: str, path: str) -> str {
+    let r = root.clone()
+    while r.len() > 1u64 && r.byte(r.len() - 1u64) == 47u8 {
+        let v: view str = r[0u64..(r.len() - 1u64)]
+        r = v.to_owned()
+    }
+    let pref = "${r}/"
+    if path.starts_with(pref) {
+        let v: view str = path[pref.len()..path.len()]
+        return v.to_owned()
+    }
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == 47u8 {
+            let v: view str = path[(i + 1u64)..path.len()]
+            return v.to_owned()
+        }
+    }
+    path.clone()
+}
+
+priv fn hist_art_names(root: str, path: str) -> Vec<str> {
+    let rel = hist_rel_under_root(root, path)
+    while rel.len() > 0u64 && rel.byte(0u64) == 47u8 {
+        let v: view str = rel[1u64..rel.len()]
+        rel = v.to_owned()
+    }
+    while rel.len() > 0u64 && rel.byte(rel.len() - 1u64) == 47u8 {
+        let v: view str = rel[0u64..(rel.len() - 1u64)]
+        rel = v.to_owned()
+    }
+    let out: Vec<str> = []
+    let track = "${hist_art_slug(rel)}.jpg"
+    if track != ".jpg" { out.push(track.clone()) }
+    // Count slashes to match Python: if len(parts) == 2 -> folder_rel = rel else rsplit("/", 1)[0]
+    let slashes: u64 = 0u64
+    let last_slash: u64 = 0u64
+    for i in 0u64..rel.len() {
+        if rel.byte(i) == 47u8 {
+            slashes += 1u64
+            last_slash = i
+        }
+    }
+    let folder_rel = if slashes == 1u64 {
+        rel.clone()
+    } else if slashes > 1u64 {
+        let v: view str = rel[0u64..last_slash]
+        v.to_owned()
+    } else {
+        rel.clone()
+    }
+    let folder = "${hist_art_slug(folder_rel)}.jpg"
+    if folder != ".jpg" && folder != track {
+        out.push(folder)
+    }
+    out
+}
+
+priv fn hist_read_trusted(path: str, my_uid: u64) -> str needs { std.sys.Fs, sys.SysHost } {
+    let st = sys.stat_meta(path, false)
+    if !sys.is_regular_file(st) || st.uid != my_uid || st.nlink != 1u64 || (st.mode & 18u32) != 0u32 || st.size > HIST_MAX_BYTES {
+        return ""
+    }
+    read_text_opt(path) ?? ""
+}
+
+priv fn hist_art_ready(art_dir: str, name: str, my_uid: u64) -> bool needs { sys.SysHost } {
+    if name.len() == 0u64 || name.contains("/") || name.contains("\\") || name.starts_with(".") || name.contains("..") {
+        return false
+    }
+    let st = sys.stat_meta("${art_dir}/${name}", false)
+    sys.is_regular_file(st) && st.uid == my_uid && st.size > 0u64
+}
+
+pub fn run_history_dash() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, sys.SysHost } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.starts_with("/") {
+        std.sys.Stdio.eprintln("HOME is not a usable directory")
+        return 1u8
+    }
+    let my_uid = (std.os.current_euid() ?? 0u32).to_u64()
+    let xdg_state = std.sys.Env.var("XDG_STATE_HOME") ?? "${home}/.local/state"
+    let xdg_cache = std.sys.Env.var("XDG_CACHE_HOME") ?? "${home}/.cache"
+    let xdg_cfg = std.sys.Env.var("XDG_CONFIG_HOME") ?? "${home}/.config"
+
+    let art_dir_cand = "${xdg_cache}/evoplayer/art"
+    let art_st = sys.stat_meta(art_dir_cand, true)
+    let art_dir = if sys.is_dir(art_st) && art_st.uid == my_uid { art_dir_cand } else { "" }
+
+    let music = "${home}/music"
+    let cfg_txt = hist_read_trusted("${xdg_cfg}/evoplayer/music.toml", my_uid)
+    if cfg_txt.len() > 0u64 {
+        music = hist_music_root(cfg_txt, music)
+    }
+
+    let raw = hist_read_trusted("${music}/.evoplayer/scrobble.jsonl", my_uid)
+    if raw.len() == 0u64 {
+        raw = hist_read_trusted("${xdg_state}/evoplayer/scrobble.jsonl", my_uid)
+    }
+
+    let artists = Set.new<str>()
+    let albums = Set.new<str>()
+    let tracks = Set.new<str>()
+    let scrobbles: u64 = 0u64
+    let rows: Vec<ScrobbleRow> = []
+
+    for line in raw.lines() {
+        if line.len() == 0u64 || line.len() > 8192u64 { continue }
+        let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(line)?) } catch { std.json.Bad { .. } => .None }
+        let .Some(doc) = d_opt else { continue }
+        let root = doc.root()
+        let ev = j_str(root, "event")
+        if ev != "submit" && ev != "scrobble" { continue }
+        let artist = hist_clean_text(j_str(root, "artist"))
+        let title = hist_clean_text(j_str(root, "title"))
+        let album = hist_clean_text(j_str(root, "album"))
+        let at_raw = hist_clean_text(j_str(root, "at"))
+        let at_s = if at_raw.len() > 32u64 {
+            let cut = at_raw.floor_char_boundary(32u64)
+            let v: view str = at_raw[0u64..cut]
+            v.to_owned()
+        } else {
+            at_raw
+        }
+        let path = hist_clean_path(j_str(root, "path"))
+        rows.push(ScrobbleRow { artist: artist.clone(), title: title.clone(), album: album.clone(), at: at_s, path })
+        if artist.len() > 0u64 && title.len() > 0u64 {
+            scrobbles += 1u64
+            let _ = artists.insert(artist.clone())
+            let _ = tracks.insert("${artist}\n${title}")
+            if album.len() > 0u64 {
+                let _ = albums.insert("${artist}\n${album}")
+            }
+        }
+    }
+
+    let seen = Set.new<str>()
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("{\"artDir\":")
+    out.push_str(j_esc(art_dir.clone()))
+    out.push_str(",\"totals\":{\"scrobbles\":")
+    out.push_u64(scrobbles)
+    out.push_str(",\"artists\":")
+    out.push_u64(artists.len())
+    out.push_str(",\"albums\":")
+    out.push_u64(albums.len())
+    out.push_str(",\"tracks\":")
+    out.push_u64(tracks.len())
+    out.push_str("},\"recent\":[")
+
+    let emitted: u64 = 0u64
+    let idx = rows.len()
+    while idx > 0u64 && emitted < HIST_RECENT_LIMIT {
+        idx -= 1u64
+        let r = rows[idx]
+        let key = if r.path.len() > 0u64 {
+            r.path.clone()
+        } else if r.artist.len() > 0u64 || r.title.len() > 0u64 {
+            "${r.artist}\n${r.title}"
+        } else {
+            continue
+        }
+        if seen.contains(key) { continue }
+        let _ = seen.insert(key)
+        let art = ""
+        if art_dir.len() > 0u64 && r.path.len() > 0u64 {
+            let names = hist_art_names(music, r.path)
+            for ni in 0u64..names.len() {
+                if hist_art_ready(art_dir, names[ni], my_uid) {
+                    art = names[ni].clone()
+                    break
+                }
+            }
+        }
+        if emitted > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"artist\":")
+        out.push_str(j_esc(r.artist))
+        out.push_str(",\"title\":")
+        out.push_str(j_esc(r.title))
+        out.push_str(",\"album\":")
+        out.push_str(j_esc(r.album))
+        out.push_str(",\"at\":")
+        out.push_str(j_esc(r.at))
+        out.push_str(",\"path\":")
+        out.push_str(j_esc(r.path))
+        out.push_str(",\"art\":")
+        out.push_str(j_esc(art))
+        out.push_byte(125u8)
+        emitted += 1u64
+    }
+    out.push_str("]}")
+    let s = try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+    print_out(s)
+    0u8
+}

@@ -1,0 +1,358 @@
+namespace evocollect
+
+// ---- 8. github & repo-dirty (replaces github-status, repo-dirty-status, repo-settings) ----
+
+priv fn gh_level(c: i64) -> u64 {
+    if c >= 30 { 4u64 } else if c >= 18 { 3u64 } else if c >= 10 { 2u64 } else if c >= 1 { 1u64 } else { 0u64 }
+}
+
+priv fn gh_color(lv: u64) -> str {
+    if lv == 4u64 { "#cba6f7" }
+    else if lv == 3u64 { "#89dceb" }
+    else if lv == 2u64 { "#74c7ec" }
+    else if lv == 1u64 { "#89b4fa" }
+    else { "#45475a" }
+}
+
+priv fn gh_resolve_token() -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let tok = secret_get("GH_TOKEN")
+    if tok.len() > 0u64 { return tok }
+    let (ok, out) = capture_cmd("gh", ["auth", "token"], 4096u64, 3000u64)
+    if ok {
+        let t = out.trim_view().to_owned()
+        if t.len() > 0u64 { return t }
+    }
+    ""
+}
+
+priv fn gh_emit_stale_or_err(cache_path: str, text: str, tip: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if read_text_opt(cache_path) is .Some(raw) {
+        let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(raw)?) } catch { std.json.Bad { .. } => .None }
+        if d_opt is .Some(doc) {
+            let r = doc.root()
+            if j_str(r, "class") != "error" && j_str(r, "username").len() > 0u64 {
+                println_out(raw.trim_view().to_owned())
+                return 0u8
+            }
+        }
+    }
+    println_out("{\"text\":${j_esc(text)},\"tooltip\":${j_esc(tip)},\"class\":\"error\"}")
+    1u8
+}
+
+pub fn run_github_status(force_refresh: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, sys.SysHost } {
+    let paths = config.load_paths()
+    let cache_path = "${paths.cache_dir}/github/github.json"
+    let ttl_s = std.sys.Env.var("GITHUB_CACHE_TTL") ?? "300"
+    let ttl = parse_i64_loose(ttl_s)
+    let eff_ttl = if ttl > 0 { ttl } else { 300 }
+
+    if !force_refresh {
+        let st = sys.stat_meta(cache_path, false)
+        if sys.is_regular_file(st) && st.size > 0u64 && st.size <= 65536u64 && (now_epoch_sec() - st.mtime) < eff_ttl {
+            if read_text_opt(cache_path) is .Some(cached) {
+                println_out(cached.trim_view().to_owned())
+                return 0u8
+            }
+        }
+    }
+
+    let token = gh_resolve_token()
+    if token.len() == 0u64 {
+        return gh_emit_stale_or_err(cache_path, " Token Err", "Run gh auth login")
+    }
+
+    let gql_body = "{\"query\":\"query { viewer { login contributionsCollection { contributionCalendar { weeks { contributionDays { contributionCount date } } } } } }\"}"
+    let headers: Vec<str> = [
+        "Authorization: Bearer ${token}",
+        "Content-Type: application/json",
+        "Accept: application/json",
+        "User-Agent: evoshell",
+    ]
+    let resp = sys.http_request(true, "https://api.github.com/graphql", headers, gql_body, 15000u64, 0u32, 1048576u64)
+    if !resp.ok || resp.body.len() == 0u64 {
+        return gh_emit_stale_or_err(cache_path, " GitHub Err", "GitHub request failed. Run gh auth login.")
+    }
+    let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(resp.body)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = d_opt else {
+        return gh_emit_stale_or_err(cache_path, " GitHub Err", "Malformed GitHub GraphQL response.")
+    }
+    let root = doc.root()
+    if root.get("errors") is .Some(earr) {
+        if earr.is_array() {
+            let eit = earr.elems()
+            if eit.next(earr) is .Some(e0) {
+                return gh_emit_stale_or_err(cache_path, " GQL Err", "GraphQL error: ${j_str(e0, "message")}")
+            }
+        }
+    }
+    let user = ""
+    let by_date = Map.new<str, i64>()
+    if root.get("data") is .Some(dnode) {
+        if dnode.get("viewer") is .Some(vnode) {
+            user = j_str(vnode, "login")
+            if vnode.get("contributionsCollection") is .Some(cc) {
+                if cc.get("contributionCalendar") is .Some(cal) {
+                    if cal.get("weeks") is .Some(wks) {
+                        let wit = wks.elems()
+                        while wit.next(wks) is .Some(wk) {
+                            if wk.get("contributionDays") is .Some(days) {
+                                let dit = days.elems()
+                                while dit.next(days) is .Some(day) {
+                                    let dt = j_str(day, "date")
+                                    let cnt = j_i64(day, "contributionCount")
+                                    if dt.len() > 0u64 { by_date.insert(dt, cnt) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if user.len() == 0u64 {
+        return gh_emit_stale_or_err(cache_path, " Auth Err", "GitHub token did not return a viewer login.")
+    }
+
+    let now_s = now_epoch_sec()
+    let lt = sys.localtime(now_s)
+    // Noon local time avoids DST +-1h boundary drift when subtracting i * 86400
+    let noon_today = sys.mktime_local(lt.year, lt.month, lt.day, 12, 0, 0)
+    let today_iso = local_ymd_str(noon_today)
+    let today_count = by_date.lookup(today_iso) ?? 0
+    let today_lv = gh_level(today_count)
+
+    let cells_b = std.bytes.Bytes.with_capacity(8192u64)
+    cells_b.push_byte(91u8)
+    let boxes_b = std.bytes.Bytes.with_capacity(2048u64)
+    let total30: i64 = 0
+    let best: i64 = 0
+    let hdays: i64 = 120
+    for idx in 0..hdays {
+        let back = (hdays - 1) - idx
+        let d_str = local_ymd_str(noon_today - back * 86400)
+        let c = by_date.lookup(d_str) ?? 0
+        let lv = gh_level(c)
+        let col = gh_color(lv)
+        if idx > 0 { cells_b.push_byte(44u8) }
+        cells_b.push_str("{\"level\":")
+        cells_b.push_u64(lv)
+        cells_b.push_str(",\"count\":")
+        cells_b.push_i64(c)
+        cells_b.push_str(",\"color\":")
+        cells_b.push_str(j_esc(col.clone()))
+        cells_b.push_str(",\"date\":")
+        cells_b.push_str(j_esc(d_str))
+        cells_b.push_byte(125u8)
+        if back < 30 {
+            total30 += c
+            if c > best { best = c }
+            boxes_b.push_str("<span foreground='")
+            boxes_b.push_str(col)
+            boxes_b.push_str("'>■</span>")
+        }
+    }
+    cells_b.push_byte(93u8)
+
+    let streak: i64 = 0
+    while streak < 400 {
+        let d_str = local_ymd_str(noon_today - streak * 86400)
+        let c = by_date.lookup(d_str) ?? 0
+        if c <= 0 { break }
+        streak += 1
+    }
+
+    let cells_s = try { cells_b.to_str()? } catch { std.Malformed { .. } => "[]" }
+    let boxes_s = try { boxes_b.to_str()? } catch { std.Malformed { .. } => "" }
+    let text_s = "  ${today_count} ${boxes_s}"
+    let out = "{\"text\":${j_esc(text_s)},\"today\":${today_count},\"cells\":${cells_s},\"class\":\"github-level-${today_lv}\",\"username\":${j_esc(user.clone())},\"total30\":${total30},\"streak\":${streak},\"best\":${best},\"profileUrl\":${j_esc("https://github.com/${user}")}}"
+    let _ = atomic_write_text(cache_path, "${out}\n", 384u32)
+    println_out(out)
+    0u8
+}
+
+priv struct RepoRoot {
+    path: str,
+    label: str,
+}
+
+priv struct DirtyRepo {
+    name: str,
+    path: str,
+    parent: str,
+    branch: str,
+    remote: str,
+    last_commit: str,
+    unstaged: bool,
+    dirty_count: u64,
+    unpushed: i64,
+    status: str,
+}
+
+priv fn repo_detect_roots(home: str) -> Vec<RepoRoot> needs { sys.SysHost } {
+    let names: Vec<str> = ["Projects", "projects", "Work", "work"]
+    let seen = Set.new<str>()
+    let out: Vec<RepoRoot> = []
+    for i in 0u64..names.len() {
+        let cand = "${home}/${names[i]}"
+        if !sys.is_dir(sys.stat_meta(cand, true)) { continue }
+        let real = sys.realpath(cand.clone()) ?? cand
+        if seen.contains(real) { continue }
+        let _ = seen.insert(real.clone())
+        out.push(RepoRoot { path: real.clone(), label: watch_basename(real) })
+    }
+    out
+}
+
+priv fn inspect_git_repo(dir: str, parent: str) -> Option<DirtyRepo> needs { std.sys.Process, sys.SysHost } {
+    if !sys.stat_meta("${dir}/.git", true).ok { return .None }
+    let (pok, por) = capture_cmd("git", ["-C", dir.clone(), "status", "--porcelain"], 65536u64, 4000u64)
+    let dirty_count: u64 = 0u64
+    if pok {
+        for line in por.lines() {
+            if line.len() > 0u64 { dirty_count += 1u64 }
+        }
+    }
+    let unstaged = dirty_count > 0u64
+    let unpushed: i64 = 0
+    let (uok, _) = capture_cmd("git", ["-C", dir.clone(), "rev-parse", "--verify", "@{u}"], 512u64, 2000u64)
+    if uok {
+        let (aok, aout) = capture_cmd("git", ["-C", dir.clone(), "rev-list", "--count", "@{u}..HEAD"], 512u64, 2000u64)
+        if aok {
+            let n = parse_i64_loose(aout)
+            if n > 0 { unpushed = n }
+        }
+    }
+    if !unstaged && unpushed <= 0 { return .None }
+
+    let (_, br_raw) = capture_cmd("git", ["-C", dir.clone(), "branch", "--show-current"], 512u64, 2000u64)
+    let (_, rem_raw) = capture_cmd("git", ["-C", dir.clone(), "remote", "get-url", "origin"], 1024u64, 2000u64)
+    let (_, log_raw) = capture_cmd("git", ["-C", dir.clone(), "log", "-1", "--format=%h · %s"], 1024u64, 2000u64)
+    let status = if unpushed > 0 && unstaged {
+        "${unpushed} unpushed dirty"
+    } else if unpushed > 0 {
+        "${unpushed} unpushed"
+    } else {
+        "dirty"
+    }
+    .Some(DirtyRepo {
+        name: watch_basename(dir),
+        path: dir.clone(),
+        parent: parent.clone(),
+        branch: br_raw.trim_view().to_owned(),
+        remote: rem_raw.trim_view().to_owned(),
+        last_commit: log_raw.trim_view().to_owned(),
+        unstaged,
+        dirty_count,
+        unpushed,
+        status,
+    })
+}
+
+pub fn run_repo_dirty(force_refresh: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, sys.SysHost } {
+    let paths = config.load_paths()
+    let cache_path = "${paths.cache_dir}/github/repo-dirty.json"
+    let ttl = parse_i64_loose(std.sys.Env.var("REPO_DIRTY_CACHE_TTL") ?? "60")
+    let eff_ttl = if ttl > 0 { ttl } else { 60 }
+
+    if !force_refresh {
+        let st = sys.stat_meta(cache_path, false)
+        if sys.is_regular_file(st) && st.size > 0u64 && st.size <= 65536u64 && (now_epoch_sec() - st.mtime) < eff_ttl {
+            if read_text_opt(cache_path) is .Some(cached) {
+                println_out(cached.trim_view().to_owned())
+                return 0u8
+            }
+        }
+    }
+
+    // Reuse cached repoRoots when present, otherwise auto-detect ~/Projects, ~/Work
+    let roots: Vec<RepoRoot> = []
+    if read_text_opt(cache_path) is .Some(prev) {
+        let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(prev)?) } catch { std.json.Bad { .. } => .None }
+        if d_opt is .Some(doc) {
+            if doc.root().get("repoRoots") is .Some(rarr) {
+                if rarr.is_array() {
+                    let it = rarr.elems()
+                    while it.next(rarr) is .Some(item) {
+                        let p = j_str(item, "path")
+                        let l = j_str(item, "label")
+                        if p.len() > 0u64 && sys.is_dir(sys.stat_meta(p, true)) {
+                            roots.push(RepoRoot { path: p.clone(), label: if l.len() > 0u64 { l } else { watch_basename(p) } })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if roots.len() == 0u64 {
+        roots = repo_detect_roots(paths.home)
+    }
+
+    let dirty: Vec<DirtyRepo> = []
+    for ri in 0u64..roots.len() {
+        let r = roots[ri]
+        let list: Vec<std.sys.DirEntry> = std.sys.Fs.list(r.path) catch { std.sys.IoError { .. } => continue }
+        for ei in 0u64..list.len() {
+            let nm = list[ei].name
+            if nm.len() == 0u64 || nm.starts_with(".") { continue }
+            let full = "${r.path}/${nm}"
+            if !sys.is_dir(sys.stat_meta(full, true)) { continue }
+            if inspect_git_repo(full, r.label.clone()) is .Some(dr) {
+                dirty.push(dr)
+            }
+        }
+    }
+    // Sort dirty repos by name
+    for i in 1u64..dirty.len() {
+        let j = i
+        while j > 0u64 && dirty[j - 1u64].name > dirty[j].name {
+            let a = dirty[j - 1u64].clone()
+            let b = dirty[j].clone()
+            dirty[j - 1u64] = b
+            dirty[j] = a
+            j -= 1u64
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("{\"ok\":true,\"repos\":[")
+    for i in 0u64..dirty.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let r = dirty[i]
+        out.push_str("{\"name\":")
+        out.push_str(j_esc(r.name))
+        out.push_str(",\"path\":")
+        out.push_str(j_esc(r.path))
+        out.push_str(",\"parent\":")
+        out.push_str(j_esc(r.parent))
+        out.push_str(",\"branch\":")
+        out.push_str(j_esc(r.branch))
+        out.push_str(",\"remote\":")
+        out.push_str(j_esc(r.remote))
+        out.push_str(",\"lastCommit\":")
+        out.push_str(j_esc(r.last_commit))
+        out.push_str(",\"unstaged\":")
+        out.push_str(if r.unstaged { "true" } else { "false" })
+        out.push_str(",\"dirtyCount\":")
+        out.push_u64(r.dirty_count)
+        out.push_str(",\"unpushed\":")
+        out.push_i64(r.unpushed)
+        out.push_str(",\"status\":")
+        out.push_str(j_esc(r.status))
+        out.push_byte(125u8)
+    }
+    out.push_str("],\"unconfigured\":false,\"repoRoots\":[")
+    for i in 0u64..roots.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"path\":")
+        out.push_str(j_esc(roots[i].path))
+        out.push_str(",\"label\":")
+        out.push_str(j_esc(roots[i].label))
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    let json_s = try { out.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"encode\",\"repos\":[],\"unconfigured\":false}" }
+    let _ = atomic_write_text(cache_path, "${json_s}\n", 384u32)
+    println_out(json_s)
+    0u8
+}

@@ -1,0 +1,473 @@
+namespace evocollect
+
+// ---- 4. dock-icons (replaces Python+ffmpeg evoshell/bin/evo-dock-icons) ----
+
+priv struct Rgb {
+    r: u8,
+    g: u8,
+    b: u8,
+}
+
+priv struct DeskItem {
+    id: str,
+    name: str,
+    icon: str,
+    norm_id: str,
+    norm_name: str,
+}
+
+priv fn parse_hex_rgb(val: str) -> Option<Rgb> {
+    let t = val.trim_view().to_owned()
+    let s = if t.starts_with("#") {
+        let v: view str = t[1u64..t.len()]
+        v.to_owned()
+    } else {
+        t
+    }
+    if s.len() < 6u64 { return .None }
+    let v6: view str = s[0u64..6u64]
+    let bytes = match hex_decode(v6) { .Some(b) => b, .None => return .None }
+    if bytes.len() < 3u64 { return .None }
+    .Some(Rgb { r: bytes[0u64], g: bytes[1u64], b: bytes[2u64] })
+}
+
+priv fn rgb_hex(c: Rgb) -> str {
+    let arr: Vec<u8> = [c.r, c.g, c.b]
+    "#${hex_lower(arr.view_of())}"
+}
+
+priv fn toml_str_field(text: str, key: str) -> str {
+    for line in text.lines() {
+        let t = line.trim_view()
+        if !t.starts_with(key) { continue }
+        let rest_v: view str = t[key.len()..t.len()]
+        let r = rest_v.trim_view()
+        if !r.starts_with("=") { continue }
+        let rv: view str = r[1u64..r.len()]
+        let v = rv.trim_view()
+        if v.len() >= 2u64 && v.byte(0u64) == 34u8 {
+            let i: u64 = 1u64
+            while i < v.len() && v.byte(i) != 34u8 { i += 1u64 }
+            if i < v.len() {
+                let inner: view str = v[1u64..i]
+                return inner.to_owned()
+            }
+        }
+    }
+    ""
+}
+
+priv fn dock_norm(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let prev_sp = true
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        let lc = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        let alnum = (lc >= 97u8 && lc <= 122u8) || (lc >= 48u8 && lc <= 57u8)
+        if alnum {
+            b.push_byte(lc)
+            prev_sp = false
+        } else if !prev_sp {
+            b.push_byte(32u8)
+            prev_sp = true
+        }
+    }
+    let raw = try { b.to_str()? } catch { std.Malformed { .. } => "" }
+    raw.trim_view().to_owned()
+}
+
+priv fn desk_field(section: view str, key: str) -> str {
+    let pref = "${key}="
+    for line in section.lines() {
+        if line.starts_with(pref) {
+            let v: view str = line[pref.len()..line.len()]
+            return v.trim_view().to_owned()
+        }
+    }
+    ""
+}
+
+priv fn scan_desktop_entries(home: str) -> Vec<DeskItem> needs { std.sys.Fs } {
+    let dirs: Vec<str> = [
+        "${home}/.local/share/applications",
+        "/usr/share/applications",
+        "${home}/.local/share/flatpak/exports/share/applications",
+        "/var/lib/flatpak/exports/share/applications",
+    ]
+    let out: Vec<DeskItem> = []
+    for di in 0u64..dirs.len() {
+        let dir = dirs[di]
+        let list: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue }
+        for ei in 0u64..list.len() {
+            let fn_name = list[ei].name
+            if !fn_name.ends_with(".desktop") || fn_name.len() <= 8u64 { continue }
+            let txt = read_text_opt("${dir}/${fn_name}") ?? ""
+            if txt.len() == 0u64 { continue }
+            let cut = txt.len()
+            let found_sec: Option<u64> = try { .Some(txt.find("\n[")?) } catch { std.NotFound { .. } => .None }
+            if found_sec is .Some(pos) { cut = pos }
+            let sec: view str = txt[0u64..cut]
+            let icon = desk_field(sec, "Icon")
+            if icon.len() == 0u64 { continue }
+            let name = desk_field(sec, "Name")
+            let id_v: view str = fn_name[0u64..(fn_name.len() - 8u64)]
+            let id = id_v.to_owned()
+            out.push(DeskItem {
+                id: id.clone(),
+                name: name.clone(),
+                icon,
+                norm_id: dock_norm(id),
+                norm_name: dock_norm(name),
+            })
+        }
+    }
+    out
+}
+
+priv fn match_dock_pin(pin: str, entries: Vec<DeskItem>) -> Option<DeskItem> {
+    let wanted = pin.trim_view().to_owned()
+    if wanted.len() == 0u64 { return .None }
+    let lowered = ascii_lower(wanted.clone())
+    if lowered.ends_with(".desktop") && wanted.len() > 8u64 {
+        let lv: view str = lowered[0u64..(lowered.len() - 8u64)]
+        let wv: view str = wanted[0u64..(wanted.len() - 8u64)]
+        lowered = lv.to_owned()
+        wanted = wv.to_owned()
+    }
+    let folded = dock_norm(wanted.clone())
+    for i in 0u64..entries.len() {
+        if entries[i].id == wanted || ascii_lower(entries[i].id.clone()) == lowered {
+            return .Some(entries[i].clone())
+        }
+    }
+    for i in 0u64..entries.len() {
+        if ascii_lower(entries[i].name.clone()) == lowered || entries[i].norm_name == folded || entries[i].norm_id == folded {
+            return .Some(entries[i].clone())
+        }
+    }
+    if folded.len() == 0u64 { return .None }
+    let best_idx: i64 = -1
+    let best_starts = false
+    let best_len: u64 = 999999u64
+    for i in 0u64..entries.len() {
+        let nn = entries[i].norm_name
+        let st = nn.starts_with(folded)
+        if st || nn.contains(folded) {
+            let better = best_idx < 0
+                || (st && !best_starts)
+                || (st == best_starts && nn.len() < best_len)
+            if better {
+                best_idx = i.to_i64()
+                best_starts = st
+                best_len = nn.len()
+            }
+        }
+    }
+    if best_idx >= 0 { .Some(entries[best_idx.to_u64()].clone()) } else { .None }
+}
+
+priv fn find_dock_icon(name: str, home: str, custom_dir: str) -> str needs { sys.SysHost } {
+    if name.len() == 0u64 { return "" }
+    let exts2: Vec<str> = [".svg", ".png"]
+    for ei in 0u64..exts2.len() {
+        let p = "${custom_dir}/${name}${exts2[ei]}"
+        if sys.is_regular_file(sys.stat_meta(p, true)) { return p }
+    }
+    if name.starts_with("/") && sys.is_regular_file(sys.stat_meta(name, true)) { return name.clone() }
+    let roots: Vec<str> = ["${home}/.local/share/icons/hicolor", "/usr/share/icons/hicolor"]
+    for ri in 0u64..roots.len() {
+        let sc = "${roots[ri]}/scalable/apps/${name}.svg"
+        if sys.is_regular_file(sys.stat_meta(sc, true)) { return sc }
+    }
+    let sizes: Vec<i64> = [512, 256, 192, 128, 96, 72, 64, 48, 36, 32, 24, 22, 16]
+    let exts3: Vec<str> = [".png", ".svg"]
+    let best = ""
+    let best_sz: i64 = -1
+    for ri in 0u64..roots.len() {
+        for si in 0u64..sizes.len() {
+            let sz = sizes[si]
+            if sz <= best_sz { continue }
+            for ei in 0u64..exts3.len() {
+                let p = "${roots[ri]}/${sz}x${sz}/apps/${name}${exts3[ei]}"
+                if sys.is_regular_file(sys.stat_meta(p, true)) {
+                    best = p
+                    best_sz = sz
+                    break
+                }
+            }
+        }
+    }
+    if best.len() > 0u64 { return best }
+    let pix: Vec<str> = ["/usr/share/pixmaps", "${home}/.local/share/pixmaps"]
+    for pi in 0u64..pix.len() {
+        for ei in 0u64..exts3.len() {
+            let p = "${pix[pi]}/${name}${exts3[ei]}"
+            if sys.is_regular_file(sys.stat_meta(p, true)) { return p }
+        }
+    }
+    ""
+}
+
+priv fn safe_icon_filename(name: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(name.len() + 4u64)
+    let prev_us = false
+    for i in 0u64..name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+            || (c >= 48u8 && c <= 57u8) || c == 46u8 || c == 95u8 || c == 45u8
+        if ok {
+            b.push_byte(c)
+            prev_us = false
+        } else if !prev_us {
+            b.push_byte(95u8)
+            prev_us = true
+        }
+    }
+    let raw = try { b.to_str()? } catch { std.Malformed { .. } => "icon" }
+    let start: u64 = 0u64
+    let end = raw.len()
+    while start < end && (raw.byte(start) == 46u8 || raw.byte(start) == 95u8) { start += 1u64 }
+    while end > start && (raw.byte(end - 1u64) == 46u8 || raw.byte(end - 1u64) == 95u8) { end -= 1u64 }
+    if end <= start { return "icon.png" }
+    let v: view str = raw[start..end]
+    "${v.to_owned()}.png"
+}
+
+priv fn is_bilevel_img(img: image.Image) -> bool {
+    let small = try { image.resize(img, 64u32, 64u32)? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => img,
+    }
+    let opaque: u64 = 0u64
+    let extreme: u64 = 0u64
+    let mid: u64 = 0u64
+    let n = small.pixels.len()
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        if small.pixels[i + 3u64] >= 128u8 {
+            opaque += 1u64
+            let r = small.pixels[i].to_u64()
+            let g = small.pixels[i + 1u64].to_u64()
+            let b = small.pixels[i + 2u64].to_u64()
+            let luma = (r * 299u64 + g * 587u64 + b * 114u64) / 1000u64
+            if luma < 24u64 || luma > 231u64 {
+                extreme += 1u64
+            } else if luma >= 48u64 && luma <= 208u64 {
+                mid += 1u64
+            }
+        }
+        i += 4u64
+    }
+    if opaque == 0u64 { return false }
+    let ext_r = extreme.to_f64() / opaque.to_f64()
+    let mid_r = mid.to_f64() / opaque.to_f64()
+    ext_r >= 0.85 && mid_r <= 0.08
+}
+
+priv fn lerp_u8(a: u8, b: u8, t: f64) -> u8 {
+    let v = a.to_f64() + (b.to_f64() - a.to_f64()) * t
+    let cl = if v < 0.0 { 0.0 } else if v > 255.0 { 255.0 } else { v }
+    (cl + 0.5).to_i64().to_u8()
+}
+
+priv fn render_duotone_png(source: str, dest: str, shadow: Rgb, mid: Rgb, highlight: Rgb) -> bool needs { std.sys.Fs, std.sys.Process, sys.SysHost } {
+    let src_bytes: Option<Vec<u8>> = if ascii_lower(source.clone()).ends_with(".svg") {
+        let tmp_svg = "/tmp/evo-dock-rsvg-${sys.getpid()}.png"
+        let (ok, _) = capture_cmd("rsvg-convert", ["-w", "256", "-h", "256", "-o", tmp_svg.clone(), source.clone()], 4096u64, 5000u64)
+        let bytes: Option<Vec<u8>> = if ok { read_bytes_opt(tmp_svg.clone()) } else { .None }
+        let _ = try { std.sys.Fs.remove(tmp_svg)?; true } catch { std.sys.IoError { .. } => false }
+        bytes
+    } else {
+        read_bytes_opt(source)
+    }
+    let .Some(raw) = src_bytes else { return false }
+    let img_opt: Option<image.Image> = try {
+        .Some(image.decode(raw.view_of(), image.Caps.default())?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
+    }
+    let .Some(img) = img_opt else { return false }
+    let bilevel = is_bilevel_img(img.clone())
+
+    // Build 256-entry LUT for ultra-fast duotone mapping
+    let lut_r: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    let lut_g: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    let lut_b: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    for v in 0u64..256u64 {
+        let vf = v.to_f64()
+        if bilevel {
+            let t = vf / 255.0
+            lut_r.push(lerp_u8(shadow.r, mid.r, t))
+            lut_g.push(lerp_u8(shadow.g, mid.g, t))
+            lut_b.push(lerp_u8(shadow.b, mid.b, t))
+        } else if v < 128u64 {
+            let t = vf / 127.5
+            lut_r.push(lerp_u8(shadow.r, mid.r, t))
+            lut_g.push(lerp_u8(shadow.g, mid.g, t))
+            lut_b.push(lerp_u8(shadow.b, mid.b, t))
+        } else {
+            let t = (vf - 127.5) / 127.5
+            lut_r.push(lerp_u8(mid.r, highlight.r, t))
+            lut_g.push(lerp_u8(mid.g, highlight.g, t))
+            lut_b.push(lerp_u8(mid.b, highlight.b, t))
+        }
+    }
+
+    let n = img.pixels.len()
+    let out_px = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        let r = img.pixels[i].to_u64()
+        let g = img.pixels[i + 1u64].to_u64()
+        let b = img.pixels[i + 2u64].to_u64()
+        let a = img.pixels[i + 3u64]
+        let luma = (r * 299u64 + g * 587u64 + b * 114u64) / 1000u64
+        let idx = if luma > 255u64 { 255u64 } else { luma }
+        out_px.push_byte(lut_r[idx])
+        out_px.push_byte(lut_g[idx])
+        out_px.push_byte(lut_b[idx])
+        out_px.push_byte(a)
+        i += 4u64
+    }
+    let out_img = image.Image { w: img.w, h: img.h, pixels: out_px.into_vec() }
+    let png_opt: Option<Vec<u8>> = try {
+        .Some(image.png_encode(out_img)?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
+    }
+    let .Some(png) = png_opt else { return false }
+    if png.len() == 0u64 { return false }
+    atomic_write_bytes(dest, png.view_of(), 420u32) // 0644
+}
+
+pub fn run_dock_icons() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sys.SysHost } {
+    let paths = config.load_paths()
+    let home = paths.home
+    let xdg_cfg = std.sys.Env.var("XDG_CONFIG_HOME") ?? "${home}/.config"
+    let xdg_cache = std.sys.Env.var("XDG_CACHE_HOME") ?? "${home}/.cache"
+    let toml_path = std.sys.Env.var("EVOSHELL_THEME_COLORS") ?? "${home}/.themes/current/colors.toml"
+    let out_dir = "${xdg_cache}/evo-icons/dock"
+    let custom_dir = "${paths.evoshell_root}/modules/dock/icons"
+
+    let toml_txt = read_text_opt(toml_path.clone()) ?? ""
+    if toml_txt.len() == 0u64 {
+        std.sys.Stdio.eprintln("evo-dock-icons: no colours at ${toml_path}")
+        return 1u8
+    }
+    let .Some(c_bg) = parse_hex_rgb(toml_str_field(toml_txt, "background")) else { return 1u8 }
+    let .Some(c_mid) = parse_hex_rgb(toml_str_field(toml_txt, "icon_highlight")) else { return 1u8 }
+    let .Some(c_fg) = parse_hex_rgb(toml_str_field(toml_txt, "foreground")) else { return 1u8 }
+
+    let user_pins = "${xdg_cfg}/evoshell/pins.json"
+    let def_pins = "${paths.evoshell_root}/modules/dock/pins.json"
+    let pins_path = if sys.is_regular_file(sys.stat_meta(user_pins, true)) { user_pins } else { def_pins }
+    let pins_txt = read_text_opt(pins_path.clone()) ?? ""
+    if pins_txt.len() == 0u64 {
+        std.sys.Stdio.eprintln("evo-dock-icons: no pins at ${pins_path}")
+        return 1u8
+    }
+    let pdoc_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(pins_txt)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(pdoc) = pdoc_opt else { return 1u8 }
+    let proot = pdoc.root()
+    if !proot.is_array() { return 1u8 }
+
+    let entries = scan_desktop_entries(home.clone())
+    let plan_icons: Vec<str> = []
+    let plan_srcs: Vec<str> = []
+
+    let pit = proot.elems()
+    while pit.next(proot) is .Some(pnode) {
+        let pin = match pnode.as_str() { .Some(s) => s.clone(), .None => continue }
+        match match_dock_pin(pin, entries) {
+            .Some(entry) => {
+                let src = find_dock_icon(entry.icon, home.clone(), custom_dir.clone())
+                plan_icons.push(entry.icon)
+                plan_srcs.push(src)
+            },
+            .None => {},
+        }
+    }
+
+    let stamp_b = std.bytes.Bytes.with_capacity(1024u64)
+    stamp_b.push_str("v5-blood-duotone\n")
+    stamp_b.push_str(rgb_hex(c_bg))
+    stamp_b.push_byte(10u8)
+    stamp_b.push_str(rgb_hex(c_mid))
+    stamp_b.push_byte(10u8)
+    stamp_b.push_str(rgb_hex(c_fg))
+    stamp_b.push_byte(10u8)
+    stamp_b.push_str(pins_txt)
+    for i in 0u64..plan_icons.len() {
+        let mt = if plan_srcs[i].len() > 0u64 { sys.stat_meta(plan_srcs[i], true).mtime } else { 0 }
+        stamp_b.push_byte(10u8)
+        stamp_b.push_str(plan_icons[i])
+        stamp_b.push_byte(9u8)
+        stamp_b.push_str(plan_srcs[i])
+        stamp_b.push_byte(9u8)
+        stamp_b.push_i64(mt)
+    }
+    let digest = sha256_hex(stamp_b.view_of())
+
+    let stamp_path = "${out_dir}/.stamp"
+    let index_path = "${out_dir}/index.json"
+    let prev_stamp = (read_text_opt(stamp_path.clone()) ?? "").trim_view().to_owned()
+    if prev_stamp == digest {
+        if read_text_opt(index_path.clone()) is .Some(itxt) {
+            let idoc_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(itxt)?) } catch { std.json.Bad { .. } => .None }
+            if idoc_opt is .Some(idoc) {
+                let ir = idoc.root()
+                if ir.is_object() {
+                    let all_ok = true
+                    let iit = ir.fields()
+                    while iit.next(ir) is .Some(f) {
+                        let fn_s = match f.value.as_str() { .Some(s) => s.clone(), .None => "" }
+                        let st = sys.stat_meta("${out_dir}/${fn_s}", true)
+                        if !sys.is_regular_file(st) || st.size == 0u64 { all_ok = false; break }
+                    }
+                    if all_ok { return 0u8 }
+                }
+            }
+        }
+    }
+
+    let _ = try { std.sys.Fs.make_dir_all(out_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let kept = Set.new<str>()
+    let _ = kept.insert("index.json")
+    let _ = kept.insert(".stamp")
+
+    let idx_map = Map.new<str, str>()
+    for i in 0u64..plan_icons.len() {
+        if plan_srcs[i].len() == 0u64 { continue }
+        let fname = safe_icon_filename(plan_icons[i])
+        if render_duotone_png(plan_srcs[i], "${out_dir}/${fname}", c_bg, c_mid, c_fg) {
+            idx_map.insert(plan_icons[i].clone(), fname.clone())
+            let _ = kept.insert(fname)
+        }
+    }
+
+    let j_out = std.bytes.Bytes.with_capacity(512u64)
+    j_out.push_byte(123u8)
+    let first = true
+    let ks = idx_map.keys_view()
+    for i in 0u64..ks.len {
+        let k = ks[i]
+        let v = idx_map.lookup(k) ?? ""
+        if !first { j_out.push_byte(44u8) }
+        first = false
+        j_out.push_str(j_esc(k))
+        j_out.push_byte(58u8)
+        j_out.push_str(j_esc(v))
+    }
+    j_out.push_byte(125u8)
+    let j_str_out = try { j_out.to_str()? } catch { std.Malformed { .. } => "{}" }
+    let _ = atomic_write_text(index_path, j_str_out, 420u32)
+
+    let existing: Vec<std.sys.DirEntry> = std.sys.Fs.list(out_dir) catch { std.sys.IoError { .. } => [] }
+    for ei in 0u64..existing.len() {
+        let nm = existing[ei].name
+        if !kept.contains(nm) {
+            let _ = try { std.sys.Fs.remove("${out_dir}/${nm}")?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+    let _ = atomic_write_text(stamp_path, "${digest}\n", 420u32)
+    0u8
+}

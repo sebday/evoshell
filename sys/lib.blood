@@ -29,7 +29,29 @@ pub shareable extern service SysHost {
         mut out_buf: [u8],
         mut out_status: [i32],
     ) -> i64 = "evo_sys_https_get"
+    fn http_request(
+        is_post: i32,
+        url: [u8],
+        headers_blob: [u8],
+        body: [u8],
+        timeout_ms: u64,
+        flags: u32,
+        mut out_buf: [u8],
+        mut out_status: [i32],
+    ) -> i64 = "evo_sys_http_request"
     fn wl_output_index(name: [u8]) -> i32 = "evo_sys_wl_output_index"
+    fn flock_open(path: [u8], nonblock: i32) -> i32 = "evo_sys_flock_open"
+    fn flock_close(fd: i32) = "evo_sys_flock_close"
+    fn localtime_parts_raw(epoch_sec: i64, mut out: [i64]) -> i32 = "evo_sys_localtime_parts"
+    fn mktime_local_raw(y: i64, m: i64, d: i64, h: i64, min: i64, s: i64) -> i64 = "evo_sys_mktime_local"
+    fn stat_meta_raw(path: [u8], follow: i32, mut out: [i64]) -> i32 = "evo_sys_stat_meta"
+    fn write_inplace_raw(path: [u8], data: [u8], mode: u32) -> i32 = "evo_sys_write_inplace"
+    fn symlink_atomic_raw(target: [u8], link_path: [u8]) -> i32 = "evo_sys_symlink_atomic"
+    fn hardlink_raw(src: [u8], dst: [u8]) -> i32 = "evo_sys_hardlink"
+    fn chmod_raw(path: [u8], mode: u32) -> i32 = "evo_sys_chmod"
+    fn realpath_raw(path: [u8], mut out: [u8]) -> i32 = "evo_sys_realpath"
+    fn readlink_raw(path: [u8], mut out: [u8]) -> i32 = "evo_sys_readlink"
+    fn getpid_raw() -> i32 = "evo_sys_getpid"
 }
 
 /// Non-blocking Linux `inotify` directory watcher for zero-polling `ui.app.Shell.fd` and theme reload.
@@ -323,4 +345,233 @@ pub fn wl_output_index(name: str) -> Option<u32> needs { SysHost } {
     let bytes: [u8] = name
     let idx = SysHost.wl_output_index(bytes)
     if idx < 0 { .None } else { .Some(idx.to_u32()) }
+}
+
+pub const HTTP_ALLOW_LOCALHOST: u32 = 1u32
+pub const HTTP_NO_REDIRECT: u32 = 2u32
+
+pub struct HttpBytesResponse {
+    pub ok: bool,
+    pub status: i32,
+    pub body: Vec<u8>,
+}
+
+/// Performs a bounded HTTP/HTTPS GET or POST returning raw bytes (suitable for binary PNGs or UTF-8 JSON).
+pub fn http_request_bytes(
+    is_post: bool,
+    url: str,
+    headers: Vec<str>,
+    body: [u8],
+    timeout_ms: u64,
+    flags: u32,
+    max_bytes: u64,
+) -> HttpBytesResponse needs { SysHost } {
+    let cap = if max_bytes == 0u64 { 65536u64 } else if max_bytes > 8388608u64 { 8388608u64 } else { max_bytes }
+    let hdr_b = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0u64..headers.len() {
+        hdr_b.push_str(headers[i])
+        hdr_b.push_byte(10u8)
+    }
+    let buf: Vec<u8> = std.bytes.Bytes.zeroed(cap).into_vec()
+    let status_arr: Vec<i32> = [0]
+    let ub: [u8] = url
+    let n = SysHost.http_request(
+        if is_post { 1 } else { 0 },
+        ub,
+        hdr_b.view_of(),
+        body,
+        timeout_ms,
+        flags,
+        mut buf,
+        mut status_arr,
+    )
+    let status = status_arr[0]
+    if n < 0 {
+        return HttpBytesResponse { ok: false, status, body: [] }
+    }
+    let got_raw = n.to_u64()
+    let got = if got_raw > buf.len() { buf.len() } else { got_raw }
+    let out = std.bytes.Bytes.with_capacity(got)
+    out.push_bytes(buf.view_of()[0u64..got])
+    HttpBytesResponse { ok: status >= 200 && status < 300, status, body: out.into_vec() }
+}
+
+/// Performs a bounded HTTP/HTTPS GET or POST returning UTF-8 text.
+pub fn http_request(
+    is_post: bool,
+    url: str,
+    headers: Vec<str>,
+    body: str,
+    timeout_ms: u64,
+    flags: u32,
+    max_bytes: u64,
+) -> HttpResponse needs { SysHost } {
+    let bb: [u8] = body
+    let r = http_request_bytes(is_post, url, headers, bb, timeout_ms, flags, max_bytes)
+    if r.body.len() == 0u64 {
+        return HttpResponse { ok: r.ok, status: r.status, body: "" }
+    }
+    let decoded: Option<str> = try {
+        .Some(std.bytes.to_str(r.body.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match decoded {
+        .Some(text) => HttpResponse { ok: r.ok, status: r.status, body: text },
+        .None => HttpResponse { ok: false, status: r.status, body: "" },
+    }
+}
+
+pub linear struct FileLock {
+    fd: i32,
+}
+
+pub fn FileLock.acquire(path: str, nonblock: bool) -> Option<FileLock> needs { SysHost } {
+    if path.len() == 0u64 { return .None }
+    let pb: [u8] = path
+    let fd = SysHost.flock_open(pb, if nonblock { 1 } else { 0 })
+    if fd < 0 { .None } else { .Some(FileLock { fd }) }
+}
+
+pub fn FileLock.release(move lk: FileLock) needs { SysHost } {
+    let FileLock { fd } = move lk
+    if fd >= 0 {
+        SysHost.flock_close(fd)
+    }
+}
+
+@derive(Copy)
+pub struct LocalDateTime {
+    pub ok: bool,
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+    pub hour: i64,
+    pub minute: i64,
+    pub second: i64,
+    pub yday: i64,
+    pub wday: i64,
+    pub gmtoff: i64,
+}
+
+pub fn localtime(epoch_sec: i64) -> LocalDateTime needs { SysHost } {
+    let out: Vec<i64> = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let rc = SysHost.localtime_parts_raw(epoch_sec, mut out)
+    if rc != 0 {
+        return LocalDateTime { ok: false, year: 1970, month: 1, day: 1, hour: 0, minute: 0, second: 0, yday: 0, wday: 4, gmtoff: 0 }
+    }
+    LocalDateTime {
+        ok: true,
+        year: out[0],
+        month: out[1],
+        day: out[2],
+        hour: out[3],
+        minute: out[4],
+        second: out[5],
+        yday: out[6],
+        wday: out[7],
+        gmtoff: out[8],
+    }
+}
+
+pub fn mktime_local(y: i64, m: i64, d: i64, h: i64, min: i64, s: i64) -> i64 needs { SysHost } {
+    SysHost.mktime_local_raw(y, m, d, h, min, s)
+}
+
+@derive(Copy)
+pub struct StatMeta {
+    pub ok: bool,
+    pub mode: u32,
+    pub uid: u64,
+    pub nlink: u64,
+    pub size: u64,
+    pub mtime: i64,
+}
+
+pub fn stat_meta(path: str, follow_symlink: bool) -> StatMeta needs { SysHost } {
+    if path.len() == 0u64 {
+        return StatMeta { ok: false, mode: 0u32, uid: 0u64, nlink: 0u64, size: 0u64, mtime: 0 }
+    }
+    let out: Vec<i64> = [0, 0, 0, 0, 0]
+    let pb: [u8] = path
+    let rc = SysHost.stat_meta_raw(pb, if follow_symlink { 1 } else { 0 }, mut out)
+    if rc != 0 {
+        return StatMeta { ok: false, mode: 0u32, uid: 0u64, nlink: 0u64, size: 0u64, mtime: 0 }
+    }
+    StatMeta {
+        ok: true,
+        mode: out[0].to_u32(),
+        uid: out[1].to_u64(),
+        nlink: out[2].to_u64(),
+        size: out[3].to_u64(),
+        mtime: out[4],
+    }
+}
+
+pub fn is_regular_file(m: StatMeta) -> bool {
+    m.ok && ((m.mode & 0xF000u32) == 0x8000u32)
+}
+
+pub fn is_symlink(m: StatMeta) -> bool {
+    m.ok && ((m.mode & 0xF000u32) == 0xA000u32)
+}
+
+pub fn is_dir(m: StatMeta) -> bool {
+    m.ok && ((m.mode & 0xF000u32) == 0x4000u32)
+}
+
+pub fn write_inplace(path: str, data: [u8], mode: u32) -> bool needs { SysHost } {
+    if path.len() == 0u64 { return false }
+    let pb: [u8] = path
+    SysHost.write_inplace_raw(pb, data, mode) == 0
+}
+
+pub fn symlink_atomic(target: str, link_path: str) -> bool needs { SysHost } {
+    if target.len() == 0u64 || link_path.len() == 0u64 { return false }
+    let tb: [u8] = target
+    let lb: [u8] = link_path
+    SysHost.symlink_atomic_raw(tb, lb) == 0
+}
+
+pub fn hardlink(src: str, dst: str) -> bool needs { SysHost } {
+    if src.len() == 0u64 || dst.len() == 0u64 { return false }
+    let sb: [u8] = src
+    let db: [u8] = dst
+    SysHost.hardlink_raw(sb, db) == 0
+}
+
+pub fn chmod_file(path: str, mode: u32) -> bool needs { SysHost } {
+    if path.len() == 0u64 { return false }
+    let pb: [u8] = path
+    SysHost.chmod_raw(pb, mode) == 0
+}
+
+pub fn realpath(path: str) -> Option<str> needs { SysHost } {
+    if path.len() == 0u64 { return .None }
+    let buf: Vec<u8> = std.bytes.Bytes.zeroed(4096u64).into_vec()
+    let pb: [u8] = path
+    let n = SysHost.realpath_raw(pb, mut buf)
+    if n <= 0 { return .None }
+    try {
+        .Some(std.bytes.to_str(buf.view_of()[0u64..n.to_u64()])?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn readlink(path: str) -> Option<str> needs { SysHost } {
+    if path.len() == 0u64 { return .None }
+    let buf: Vec<u8> = std.bytes.Bytes.zeroed(4096u64).into_vec()
+    let pb: [u8] = path
+    let n = SysHost.readlink_raw(pb, mut buf)
+    if n <= 0 { return .None }
+    try {
+        .Some(std.bytes.to_str(buf.view_of()[0u64..n.to_u64()])?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn getpid() -> i32 needs { SysHost } {
+    SysHost.getpid_raw()
 }

@@ -382,25 +382,6 @@ priv fn now_panel_title(s: Model) -> str {
     t
 }
 
-priv fn paint_col_notch_if_fits(
-    mut g: terminal.Grid,
-    col_x: u64,
-    row: u64,
-    min_x: u64,
-    max_x: u64,
-    label: str,
-    border_c: tui.Color,
-    label_c: tui.Color,
-    bg: tui.Color,
-) -> u64 {
-    let w = evotui.notch_width("", label)
-    if w == 0u64 || col_x < min_x || col_x + w > max_x {
-        return max_x
-    }
-    let _ = paint_inline_notch(mut g, col_x, row, 0x2510u32, 0x250Cu32, "", label, border_c, label_c, label_c, bg)
-    if col_x > 0u64 { col_x - 1u64 } else { 0u64 }
-}
-
 priv struct ListTabNotch {
     pub x: u64,
     pub w: u64,
@@ -507,7 +488,6 @@ priv fn paint_list_panel_fieldset(
                 if evotui.grid_corner_is(g, area.x.to_u64(), row, "╭") {
                     let content_x = area.x.to_u64() + 2u64
                     let max_right = area.x.to_u64() + area.w.to_u64() - 2u64
-                    let inner_w: u64 = if area.w > 4u16 { area.w.to_u64() - 4u64 } else { 0u64 }
 
                     // Error or status/toast badge takes top-right precedence when present
                     let badge_txt = list_panel_right_badge(s)
@@ -528,24 +508,11 @@ priv fn paint_list_panel_fieldset(
                     }
 
                     // Left section tabs (Queue, Playlists, Genres, Mixes, Search) directly in top border
-                    let (tabs, min_col_x) = compute_list_tab_notches(s, content_x, right_limit, title_c)
+                    let (tabs, _) = compute_list_tab_notches(s, content_x, right_limit, title_c)
                     for ti in 0u64..tabs.len() {
                         let tab = tabs[ti]
                         let tcol = if tab.active { evotui.title_color(pal, tab.hue, true) } else { pal.muted }
                         let _ = paint_inline_notch(mut g, tab.x, row, 0x2510u32, 0x250Cu32, "", tab.label, border_c, tcol, pal.urgent, bg)
-                    }
-
-                    // Paint column headers directly in the top border above each track column
-                    if s.view != ViewTab.Settings && !showing_index(s) && list_len(s) > 0 && inner_w >= 62u64 {
-                        let hdr_c = pal.muted
-                        let cur_max = right_limit
-                        let time_x = if max_right >= 14u64 { max_right - 14u64 } else { 0u64 }
-                        cur_max = paint_col_notch_if_fits(mut g, time_x, row, min_col_x, cur_max, "time", border_c, hdr_c, bg)
-                        let show_year = inner_w >= 64u64
-                        if show_year && max_right >= 23u64 {
-                            let year_x = max_right - 23u64
-                            let _ = paint_col_notch_if_fits(mut g, year_x, row, min_col_x, cur_max, "year", border_c, hdr_c, bg)
-                        }
                     }
                 }
             }
@@ -846,6 +813,76 @@ pub fn hit_fieldset_msg(
                 }
             }
         }
+    }
+    .None
+}
+
+priv fn tag_field_input_key(f: TagField) -> str {
+    match f {
+        .Title => "tag_field_title_in",
+        .Artist => "tag_field_artist_in",
+        .Album => "tag_field_album_in",
+        .Genre => "tag_field_genre_in",
+        .Year => "tag_field_year_in",
+        .Label => "tag_field_label_in",
+        .Tags => "tag_field_tags_in",
+    }
+}
+
+/// Maps a mouse click on any tag editor input box to `(TagField, byte_offset)`.
+pub fn hit_tag_field_pos(
+    decl: tui.engine.Decl,
+    laid: tui.engine.Laid,
+    s: Model,
+    col: i16,
+    row: i16,
+) -> Option<(TagField, u64)> {
+    if col < 0i16 || row < 0i16 {
+        return .None
+    }
+    let fields: Vec<TagField> = [
+        TagField.Title,
+        TagField.Artist,
+        TagField.Album,
+        TagField.Genre,
+        TagField.Year,
+        TagField.Label,
+        TagField.Tags,
+    ]
+    let c = col.to_i64()
+    let r = row.to_i64()
+    for i in 0u64..fields.len() {
+        let f = fields[i]
+        if keyed_node_rect(decl, laid, tag_field_input_key(f)) is .Some(area) {
+            let x0 = area.x.to_i64()
+            let y0 = area.y.to_i64()
+            let x1 = x0 + area.w.to_i64()
+            let y1 = y0 + area.h.to_i64()
+            if c >= x0 && c < x1 && r >= y0 && r < y1 {
+                let eff_w: u64 = if area.w > 2u16 { area.w.to_u64() - 2u64 } else { 1u64 }
+                let rel_col = c - (x0 + 1)
+                let val = tag_field_value(s, f)
+                let cur = if s.tag_field == f { s.tag_cursor } else { 0u64 }
+                let pos = tag_col_to_byte(val, cur, eff_w, rel_col, false)
+                return .Some((f, pos))
+            }
+        }
+    }
+    .None
+}
+
+/// Maps a horizontal drag on the active tag editor input box to a byte offset.
+pub fn drag_tag_field_pos(
+    decl: tui.engine.Decl,
+    laid: tui.engine.Laid,
+    s: Model,
+    col: i16,
+) -> Option<u64> {
+    if keyed_node_rect(decl, laid, tag_field_input_key(s.tag_field)) is .Some(area) {
+        let eff_w: u64 = if area.w > 2u16 { area.w.to_u64() - 2u64 } else { 1u64 }
+        let rel_col = col.to_i64() - (area.x.to_i64() + 1)
+        let val = tag_field_value(s, s.tag_field)
+        return .Some(tag_col_to_byte(val, s.tag_cursor, eff_w, rel_col, true))
     }
     .None
 }

@@ -21,8 +21,11 @@ pub fn map_terminal_event(s: Model, ev: terminal.Event) -> Option<Msg> {
             let has_alt = (mods & terminal.MOD_ALT) != 0u8
             let has_shift = (mods & terminal.MOD_SHIFT) != 0u8
 
-            // Ctrl+C always quits cleanly
+            // Ctrl+C copies active tag selection when editing tags; otherwise quits cleanly
             if code == 3u32 || (has_ctrl && (code == 99u32 || code == 67u32)) {
+                if s.tag_open && tag_has_selection(s) {
+                    return .Some(Msg.TagCopy)
+                }
                 return .Some(Msg.Quit)
             }
 
@@ -30,7 +33,8 @@ pub fn map_terminal_event(s: Model, ev: terminal.Event) -> Option<Msg> {
             if s.tag_open {
                 if has_ctrl && !has_alt {
                     if code == 115u32 || code == 83u32 { return .Some(Msg.TagSave) }
-                    if code == 97u32 || code == 65u32 { return .Some(Msg.TagHome) }
+                    if code == 97u32 || code == 65u32 { return .Some(Msg.TagSelectAll) }
+                    if code == 120u32 || code == 88u32 { return .Some(Msg.TagCut) }
                     if code == 101u32 || code == 69u32 { return .Some(Msg.TagEnd) }
                     if code == 117u32 || code == 85u32 { return .Some(Msg.TagClear) }
                     return .None
@@ -54,16 +58,16 @@ pub fn map_terminal_event(s: Model, ev: terminal.Event) -> Option<Msg> {
                     return .Some(Msg.TagPrevField)
                 }
                 if code == terminal.KEY_LEFT {
-                    return .Some(Msg.TagLeft)
+                    return .Some(if has_shift { Msg.TagSelectLeft } else { Msg.TagLeft })
                 }
                 if code == terminal.KEY_RIGHT {
-                    return .Some(Msg.TagRight)
+                    return .Some(if has_shift { Msg.TagSelectRight } else { Msg.TagRight })
                 }
                 if code == terminal.KEY_HOME {
-                    return .Some(Msg.TagHome)
+                    return .Some(if has_shift { Msg.TagSelectHome } else { Msg.TagHome })
                 }
                 if code == terminal.KEY_END {
-                    return .Some(Msg.TagEnd)
+                    return .Some(if has_shift { Msg.TagSelectEnd } else { Msg.TagEnd })
                 }
                 if code == terminal.KEY_BACKSPACE {
                     return .Some(Msg.TagBackspace)
@@ -204,6 +208,7 @@ pub fn map_terminal_event(s: Model, ev: terminal.Event) -> Option<Msg> {
             }
 
             // Playback & mode controls
+            if code == 118u32 { return .Some(Msg.ToggleRowDensity) }
             if code == 110u32 { return .Some(Msg.Next) }
             if code == 112u32 { return .Some(Msg.Prev) }
             if code == 108u32 { return .Some(Msg.Like) }
@@ -219,12 +224,6 @@ pub fn map_terminal_event(s: Model, ev: terminal.Event) -> Option<Msg> {
                 return .None
             }
             if s.view == ViewTab.Settings && !is_search_active(s) {
-                if kind == terminal.MOUSE_SCROLL_UP {
-                    return .Some(Msg.EqStepFader { delta: 1 })
-                }
-                if kind == terminal.MOUSE_SCROLL_DOWN {
-                    return .Some(Msg.EqStepFader { delta: -1 })
-                }
                 return .None
             }
             let scroll_step = if showing_index(s) { index_grid_cols(s.cols) } else { 3 }
@@ -249,6 +248,12 @@ pub fn apply_ui_msg(mut s: Model, move msg: Msg) -> Option<tui.Action> {
             s.art_dirty = true
             .Some(tui.Action.Redraw)
         },
+        .ToggleRowDensity => {
+            s.compact_rows = !s.compact_rows
+            s.art_dirty = true
+            ensure_visible(mut s)
+            .Some(tui.Action.Redraw)
+        },
         .CloseHelp => {
             if s.help_open {
                 s.help_open = false
@@ -262,6 +267,8 @@ pub fn apply_ui_msg(mut s: Model, move msg: Msg) -> Option<tui.Action> {
             if s.tag_open && s.tag_field != field {
                 s.tag_field = field
                 s.tag_cursor = tag_field_value(s, s.tag_field).len()
+                s.tag_sel_anchor = s.tag_cursor
+                s.tag_dragging = false
                 .Some(tui.Action.Redraw)
             } else {
                 .Some(tui.Action.None)
@@ -271,6 +278,8 @@ pub fn apply_ui_msg(mut s: Model, move msg: Msg) -> Option<tui.Action> {
             if s.tag_open {
                 s.tag_field = tag_field_next(s.tag_field)
                 s.tag_cursor = tag_field_value(s, s.tag_field).len()
+                s.tag_sel_anchor = s.tag_cursor
+                s.tag_dragging = false
                 .Some(tui.Action.Redraw)
             } else {
                 .Some(tui.Action.None)
@@ -280,6 +289,8 @@ pub fn apply_ui_msg(mut s: Model, move msg: Msg) -> Option<tui.Action> {
             if s.tag_open {
                 s.tag_field = tag_field_prev(s.tag_field)
                 s.tag_cursor = tag_field_value(s, s.tag_field).len()
+                s.tag_sel_anchor = s.tag_cursor
+                s.tag_dragging = false
                 .Some(tui.Action.Redraw)
             } else {
                 .Some(tui.Action.None)
@@ -327,6 +338,74 @@ pub fn apply_ui_msg(mut s: Model, move msg: Msg) -> Option<tui.Action> {
                 .Some(tui.Action.None)
             }
         },
+        .TagSelectLeft => {
+            if s.tag_open && tag_cursor_left_ext(mut s, true) {
+                let sel = tag_selected_text(s)
+                if sel.len() > 0u64 { s.pending_clip = sel }
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .TagSelectRight => {
+            if s.tag_open && tag_cursor_right_ext(mut s, true) {
+                let sel = tag_selected_text(s)
+                if sel.len() > 0u64 { s.pending_clip = sel }
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .TagSelectHome => {
+            if s.tag_open && tag_cursor_home_ext(mut s, true) {
+                let sel = tag_selected_text(s)
+                if sel.len() > 0u64 { s.pending_clip = sel }
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .TagSelectEnd => {
+            if s.tag_open && tag_cursor_end_ext(mut s, true) {
+                let sel = tag_selected_text(s)
+                if sel.len() > 0u64 { s.pending_clip = sel }
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .TagSelectAll => {
+            if s.tag_open && tag_select_all(mut s) {
+                let sel = tag_selected_text(s)
+                if sel.len() > 0u64 { s.pending_clip = sel }
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .TagCopy => {
+            if s.tag_open {
+                let sel = tag_selected_text(s)
+                if sel.len() > 0u64 {
+                    s.pending_clip = sel
+                    s.status_msg = "✓ Copied"
+                    return .Some(tui.Action.Redraw)
+                }
+            }
+            .Some(tui.Action.None)
+        },
+        .TagCut => {
+            if s.tag_open {
+                let sel = tag_selected_text(s)
+                if sel.len() > 0u64 {
+                    s.pending_clip = sel
+                    let _ = tag_backspace(mut s)
+                    s.status_msg = "✓ Cut"
+                    return .Some(tui.Action.Redraw)
+                }
+            }
+            .Some(tui.Action.None)
+        },
         .TagClear => {
             if s.tag_open && tag_clear_field(mut s) {
                 .Some(tui.Action.Redraw)
@@ -344,6 +423,7 @@ pub fn apply_ui_msg(mut s: Model, move msg: Msg) -> Option<tui.Action> {
         .TagCancel => {
             if s.tag_open {
                 s.tag_open = false
+                s.tag_dragging = false
                 s.tag_error = ""
                 s.art_dirty = true
                 .Some(tui.Action.Redraw)
@@ -1260,6 +1340,11 @@ pub fn run_tui() -> u8 needs {
                 if !rt.flush(mut h) {
                     break
                 }
+                if mut_state.pending_clip.len() > 0u64 {
+                    let seq = terminal.clip_seq(mut_state.pending_clip)
+                    let _ = h.write(std.bytes.of_str(seq).view_of())
+                    mut_state.pending_clip = ""
+                }
                 place_visible_art(mut mut_state, rt, mut h)
                 need_render = false
             }
@@ -1380,37 +1465,92 @@ pub fn run_tui() -> u8 needs {
                     .Mouse { kind: mk, button: btn, col: mc, row: mr, .. } => {
                         mut_state.now_ns = wake_now
                         let prev_status = mut_state.status_msg.clone()
-                        if !mut_state.help_open && !mut_state.tag_open && !mut_state.search_focus && (mk == terminal.MOUSE_SCROLL_UP || mk == terminal.MOUSE_SCROLL_DOWN) {
-                            if map_terminal_event(mut_state, ev) is .Some(mmsg) {
-                                let act = handle_msg(mut mut_state, move mmsg)
-                                if act is .Redraw { need_render = true }
+                        let tag_mouse_handled = false
+                        if mut_state.tag_open {
+                            if mk == terminal.MOUSE_PRESS && btn == 0u8 {
+                                if hit_tag_field_pos(rt.view.decl, rt.laid, mut_state, mc.to_i16(), mr.to_i16()) is .Some((f, pos)) {
+                                    let is_dbl = mut_state.tag_last_click_field == f
+                                        && mut_state.tag_last_click_ns > 0u64
+                                        && wake_now >= mut_state.tag_last_click_ns
+                                        && (wake_now - mut_state.tag_last_click_ns) <= 400_000_000u64
+                                    mut_state.tag_field = f
+                                    mut_state.tag_last_click_field = f
+                                    mut_state.tag_last_click_ns = wake_now
+                                    if is_dbl {
+                                        let _ = tag_select_all(mut mut_state)
+                                        mut_state.tag_dragging = false
+                                        let sel = tag_selected_text(mut_state)
+                                        if sel.len() > 0u64 {
+                                            mut_state.pending_clip = sel
+                                            mut_state.status_msg = "✓ Copied"
+                                        }
+                                    } else {
+                                        mut_state.tag_cursor = pos
+                                        mut_state.tag_sel_anchor = pos
+                                        mut_state.tag_dragging = true
+                                    }
+                                    need_render = true
+                                    tag_mouse_handled = true
+                                }
+                            } else if mk == terminal.MOUSE_DRAG && mut_state.tag_dragging {
+                                if drag_tag_field_pos(rt.view.decl, rt.laid, mut_state, mc.to_i16()) is .Some(pos) {
+                                    if pos != mut_state.tag_cursor {
+                                        mut_state.tag_cursor = pos
+                                        need_render = true
+                                    }
+                                }
+                                tag_mouse_handled = true
+                            } else if mk == terminal.MOUSE_RELEASE && mut_state.tag_dragging {
+                                mut_state.tag_dragging = false
+                                let sel = tag_selected_text(mut_state)
+                                if sel.len() > 0u64 {
+                                    mut_state.pending_clip = sel
+                                    mut_state.status_msg = "✓ Copied"
+                                    need_render = true
+                                }
+                                tag_mouse_handled = true
                             }
                         }
-                        if rt.route_event(ev) is .Some(ix) {
-                            if rt.msg_at(ix) is .Some(cmsg) {
-                                let act = handle_msg(mut mut_state, move cmsg)
-                                if act is .Quit { quit = true }
-                                if act is .Redraw { need_render = true }
+                        if !tag_mouse_handled {
+                            if !mut_state.help_open && !mut_state.tag_open && !mut_state.search_focus && (mk == terminal.MOUSE_SCROLL_UP || mk == terminal.MOUSE_SCROLL_DOWN) {
+                                if mut_state.view == ViewTab.Settings && !is_search_active(mut_state) {
+                                    if hit_eq_fader_index(rt.view.decl, rt.laid, mc.to_i16(), mr.to_i16()) is .Some(fi) {
+                                        mut_state.eq_sel = fi
+                                        let delta = if mk == terminal.MOUSE_SCROLL_UP { 1 } else { -1 }
+                                        let act = handle_msg(mut mut_state, Msg.EqStepFader { delta })
+                                        if act is .Redraw { need_render = true }
+                                    }
+                                } else if map_terminal_event(mut_state, ev) is .Some(mmsg) {
+                                    let act = handle_msg(mut mut_state, move mmsg)
+                                    if act is .Redraw { need_render = true }
+                                }
                             }
-                        } else if !mut_state.help_open && !mut_state.tag_open && !mut_state.search_focus && mk == terminal.MOUSE_PRESS && btn == 2u8 {
-                            if hit_track_row_index(rt.view.decl, rt.laid, mut_state, mc.to_i16(), mr.to_i16()) is .Some(row_idx) {
-                                let act = handle_msg(mut mut_state, Msg.OpenTagEditor { index: row_idx })
-                                if act is .Redraw { need_render = true }
-                            }
-                        } else if !mut_state.help_open && !mut_state.tag_open && !mut_state.search_focus && mk == terminal.MOUSE_PRESS && btn == 0u8 {
-                            if mut_state.view == ViewTab.Settings && !is_search_active(mut_state) && hit_eq_fader(rt.view.decl, rt.laid, mc.to_i16(), mr.to_i16()) is .Some(emsg) {
-                                let act = handle_msg(mut mut_state, move emsg)
-                                if act is .Redraw { need_render = true }
-                            } else if hit_vol_bar(rt.view.decl, rt.laid, mc.to_i16(), mr.to_i16()) is .Some(vmsg) {
-                                let act = handle_msg(mut mut_state, move vmsg)
-                                if act is .Redraw { need_render = true }
-                            } else if hit_wave_seek(rt.view.decl, rt.laid, mut_state, mc.to_i16(), mr.to_i16()) is .Some(smsg) {
-                                let act = handle_msg(mut mut_state, move smsg)
-                                if act is .Redraw { need_render = true }
-                            } else if hit_fieldset_msg(rt.view.decl, rt.laid, mut_state, mc.to_i16(), mr.to_i16()) is .Some(fmsg) {
-                                let act = handle_msg(mut mut_state, move fmsg)
-                                if act is .Quit { quit = true }
-                                if act is .Redraw { need_render = true }
+                            if rt.route_event(ev) is .Some(ix) {
+                                if rt.msg_at(ix) is .Some(cmsg) {
+                                    let act = handle_msg(mut mut_state, move cmsg)
+                                    if act is .Quit { quit = true }
+                                    if act is .Redraw { need_render = true }
+                                }
+                            } else if !mut_state.help_open && !mut_state.tag_open && !mut_state.search_focus && mk == terminal.MOUSE_PRESS && btn == 2u8 {
+                                if hit_track_row_index(rt.view.decl, rt.laid, mut_state, mc.to_i16(), mr.to_i16()) is .Some(row_idx) {
+                                    let act = handle_msg(mut mut_state, Msg.OpenTagEditor { index: row_idx })
+                                    if act is .Redraw { need_render = true }
+                                }
+                            } else if !mut_state.help_open && !mut_state.tag_open && !mut_state.search_focus && mk == terminal.MOUSE_PRESS && btn == 0u8 {
+                                if mut_state.view == ViewTab.Settings && !is_search_active(mut_state) && hit_eq_fader(rt.view.decl, rt.laid, mc.to_i16(), mr.to_i16()) is .Some(emsg) {
+                                    let act = handle_msg(mut mut_state, move emsg)
+                                    if act is .Redraw { need_render = true }
+                                } else if hit_vol_bar(rt.view.decl, rt.laid, mc.to_i16(), mr.to_i16()) is .Some(vmsg) {
+                                    let act = handle_msg(mut mut_state, move vmsg)
+                                    if act is .Redraw { need_render = true }
+                                } else if hit_wave_seek(rt.view.decl, rt.laid, mut_state, mc.to_i16(), mr.to_i16()) is .Some(smsg) {
+                                    let act = handle_msg(mut mut_state, move smsg)
+                                    if act is .Redraw { need_render = true }
+                                } else if hit_fieldset_msg(rt.view.decl, rt.laid, mut_state, mc.to_i16(), mr.to_i16()) is .Some(fmsg) {
+                                    let act = handle_msg(mut mut_state, move fmsg)
+                                    if act is .Quit { quit = true }
+                                    if act is .Redraw { need_render = true }
+                                }
                             }
                         }
                         if mut_state.status_msg.len() > 0u64 && mut_state.status_msg != prev_status {

@@ -1,0 +1,578 @@
+namespace evocollect
+
+// ---- 6. watch (replaces evoshell/modules/watch/bin/watch-status) ----
+
+priv struct WatchFile {
+    name: str,
+    path: str,
+    rel: str,
+    size: u64,
+}
+
+priv struct WatchDir {
+    name: str,
+    path: str,
+    is_virtual: bool,
+    subdirs: Vec<WatchDir>,
+    files: Vec<WatchFile>,
+}
+
+priv fn watch_is_video(name: str) -> bool {
+    let l = ascii_lower(name)
+    l.ends_with(".mkv") || l.ends_with(".mp4") || l.ends_with(".avi")
+        || l.ends_with(".m4v") || l.ends_with(".mpg") || l.ends_with(".mpeg")
+        || l.ends_with(".mov") || l.ends_with(".webm") || l.ends_with(".wmv")
+}
+
+priv fn watch_strip_ext(name: str) -> str {
+    let i = name.len()
+    while i > 0u64 {
+        i -= 1u64
+        if name.byte(i) == 46u8 {
+            let v: view str = name[0u64..i]
+            return v.to_owned()
+        }
+        if name.byte(i) == 47u8 { break }
+    }
+    name.clone()
+}
+
+priv fn watch_basename(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == 47u8 {
+            let v: view str = path[(i + 1u64)..path.len()]
+            return v.to_owned()
+        }
+    }
+    path.clone()
+}
+
+priv fn is_ascii_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+/// Natural sort comparator (digit runs compared numerically, text ASCII-lowercased).
+pub fn natural_cmp(a: str, b: str) -> i32 {
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    let la = a.len()
+    let lb = b.len()
+    while ia < la && ib < lb {
+        let ca = a.byte(ia)
+        let cb = b.byte(ib)
+        let da = is_ascii_digit(ca)
+        let db = is_ascii_digit(cb)
+        if da && db {
+            let na: u64 = 0u64
+            while ia < la && is_ascii_digit(a.byte(ia)) {
+                na = na * 10u64 + (a.byte(ia) - 48u8).to_u64()
+                ia += 1u64
+            }
+            let nb: u64 = 0u64
+            while ib < lb && is_ascii_digit(b.byte(ib)) {
+                nb = nb * 10u64 + (b.byte(ib) - 48u8).to_u64()
+                ib += 1u64
+            }
+            if na < nb { return -1 }
+            if na > nb { return 1 }
+        } else {
+            let la_c = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+            let lb_c = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+            if la_c < lb_c { return -1 }
+            if la_c > lb_c { return 1 }
+            ia += 1u64
+            ib += 1u64
+        }
+    }
+    if ia < la { 1 } else if ib < lb { -1 } else { 0 }
+}
+
+/// Detects S01E02 or 1x02 season numbers in a filename.
+priv fn watch_detect_season(name: str) -> Option<i64> {
+    let n = name.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c = name.byte(i)
+        // S\d{1,2}E\d{1,3}
+        if (c == 83u8 || c == 115u8) && i + 3u64 < n && is_ascii_digit(name.byte(i + 1u64)) {
+            let j = i + 1u64
+            let snum: i64 = 0
+            let sd: u64 = 0u64
+            while j < n && sd < 2u64 && is_ascii_digit(name.byte(j)) {
+                snum = snum * 10 + (name.byte(j) - 48u8).to_i64()
+                j += 1u64
+                sd += 1u64
+            }
+            if j + 1u64 < n && (name.byte(j) == 69u8 || name.byte(j) == 101u8) && is_ascii_digit(name.byte(j + 1u64)) {
+                return .Some(snum)
+            }
+        }
+        // \d{1,2}x\d{1,3}
+        if is_ascii_digit(c) && (i == 0u64 || !is_ascii_digit(name.byte(i - 1u64))) {
+            let j = i
+            let snum: i64 = 0
+            let sd: u64 = 0u64
+            while j < n && sd < 2u64 && is_ascii_digit(name.byte(j)) {
+                snum = snum * 10 + (name.byte(j) - 48u8).to_i64()
+                j += 1u64
+                sd += 1u64
+            }
+            if j + 1u64 < n && (name.byte(j) == 120u8 || name.byte(j) == 88u8) && is_ascii_digit(name.byte(j + 1u64)) {
+                return .Some(snum)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn watch_thumb_key(rel_path: str, size: u64) -> str {
+    let raw = "${rel_path}|${size}"
+    let b: [u8] = raw
+    "${sha256_hex(b)}.jpg"
+}
+
+priv fn watch_walk_videos(dir: str, rel_base: str, prefix: str, mut out: Vec<WatchFile>) needs { std.sys.Fs, sys.SysHost } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for i in 0u64..entries.len() {
+        let nm = entries[i].name
+        if nm.len() == 0u64 || nm.starts_with(".") { continue }
+        let full = "${dir}/${nm}"
+        let st = sys.stat_meta(full, true)
+        let rel = if rel_base.len() > 0u64 { "${rel_base}/${nm}" } else { nm.clone() }
+        if sys.is_dir(st) {
+            watch_walk_videos(full, rel, prefix, mut out)
+        } else if sys.is_regular_file(st) && watch_is_video(nm) {
+            out.push(WatchFile {
+                name: watch_strip_ext(nm),
+                path: "${prefix}/${rel}",
+                rel,
+                size: st.size,
+            })
+        }
+    }
+}
+
+priv fn watch_resolve_local(watch_root: str, raw: str) -> Option<str> {
+    let s = raw.clone()
+    let sub = ""
+    let root_pref = "${watch_root}/"
+    if s.starts_with(root_pref) {
+        let v: view str = s[root_pref.len()..s.len()]
+        sub = v.to_owned()
+    } else {
+        while s.len() > 0u64 && s.byte(0u64) == 47u8 {
+            let v: view str = s[1u64..s.len()]
+            s = v.to_owned()
+        }
+        if s.starts_with("Videos/") {
+            let v: view str = s[7u64..s.len()]
+            sub = v.to_owned()
+        } else {
+            return .None
+        }
+    }
+    if sub.len() == 0u64 { return .None }
+    let wrapped = "/${sub}/"
+    if wrapped.contains("/../") || wrapped.contains("/./") { return .None }
+    if sub != "TV" && !sub.starts_with("TV/") && sub != "Films" && !sub.starts_with("Films/") {
+        return .None
+    }
+    .Some("${watch_root}/${sub}")
+}
+
+priv fn watch_add_tv_item(mut root: WatchDir, item: WatchFile) {
+    let parts = item.rel.split("/")
+    let clean: Vec<str> = []
+    for i in 0u64..parts.len() {
+        if parts[i].len() > 0u64 { clean.push(parts[i].clone()) }
+    }
+    if clean.len() == 0u64 { return }
+    let show_name = if clean.len() == 1u64 { "TV" } else { clean[0u64].clone() }
+    let show_path = if clean.len() == 1u64 { "Videos/TV" } else { "Videos/TV/${show_name}" }
+    let start_idx: u64 = if clean.len() == 1u64 { 0u64 } else { 1u64 }
+
+    let si: i64 = -1
+    for i in 0u64..root.subdirs.len() {
+        if root.subdirs[i].name == show_name { si = i.to_i64(); break }
+    }
+    if si < 0 {
+        si = root.subdirs.len().to_i64()
+        root.subdirs.push(WatchDir { name: show_name, path: show_path.clone(), is_virtual: false, subdirs: [], files: [] })
+    }
+    let sub_parts: Vec<str> = []
+    for k in start_idx..(clean.len() - 1u64) {
+        sub_parts.push(clean[k].clone())
+    }
+    let leaf = WatchFile {
+        name: watch_strip_ext(clean[clean.len() - 1u64]),
+        path: item.path.clone(),
+        rel: item.rel.clone(),
+        size: item.size,
+    }
+    let show_dir = root.subdirs[si.to_u64()].clone()
+    watch_insert_nested(mut show_dir, sub_parts, 0u64, leaf)
+    root.subdirs[si.to_u64()] = show_dir
+}
+
+priv fn watch_insert_nested(mut node: WatchDir, parts: Vec<str>, idx: u64, leaf: WatchFile) {
+    if idx >= parts.len() {
+        node.files.push(leaf.clone())
+        return
+    }
+    let seg = parts[idx]
+    let ci: i64 = -1
+    for i in 0u64..node.subdirs.len() {
+        if node.subdirs[i].name == seg { ci = i.to_i64(); break }
+    }
+    if ci < 0 {
+        ci = node.subdirs.len().to_i64()
+        node.subdirs.push(WatchDir {
+            name: seg.clone(),
+            path: "${node.path}/${seg}",
+            is_virtual: false,
+            subdirs: [],
+            files: [],
+        })
+    }
+    let child = node.subdirs[ci.to_u64()].clone()
+    watch_insert_nested(mut child, parts, idx + 1u64, leaf)
+    node.subdirs[ci.to_u64()] = child
+}
+
+priv fn sort_watch_files(mut list: Vec<WatchFile>) {
+    let n = list.len()
+    if n <= 1u64 { return }
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 && natural_cmp(list[j - 1u64].name, list[j].name) > 0 {
+            let a = list[j - 1u64].clone()
+            let b = list[j].clone()
+            list[j - 1u64] = b
+            list[j] = a
+            j -= 1u64
+        }
+    }
+}
+
+priv fn sort_watch_dirs(mut list: Vec<WatchDir>) {
+    let n = list.len()
+    if n <= 1u64 { return }
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 && natural_cmp(list[j - 1u64].name, list[j].name) > 0 {
+            let a = list[j - 1u64].clone()
+            let b = list[j].clone()
+            list[j - 1u64] = b
+            list[j] = a
+            j -= 1u64
+        }
+    }
+}
+
+priv fn watch_finalize_dir(mut node: WatchDir) {
+    for i in 0u64..node.subdirs.len() {
+        let child = node.subdirs[i].clone()
+        watch_finalize_dir(mut child)
+        node.subdirs[i] = child
+    }
+    // Virtual season grouping when >= 2 distinct seasons exist directly in node.files
+    let season_nums: Vec<i64> = []
+    let season_files: Vec<Vec<WatchFile>> = []
+    let leftover: Vec<WatchFile> = []
+    for i in 0u64..node.files.len() {
+        let f = node.files[i].clone()
+        match watch_detect_season(f.name) {
+            .Some(sn) => {
+                let gi: i64 = -1
+                for k in 0u64..season_nums.len() {
+                    if season_nums[k] == sn { gi = k.to_i64(); break }
+                }
+                if gi < 0 {
+                    season_nums.push(sn)
+                    let grp: Vec<WatchFile> = [f]
+                    season_files.push(grp)
+                } else {
+                    let grp = season_files[gi.to_u64()].clone()
+                    grp.push(f)
+                    season_files[gi.to_u64()] = grp
+                }
+            },
+            .None => leftover.push(f),
+        }
+    }
+    if season_nums.len() >= 2u64 {
+        for k in 0u64..season_nums.len() {
+            let sfiles = season_files[k].clone()
+            sort_watch_files(mut sfiles)
+            node.subdirs.push(WatchDir {
+                name: "Season ${season_nums[k]}",
+                path: node.path.clone(),
+                is_virtual: true,
+                subdirs: [],
+                files: sfiles,
+            })
+        }
+        node.files = leftover
+    }
+    sort_watch_dirs(mut node.subdirs)
+    sort_watch_files(mut node.files)
+}
+
+priv fn watch_emit_dir(mut out: std.bytes.Bytes, d: WatchDir, thumbs_dir: str, thumbs_set: Set<str>) {
+    out.push_str("{\"name\":")
+    out.push_str(j_esc(d.name))
+    out.push_str(",\"kind\":\"dir\",\"path\":")
+    out.push_str(j_esc(d.path))
+    out.push_str(",\"virtual\":")
+    out.push_str(if d.is_virtual { "true" } else { "false" })
+    out.push_str(",\"entries\":[")
+    let first = true
+    for i in 0u64..d.subdirs.len() {
+        if !first { out.push_byte(44u8) }
+        first = false
+        watch_emit_dir(mut out, d.subdirs[i], thumbs_dir, thumbs_set)
+    }
+    for i in 0u64..d.files.len() {
+        if !first { out.push_byte(44u8) }
+        first = false
+        let f = d.files[i]
+        out.push_str("{\"name\":")
+        out.push_str(j_esc(f.name))
+        out.push_str(",\"kind\":\"file\",\"path\":")
+        out.push_str(j_esc(f.path.clone()))
+        out.push_str(",\"size\":")
+        out.push_u64(f.size)
+        if thumbs_dir.len() > 0u64 {
+            let tk = watch_thumb_key(f.path, f.size)
+            if thumbs_set.contains(tk) {
+                out.push_str(",\"thumb\":")
+                out.push_str(j_esc("${thumbs_dir}/${tk}"))
+            }
+        }
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+}
+
+priv fn watch_build_list_json(watch_root: str, cache_dir: str) -> str needs { std.sys.Fs, sys.SysHost } {
+    if !sys.is_dir(sys.stat_meta(watch_root, true)) {
+        return "{\"ok\":false,\"error\":${j_esc("Videos folder not mounted (${watch_root})")},\"tv\":[],\"films\":[],\"tvCount\":0,\"filmCount\":0}"
+    }
+    let thumbs_dir = "${cache_dir}/thumbs"
+    let thumbs_set = Set.new<str>()
+    let t_list: Vec<std.sys.DirEntry> = std.sys.Fs.list(thumbs_dir) catch { std.sys.IoError { .. } => [] }
+    for i in 0u64..t_list.len() {
+        let nm = t_list[i].name
+        if nm.ends_with(".jpg") { let _ = thumbs_set.insert(nm.clone()) }
+    }
+
+    let tv_items: Vec<WatchFile> = []
+    if sys.is_dir(sys.stat_meta("${watch_root}/TV", true)) {
+        watch_walk_videos("${watch_root}/TV", "", "Videos/TV", mut tv_items)
+    }
+    let film_items: Vec<WatchFile> = []
+    if sys.is_dir(sys.stat_meta("${watch_root}/Films", true)) {
+        watch_walk_videos("${watch_root}/Films", "", "Videos/Films", mut film_items)
+    }
+
+    let tv_root = WatchDir { name: "TV", path: "Videos/TV", is_virtual: false, subdirs: [], files: [] }
+    for i in 0u64..tv_items.len() {
+        watch_add_tv_item(mut tv_root, tv_items[i].clone())
+    }
+    watch_finalize_dir(mut tv_root)
+
+    // Sort films by rel path (case-insensitive)
+    if film_items.len() > 1u64 {
+        for i in 1u64..film_items.len() {
+            let j = i
+            while j > 0u64 && ascii_lower(film_items[j - 1u64].rel) > ascii_lower(film_items[j].rel) {
+                let a = film_items[j - 1u64].clone()
+                let b = film_items[j].clone()
+                film_items[j - 1u64] = b
+                film_items[j] = a
+                j -= 1u64
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(65536u64)
+    out.push_str("{\"ok\":true,\"error\":\"\",\"tv\":[")
+    for i in 0u64..tv_root.subdirs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        watch_emit_dir(mut out, tv_root.subdirs[i], thumbs_dir, thumbs_set)
+    }
+    out.push_str("],\"films\":[")
+    for i in 0u64..film_items.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let f = film_items[i]
+        let disp = watch_strip_ext(f.rel)
+        out.push_str("{\"name\":")
+        out.push_str(j_esc(disp))
+        out.push_str(",\"path\":")
+        out.push_str(j_esc(f.path.clone()))
+        out.push_str(",\"size\":")
+        out.push_u64(f.size)
+        let tk = watch_thumb_key(f.path, f.size)
+        if thumbs_set.contains(tk) {
+            out.push_str(",\"thumb\":")
+            out.push_str(j_esc("${thumbs_dir}/${tk}"))
+        }
+        out.push_byte(125u8)
+    }
+    out.push_str("],\"tvCount\":")
+    out.push_u64(tv_items.len())
+    out.push_str(",\"filmCount\":")
+    out.push_u64(film_items.len())
+    out.push_byte(125u8)
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"encode\",\"tv\":[],\"films\":[],\"tvCount\":0,\"filmCount\":0}" }
+}
+
+priv fn watch_make_thumb(local_file: str, out_path: str) -> bool needs { std.sys.Fs, std.sys.Process, sys.SysHost } {
+    let tmp = "${out_path}.tmp.${sys.getpid()}"
+    let (ok, _) = capture_cmd("ffmpegthumbnailer", ["-i", local_file.clone(), "-o", tmp.clone(), "-s", "160", "-q", "7", "-t", "15%"], 1024u64, 12000u64)
+    if ok && sys.stat_meta(tmp, false).size > 0u64 {
+        let _ = sys.chmod_file(tmp, 384u32)
+        if try { std.sys.Fs.rename(tmp.clone(), out_path)?; true } catch { std.sys.IoError { .. } => false } {
+            return true
+        }
+    }
+    let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+    false
+}
+
+pub fn run_watch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sys.SysHost } {
+    let home = std.sys.Env.var("HOME") ?? "/home/seb"
+    let watch_root = std.sys.Env.var("WATCH_ROOT") ?? "/mnt/external/Videos"
+    let xdg_state = std.sys.Env.var("XDG_STATE_HOME") ?? "${home}/.local/state"
+    let xdg_cache = std.sys.Env.var("XDG_CACHE_HOME") ?? "${home}/.cache"
+    let state_dir = std.sys.Env.var("WATCH_STATE") ?? "${xdg_state}/evo-watch"
+    let cache_dir = std.sys.Env.var("WATCH_CACHE") ?? "${xdg_cache}/evo-watch"
+
+    let _ = try { std.sys.Fs.make_dir_all(state_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.make_dir_all("${cache_dir}/thumbs")?; true } catch { std.sys.IoError { .. } => false }
+    let _ = sys.chmod_file(state_dir, 448u32)
+    let _ = sys.chmod_file(cache_dir, 448u32)
+
+    let sub = if args.len() > 0u64 { args[0u64] } else { "list" }
+    if sub == "list" || sub == "popup" {
+        println_out(watch_build_list_json(watch_root, cache_dir))
+        return 0u8
+    }
+    if sub == "play" {
+        let p = if args.len() > 1u64 { args[1u64] } else { "" }
+        let .Some(local_f) = watch_resolve_local(watch_root, p) else {
+            std.sys.Stdio.eprintln("invalid watch path")
+            return 1u8
+        }
+        if !sys.is_regular_file(sys.stat_meta(local_f, true)) {
+            std.sys.Stdio.eprintln("file not found: ${local_f}")
+            return 1u8
+        }
+        let title = watch_basename(local_f)
+        proc.spawn_detached("mpv", ["--force-window=yes", "--title=${title}", "--", local_f])
+        return 0u8
+    }
+    if sub == "play-folder" {
+        let f_raw = if args.len() > 1u64 { args[1u64].clone() } else { "" }
+        while f_raw.len() > 0u64 && f_raw.byte(f_raw.len() - 1u64) == 47u8 {
+            let v: view str = f_raw[0u64..(f_raw.len() - 1u64)]
+            f_raw = v.to_owned()
+        }
+        let .Some(local_d) = watch_resolve_local(watch_root, f_raw) else {
+            std.sys.Stdio.eprintln("invalid watch folder")
+            return 1u8
+        }
+        if !sys.is_dir(sys.stat_meta(local_d, true)) {
+            std.sys.Stdio.eprintln("folder not found: ${local_d}")
+            return 1u8
+        }
+        let items: Vec<WatchFile> = []
+        watch_walk_videos(local_d, "", local_d, mut items)
+        if items.len() == 0u64 { return 1u8 }
+        // Natural sort by full path
+        for i in 1u64..items.len() {
+            let j = i
+            while j > 0u64 && natural_cmp(items[j - 1u64].path, items[j].path) > 0 {
+                let a = items[j - 1u64].clone()
+                let b = items[j].clone()
+                items[j - 1u64] = b
+                items[j] = a
+                j -= 1u64
+            }
+        }
+        let pl_b = std.bytes.Bytes.with_capacity(items.len() * 64u64)
+        for i in 0u64..items.len() {
+            pl_b.push_str(items[i].path)
+            pl_b.push_byte(10u8)
+        }
+        let playlist = "${state_dir}/playlist.m3u"
+        let _ = atomic_write_bytes(playlist.clone(), pl_b.view_of(), 384u32)
+        let title = watch_basename(local_d)
+        proc.spawn_detached("mpv", ["--force-window=yes", "--title=${title}", "--playlist=${playlist}"])
+        return 0u8
+    }
+    if sub == "warm-thumbs" {
+        if !sys.is_dir(sys.stat_meta(watch_root, true)) { return 0u8 }
+        let lim_arg = if args.len() > 1u64 { args[1u64] } else { "40" }
+        let limit: u64 = if lim_arg == "--all" { 2000u64 } else {
+            let n = parse_i64_loose(lim_arg)
+            if n > 0 { n.to_u64() } else { 40u64 }
+        }
+        let lk_opt = sys.FileLock.acquire("${state_dir}/warm-thumbs.lock", true)
+        let .Some(lk) = move lk_opt else { return 0u8 }
+        defer lk.release()
+
+        let thumbs_dir = "${cache_dir}/thumbs"
+        let existing = Set.new<str>()
+        let t_list: Vec<std.sys.DirEntry> = std.sys.Fs.list(thumbs_dir) catch { std.sys.IoError { .. } => [] }
+        for i in 0u64..t_list.len() { let _ = existing.insert(t_list[i].name.clone()) }
+
+        let all_files: Vec<WatchFile> = []
+        if sys.is_dir(sys.stat_meta("${watch_root}/Films", true)) {
+            watch_walk_videos("${watch_root}/Films", "", "Videos/Films", mut all_files)
+        }
+        if sys.is_dir(sys.stat_meta("${watch_root}/TV", true)) {
+            watch_walk_videos("${watch_root}/TV", "", "Videos/TV", mut all_files)
+        }
+        let done: u64 = 0u64
+        for i in 0u64..all_files.len() {
+            if done >= limit { break }
+            let f = all_files[i]
+            let key = watch_thumb_key(f.path.clone(), f.size)
+            if existing.contains(key) { continue }
+            if watch_resolve_local(watch_root, f.path) is .Some(local_f) {
+                let _ = watch_make_thumb(local_f, "${thumbs_dir}/${key}")
+                done += 1u64
+            }
+        }
+        let lib_json = watch_build_list_json(watch_root, cache_dir)
+        if lib_json.len() > 0u64 {
+            let _ = atomic_write_text("${cache_dir}/library.json", "${lib_json}\n", 384u32)
+        }
+        return 0u8
+    }
+    if sub == "thumb" {
+        let p = if args.len() > 1u64 { args[1u64] } else { "" }
+        let .Some(local_f) = watch_resolve_local(watch_root, p.clone()) else { return 1u8 }
+        let st = sys.stat_meta(local_f, true)
+        if !sys.is_regular_file(st) { return 1u8 }
+        let sz = if args.len() > 2u64 && parse_i64_loose(args[2u64]) > 0 { parse_i64_loose(args[2u64]).to_u64() } else { st.size }
+        let rel = if p.starts_with("${watch_root}/") {
+            let v: view str = p[(watch_root.len() + 1u64)..p.len()]
+            "Videos/${v.to_owned()}"
+        } else {
+            p
+        }
+        let out_p = "${cache_dir}/thumbs/${watch_thumb_key(rel, sz)}"
+        if sys.stat_meta(out_p, false).size > 0u64 || watch_make_thumb(local_f, out_p.clone()) {
+            println_out(out_p)
+            return 0u8
+        }
+        return 1u8
+    }
+    std.sys.Stdio.eprintln("usage: evocollect watch list|play|play-folder|thumb|warm-thumbs")
+    1u8
+}

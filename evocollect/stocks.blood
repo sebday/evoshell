@@ -1,0 +1,539 @@
+namespace evocollect
+
+// ---- 7. btc & spcx (replaces btc-status, spcx-status, kraken-sign, stocks/common.sh) ----
+
+priv struct StockBar {
+    date: str,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+}
+
+priv fn fmt_usd_price(p: f64) -> str {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    b.push_byte(36u8) // '$'
+    if p >= 10000.0 {
+        let rounded = (p + 0.5).to_i64()
+        b.push_str(fmt_commas_i64(rounded))
+    } else {
+        b.push_str(fmt_f64_fixed(p, 2u8))
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "$0" }
+}
+
+priv fn fmt_signed_pct2(p: f64) -> str {
+    let s = fmt_f64_fixed(p, 2u8)
+    if s.starts_with("-") { s } else { "+${s}" }
+}
+
+priv fn stocks_cache_dir(paths: config.Paths) -> str needs { std.sys.Env } {
+    std.sys.Env.var("EVO_BAR_CACHE_DIR") ?? "${paths.cache_dir}/stocks/bar"
+}
+
+priv fn stocks_read_cache(cache_dir: str, key: str, ttl: i64) -> Option<str> needs { std.sys.Fs, std.sys.Clock, sys.SysHost } {
+    let p = "${cache_dir}/${key}.json"
+    let st = sys.stat_meta(p, false)
+    if !sys.is_regular_file(st) || st.size == 0u64 || st.size > 65536u64 { return .None }
+    if (now_epoch_sec() - st.mtime) >= ttl { return .None }
+    read_text_opt(p)
+}
+
+priv fn stocks_load_history(path: str) -> Vec<StockBar> needs { std.sys.Fs } {
+    let out: Vec<StockBar> = []
+    let raw = read_text_opt(path) ?? ""
+    if raw.len() == 0u64 { return out }
+    let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(raw)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = d_opt else { return out }
+    let root = doc.root()
+    if !root.is_array() { return out }
+    let it = root.elems()
+    while it.next(root) is .Some(item) {
+        let dt = j_str(item, "date")
+        if dt.len() == 0u64 { continue }
+        let cl = j_f64(item, "close")
+        let val = if cl != 0.0 { cl } else { j_f64(item, "value") }
+        let op = j_f64(item, "open")
+        let hi = j_f64(item, "high")
+        let lo = j_f64(item, "low")
+        out.push(StockBar {
+            date: dt,
+            open: if op != 0.0 { op } else { val },
+            high: if hi != 0.0 { hi } else { val },
+            low: if lo != 0.0 { lo } else { val },
+            close: val,
+        })
+    }
+    out
+}
+
+priv fn stocks_merge_and_save_history(path: str, incoming: Vec<StockBar>, keep: u64) -> Vec<StockBar> needs { std.sys.Fs, sys.SysHost } {
+    let by_date = Map.new<str, StockBar>()
+    let prev = stocks_load_history(path.clone())
+    for i in 0u64..prev.len() {
+        by_date.insert(prev[i].date.clone(), prev[i].clone())
+    }
+    for i in 0u64..incoming.len() {
+        if incoming[i].date.len() > 0u64 {
+            by_date.insert(incoming[i].date.clone(), incoming[i].clone())
+        }
+    }
+    let merged: Vec<StockBar> = []
+    let ks = by_date.keys_view()
+    for i in 0u64..ks.len {
+        if by_date.lookup(ks[i]) is .Some(bar) {
+            merged.push(bar)
+        }
+    }
+    // Sort by ISO date string ascending
+    for i in 1u64..merged.len() {
+        let j = i
+        while j > 0u64 && merged[j - 1u64].date > merged[j].date {
+            let a = merged[j - 1u64].clone()
+            let b = merged[j].clone()
+            merged[j - 1u64] = b
+            merged[j] = a
+            j -= 1u64
+        }
+    }
+    let trimmed: Vec<StockBar> = []
+    let start = if merged.len() > keep { merged.len() - keep } else { 0u64 }
+    for i in start..merged.len() {
+        trimmed.push(merged[i].clone())
+    }
+    let jb = stocks_bars_json(trimmed)
+    let _ = atomic_write_text(path, "${jb}\n", 384u32)
+    trimmed
+}
+
+priv fn stocks_bars_json(bars: Vec<StockBar>) -> str {
+    let b = std.bytes.Bytes.with_capacity(bars.len() * 80u64 + 4u64)
+    b.push_byte(91u8)
+    for i in 0u64..bars.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        let r = bars[i]
+        b.push_str("{\"date\":")
+        b.push_str(j_esc(r.date))
+        b.push_str(",\"open\":")
+        b.push_str(fmt_f64_fixed(r.open, 4u8))
+        b.push_str(",\"high\":")
+        b.push_str(fmt_f64_fixed(r.high, 4u8))
+        b.push_str(",\"low\":")
+        b.push_str(fmt_f64_fixed(r.low, 4u8))
+        b.push_str(",\"close\":")
+        b.push_str(fmt_f64_fixed(r.close, 4u8))
+        b.push_str(",\"value\":")
+        b.push_str(fmt_f64_fixed(r.close, 4u8))
+        b.push_byte(125u8)
+    }
+    b.push_byte(93u8)
+    try { b.to_str()? } catch { std.Malformed { .. } => "[]" }
+}
+
+priv fn stocks_period_json(bars: Vec<StockBar>) -> str {
+    if bars.len() == 0u64 { return "{}" }
+    let first = bars[0u64].close
+    let last = bars[bars.len() - 1u64].close
+    let min_v = first
+    let max_v = first
+    for i in 0u64..bars.len() {
+        let c = bars[i].close
+        if c < min_v { min_v = c }
+        if c > max_v { max_v = c }
+    }
+    let chg = if first != 0.0 { ((last - first) / first) * 100.0 } else { 0.0 }
+    "{\"days\":${bars.len()},\"high\":${fmt_f64_fixed(max_v, 4u8)},\"low\":${fmt_f64_fixed(min_v, 4u8)},\"changePct\":${fmt_f64_fixed(chg, 4u8)},\"start\":${fmt_f64_fixed(first, 4u8)},\"end\":${fmt_f64_fixed(last, 4u8)}}"
+}
+
+priv fn stocks_envelope(text: str, tooltip: str, detail: str, bars: str, source: str, quote: str, period: str, position: str) -> str {
+    "{\"text\":${j_esc(text)},\"tooltip\":${j_esc(tooltip)},\"detail\":${j_esc(detail)},\"bars\":${bars},\"source\":${j_esc(source)},\"quote\":${quote},\"period\":${period},\"position\":${position}}"
+}
+
+/// Pure-Blood Kraken HMAC-SHA512 request signer (replaces Python kraken-sign!).
+pub fn kraken_sign(secret_b64: str, nonce: str, postdata: str, api_path: str) -> Option<str> {
+    let .Some(key_bytes) = b64_decode(secret_b64) else { return .None }
+    let np = "${nonce}${postdata}"
+    let np_bytes: [u8] = np
+    let sha = std.crypto.sha256(np_bytes)
+    let msg = std.bytes.Bytes.with_capacity(api_path.len() + 32u64)
+    msg.push_str(api_path)
+    msg.push_bytes(sha)
+    let mac = std.crypto.hmac_sha512(key_bytes.view_of(), msg.view_of())
+    .Some(b64_encode(mac))
+}
+
+priv fn kraken_private_post(api_key: str, secret_b64: str, api_path: str, extra: str) -> Option<str> needs { std.sys.Clock, sys.SysHost } {
+    let nonce = "${now_epoch_ms()}"
+    let postdata = if extra.len() > 0u64 { "nonce=${nonce}&${extra}" } else { "nonce=${nonce}" }
+    let .Some(sig) = kraken_sign(secret_b64, nonce, postdata.clone(), api_path.clone()) else { return .None }
+    let headers: Vec<str> = [
+        "API-Key: ${api_key}",
+        "API-Sign: ${sig}",
+        "Content-Type: application/x-www-form-urlencoded",
+    ]
+    let resp = sys.http_request(true, "https://api.kraken.com${api_path}", headers, postdata, 15000u64, 0u32, 1048576u64)
+    if !resp.ok || resp.body.len() == 0u64 { return .None }
+    let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(resp.body)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = d_opt else { return .None }
+    if doc.root().get("error") is .Some(err_arr) {
+        if err_arr.is_array() {
+            let it = err_arr.elems()
+            if it.next(err_arr) is .Some(_) { return .None }
+        }
+    }
+    .Some(resp.body)
+}
+
+priv fn j_first_obj_val(node: std.json.DocNode) -> Option<std.json.DocNode> {
+    if !node.is_object() { return .None }
+    let it = node.fields()
+    match it.next(node) {
+        .Some(f) => .Some(f.value),
+        .None => .None,
+    }
+}
+
+priv fn j_arr_f64(node: std.json.DocNode, idx: u64) -> f64 {
+    if !node.is_array() { return 0.0 }
+    let it = node.elems()
+    let i: u64 = 0u64
+    while it.next(node) is .Some(el) {
+        if i == idx {
+            return match el.as_f64() {
+                .Some(f) => f,
+                .None => match el.as_i64() {
+                    .Some(n) => n.to_f64(),
+                    .None => match el.as_str() { .Some(s) => parse_f64_loose(s), .None => 0.0 },
+                },
+            }
+        }
+        i += 1u64
+    }
+    0.0
+}
+
+pub fn run_btc(days_arg: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, sys.SysHost } {
+    let paths = config.load_paths()
+    let days_i = parse_i64_loose(days_arg)
+    let days: u64 = if days_i < 1 { 30u64 } else if days_i > 90 { 90u64 } else { days_i.to_u64() }
+    let cdir = stocks_cache_dir(paths)
+    let ckey = "btc-${days}"
+    if stocks_read_cache(cdir.clone(), ckey.clone(), 60) is .Some(cached) {
+        println_out(cached.trim_view().to_owned())
+        return 0u8
+    }
+    let hist_path = "${paths.cache_dir}/bar-history/btc-history.json"
+    let tick_resp = sys.http_request(false, "https://api.kraken.com/0/public/Ticker?pair=XBTUSD", ["Accept: application/json"], "", 8000u64, 0u32, 1048576u64)
+    let last: f64 = 0.0
+    let open24: f64 = 0.0
+    let high24: f64 = 0.0
+    let low24: f64 = 0.0
+    let vol24: f64 = 0.0
+    let have_tick = false
+    if tick_resp.ok {
+        let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(tick_resp.body)?) } catch { std.json.Bad { .. } => .None }
+        if d_opt is .Some(doc) {
+            if doc.root().get("result") is .Some(res) {
+                if j_first_obj_val(res) is .Some(ent) {
+                    if ent.get("c") is .Some(cn) { last = j_arr_f64(cn, 0u64) }
+                    open24 = j_f64(ent, "o")
+                    if open24 == 0.0 { open24 = last }
+                    if ent.get("h") is .Some(hn) { high24 = j_arr_f64(hn, 0u64) } else { high24 = last }
+                    if ent.get("l") is .Some(ln) { low24 = j_arr_f64(ln, 0u64) } else { low24 = last }
+                    if ent.get("v") is .Some(vn) { vol24 = j_arr_f64(vn, 0u64) }
+                    if last > 0.0 { have_tick = true }
+                }
+            }
+        }
+    }
+    if !have_tick {
+        let hist = stocks_load_history(hist_path)
+        let slice_h: Vec<StockBar> = []
+        let st = if hist.len() > days { hist.len() - days } else { 0u64 }
+        for i in st..hist.len() { slice_h.push(hist[i].clone()) }
+        println_out(stocks_envelope("₿ —", "Kraken ticker unavailable", "", stocks_bars_json(slice_h), "Kraken", "{}", stocks_period_json(slice_h), "{}"))
+        return 0u8
+    }
+
+    let incoming: Vec<StockBar> = []
+    let ohlc_resp = sys.http_request(false, "https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=1440", ["Accept: application/json"], "", 10000u64, 0u32, 1048576u64)
+    if ohlc_resp.ok {
+        let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(ohlc_resp.body)?) } catch { std.json.Bad { .. } => .None }
+        if d_opt is .Some(doc) {
+            if doc.root().get("result") is .Some(res) {
+                if j_first_obj_val(res) is .Some(arr) {
+                    if arr.is_array() {
+                        let it = arr.elems()
+                        while it.next(arr) is .Some(row) {
+                            let ts = j_arr_f64(row, 0u64).to_i64()
+                            if ts > 0 {
+                                incoming.push(StockBar {
+                                    date: utc_ymd_str(ts),
+                                    open: j_arr_f64(row, 1u64),
+                                    high: j_arr_f64(row, 2u64),
+                                    low: j_arr_f64(row, 3u64),
+                                    close: j_arr_f64(row, 4u64),
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    incoming.push(StockBar { date: utc_ymd_str(now_epoch_sec()), open: open24, high: high24, low: low24, close: last })
+    let merged = stocks_merge_and_save_history(hist_path, incoming, 90u64)
+    let win: Vec<StockBar> = []
+    let start_i = if merged.len() > days { merged.len() - days } else { 0u64 }
+    for i in start_i..merged.len() { win.push(merged[i].clone()) }
+    let bars_j = stocks_bars_json(win)
+    let period_j = stocks_period_json(win)
+
+    let change24 = if open24 != 0.0 { ((last - open24) / open24) * 100.0 } else { 0.0 }
+    let quote_j = "{\"price\":${fmt_f64_fixed(last, 2u8)},\"open24h\":${fmt_f64_fixed(open24, 2u8)},\"high24h\":${fmt_f64_fixed(high24, 2u8)},\"low24h\":${fmt_f64_fixed(low24, 2u8)},\"volume24h\":${fmt_f64_fixed(vol24, 4u8)},\"changePct\":${fmt_f64_fixed(change24, 4u8)},\"pair\":\"BTC/USD\"}"
+
+    // Optional GBP ticker + Kraken private position
+    let gbp_last: f64 = 0.0
+    let gbp_resp = sys.http_request(false, "https://api.kraken.com/0/public/Ticker?pair=XBTGBP", ["Accept: application/json"], "", 8000u64, 0u32, 1048576u64)
+    if gbp_resp.ok {
+        let gd: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(gbp_resp.body)?) } catch { std.json.Bad { .. } => .None }
+        if gd is .Some(doc) {
+            if doc.root().get("result") is .Some(res) {
+                if j_first_obj_val(res) is .Some(ent) {
+                    if ent.get("c") is .Some(cn) { gbp_last = j_arr_f64(cn, 0u64) }
+                }
+            }
+        }
+    }
+
+    let api_key = secret_get("KRAKEN_API_KEY")
+    let api_sec = secret_get("KRAKEN_SECRET")
+    let pos_j = "{}"
+    let has_upnl = false
+    let upnl_pct: f64 = 0.0
+    let k_err = ""
+    if api_key.len() == 0u64 || api_sec.len() == 0u64 {
+        k_err = "set KRAKEN_API_KEY and KRAKEN_SECRET in pass (evoshell/kraken/*)"
+    } else if kraken_private_post(api_key.clone(), api_sec.clone(), "/0/private/Balance", "") is .Some(bal_raw) {
+        let bal: f64 = 0.0
+        let bd: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(bal_raw)?) } catch { std.json.Bad { .. } => .None }
+        if bd is .Some(doc) {
+            if doc.root().get("result") is .Some(r) {
+                bal = j_f64(r, "XXBT") + j_f64(r, "XXBT.F") + j_f64(r, "XXBT.S") + j_f64(r, "BTC") + j_f64(r, "BTC.F")
+            }
+        }
+        if bal <= 0.0 {
+            pos_j = "{\"balance\":0,\"value\":0,\"currency\":\"GBP\",\"upnlPct\":0,\"averagePrice\":0}"
+            has_upnl = true
+        } else {
+            let val_gbp = if gbp_last > 0.0 { bal * gbp_last } else { 0.0 }
+            let buy_vol: f64 = 0.0
+            let buy_cost: f64 = 0.0
+            if kraken_private_post(api_key, api_sec, "/0/private/TradesHistory", "trades=true") is .Some(tr_raw) {
+                let td: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(tr_raw)?) } catch { std.json.Bad { .. } => .None }
+                if td is .Some(doc) {
+                    if doc.root().get("result") is .Some(res) {
+                        if res.get("trades") is .Some(tr_obj) {
+                            if tr_obj.is_object() {
+                                let it = tr_obj.fields()
+                                while it.next(tr_obj) is .Some(tf) {
+                                    let tv = tf.value
+                                    let pair = j_str(tv, "pair")
+                                    let typ = j_str(tv, "type")
+                                    let is_btc = pair.contains("XBT") || pair.contains("BTC")
+                                    let is_usd = pair.contains("USD")
+                                    if is_btc && is_usd && typ == "buy" {
+                                        buy_vol += j_f64(tv, "vol")
+                                        buy_cost += j_f64(tv, "cost")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let avg_p: f64 = if buy_vol > 0.0 { buy_cost / buy_vol } else { 0.0 }
+            upnl_pct = if avg_p > 0.0 { ((last - avg_p) / avg_p) * 100.0 } else { 0.0 }
+            has_upnl = true
+            pos_j = "{\"balance\":${fmt_f64_fixed(bal, 4u8)},\"value\":${fmt_f64_fixed(val_gbp, 2u8)},\"currency\":\"GBP\",\"upnlPct\":${fmt_f64_fixed(upnl_pct, 4u8)},\"averagePrice\":${fmt_f64_fixed(avg_p, 2u8)}}"
+        }
+    } else {
+        k_err = "kraken api request failed"
+    }
+
+    let price_s = fmt_usd_price(last)
+    let chg_s = fmt_signed_pct2(change24)
+    let text = "₿ ${price_s}"
+    let detail = if has_upnl { "${price_s} · ${chg_s}% · ${fmt_signed_pct2(upnl_pct)}%" } else { "${price_s} · ${chg_s}% · —" }
+    let tip = if has_upnl {
+        "BTC/USD · Kraken\nPrice: ${price_s}\n24h: ${chg_s}%\nUnrealized P/L: ${fmt_signed_pct2(upnl_pct)}%"
+    } else if k_err.len() > 0u64 {
+        "BTC/USD · Kraken\nPrice: ${price_s}\n24h: ${chg_s}%\nUnrealized P/L: unavailable (${k_err})"
+    } else {
+        "BTC/USD · Kraken\nPrice: ${price_s}\n24h: ${chg_s}%\nUnrealized P/L: unavailable"
+    }
+    let out = stocks_envelope(text, tip, detail, bars_j, "Kraken", quote_j, period_j, pos_j)
+    let _ = atomic_write_text("${cdir}/${ckey}.json", "${out}\n", 384u32)
+    println_out(out)
+    0u8
+}
+
+pub fn run_spcx(days_arg: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, sys.SysHost } {
+    let paths = config.load_paths()
+    let days_i = parse_i64_loose(days_arg)
+    let days: u64 = if days_i < 1 { 30u64 } else if days_i > 90 { 90u64 } else { days_i.to_u64() }
+    let cdir = stocks_cache_dir(paths)
+    let ckey = "spcx-${days}"
+    if stocks_read_cache(cdir.clone(), ckey.clone(), 60) is .Some(cached) {
+        println_out(cached.trim_view().to_owned())
+        return 0u8
+    }
+    let hist_path = "${paths.cache_dir}/bar-history/spcx-history.json"
+
+    let t212_key = secret_get("T212_API_KEY")
+    let t212_sec = secret_get("T212_API_SECRET")
+    let base_raw = std.sys.Env.var("T212_BASE_URL") ?? "https://live.trading212.com"
+    let base_url = if base_raw == "https://demo.trading212.com" { base_raw } else { "https://live.trading212.com" }
+
+    let last: f64 = 0.0
+    let upnl: f64 = 0.0
+    let total_cost: f64 = 0.0
+    let qty: f64 = 0.0
+    let avg_price: f64 = 0.0
+    let cur_val: f64 = 0.0
+    let wallet_cur = "GBP"
+    let err_msg = ""
+
+    if t212_key.len() == 0u64 || t212_sec.len() == 0u64 {
+        err_msg = "Set T212_API_KEY and T212_API_SECRET in pass (evoshell/trading212/*)"
+    } else {
+        let auth_raw = "${t212_key}:${t212_sec}"
+        let auth_b: [u8] = auth_raw
+        let auth_hdr = "Authorization: Basic ${b64_encode(auth_b)}"
+        let resp = sys.http_request(false, "${base_url}/api/v0/equity/positions?ticker=SPCX_US_EQ", [auth_hdr, "Accept: application/json"], "", 15000u64, 0u32, 1048576u64)
+        if !resp.ok || resp.body.len() == 0u64 {
+            err_msg = "Trading 212 SPCX position unavailable"
+        } else {
+            let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(resp.body)?) } catch { std.json.Bad { .. } => .None }
+            if d_opt is .Some(doc) {
+                let root = doc.root()
+                let pos_opt: Option<std.json.DocNode> = if root.is_array() {
+                    let it = root.elems()
+                    it.next(root)
+                } else if root.is_object() {
+                    .Some(root)
+                } else {
+                    .None
+                }
+                match pos_opt {
+                    .Some(pos) => {
+                        last = j_f64(pos, "currentPrice")
+                        qty = j_f64(pos, "quantity")
+                        avg_price = j_f64(pos, "averagePrice")
+                        if avg_price == 0.0 { avg_price = j_f64(pos, "averagePricePaid") }
+                        if pos.get("walletImpact") is .Some(wi) {
+                            upnl = j_f64(wi, "unrealizedProfitLoss")
+                            total_cost = j_f64(wi, "totalCost")
+                            cur_val = j_f64(wi, "currentValue")
+                            let wc = j_str(wi, "currency")
+                            if wc.len() > 0u64 { wallet_cur = wc }
+                        }
+                        if last <= 0.0 { err_msg = "No SPCX position found on Trading 212" }
+                    },
+                    .None => { err_msg = "No SPCX position found on Trading 212" },
+                }
+            } else {
+                err_msg = "Trading 212 SPCX position unavailable"
+            }
+        }
+    }
+
+    if err_msg.len() > 0u64 {
+        let hist = stocks_load_history(hist_path)
+        let slice_h: Vec<StockBar> = []
+        let st = if hist.len() > days { hist.len() - days } else { 0u64 }
+        for i in st..hist.len() { slice_h.push(hist[i].clone()) }
+        let qj = if slice_h.len() > 0u64 {
+            "{\"price\":${fmt_f64_fixed(slice_h[slice_h.len() - 1u64].close, 2u8)},\"pair\":\"SPCX/USD\"}"
+        } else { "{}" }
+        println_out(stocks_envelope("SPCX —", err_msg, "", stocks_bars_json(slice_h), "Trading 212", qj, stocks_period_json(slice_h), "{}"))
+        return 0u8
+    }
+
+    // Fetch Yahoo 3mo daily OHLC
+    let incoming: Vec<StockBar> = []
+    let yresp = sys.http_request(
+        false,
+        "https://query1.finance.yahoo.com/v8/finance/chart/SPCX?interval=1d&range=3mo",
+        ["User-Agent: Mozilla/5.0", "Accept: application/json"],
+        "",
+        12000u64,
+        0u32,
+        1048576u64,
+    )
+    if yresp.ok {
+        let yd: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(yresp.body)?) } catch { std.json.Bad { .. } => .None }
+        if yd is .Some(doc) {
+            if doc.root().get("chart") is .Some(ch) {
+                if ch.get("result") is .Some(rarr) {
+                    let rit = rarr.elems()
+                    if rit.next(rarr) is .Some(r0) {
+                        let ts_vec: Vec<i64> = []
+                        if r0.get("timestamp") is .Some(tarr) {
+                            let tit = tarr.elems()
+                            while tit.next(tarr) is .Some(tn) { ts_vec.push(tn.as_i64() ?? 0) }
+                        }
+                        if r0.get("indicators") is .Some(ind) {
+                            if ind.get("quote") is .Some(qarr) {
+                                let qit = qarr.elems()
+                                if qit.next(qarr) is .Some(q0) {
+                                    let ops: Vec<f64> = []
+                                    let his: Vec<f64> = []
+                                    let los: Vec<f64> = []
+                                    let cls: Vec<f64> = []
+                                    if q0.get("open") is .Some(oa) { let i2 = oa.elems(); while i2.next(oa) is .Some(x) { ops.push(x.as_f64() ?? 0.0) } }
+                                    if q0.get("high") is .Some(ha) { let i2 = ha.elems(); while i2.next(ha) is .Some(x) { his.push(x.as_f64() ?? 0.0) } }
+                                    if q0.get("low") is .Some(la) { let i2 = la.elems(); while i2.next(la) is .Some(x) { los.push(x.as_f64() ?? 0.0) } }
+                                    if q0.get("close") is .Some(ca) { let i2 = ca.elems(); while i2.next(ca) is .Some(x) { cls.push(x.as_f64() ?? 0.0) } }
+                                    for idx in 0u64..ts_vec.len() {
+                                        let cl = if idx < cls.len() { cls[idx] } else { 0.0 }
+                                        if cl <= 0.0 || ts_vec[idx] <= 0 { continue }
+                                        let op = if idx < ops.len() && ops[idx] > 0.0 { ops[idx] } else { cl }
+                                        let hi = if idx < his.len() && his[idx] > 0.0 { his[idx] } else { cl }
+                                        let lo = if idx < los.len() && los[idx] > 0.0 { los[idx] } else { cl }
+                                        incoming.push(StockBar { date: utc_ymd_str(ts_vec[idx]), open: op, high: hi, low: lo, close: cl })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    incoming.push(StockBar { date: local_ymd_str(now_epoch_sec()), open: last, high: last, low: last, close: last })
+    let merged = stocks_merge_and_save_history(hist_path, incoming, 90u64)
+    let win: Vec<StockBar> = []
+    let start_i = if merged.len() > days { merged.len() - days } else { 0u64 }
+    for i in start_i..merged.len() { win.push(merged[i].clone()) }
+    let bars_j = stocks_bars_json(win)
+    let period_j = stocks_period_json(win)
+    let quote_j = "{\"price\":${fmt_f64_fixed(last, 2u8)},\"pair\":\"SPCX/USD\"}"
+
+    let price_s = fmt_usd_price(last)
+    let text = "SPCX ${price_s}"
+    let has_cost = total_cost > 0.0
+    let upnl_pct = if has_cost { (upnl / total_cost) * 100.0 } else { 0.0 }
+    let detail = if has_cost { "${price_s} · ${fmt_signed_pct2(upnl_pct)}%" } else { "${price_s} · —" }
+    let tip = if has_cost {
+        "SPCX/USD · Trading 212\nPrice: ${price_s}\nUnrealized P/L: ${fmt_signed_pct2(upnl_pct)}%"
+    } else {
+        "SPCX/USD · Trading 212\nPrice: ${price_s}\nUnrealized P/L: unavailable (cost basis is zero)"
+    }
+    let pos_j = "{\"quantity\":${fmt_f64_fixed(qty, 4u8)},\"averagePrice\":${fmt_f64_fixed(avg_price, 2u8)},\"value\":${fmt_f64_fixed(cur_val, 2u8)},\"currency\":${j_esc(wallet_cur)},\"upnlPct\":${fmt_f64_fixed(upnl_pct, 4u8)},\"unrealizedPnl\":${fmt_f64_fixed(if has_cost { upnl } else { 0.0 }, 2u8)},\"totalCost\":${fmt_f64_fixed(if has_cost { total_cost } else { 0.0 }, 2u8)}}"
+
+    let out = stocks_envelope(text, tip, detail, bars_j, "Trading 212", quote_j, period_j, pos_j)
+    let _ = atomic_write_text("${cdir}/${ckey}.json", "${out}\n", 384u32)
+    println_out(out)
+    0u8
+}

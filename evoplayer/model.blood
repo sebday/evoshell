@@ -67,6 +67,7 @@ pub enum Msg {
     SetIncomingFolder { index: i64, folder_index: i64 }
     NextTab
     PrevTab
+    ToggleRowDensity
     OpenSearch
     CloseSearch
     SearchClear
@@ -85,6 +86,13 @@ pub enum Msg {
     TagRight
     TagHome
     TagEnd
+    TagSelectLeft
+    TagSelectRight
+    TagSelectHome
+    TagSelectEnd
+    TagSelectAll
+    TagCopy
+    TagCut
     TagClear
     TagChar { ch: u32 }
     TagSave
@@ -189,6 +197,7 @@ pub struct Model {
     pub open_kind: OpenKind,
     pub query: str,
     pub search_focus: bool,
+    pub compact_rows: bool,
     pub help_open: bool,
     pub tag_open: bool,
     pub tag_path: str,
@@ -201,6 +210,11 @@ pub struct Model {
     pub tag_tags: str,
     pub tag_field: TagField,
     pub tag_cursor: u64,
+    pub tag_sel_anchor: u64,
+    pub tag_dragging: bool,
+    pub tag_last_click_ns: u64,
+    pub tag_last_click_field: TagField,
+    pub pending_clip: str,
     pub tag_error: str,
     pub status_msg: str,
     pub status_until_ns: u64,
@@ -277,6 +291,7 @@ pub fn blank_model(move socket: str) -> Model {
         open_kind: OpenKind.None,
         query: "",
         search_focus: false,
+        compact_rows: false,
         help_open: false,
         tag_open: false,
         tag_path: "",
@@ -289,6 +304,11 @@ pub fn blank_model(move socket: str) -> Model {
         tag_tags: "",
         tag_field: TagField.Title,
         tag_cursor: 0u64,
+        tag_sel_anchor: 0u64,
+        tag_dragging: false,
+        tag_last_click_ns: 0u64,
+        tag_last_click_field: TagField.Title,
+        pending_clip: "",
         tag_error: "",
         status_msg: "",
         status_until_ns: 0u64,
@@ -630,16 +650,12 @@ pub fn index_grid_rows(s: Model) -> i64 {
     if r < 1 { 1 } else { r }
 }
 
-pub fn track_row_is_inline(cols: u16) -> bool {
-    cols >= 96u16
-}
-
 pub fn visible_rows(s: Model) -> i64 {
     if showing_index(s) {
         return index_grid_rows(s) * index_grid_cols(s.cols)
     }
     let raw = if s.page_size > 0 { s.page_size } else { compute_page_size(s.cols, s.rows) }
-    let n = if track_row_is_inline(s.cols) { raw } else { raw / 2 }
+    let n = if s.compact_rows { raw } else { raw / 2 }
     if n < 1 { 1 } else { n }
 }
 
@@ -899,6 +915,8 @@ pub fn open_tag_editor_from_row(mut s: Model, index: i64) -> bool {
     s.tag_label = s.tracks[ix].label.clone()
     s.tag_tags = ""
     s.tag_cursor = s.tag_title.len()
+    s.tag_sel_anchor = s.tag_cursor
+    s.tag_dragging = false
     s.art_dirty = true
     true
 }
@@ -926,6 +944,8 @@ pub fn apply_tag_details_json(mut s: Model, data: std.json.Value) {
         s.tag_tags = json_str(data, "tags")
     }
     s.tag_cursor = tag_field_value(s, s.tag_field).len()
+    s.tag_sel_anchor = s.tag_cursor
+    s.tag_dragging = false
 }
 
 /// Rejects control chars and Unicode PUA keycodes (e.g. Kitty functional keys `0xE000..=0xF8FF`).
@@ -959,41 +979,217 @@ priv fn next_char_boundary(s: str, pos: u64) -> u64 {
     idx
 }
 
-pub fn tag_cursor_left(mut s: Model) -> bool {
+pub fn tag_selection_bounds(cur: str, anchor: u64, cursor: u64) -> (u64, u64) {
+    let a = clamp_tag_cursor(cur, anchor)
+    let c = clamp_tag_cursor(cur, cursor)
+    if a <= c { (a, c) } else { (c, a) }
+}
+
+pub fn tag_has_selection(s: Model) -> bool {
     let cur = tag_field_value(s, s.tag_field)
-    let pos = clamp_tag_cursor(cur, s.tag_cursor)
-    if pos == 0u64 {
-        s.tag_cursor = 0u64
+    let (lo, hi) = tag_selection_bounds(cur, s.tag_sel_anchor, s.tag_cursor)
+    lo < hi
+}
+
+pub fn tag_selected_text(s: Model) -> str {
+    let cur = tag_field_value(s, s.tag_field)
+    let (lo, hi) = tag_selection_bounds(cur, s.tag_sel_anchor, s.tag_cursor)
+    if lo < hi { cur[lo..hi].clone() } else { "" }
+}
+
+priv fn tag_delete_selection(mut s: Model) -> bool {
+    let cur = tag_field_value(s, s.tag_field)
+    let (lo, hi) = tag_selection_bounds(cur, s.tag_sel_anchor, s.tag_cursor)
+    if lo >= hi {
         return false
     }
+    let b = std.text.Builder.with_capacity(cur.len())
+    if lo > 0u64 {
+        b.push_str(cur[0u64..lo])
+    }
+    if hi < cur.len() {
+        b.push_str(cur[hi..cur.len()])
+    }
+    set_tag_field_value(mut s, s.tag_field, b.finish())
+    s.tag_cursor = lo
+    s.tag_sel_anchor = lo
+    s.tag_error = ""
+    true
+}
+
+/// Computes the visible byte window `(start_byte, end_byte, has_left_ellipsis)` of a sanitized tag field.
+pub fn tag_field_viewport(raw_value: str, cursor_pos: u64, eff_w: u64) -> (u64, u64, bool) {
+    let val = sanitize_inline(raw_value)
+    if eff_w == 0u64 || val.len() == 0u64 {
+        return (0u64, val.len(), false)
+    }
+    let pos = clamp_tag_cursor(val, cursor_pos)
+    let total_w = display_width(val)
+    let need_trail: u64 = if pos == val.len() { 1u64 } else { 0u64 }
+    if total_w + need_trail <= eff_w {
+        return (0u64, val.len(), false)
+    }
+    let cur_w: u64 = if pos < val.len() {
+        let nxt = next_char_boundary(val, pos)
+        display_width(val[pos..nxt].clone())
+    } else {
+        1u64
+    }
+    let after_w = if pos < val.len() { display_width(val[pos..val.len()].clone()) } else { 1u64 }
+    let right_after = if after_w > cur_w { after_w - cur_w } else { 0u64 }
+    let want_right: u64 = if right_after == 0u64 {
+        0u64
+    } else if eff_w > 12u64 {
+        let cap: u64 = 6u64
+        if right_after < cap { right_after } else { cap }
+    } else {
+        0u64
+    }
+    let budget_before: u64 = if eff_w > cur_w + want_right + 1u64 { eff_w - cur_w - want_right - 1u64 } else { 0u64 }
+    let start_b = pos
+    let used_before: u64 = 0u64
+    while start_b > 0u64 {
+        let prev = val.floor_char_boundary(start_b - 1u64)
+        let cw = display_width(val[prev..start_b].clone())
+        if used_before + cw > budget_before {
+            break
+        }
+        used_before += cw
+        start_b = prev
+    }
+    let has_left = start_b > 0u64
+    let avail = if has_left && eff_w > 1u64 { eff_w - 1u64 } else { eff_w }
+    let end_b = start_b
+    let used_vis: u64 = 0u64
+    while end_b < val.len() {
+        let nxt = next_char_boundary(val, end_b)
+        let cw = display_width(val[end_b..nxt].clone())
+        if used_vis + cw > avail {
+            break
+        }
+        used_vis += cw
+        end_b = nxt
+    }
+    (start_b, end_b, has_left)
+}
+
+/// Maps a relative column inside a tag input box onto a UTF-8 byte offset in the field value.
+pub fn tag_col_to_byte(raw_value: str, cursor_pos: u64, eff_w: u64, rel_col: i64, drag_scroll: bool) -> u64 {
+    let val = sanitize_inline(raw_value)
+    if val.len() == 0u64 {
+        return 0u64
+    }
+    let (start_b, end_b, has_left) = tag_field_viewport(val, cursor_pos, eff_w)
+    let left_pad: i64 = if has_left { 1 } else { 0 }
+    if rel_col < left_pad {
+        if drag_scroll && start_b > 0u64 {
+            return val.floor_char_boundary(start_b - 1u64)
+        }
+        return start_b
+    }
+    let cur_col: i64 = left_pad
+    let b = start_b
+    while b < end_b {
+        let nxt = next_char_boundary(val, b)
+        let cw = display_width(val[b..nxt].clone()).to_i64()
+        let eff_cw = if cw > 0 { cw } else { 1 }
+        if rel_col < cur_col + eff_cw {
+            return b
+        }
+        cur_col += eff_cw
+        b = nxt
+    }
+    if drag_scroll && rel_col >= eff_w.to_i64() && end_b < val.len() {
+        return next_char_boundary(val, end_b)
+    }
+    end_b
+}
+
+pub fn tag_cursor_left_ext(mut s: Model, extend: bool) -> bool {
+    let cur = tag_field_value(s, s.tag_field)
+    let (lo, hi) = tag_selection_bounds(cur, s.tag_sel_anchor, s.tag_cursor)
+    if !extend && lo < hi {
+        s.tag_cursor = lo
+        s.tag_sel_anchor = lo
+        return true
+    }
+    let pos = clamp_tag_cursor(cur, s.tag_cursor)
+    if pos == 0u64 {
+        let changed = !extend && s.tag_sel_anchor != 0u64
+        s.tag_cursor = 0u64
+        if !extend { s.tag_sel_anchor = 0u64 }
+        return changed
+    }
     s.tag_cursor = cur.floor_char_boundary(pos - 1u64)
+    if !extend {
+        s.tag_sel_anchor = s.tag_cursor
+    }
+    true
+}
+
+pub fn tag_cursor_left(mut s: Model) -> bool {
+    tag_cursor_left_ext(mut s, false)
+}
+
+pub fn tag_cursor_right_ext(mut s: Model, extend: bool) -> bool {
+    let cur = tag_field_value(s, s.tag_field)
+    let (lo, hi) = tag_selection_bounds(cur, s.tag_sel_anchor, s.tag_cursor)
+    if !extend && lo < hi {
+        s.tag_cursor = hi
+        s.tag_sel_anchor = hi
+        return true
+    }
+    let pos = clamp_tag_cursor(cur, s.tag_cursor)
+    if pos >= cur.len() {
+        let changed = !extend && s.tag_sel_anchor != cur.len()
+        s.tag_cursor = cur.len()
+        if !extend { s.tag_sel_anchor = cur.len() }
+        return changed
+    }
+    s.tag_cursor = next_char_boundary(cur, pos)
+    if !extend {
+        s.tag_sel_anchor = s.tag_cursor
+    }
     true
 }
 
 pub fn tag_cursor_right(mut s: Model) -> bool {
-    let cur = tag_field_value(s, s.tag_field)
-    let pos = clamp_tag_cursor(cur, s.tag_cursor)
-    if pos >= cur.len() {
-        s.tag_cursor = cur.len()
-        return false
+    tag_cursor_right_ext(mut s, false)
+}
+
+pub fn tag_cursor_home_ext(mut s: Model, extend: bool) -> bool {
+    let changed = s.tag_cursor != 0u64 || (!extend && s.tag_sel_anchor != 0u64)
+    s.tag_cursor = 0u64
+    if !extend {
+        s.tag_sel_anchor = 0u64
     }
-    s.tag_cursor = next_char_boundary(cur, pos)
-    true
+    changed
 }
 
 pub fn tag_cursor_home(mut s: Model) -> bool {
-    if s.tag_cursor == 0u64 {
-        return false
+    tag_cursor_home_ext(mut s, false)
+}
+
+pub fn tag_cursor_end_ext(mut s: Model, extend: bool) -> bool {
+    let len = tag_field_value(s, s.tag_field).len()
+    let changed = s.tag_cursor != len || (!extend && s.tag_sel_anchor != len)
+    s.tag_cursor = len
+    if !extend {
+        s.tag_sel_anchor = len
     }
-    s.tag_cursor = 0u64
-    true
+    changed
 }
 
 pub fn tag_cursor_end(mut s: Model) -> bool {
+    tag_cursor_end_ext(mut s, false)
+}
+
+pub fn tag_select_all(mut s: Model) -> bool {
     let len = tag_field_value(s, s.tag_field).len()
-    if s.tag_cursor == len {
+    if len == 0u64 {
         return false
     }
+    s.tag_sel_anchor = 0u64
     s.tag_cursor = len
     true
 }
@@ -1002,19 +1198,25 @@ pub fn tag_clear_field(mut s: Model) -> bool {
     let cur = tag_field_value(s, s.tag_field)
     if cur.len() == 0u64 {
         s.tag_cursor = 0u64
+        s.tag_sel_anchor = 0u64
         return false
     }
     set_tag_field_value(mut s, s.tag_field, "")
     s.tag_cursor = 0u64
+    s.tag_sel_anchor = 0u64
     s.tag_error = ""
     true
 }
 
 pub fn tag_backspace(mut s: Model) -> bool {
+    if tag_delete_selection(mut s) {
+        return true
+    }
     let cur = tag_field_value(s, s.tag_field)
     let pos = clamp_tag_cursor(cur, s.tag_cursor)
     if pos == 0u64 {
         s.tag_cursor = 0u64
+        s.tag_sel_anchor = 0u64
         return false
     }
     let cut = cur.floor_char_boundary(pos - 1u64)
@@ -1027,15 +1229,20 @@ pub fn tag_backspace(mut s: Model) -> bool {
     }
     set_tag_field_value(mut s, s.tag_field, b.finish())
     s.tag_cursor = cut
+    s.tag_sel_anchor = cut
     s.tag_error = ""
     true
 }
 
 pub fn tag_delete(mut s: Model) -> bool {
+    if tag_delete_selection(mut s) {
+        return true
+    }
     let cur = tag_field_value(s, s.tag_field)
     let pos = clamp_tag_cursor(cur, s.tag_cursor)
     if pos >= cur.len() {
         s.tag_cursor = cur.len()
+        s.tag_sel_anchor = cur.len()
         return false
     }
     let next = next_char_boundary(cur, pos)
@@ -1048,6 +1255,7 @@ pub fn tag_delete(mut s: Model) -> bool {
     }
     set_tag_field_value(mut s, s.tag_field, b.finish())
     s.tag_cursor = pos
+    s.tag_sel_anchor = pos
     s.tag_error = ""
     true
 }
@@ -1058,6 +1266,7 @@ pub fn tag_push_char(mut s: Model, ch: u32) -> bool {
     }
     match std.text.Char.check(ch) {
         .Some(c) => {
+            let _ = tag_delete_selection(mut s)
             let cur = tag_field_value(s, s.tag_field)
             let pos = clamp_tag_cursor(cur, s.tag_cursor)
             let b = std.text.Builder.with_capacity(cur.len() + 4u64)
@@ -1071,6 +1280,7 @@ pub fn tag_push_char(mut s: Model, ch: u32) -> bool {
             }
             set_tag_field_value(mut s, s.tag_field, b.finish())
             s.tag_cursor = pos + added_len
+            s.tag_sel_anchor = s.tag_cursor
             s.tag_error = ""
             true
         },
@@ -1083,8 +1293,6 @@ pub fn tag_push_paste(mut s: Model, text: str) -> bool {
     if cleaned.len() == 0u64 {
         return false
     }
-    let cur = tag_field_value(s, s.tag_field)
-    let pos = clamp_tag_cursor(cur, s.tag_cursor)
     let ins = std.text.Builder.with_capacity(cleaned.len())
     let added = false
     for cp in cleaned.chars() {
@@ -1099,6 +1307,9 @@ pub fn tag_push_paste(mut s: Model, text: str) -> bool {
         }
     }
     if added {
+        let _ = tag_delete_selection(mut s)
+        let cur = tag_field_value(s, s.tag_field)
+        let pos = clamp_tag_cursor(cur, s.tag_cursor)
         let piece = ins.finish()
         let piece_len = piece.len()
         let b = std.text.Builder.with_capacity(cur.len() + piece_len)
@@ -1111,6 +1322,7 @@ pub fn tag_push_paste(mut s: Model, text: str) -> bool {
         }
         set_tag_field_value(mut s, s.tag_field, b.finish())
         s.tag_cursor = pos + piece_len
+        s.tag_sel_anchor = s.tag_cursor
         s.tag_error = ""
     }
     added

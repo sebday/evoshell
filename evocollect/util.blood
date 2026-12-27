@@ -1,0 +1,518 @@
+namespace evocollect
+
+pub shareable extern service CollectHost {
+    fn aes128_cbc_decrypt(
+        key: [u8],
+        iv: [u8],
+        cipher: [u8],
+        mut out: [u8],
+    ) -> i64 = "evo_col_aes128_cbc_decrypt"
+    fn sqlite_item_value(
+        db_path: [u8],
+        key: [u8],
+        mut out: [u8],
+    ) -> i64 = "evo_col_sqlite_item_value"
+    fn emoji_shape_glyph(
+        font_path: [u8],
+        utf8: [u8],
+    ) -> i64 = "evo_col_emoji_shape_glyph"
+}
+
+pub fn aes128_cbc_decrypt(key: [u8], iv: [u8], cipher: [u8]) -> Option<Vec<u8>> needs { CollectHost } {
+    if key.len != 16u64 || iv.len != 16u64 || cipher.len == 0u64 || (cipher.len % 16u64) != 0u64 {
+        return .None
+    }
+    let out: Vec<u8> = std.bytes.Bytes.zeroed(cipher.len + 16u64).into_vec()
+    let n = CollectHost.aes128_cbc_decrypt(key, iv, cipher, mut out)
+    if n < 0 { return .None }
+    let got = n.to_u64()
+    let b = std.bytes.Bytes.with_capacity(got)
+    b.push_bytes(out.view_of()[0u64..got])
+    .Some(b.into_vec())
+}
+
+pub fn sqlite_item_value(db_path: str, key: str) -> Option<Vec<u8>> needs { CollectHost } {
+    if db_path.len() == 0u64 || key.len() == 0u64 { return .None }
+    let out: Vec<u8> = std.bytes.Bytes.zeroed(65536u64).into_vec()
+    let pb: [u8] = db_path
+    let kb: [u8] = key
+    let n = CollectHost.sqlite_item_value(pb, kb, mut out)
+    if n < 0 { return .None }
+    let got = n.to_u64()
+    let b = std.bytes.Bytes.with_capacity(got)
+    b.push_bytes(out.view_of()[0u64..got])
+    .Some(b.into_vec())
+}
+
+pub fn emoji_shape_glyph(font_path: str, utf8: [u8]) -> Option<u32> needs { CollectHost } {
+    let pb: [u8] = font_path
+    let gid = CollectHost.emoji_shape_glyph(pb, utf8)
+    if gid <= 0 { .None } else { .Some(gid.to_u32()) }
+}
+
+// ---- Process & Filesystem Helpers ----
+
+pub fn capture_cmd(exe: str, args: Vec<str>, max_bytes: u64, timeout_ms: u64) -> (bool, str) needs { std.sys.Process } {
+    try {
+        let (ok, out, _err) = proc.capture_output(exe, args, max_bytes, timeout_ms * 1_000_000u64)?
+        (ok, out)
+    } catch {
+        std.sys.IoError { .. } => (false, ""),
+    }
+}
+
+pub fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn read_bytes_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+pub fn parent_dir(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == 47u8 {
+            if i == 0u64 { return "/" }
+            let v: view str = path[0u64..i]
+            return v.to_owned()
+        }
+    }
+    "."
+}
+
+pub fn atomic_write_bytes(path: str, data: [u8], mode: u32) -> bool needs { std.sys.Fs, sys.SysHost } {
+    let dir = parent_dir(path)
+    let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    if (mode & 0x3Fu32) == 0u32 {
+        let _ = sys.chmod_file(dir, 448u32) // 0700
+    }
+    let pid = sys.getpid()
+    let tmp = "${path}.tmp.${pid}"
+    let vec_b = std.bytes.Bytes.with_capacity(data.len)
+    vec_b.push_bytes(data)
+    let wrote = try { std.sys.Fs.write(tmp, vec_b.into_vec())?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+        return false
+    }
+    let _ = sys.chmod_file(tmp, mode)
+    let moved = try { std.sys.Fs.rename(tmp, path)?; true } catch { std.sys.IoError { .. } => false }
+    if !moved {
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    moved
+}
+
+pub fn atomic_write_text(path: str, text: str, mode: u32) -> bool needs { std.sys.Fs, sys.SysHost } {
+    let bytes: [u8] = text
+    atomic_write_bytes(path, bytes, mode)
+}
+
+pub fn print_out(s: str) needs { std.sys.Stdio } {
+    let bytes: [u8] = s
+    let _ = try { std.sys.Stdio.write_out(bytes)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn println_out(s: str) needs { std.sys.Stdio } {
+    print_out("${s}\n")
+}
+
+// ---- JSON Helpers ----
+
+pub fn j_esc(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    std.json.push_str(mut b, s)
+    try { b.to_str()? } catch { std.Malformed { .. } => "\"\"" }
+}
+
+pub fn j_str(v: std.json.DocNode, key: str) -> str {
+    match v.get(key) {
+        .Some(c) => match c.as_str() { .Some(s) => s.clone(), .None => "" },
+        .None => "",
+    }
+}
+
+pub fn j_i64(v: std.json.DocNode, key: str) -> i64 {
+    match v.get(key) {
+        .Some(c) => match c.as_i64() {
+            .Some(n) => n,
+            .None => match c.as_f64() {
+                .Some(f) => f.to_i64(),
+                .None => match c.as_str() { .Some(s) => parse_i64_loose(s), .None => 0 },
+            },
+        },
+        .None => 0,
+    }
+}
+
+pub fn j_f64(v: std.json.DocNode, key: str) -> f64 {
+    match v.get(key) {
+        .Some(c) => match c.as_f64() {
+            .Some(f) => f,
+            .None => match c.as_i64() {
+                .Some(n) => n.to_f64(),
+                .None => match c.as_str() { .Some(s) => parse_f64_loose(s), .None => 0.0 },
+            },
+        },
+        .None => 0.0,
+    }
+}
+
+pub fn j_bool(v: std.json.DocNode, key: str) -> bool {
+    match v.get(key) {
+        .Some(c) => c.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+pub fn parse_i64_loose(s: view str) -> i64 {
+    let t = s.trim_view()
+    if t.len() == 0u64 { return 0 }
+    try { std.num.parse_i64(t.to_owned())? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+}
+
+pub fn parse_f64_loose(s: view str) -> f64 {
+    let t = s.trim_view()
+    if t.len() == 0u64 { return 0.0 }
+    try { std.num.parse_f64(t.to_owned())? } catch { std.Malformed { .. } => 0.0 }
+}
+
+// ---- Encoding / Crypto Helpers ----
+
+pub fn hex_lower(bytes: [u8]) -> str {
+    let hex_chars = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(bytes.len * 2u64)
+    for i in 0u64..bytes.len {
+        let v = bytes[i].to_u64()
+        b.push_byte(hex_chars.byte((v >> 4u64) & 15u64))
+        b.push_byte(hex_chars.byte(v & 15u64))
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    hex_lower(digest)
+}
+
+pub fn hex_decode(s: view str) -> Option<Vec<u8>> {
+    if (s.len() % 2u64) != 0u64 { return .None }
+    let out = std.bytes.Bytes.with_capacity(s.len() / 2u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let hi = hex_nibble(s.byte(i))
+        let lo = hex_nibble(s.byte(i + 1u64))
+        if hi < 0 || lo < 0 { return .None }
+        out.push_byte(((hi << 4) | lo).to_u8())
+        i += 2u64
+    }
+    .Some(out.into_vec())
+}
+
+priv fn hex_nibble(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i32() }
+    if c >= 97u8 && c <= 102u8 { return (c - 97u8 + 10u8).to_i32() }
+    if c >= 65u8 && c <= 70u8 { return (c - 65u8 + 10u8).to_i32() }
+    -1
+}
+
+pub fn b64_encode(data: [u8]) -> str {
+    let tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = std.bytes.Bytes.with_capacity(((data.len + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i < data.len {
+        let b0 = data[i].to_u64()
+        let has1 = (i + 1u64) < data.len
+        let has2 = (i + 2u64) < data.len
+        let b1 = if has1 { data[i + 1u64].to_u64() } else { 0u64 }
+        let b2 = if has2 { data[i + 2u64].to_u64() } else { 0u64 }
+        let triple = (b0 << 16u64) | (b1 << 8u64) | b2
+        out.push_byte(tbl.byte((triple >> 18u64) & 63u64))
+        out.push_byte(tbl.byte((triple >> 12u64) & 63u64))
+        if has1 { out.push_byte(tbl.byte((triple >> 6u64) & 63u64)) } else { out.push_byte(61u8) }
+        if has2 { out.push_byte(tbl.byte(triple & 63u64)) } else { out.push_byte(61u8) }
+        i += 3u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn b64_val(c: u8) -> i32 {
+    if c >= 65u8 && c <= 90u8 { return (c - 65u8).to_i32() }
+    if c >= 97u8 && c <= 122u8 { return (c - 97u8 + 26u8).to_i32() }
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8 + 52u8).to_i32() }
+    if c == 43u8 || c == 45u8 { return 62 }
+    if c == 47u8 || c == 95u8 { return 63 }
+    -1
+}
+
+pub fn b64_decode(s: view str) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.with_capacity((s.len() * 3u64) / 4u64 + 4u64)
+    let buf: u32 = 0u32
+    let bits: u32 = 0u32
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c == 61u8 || c == 10u8 || c == 13u8 || c == 32u8 || c == 9u8 { continue }
+        let v = b64_val(c)
+        if v < 0 { return .None }
+        buf = (buf << 6u32) | v.to_u32()
+        bits += 6u32
+        if bits >= 8u32 {
+            bits -= 8u32
+            out.push_byte(((buf >> bits) & 255u32).to_u8())
+        }
+    }
+    .Some(out.into_vec())
+}
+
+// ---- String / Date / URI Helpers ----
+
+pub fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 { b.push_byte(c + 32u8) } else { b.push_byte(c) }
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c >= 97u8 && c <= 122u8 { b.push_byte(c - 32u8) } else { b.push_byte(c) }
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn uri_encode(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let b = std.bytes.Bytes.with_capacity(s.len() + 16u64)
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        let unres = (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || (c >= 48u8 && c <= 57u8)
+            || c == 45u8 || c == 95u8 || c == 46u8 || c == 126u8
+        if unres {
+            b.push_byte(c)
+        } else {
+            b.push_byte(37u8) // %
+            b.push_byte(hex.byte(((c >> 4u8) & 15u8).to_u64()))
+            b.push_byte(hex.byte((c & 15u8).to_u64()))
+        }
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn pad2(n: i64) -> str {
+    if n < 10 && n >= 0 { "0${n}" } else { "${n}" }
+}
+
+pub fn pad4(n: i64) -> str {
+    if n < 10 && n >= 0 { "000${n}" }
+    else if n < 100 && n >= 0 { "00${n}" }
+    else if n < 1000 && n >= 0 { "0${n}" }
+    else { "${n}" }
+}
+
+pub fn now_epoch_sec() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+pub fn now_epoch_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+pub fn utc_ymd(epoch_sec: i64) -> (i64, i64, i64) {
+    let days = if epoch_sec >= 0 { epoch_sec / 86400 } else { (epoch_sec - 86399) / 86400 }
+    let z = days + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yr = if m <= 2 { y + 1 } else { y }
+    (yr, m, d)
+}
+
+pub fn utc_ymd_str(epoch_sec: i64) -> str {
+    let (y, m, d) = utc_ymd(epoch_sec)
+    "${pad4(y)}-${pad2(m)}-${pad2(d)}"
+}
+
+pub fn utc_iso_str(epoch_sec: i64) -> str {
+    let (y, m, d) = utc_ymd(epoch_sec)
+    let rem = epoch_sec % 86400
+    let sday = if rem < 0 { rem + 86400 } else { rem }
+    let hh = sday / 3600
+    let mm = (sday % 3600) / 60
+    let ss = sday % 60
+    "${pad4(y)}-${pad2(m)}-${pad2(d)}T${pad2(hh)}:${pad2(mm)}:${pad2(ss)}Z"
+}
+
+pub fn local_ymd_str(epoch_sec: i64) -> str needs { sys.SysHost } {
+    let lt = sys.localtime(epoch_sec)
+    "${pad4(lt.year)}-${pad2(lt.month)}-${pad2(lt.day)}"
+}
+
+pub fn fmt_f64_fixed(v: f64, decimals: u8) -> str {
+    if v != v { return "0" }
+    let neg = v < 0.0
+    let mag = if neg { -v } else { v }
+    let scale: f64 = if decimals == 0u8 { 1.0 }
+        else if decimals == 1u8 { 10.0 }
+        else if decimals == 2u8 { 100.0 }
+        else if decimals == 3u8 { 1000.0 }
+        else { 10000.0 }
+    let scaled = (mag * scale + 0.5).to_i64()
+    let sign = if neg && scaled > 0 { "-" } else { "" }
+    if decimals == 0u8 {
+        return "${sign}${scaled}"
+    }
+    let div = scale.to_i64()
+    let whole = scaled / div
+    let frac = scaled % div
+    if decimals == 1u8 {
+        "${sign}${whole}.${frac}"
+    } else if decimals == 2u8 {
+        "${sign}${whole}.${pad2(frac)}"
+    } else if decimals == 3u8 {
+        let f3 = if frac < 10 { "00${frac}" } else if frac < 100 { "0${frac}" } else { "${frac}" }
+        "${sign}${whole}.${f3}"
+    } else {
+        let f4 = if frac < 10 { "000${frac}" } else if frac < 100 { "00${frac}" } else if frac < 1000 { "0${frac}" } else { "${frac}" }
+        "${sign}${whole}.${f4}"
+    }
+}
+
+pub fn fmt_commas_i64(n: i64) -> str {
+    let neg = n < 0
+    let s = "${if neg { -n } else { n }}"
+    let len = s.len()
+    if len <= 3u64 { return if neg { "-${s}" } else { s } }
+    let b = std.bytes.Bytes.with_capacity(len + len / 3u64 + 1u64)
+    if neg { b.push_byte(45u8) }
+    for i in 0u64..len {
+        if i > 0u64 && ((len - i) % 3u64) == 0u64 {
+            b.push_byte(44u8)
+        }
+        b.push_byte(s.byte(i))
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s }
+}
+
+// ---- Secrets & Monitor Config (replaces evo-secrets-lib & evo-monitor-lib) ----
+
+pub fn pass_secret_path(key: str) -> str {
+    if key == "KRAKEN_API_KEY" { return "evoshell/kraken/panel-key" }
+    if key == "KRAKEN_SECRET" { return "evoshell/kraken/panel-secret" }
+    if key == "T212_API_KEY" { return "evoshell/trading212/api-key" }
+    if key == "T212_API_SECRET" { return "evoshell/trading212/api-secret" }
+    if key == "CURSOR_ACCESS_TOKEN" { return "evoshell/cursor/token" }
+    if key == "CLOUDFLARE_API_TOKEN" { return "apps/cloudflare/read-all" }
+    if key == "CLOUDFLARE_ACCOUNT_ID" { return "apps/cloudflare/account-id" }
+    if key == "ECOMMERCE_API_TOKEN" { return "apps/daymarketing-data/api-token" }
+    if key == "LASTFM_API_KEY" { return "evoshell/lastfm/api-key" }
+    if key == "LASTFM_API_SECRET" { return "evoshell/lastfm/api-secret" }
+    if key == "LASTFM_SESSION_KEY" { return "evoshell/lastfm/session-key" }
+    if key == "MONITOR_API_TOKEN" { return "apps/ads-sync/analytics-ingest-secret" }
+    if key == "MONITOR_ACCESS_CLIENT_ID" { return "apps/ads-sync/analytics-access-client-id" }
+    if key == "MONITOR_ACCESS_CLIENT_SECRET" { return "apps/ads-sync/analytics-access-client-secret" }
+    if key == "MONITOR_URL" { return "evoshell/config/monitor-url" }
+    if key == "ECOMMERCE_API_URL" { return "evoshell/config/shopify-api-url" }
+    if key == "SECMON_HOST" { return "evoshell/config/secmon-host" }
+    if key == "GH_TOKEN" { return "evoshell/github/gh-token" }
+    ""
+}
+
+pub fn secret_get(key: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let ev = std.sys.Env.var(key) ?? ""
+    if ev.len() > 0u64 { return ev.trim_view().to_owned() }
+    let p = pass_secret_path(key)
+    if p.len() == 0u64 { return "" }
+    let (ok, out) = capture_cmd("pass", ["show", p], 4096u64, 5000u64)
+    if !ok { return "" }
+    for line in out.lines() {
+        let t = line.trim_view()
+        if t.len() > 0u64 { return t.to_owned() }
+    }
+    ""
+}
+
+pub fn env_file_lookup(key: str, paths: config.Paths) -> str needs { std.sys.Fs, std.sys.Env } {
+    let xdg_cfg = std.sys.Env.var("XDG_CONFIG_HOME") ?? "${paths.home}/.config"
+    let files: Vec<str> = [
+        "${xdg_cfg}/environment.d/evoshell.conf",
+        "${paths.config_dir}/environment",
+    ]
+    let prefix = "${key}="
+    for fi in 0u64..files.len() {
+        let txt = read_text_opt(files[fi]) ?? ""
+        if txt.len() == 0u64 { continue }
+        for line in txt.lines() {
+            let t = line.trim_view()
+            if t.starts_with(prefix) {
+                let raw_v: view str = t[prefix.len()..t.len()]
+                let val = raw_v.trim_view()
+                if val.len() >= 2u64 {
+                    let b0 = val.byte(0u64)
+                    let bn = val.byte(val.len() - 1u64)
+                    if (b0 == 34u8 && bn == 34u8) || (b0 == 39u8 && bn == 39u8) {
+                        let inner: view str = val[1u64..(val.len() - 1u64)]
+                        return inner.to_owned()
+                    }
+                }
+                if val.len() > 0u64 { return val.to_owned() }
+            }
+        }
+    }
+    ""
+}
+
+pub fn monitor_url(paths: config.Paths) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let u = std.sys.Env.var("MONITOR_URL") ?? ""
+    if u.len() == 0u64 { u = env_file_lookup("MONITOR_URL", paths) }
+    if u.len() == 0u64 { u = secret_get("MONITOR_URL") }
+    let t = u.trim_view()
+    while t.len() > 0u64 && t.byte(t.len() - 1u64) == 47u8 {
+        t = t[0u64..(t.len() - 1u64)]
+    }
+    t.to_owned()
+}
+
+pub fn monitor_get(paths: config.Paths, req_path: str) -> sys.HttpResponse needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, sys.SysHost } {
+    let base = monitor_url(paths)
+    if base.len() == 0u64 {
+        return sys.HttpResponse { ok: false, status: 0, body: "" }
+    }
+    let token = secret_get("MONITOR_API_TOKEN")
+    if token.len() == 0u64 {
+        return sys.HttpResponse { ok: false, status: 0, body: "" }
+    }
+    let headers: Vec<str> = [
+        "Accept: application/json",
+        "Authorization: Bearer ${token}",
+    ]
+    let cf_id = secret_get("MONITOR_ACCESS_CLIENT_ID")
+    let cf_sec = secret_get("MONITOR_ACCESS_CLIENT_SECRET")
+    if cf_id.len() > 0u64 && cf_sec.len() > 0u64 {
+        headers.push("CF-Access-Client-Id: ${cf_id}")
+        headers.push("CF-Access-Client-Secret: ${cf_sec}")
+    }
+    let url = "${base}${req_path}"
+    sys.http_request(false, url, headers, "", 25000u64, sys.HTTP_ALLOW_LOCALHOST, 524288u64)
+}

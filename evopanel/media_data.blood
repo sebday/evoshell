@@ -1,6 +1,6 @@
 namespace evopanel
 
-// ---- Media & App Panels (`audio`, `nowplaying`, `steam`, `watch`, `evosync`) ----
+// ---- Media & App Panels (`audio`, `nowplaying`, `watch`, `evosync`) ----
 // Owned by Stage 2 worker `panel-media`.
 
 // ============================================================================
@@ -541,7 +541,7 @@ priv fn load_nowplaying_playerctl_fallback(mut s: PanelState) -> bool needs { st
 }
 
 priv fn append_history_section(s: PanelState, mut rows_target: Vec<RowItem>, max_rows: u64) -> i64 needs { std.sys.Process } {
-    let hist = capture("/usr/bin/python3", ["-I", "${s.paths.evoshell_root}/modules/now-playing/bin/history-dash"], 131072u64, 3000u64)
+    let hist = capture("${s.paths.home}/.local/bin/evocollect", ["history-dash"], 131072u64, 3000u64)
     let ht = hist.trim_view()
     let scrobbles: i64 = 0
     if ht.len() > 0u64 {
@@ -798,354 +798,7 @@ priv fn load_nowplaying(mut s: PanelState) needs { std.sys.Fs, std.sys.Process, 
 }
 
 // ============================================================================
-// 3. Steam (`PANEL_STEAM`)
-// ============================================================================
-
-priv struct SteamEntry {
-    appid: str,
-    name: str,
-    playtime_min: i64,
-    last_played: i64,
-    size_bytes: i64,
-    installed: bool,
-    running: bool,
-}
-
-priv fn parse_vdf_kv_line(line: view str) -> Option<(str, str)> {
-    let t = line.trim_view()
-    if t.len() < 5u64 || t.byte(0u64) != 34u8 { return .None }
-    let i: u64 = 1u64
-    let key_start = i
-    while i < t.len() && t.byte(i) != 34u8 {
-        i += 1u64
-    }
-    if i >= t.len() { return .None }
-    let key_v: view str = t[key_start..i]
-    let key = key_v.to_owned()
-    i += 1u64
-    while i < t.len() && (t.byte(i) == 32u8 || t.byte(i) == 9u8) {
-        i += 1u64
-    }
-    if i >= t.len() || t.byte(i) != 34u8 { return .None }
-    i += 1u64
-    let val_start = i
-    while i < t.len() && t.byte(i) != 34u8 {
-        i += 1u64
-    }
-    let val_v: view str = t[val_start..i]
-    let val = val_v.to_owned()
-    .Some((key, val))
-}
-
-priv fn is_steam_tool_app(appid: str, name: str) -> bool {
-    if appid == "228980" || appid == "1070560" || appid == "1391110" || appid == "1493710" || appid == "1628350" || appid == "2805730" {
-        return true
-    }
-    contains_icase(name, "Steam Linux Runtime")
-        || contains_icase(name, "Proton ")
-        || contains_icase(name, "Steamworks Common")
-}
-
-priv fn collect_steam_library_dirs(home: str) -> Vec<str> needs { std.sys.Fs } {
-    let roots: Vec<str> = []
-    let candidates: Vec<str> = [
-        "${home}/.local/share/Steam/steamapps",
-        "${home}/.steam/steam/steamapps",
-    ]
-    let vdf_paths: Vec<str> = [
-        "${home}/.local/share/Steam/steamapps/libraryfolders.vdf",
-        "${home}/.steam/steam/steamapps/libraryfolders.vdf",
-    ]
-    for vi in 0u64..vdf_paths.len() {
-        let txt = read_optional(vdf_paths[vi])
-        if txt.len() == 0u64 { continue }
-        for line in txt.lines() {
-            if parse_vdf_kv_line(line) is .Some((k, v)) {
-                if k == "path" && v.len() > 0u64 {
-                    let sp = "${v}/steamapps"
-                    let seen = false
-                    for ri in 0u64..roots.len() {
-                        if roots[ri] == sp { seen = true; break }
-                    }
-                    if !seen { roots.push(sp) }
-                }
-            }
-        }
-        if roots.len() > 0u64 { break }
-    }
-    if roots.len() == 0u64 {
-        for ci in 0u64..candidates.len() {
-            if std.sys.Fs.exists(candidates[ci]) ?? false {
-                roots.push(candidates[ci].clone())
-                break
-            }
-        }
-    }
-    roots
-}
-
-priv fn scan_steam_acf_games(home: str) -> Vec<SteamEntry> needs { std.sys.Fs } {
-    let out: Vec<SteamEntry> = []
-    let dirs = collect_steam_library_dirs(home)
-    for di in 0u64..dirs.len() {
-        let dir = dirs[di]
-        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue }
-        for ei in 0u64..entries.len() {
-            let fn_name = entries[ei].name
-            if !fn_name.starts_with("appmanifest_") || !fn_name.ends_with(".acf") {
-                continue
-            }
-            let content = read_optional("${dir}/${fn_name}")
-            if content.len() == 0u64 { continue }
-            let appid = ""
-            let name = ""
-            let last_played: i64 = 0
-            let size_bytes: i64 = 0
-            for line in content.lines() {
-                if parse_vdf_kv_line(line) is .Some((k, v)) {
-                    if k == "appid" { appid = v }
-                    else if k == "name" { name = config.plain_text(v, 52u64) }
-                    else if k == "LastPlayed" { last_played = parse_i64(v) }
-                    else if k == "SizeOnDisk" { size_bytes = parse_i64(v) }
-                }
-            }
-            if appid.len() == 0u64 || name.len() == 0u64 || is_steam_tool_app(appid, name) {
-                continue
-            }
-            let dup = false
-            for oi in 0u64..out.len() {
-                if out[oi].appid == appid { dup = true; break }
-            }
-            if !dup {
-                out.push(SteamEntry {
-                    appid,
-                    name,
-                    playtime_min: 0,
-                    last_played,
-                    size_bytes,
-                    installed: true,
-                    running: false,
-                })
-            }
-        }
-    }
-    out
-}
-
-priv fn sort_steam_entries(mut list: Vec<SteamEntry>) {
-    let n = list.len()
-    if n <= 1u64 { return }
-    for i in 1u64..n {
-        let j = i
-        while j > 0u64 {
-            let swap = if list[j - 1u64].running != list[j].running {
-                list[j].running
-            } else if list[j - 1u64].last_played != list[j].last_played {
-                list[j].last_played > list[j - 1u64].last_played
-            } else if list[j - 1u64].playtime_min != list[j].playtime_min {
-                list[j].playtime_min > list[j - 1u64].playtime_min
-            } else {
-                list[j].size_bytes > list[j - 1u64].size_bytes
-            }
-            if !swap { break }
-            let a = list[j - 1u64].clone()
-            let b = list[j].clone()
-            list[j - 1u64] = b
-            list[j] = a
-            j -= 1u64
-        }
-    }
-}
-
-priv fn load_steam(mut s: PanelState) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    let raw = capture("${s.paths.evoshell_root}/modules/steam/bin/steam-status", ["popup"], 65536u64, 2500u64)
-    let now_s = wall_now_sec()
-    clear_panel_slots(mut s)
-    s.meter_show = false
-    s.chart_primary = []
-    s.chart_secondary = []
-    s.subview_depth = if s.filter.len() > 0u64 { 1u8 } else { 0u8 }
-
-    let games = scan_steam_acf_games(s.paths.home)
-    let installed_count: i64 = games.len().to_i64()
-    let owned_count: i64 = installed_count
-    let total_hours: i64 = 0
-    let running = false
-    let dl_bps: u64 = 0u64
-    let status_ok = false
-
-    let trimmed = raw.trim_view()
-    if trimmed.len() > 0u64 {
-        let d_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
-        match d_opt {
-            .Some(d) => {
-                let doc = d.root()
-                if j_bool(doc, "ok") {
-                    status_ok = true
-                    let ic = j_i64(doc, "installed_count")
-                    if ic > 0 { installed_count = ic }
-                    let oc = j_i64(doc, "owned_count")
-                    if oc > 0 { owned_count = oc }
-                    total_hours = (j_i64(doc, "total_playtime_min") + 30) / 60
-                    running = j_bool(doc, "running")
-                    let dl = j_i64(doc, "download_bps")
-                    if dl > 0 { dl_bps = dl.to_u64() }
-
-                    match doc.get("running_games") {
-                        .Some(rarr) => {
-                            if rarr.is_array() {
-                                let rit = rarr.elems()
-                                while rit.next(rarr) is .Some(rg) {
-                                    let raid = config.plain_text(j_str(rg, "appid"), 24u64)
-                                    for gi in 0u64..games.len() {
-                                        if games[gi].appid == raid {
-                                            games[gi].running = true
-                                        }
-                                    }
-                                }
-                            }
-                        },
-                        .None => {},
-                    }
-
-                    match doc.get("played_games") {
-                        .Some(arr) => {
-                            if arr.is_array() {
-                                let it = arr.elems()
-                                while it.next(arr) is .Some(g) {
-                                    let aid = config.plain_text(j_str(g, "appid"), 24u64)
-                                    let nm = config.plain_text(j_str(g, "name"), 52u64)
-                                    let pmin = j_i64(g, "playtime_min")
-                                    let lp = j_i64(g, "last_played")
-                                    if aid.len() == 0u64 { continue }
-                                    let found = false
-                                    for gi in 0u64..games.len() {
-                                        if games[gi].appid == aid {
-                                            if pmin > games[gi].playtime_min { games[gi].playtime_min = pmin }
-                                            if lp > games[gi].last_played { games[gi].last_played = lp }
-                                            if nm.len() > 0u64 { games[gi].name = nm.clone() }
-                                            found = true
-                                            break
-                                        }
-                                    }
-                                    if !found && nm.len() > 0u64 {
-                                        games.push(SteamEntry {
-                                            appid: aid,
-                                            name: nm,
-                                            playtime_min: pmin,
-                                            last_played: lp,
-                                            size_bytes: 0,
-                                            installed: false,
-                                            running: false,
-                                        })
-                                    }
-                                }
-                            }
-                        },
-                        .None => {},
-                    }
-                }
-            },
-            .None => {},
-        }
-    }
-
-    sort_steam_entries(mut games)
-    s.extra_bool_a = running
-    s.extra_i64_a = installed_count
-
-    if !status_ok && games.len() == 0u64 {
-        s.subtitle = "Unavailable"
-        s.kpis.push(make_kpi("Steam", "Offline", TONE_MUTED))
-        s.actions.push(make_action("steam-open", "Open Steam", "o", false, TONE_BLUE, "open"))
-        s.status = "o open Steam · r refresh"
-        return
-    }
-
-    s.subtitle = if dl_bps > 0u64 {
-        "DL ${rate_label(dl_bps)}/s"
-    } else if running {
-        "Running"
-    } else {
-        "Library"
-    }
-
-    s.kpis.push(make_kpi("Installed", "${installed_count}", TONE_GREEN))
-    s.kpis.push(make_kpi("Owned", "${owned_count}", TONE_BLUE))
-    if total_hours > 0 {
-        s.kpis.push(make_kpi("Played", "${format_commas(total_hours)}h", TONE_CYAN))
-    }
-    s.kpis.push(make_kpi("State", if running { "Running" } else { "Idle" }, if running { TONE_GREEN } else { TONE_MUTED }))
-
-    s.actions.push(make_action("steam-filter", "Filter", "/", s.filter.len() > 0u64, TONE_CYAN, "filter"))
-    if s.filter.len() > 0u64 {
-        s.actions.push(make_action("steam-clear-filter", "Clear", "x", false, TONE_YELLOW, "clear"))
-    }
-    s.actions.push(make_action("steam-open", "Steam", "o", running, TONE_BLUE, "open"))
-
-    let rows: Vec<RowItem> = []
-    for gi in 0u64..games.len() {
-        let g = games[gi]
-        if s.filter.len() > 0u64 && !contains_icase(g.name, s.filter) && !contains_icase(g.appid, s.filter) {
-            continue
-        }
-        let meta_parts = std.text.Builder.with_capacity(48u64)
-        if g.size_bytes > 0 {
-            meta_parts.push_str(format_bytes_human(g.size_bytes))
-        }
-        let ago = format_rel_ago(g.last_played, now_s)
-        if ago.len() > 0u64 {
-            if meta_parts.len() > 0u64 { meta_parts.push_str(" · ") }
-            meta_parts.push_str(ago)
-        }
-        let hrs = (g.playtime_min + 30) / 60
-        let bdg = if g.running {
-            "Running"
-        } else if hrs > 0 {
-            "${hrs}h"
-        } else if g.installed {
-            "Ready"
-        } else {
-            ""
-        }
-        let btone = if g.running {
-            TONE_GREEN
-        } else if hrs > 0 {
-            TONE_CYAN
-        } else {
-            TONE_BLUE
-        }
-        rows.push(make_row(
-            g.appid,
-            if g.running { "●" } else { "▶" },
-            g.name,
-            meta_parts.finish(),
-            bdg,
-            btone,
-            "steam-launch",
-            g.running,
-            !g.installed && !g.running,
-        ))
-    }
-
-    s.extra_i64_b = rows.len().to_i64()
-    let lib_sub = if s.filter.len() > 0u64 {
-        "${rows.len()} match \"${evotui.truncate_width(s.filter, 14u64)}\""
-    } else if rows.len() == 1u64 {
-        "1 game"
-    } else {
-        "${rows.len()} games"
-    }
-    s.sections.push(make_section("Library", lib_sub, TONE_BLUE, move rows))
-    s.status = if s.filter.len() > 0u64 {
-        "Enter launch · Esc clear filter · o Steam"
-    } else {
-        "Enter launch · / filter · o Steam · r refresh"
-    }
-}
-
-// ============================================================================
-// 4. EvoSync (`PANEL_EVOSYNC`)
+// 3. EvoSync (`PANEL_EVOSYNC`)
 // ============================================================================
 
 pub fn section_title_at_flat(s: PanelState, idx: u64) -> str {
@@ -1497,15 +1150,15 @@ priv fn load_evosync(mut s: PanelState) needs { std.sys.Clock, std.sys.Process }
 // 5. Watch (`PANEL_WATCH`) — real `/mnt/external/Videos` cache (`~/.cache/evo-watch/library.json`)
 // ============================================================================
 
-priv fn trigger_watch_cache_refresh(evoshell_root: str, home: str) needs { std.sys.Process } {
+priv fn trigger_watch_cache_refresh(_evoshell_root: str, home: str) needs { std.sys.Process } {
     let cache_dir = "${home}/.cache/evo-watch"
-    let script = "${evoshell_root}/modules/watch/bin/watch-status"
+    let bin = "${home}/.local/bin/evocollect"
     proc.spawn_detached("/usr/bin/bash", [
         "-c",
-        "mkdir -p \"$1\" && \"$2\" list > \"$1/library.json.tmp\" && mv -f \"$1/library.json.tmp\" \"$1/library.json\"",
+        "mkdir -p \"$1\" && \"$2\" watch list > \"$1/library.json.tmp\" && mv -f \"$1/library.json.tmp\" \"$1/library.json\"",
         "_",
         cache_dir,
-        script,
+        bin,
     ])
 }
 
@@ -1547,7 +1200,7 @@ priv fn load_watch(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
     let cache_path = "${s.paths.home}/.cache/evo-watch/library.json"
     let raw = read_optional(cache_path)
     if raw.trim_view().len() == 0u64 {
-        raw = capture("${s.paths.evoshell_root}/modules/watch/bin/watch-status", ["list"], 524288u64, 4000u64)
+        raw = capture("${s.paths.home}/.local/bin/evocollect", ["watch", "list"], 524288u64, 4000u64)
     }
 
     clear_panel_slots(mut s)
@@ -1839,19 +1492,8 @@ priv fn load_watch(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
 pub fn refresh_media_panel(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     if s.panel == PANEL_AUDIO { load_audio(mut s) }
     else if s.panel == PANEL_NOWPLAYING { load_nowplaying(mut s) }
-    else if s.panel == PANEL_STEAM { load_steam(mut s) }
     else if s.panel == PANEL_WATCH { load_watch(mut s) }
     else if s.panel == PANEL_EVOSYNC { load_evosync(mut s) }
-}
-
-priv fn launch_steam_appid(s: PanelState, appid: str) needs { std.sys.Fs, std.sys.Process } {
-    if appid.len() == 0u64 { return }
-    let helper = "${s.paths.evoshell_root}/modules/steam/bin/steam-status"
-    if std.sys.Fs.exists(helper) ?? false {
-        proc.spawn_detached(helper, ["launch", appid.clone()])
-    } else {
-        proc.spawn_detached("steam", ["steam://rungameid/${appid}"])
-    }
 }
 
 pub fn activate_media_row(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
@@ -1888,12 +1530,6 @@ pub fn activate_media_row(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, st
         proc.spawn_detached("${s.paths.home}/.local/lib/evoplayer/evoplayer", ["queue", "play", key.clone(), key.clone()])
         load_nowplaying(mut s)
     }
-    // Steam
-    else if action == "steam-open" {
-        run_media_action(mut s, "steam-open")
-    } else if action == "steam-launch" {
-        launch_steam_appid(s, key)
-    }
     // EvoSync
     else if action == "sync-account" {
         s.extra_str_a = key
@@ -1928,7 +1564,7 @@ pub fn activate_media_row(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, st
         s.scroll = 0u32
         load_watch(mut s)
     } else if action == "watch-play-file" {
-        proc.spawn_detached("${s.paths.evoshell_root}/modules/watch/bin/watch-status", ["play", key])
+        proc.spawn_detached("${s.paths.home}/.local/bin/evocollect", ["watch", "play", key])
     }
 }
 
@@ -1982,24 +1618,6 @@ pub fn run_media_action(mut s: PanelState, id: str) needs { std.sys.Fs, std.sys.
         }
     } else if id == "player-open" {
         proc.spawn_detached("${s.paths.home}/.local/lib/evoshell/bin/evoplayer", ["toggle"])
-    }
-    // Steam actions
-    else if id == "steam-filter" {
-        open_inline_input(mut s, "Filter games", false, "steam-filter", s.filter.clone())
-    } else if id == "steam-clear-filter" {
-        s.filter = ""
-        s.selected = 0u64
-        s.scroll = 0u32
-        load_steam(mut s)
-    } else if id == "steam-open" {
-        let helper = "${s.paths.evoshell_root}/modules/steam/bin/steam-status"
-        if std.sys.Fs.exists(helper) ?? false {
-            proc.spawn_detached(helper, ["open"])
-        } else {
-            proc.spawn_detached("steam", [])
-        }
-    } else if id == "steam-refresh" {
-        load_steam(mut s)
     }
     // EvoSync actions
     else if id == "sync-now" {
@@ -2102,13 +1720,13 @@ pub fn run_media_action(mut s: PanelState, id: str) needs { std.sys.Fs, std.sys.
             } else {
                 "Videos/TV/${s.extra_str_b}"
             }
-            proc.spawn_detached("${s.paths.evoshell_root}/modules/watch/bin/watch-status", ["play-folder", folder])
+            proc.spawn_detached("${s.paths.home}/.local/bin/evocollect", ["watch", "play-folder", folder])
         }
     } else if id == "watch-open-sel" {
         if row_at_flat(s, s.selected) is .Some(it) {
             let (cmd, arg) = watch_right_click_cmd(s, it)
             if cmd.len() > 0u64 && arg.len() > 0u64 {
-                proc.spawn_detached("${s.paths.evoshell_root}/modules/watch/bin/watch-status", [cmd, arg])
+                proc.spawn_detached("${s.paths.home}/.local/bin/evocollect", ["watch", cmd, arg])
             } else {
                 activate_media_row(mut s)
             }
@@ -2142,11 +1760,6 @@ pub fn media_hotkey(mut s: PanelState, code: u32) -> bool needs { std.sys.Fs, st
     if s.panel == PANEL_AUDIO {
         if code == 105u32 || code == 73u32 { // i -> mic mute toggle
             run_media_action(mut s, "audio-mic-mute")
-            return true
-        }
-    } else if s.panel == PANEL_STEAM {
-        if code == 47u32 { // /
-            open_inline_input(mut s, "Filter games", false, "steam-filter", s.filter.clone())
             return true
         }
     } else if s.panel == PANEL_WATCH {
@@ -2240,14 +1853,6 @@ pub fn media_back(mut s: PanelState) -> bool needs { std.sys.Fs, std.sys.Env, st
         load_evosync(mut s)
         return true
     }
-    if s.panel == PANEL_STEAM && s.filter.len() > 0u64 {
-        s.filter = ""
-        s.subview_depth = 0u8
-        s.selected = 0u64
-        s.scroll = 0u32
-        load_steam(mut s)
-        return true
-    }
     if s.panel == PANEL_WATCH {
         if s.extra_str_c.len() > 0u64 {
             s.extra_str_c = ""
@@ -2322,12 +1927,7 @@ pub fn media_toggle_mute(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, std
 }
 
 pub fn media_submit_input(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
-    if s.input_ctx == "steam-filter" {
-        s.filter = s.input_text.trim_view().to_owned()
-        s.selected = 0u64
-        s.scroll = 0u32
-        load_steam(mut s)
-    } else if s.input_ctx == "watch-filter" {
+    if s.input_ctx == "watch-filter" {
         s.filter = s.input_text.trim_view().to_owned()
         s.selected = 0u64
         s.scroll = 0u32

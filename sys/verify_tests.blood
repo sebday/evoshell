@@ -120,3 +120,33 @@ test "https_get rejects non-HTTPS URLs without touching network" {
         assert !r_long.ok && r_long.status == 0 && r_long.body.len() == 0u64
     }
 }
+
+test "http_request rejects non-HTTPS/non-localhost URLs, flock, localtime, and stat_meta work" {
+    provide { std.sys.Host, SysHost } {
+        let r = http_request(false, "http://example.com/test", [], "", 100u64, HTTP_ALLOW_LOCALHOST, 1024u64)
+        assert !r.ok && r.status == 0
+        let lt = localtime(1700000000)
+        assert lt.ok && lt.year >= 2023 && lt.month >= 1 && lt.month <= 12
+        let mid = mktime_local(lt.year, lt.month, lt.day, 0, 0, 0)
+        assert mid > 0
+        let st = stat_meta("/", true)
+        assert is_dir(st)
+        let lk = FileLock.acquire("/tmp/evo-sys-flock-test.lock", true)
+        match move lk {
+            .Some(l) => {
+                // Non-blocking second lock in same process on new fd must fail with EWOULDBLOCK
+                let lk2 = FileLock.acquire("/tmp/evo-sys-flock-test.lock", true)
+                match move lk2 {
+                    .Some(l2) => {
+                        l2.release()
+                        assert false
+                    },
+                    .None => {},
+                }
+                l.release()
+            },
+            .None => assert false,
+        }
+        let _ = try { std.sys.Fs.remove("/tmp/evo-sys-flock-test.lock")?; true } catch { std.sys.IoError { .. } => false }
+    }
+}

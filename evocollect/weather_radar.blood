@@ -1,0 +1,179 @@
+namespace evocollect
+
+// ---- 3. weather-radar (replaces evoshell/modules/weather/bin/weather-radar) ----
+
+priv const RADAR_GRID: u64 = 64u64
+priv const RADAR_ZOOM: i64 = 7
+priv const RADAR_COLOR: i64 = 6
+priv const RADAR_SIZE: i64 = 512
+priv const RADAR_WEAK_ALPHA: u8 = 28u8
+priv const RADAR_CACHE_TTL: i64 = 180
+
+priv fn radar_fail(msg: str) -> u8 needs { std.sys.Stdio } {
+    println_out("{\"ok\":false,\"error\":${j_esc(msg)},\"cells\":[],\"grid\":64}")
+    0u8
+}
+
+priv fn radar_host_ok(host: str) -> bool {
+    if !host.starts_with("https://") { return false }
+    if host.contains("@") || host.contains("?") || host.contains("#") { return false }
+    let rest_v: view str = host[8u64..host.len()]
+    let rest = rest_v.to_owned()
+    while rest.len() > 0u64 && rest.byte(rest.len() - 1u64) == 47u8 {
+        let v: view str = rest[0u64..(rest.len() - 1u64)]
+        rest = v.to_owned()
+    }
+    if rest.contains("/") { return false }
+    let lower = ascii_lower(rest)
+    lower == "rainviewer.com" || lower.ends_with(".rainviewer.com")
+}
+
+priv fn radar_path_ok(path: str) -> bool {
+    if !path.starts_with("/v2/radar/") && !path.starts_with("/v2/nowcast/") { return false }
+    if path.contains("..") || path.contains("\\") || path.contains("\n") { return false }
+    let slash2: u64 = if path.starts_with("/v2/radar/") { 10u64 } else { 12u64 }
+    let tail_len = path.len() - slash2
+    if tail_len == 0u64 || tail_len > 64u64 { return false }
+    for i in slash2..path.len() {
+        let c = path.byte(i)
+        let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+            || (c >= 48u8 && c <= 57u8) || c == 46u8 || c == 95u8 || c == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn run_weather_radar(lat_arg: str, lon_arg: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, sys.SysHost } {
+    if lat_arg.len() == 0u64 || lat_arg.len() > 16u64 { return radar_fail("bad lat") }
+    if lon_arg.len() == 0u64 || lon_arg.len() > 16u64 { return radar_fail("bad lon") }
+    let lat_opt: Option<f64> = try { .Some(std.num.parse_f64(lat_arg)?) } catch { std.Malformed { .. } => .None }
+    let lon_opt: Option<f64> = try { .Some(std.num.parse_f64(lon_arg)?) } catch { std.Malformed { .. } => .None }
+    let .Some(lat) = lat_opt else { return radar_fail("bad lat") }
+    let .Some(lon) = lon_opt else { return radar_fail("bad lon") }
+    if lat < -90.0 || lat > 90.0 { return radar_fail("bad lat") }
+    if lon < -180.0 || lon > 180.0 { return radar_fail("bad lon") }
+
+    let paths = config.load_paths()
+    let wx_dir = "${paths.cache_dir}/weather"
+    let json_path = "${wx_dir}/weather-radar.json"
+    let png_path = "${wx_dir}/weather-radar.png"
+    let lat_s = fmt_f64_fixed(lat, 4u8)
+    let lon_s = fmt_f64_fixed(lon, 4u8)
+    let key = "${lat_s},${lon_s},z7,g64"
+
+    let now_s = now_epoch_sec()
+    let jst = sys.stat_meta(json_path, false)
+    let pst = sys.stat_meta(png_path, false)
+    if sys.is_regular_file(jst) && sys.is_regular_file(pst) && pst.size >= 64u64 && (now_s - jst.mtime) <= RADAR_CACHE_TTL {
+        if read_text_opt(json_path) is .Some(cached_txt) {
+            let cd_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(cached_txt)?) } catch { std.json.Bad { .. } => .None }
+            if cd_opt is .Some(cd) {
+                let cr = cd.root()
+                if j_bool(cr, "ok") && j_str(cr, "cacheKey") == key {
+                    println_out(cached_txt.trim_view().to_owned())
+                    return 0u8
+                }
+            }
+        }
+    }
+
+    let maps_resp = sys.http_request(
+        false,
+        "https://api.rainviewer.com/public/weather-maps.json",
+        ["Accept: application/json"],
+        "",
+        10000u64,
+        sys.HTTP_NO_REDIRECT,
+        65536u64,
+    )
+    if !maps_resp.ok { return radar_fail("unavailable") }
+    let mdoc_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(maps_resp.body)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(mdoc) = mdoc_opt else { return radar_fail("unavailable") }
+    let mroot = mdoc.root()
+    let host = j_str(mroot, "host")
+    if !radar_host_ok(host) { return radar_fail("bad host") }
+    while host.len() > 0u64 && host.byte(host.len() - 1u64) == 47u8 {
+        let v: view str = host[0u64..(host.len() - 1u64)]
+        host = v.to_owned()
+    }
+
+    let latest_time: i64 = -1
+    let latest_path = ""
+    if mroot.get("radar") is .Some(rnode) {
+        if rnode.get("past") is .Some(past) {
+            if past.is_array() {
+                let it = past.elems()
+                while it.next(past) is .Some(item) {
+                    let t = j_i64(item, "time")
+                    let p = j_str(item, "path")
+                    if t > latest_time && radar_path_ok(p) {
+                        latest_time = t
+                        latest_path = p
+                    }
+                }
+            }
+        }
+    }
+    if latest_time < 0 || latest_path.len() == 0u64 { return radar_fail("no frames") }
+
+    let tile_url = "${host}${latest_path}/${RADAR_SIZE}/${RADAR_ZOOM}/${lat_s}/${lon_s}/${RADAR_COLOR}/0_1.png"
+    let tile_resp = sys.http_request_bytes(false, tile_url, [], [], 10000u64, sys.HTTP_NO_REDIRECT, 1048576u64)
+    if !tile_resp.ok || tile_resp.body.len() < 64u64 { return radar_fail("unavailable") }
+
+    let img_opt: Option<image.Image> = try {
+        .Some(image.decode(tile_resp.body.view_of(), image.Caps.default())?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
+    }
+    let .Some(img) = img_opt else { return radar_fail("unavailable") }
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    if w < RADAR_GRID || h < RADAR_GRID { return radar_fail("unavailable") }
+
+    let _ = atomic_write_bytes(png_path, tile_resp.body.view_of(), 384u32)
+
+    let out = std.bytes.Bytes.with_capacity(65536u64)
+    out.push_str("{\"ok\":true,\"error\":\"\",\"time\":")
+    out.push_i64(latest_time)
+    out.push_str(",\"grid\":64,\"zoom\":7,\"lat\":")
+    out.push_str(lat_s)
+    out.push_str(",\"lon\":")
+    out.push_str(lon_s)
+    out.push_str(",\"cells\":[")
+    let first = true
+    for gy in 0u64..RADAR_GRID {
+        let sy_raw = ((gy * 2u64 + 1u64) * h) / (RADAR_GRID * 2u64)
+        let sy = if sy_raw >= h { h - 1u64 } else { sy_raw }
+        for gx in 0u64..RADAR_GRID {
+            let sx_raw = ((gx * 2u64 + 1u64) * w) / (RADAR_GRID * 2u64)
+            let sx = if sx_raw >= w { w - 1u64 } else { sx_raw }
+            let off = (sy * w + sx) * 4u64
+            let r = img.pixels[off]
+            let g = img.pixels[off + 1u64]
+            let b = img.pixels[off + 2u64]
+            let a = img.pixels[off + 3u64]
+            if !first { out.push_byte(44u8) }
+            first = false
+            if a < RADAR_WEAK_ALPHA {
+                out.push_str("[0,0,0,0]")
+            } else {
+                out.push_byte(91u8)
+                out.push_u64(r.to_u64())
+                out.push_byte(44u8)
+                out.push_u64(g.to_u64())
+                out.push_byte(44u8)
+                out.push_u64(b.to_u64())
+                out.push_byte(44u8)
+                out.push_u64(a.to_u64())
+                out.push_byte(93u8)
+            }
+        }
+    }
+    out.push_str("],\"cacheKey\":")
+    out.push_str(j_esc(key))
+    out.push_byte(125u8)
+    let json_s = try { out.to_str()? } catch { std.Malformed { .. } => return radar_fail("unavailable") }
+    let _ = atomic_write_text(json_path, json_s.clone(), 384u32)
+    println_out(json_s)
+    0u8
+}
