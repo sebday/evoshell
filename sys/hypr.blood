@@ -1,0 +1,327 @@
+namespace sys
+
+pub struct HyprWindowInfo {
+    pub address: str,
+    pub x: i64,
+    pub y: i64,
+    pub w: i64,
+    pub h: i64,
+    pub floating: bool,
+    pub class_name: str,
+    pub initial_class: str,
+    pub title: str,
+    pub initial_title: str,
+}
+
+priv fn hypr_sock1_path() -> str needs { std.sys.Env } {
+    let rt = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run/user/1000"
+    let sig = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? ""
+    if sig.len() == 0u64 { return "" }
+    "${rt}/hypr/${sig}/.socket.sock"
+}
+
+priv fn hypr_send_all(fd: std.os.Fd, payload: str, timeout_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let tx = std.bytes.Bytes.with_capacity(payload.len())
+    tx.push_str(payload)
+    let sent: u64 = 0u64
+    let poller_opt: Option<std.sys.Poller> = try { Option.Some(std.sys.Poll.open()?) } catch { std.sys.IoError { .. } => .None }
+    let poller = match move poller_opt { .Some(p) => move p, .None => return false }
+    defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
+    let reg_ok = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg_ok { return false }
+    let pevs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let deadline = std.sys.Clock.now().wrapping_add(timeout_ns)
+    while sent < tx.len() {
+        let step: i64 = try {
+            std.sys.Net.send_from(fd, tx, sent)?.to_i64()
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .WouldBlock => -1,
+                .Other { code } => if code == std.os.EINTR { -1 } else { -2 },
+                _ => -2,
+            },
+        }
+        if step == -2 { return false }
+        if step > 0 {
+            sent += step.to_u64()
+            continue
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return false }
+        pevs.clear()
+        let got = try { std.sys.Poll.wait(mut poller, mut pevs, .Some(deadline - now))? } catch { std.sys.IoError { .. } => return false }
+        if got == 0u64 { return false }
+    }
+    true
+}
+
+priv fn hypr_read_bounded(fd: std.os.Fd, max_bytes: u64, timeout_ns: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let poller_opt: Option<std.sys.Poller> = try { Option.Some(std.sys.Poll.open()?) } catch { std.sys.IoError { .. } => .None }
+    let poller = match move poller_opt { .Some(p) => move p, .None => return "" }
+    defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
+    let reg_ok = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg_ok { return "" }
+    let init_cap = if max_bytes < 4096u64 { max_bytes } else { 4096u64 }
+    let out = std.bytes.Bytes.with_capacity(init_cap)
+    let pevs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let deadline = std.sys.Clock.now().wrapping_add(timeout_ns)
+    while out.len() < max_bytes {
+        let rem = max_bytes - out.len()
+        let step: i64 = try {
+            std.sys.Net.recv_upto(fd, mut out, rem)?.to_i64()
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .WouldBlock => -1,
+                .Other { code } => if code == std.os.EINTR { -1 } else { -2 },
+                _ => -2,
+            },
+        }
+        if step == 0 || step == -2 { break }
+        if step > 0 { continue }
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        pevs.clear()
+        let got = try { std.sys.Poll.wait(mut poller, mut pevs, .Some(deadline - now))? } catch { std.sys.IoError { .. } => break }
+        if got == 0u64 { break }
+    }
+    let safe_len = std.bytes.utf8_safe_prefix_len(out.view_of(), out.len())
+    out.truncate(safe_len)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Sends a single Hyprland IPC command over `.socket.sock` and returns the bounded response.
+pub fn hypr_roundtrip(payload: str, max_bytes: u64) -> str needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let sock_path = hypr_sock1_path()
+    if sock_path.len() == 0u64 { return "" }
+    let fd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Unix.connect(sock_path)?) } catch { std.sys.IoError { .. } => .None }
+    let fd = match move fd_opt { .Some(f) => move f, .None => return "" }
+    defer std.sys.Net.close_quiet(move fd)
+    let nb_ok = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+    if !nb_ok { return "" }
+    if !hypr_send_all(fd, payload, 1500000000u64) { return "" }
+    hypr_read_bounded(fd, max_bytes, 1500000000u64)
+}
+
+priv fn hj_str(n: std.json.DocNode, key: str) -> str {
+    match n.get(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn hj_bool(n: std.json.DocNode, key: str) -> bool {
+    match n.get(key) {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+/// Parses `j/clients` JSON from Hyprland into structured window descriptors.
+pub fn hypr_parse_clients(raw: str) -> Vec<HyprWindowInfo> {
+    let out: Vec<HyprWindowInfo> = []
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return out }
+    let d = try { std.json.Doc.parse(trimmed)? } catch { std.json.Bad { .. } => return out }
+    let arr = d.root()
+    if !arr.is_array() { return out }
+    let it = arr.elems()
+    while it.next(arr) is .Some(c) {
+        let x: i64 = 0
+        let y: i64 = 0
+        let w: i64 = 0
+        let h: i64 = 0
+        if c.get("at") is .Some(at) {
+            x = match at.at(0u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+            y = match at.at(1u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+        }
+        if c.get("size") is .Some(sz) {
+            w = match sz.at(0u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+            h = match sz.at(1u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+        }
+        out.push(HyprWindowInfo {
+            address: hj_str(c, "address"),
+            x,
+            y,
+            w,
+            h,
+            floating: hj_bool(c, "floating"),
+            class_name: hj_str(c, "class"),
+            initial_class: hj_str(c, "initialClass"),
+            title: hj_str(c, "title"),
+            initial_title: hj_str(c, "initialTitle"),
+        })
+    }
+    out
+}
+
+priv fn str_in_vec(hay: Vec<str>, needle: str) -> bool {
+    if needle.len() == 0u64 { return false }
+    for i in 0u64..hay.len() {
+        if hay[i] == needle { return true }
+    }
+    false
+}
+
+/// Checks whether a Hyprland window address contains only safe hex characters (`0x...`).
+priv fn is_safe_addr(addr: str) -> bool {
+    if addr.len() == 0u64 || addr.len() > 32u64 { return false }
+    for i in 0u64..addr.len() {
+        let b = addr.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8) || b == 120u8 || b == 88u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Reads `bar.position == "top"` from `${config_dir}/shell.json` (defaults to `false`, i.e. bottom).
+pub fn hypr_bar_is_top(config_dir: str) -> bool needs { std.sys.Fs } {
+    if config_dir.len() == 0u64 { return false }
+    let raw = std.sys.Fs.read_text("${config_dir}/shell.json") catch {
+        std.sys.IoError { .. } => return false,
+        std.Malformed { .. } => return false,
+    }
+    let d = try { std.json.Doc.parse(raw.trim_view())? } catch { std.json.Bad { .. } => return false }
+    if d.root().get("bar") is .Some(b) {
+        return hj_str(b, "position") == "top"
+    }
+    false
+}
+
+/// Resizes a floating TUI panel window directly via Hyprland's UNIX IPC socket (zero bash/hyprctl/jq).
+pub fn hypr_resize_floating_panel(
+    title: str,
+    classes: Vec<str>,
+    target_h: i64,
+    bar_is_top: bool,
+) -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if target_h <= 0 { return false }
+    let clients = hypr_parse_clients(hypr_roundtrip("j/clients", 262144u64))
+    for i in 0u64..clients.len() {
+        let c = clients[i]
+        if !c.floating || !is_safe_addr(c.address) { continue }
+        let cls_ok = str_in_vec(classes, c.class_name) || str_in_vec(classes, c.initial_class)
+        let title_ok = title.len() == 0u64 || c.title == title || c.initial_title == title
+        if cls_ok && title_ok {
+            if c.h == target_h || c.w <= 0 { return false }
+            let _ = hypr_roundtrip("dispatch hl.dsp.window.resize({ x = ${c.w}, y = ${target_h}, relative = false, window = \"address:${c.address}\" })", 512u64)
+            if !bar_is_top {
+                let new_y = c.y + c.h - target_h
+                let _ = hypr_roundtrip("dispatch hl.dsp.window.move({ x = ${c.x}, y = ${new_y}, relative = false, window = \"address:${c.address}\" })", 512u64)
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Closes a Hyprland window by address via native UNIX IPC.
+pub fn hypr_close_window(addr: str) -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !is_safe_addr(addr) { return false }
+    let _ = hypr_roundtrip("dispatch hl.dsp.window.close({ window = \"address:${addr}\" })", 512u64)
+    true
+}
+
+/// Returns matching floating window addresses for panel toggle/open/close management.
+pub fn hypr_find_panel_addrs(
+    titles: Vec<str>,
+    classes: Vec<str>,
+    always_match_classes: Vec<str>,
+    exclude_title: str,
+) -> Vec<str> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let clients = hypr_parse_clients(hypr_roundtrip("j/clients", 262144u64))
+    let out: Vec<str> = []
+    for i in 0u64..clients.len() {
+        let c = clients[i]
+        if !c.floating || !is_safe_addr(c.address) { continue }
+        if exclude_title.len() > 0u64 && (c.title == exclude_title || c.initial_title == exclude_title) {
+            continue
+        }
+        let direct = str_in_vec(always_match_classes, c.class_name) || str_in_vec(always_match_classes, c.initial_class)
+        let cls_ok = str_in_vec(classes, c.class_name) || str_in_vec(classes, c.initial_class)
+        let title_ok = str_in_vec(titles, c.title) || str_in_vec(titles, c.initial_title)
+        if direct || (cls_ok && title_ok) {
+            out.push(c.address.clone())
+        }
+    }
+    out
+}
+
+/// Returns all window addresses (tiled or floating) matching any class in `classes`.
+pub fn hypr_find_windows_by_class(
+    classes: Vec<str>,
+) -> Vec<str> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let clients = hypr_parse_clients(hypr_roundtrip("j/clients", 262144u64))
+    let out: Vec<str> = []
+    for i in 0u64..clients.len() {
+        let c = clients[i]
+        if !is_safe_addr(c.address) { continue }
+        if str_in_vec(classes, c.class_name) || str_in_vec(classes, c.initial_class) {
+            out.push(c.address.clone())
+        }
+    }
+    out
+}
+
+priv fn uptime_monotonic_ms() -> Option<i64> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("/proc/uptime") catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let trimmed = raw.trim_view()
+    let sp = try { trimmed.find(" ")? } catch { std.NotFound { .. } => trimmed.len() }
+    let tok: view str = trimmed[0u64..sp]
+    let dot = try { tok.find(".")? } catch { std.NotFound { .. } => tok.len() }
+    let sec_s: view str = tok[0u64..dot]
+    let sec_opt: Option<i64> = try { .Some(sec_s.parse_i64()?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+    let .Some(sec) = sec_opt else { return .None }
+    let ms: i64 = 0
+    if dot + 1u64 < tok.len() {
+        let mul: i64 = 100
+        let k = dot + 1u64
+        while k < tok.len() && mul > 0 {
+            let b = tok.byte(k)
+            if b >= 48u8 && b <= 57u8 {
+                ms += (b - 48u8).to_i64() * mul
+                mul = mul / 10
+            } else {
+                break
+            }
+            k += 1u64
+        }
+    }
+    .Some(sec * 1000 + ms)
+}
+
+/// Checks & consumes an unfocus-dismiss debounce stamp written by Hyprland `windows.lua`.
+pub fn hypr_recently_dismissed(stamp_path: str, want_slug: str, debounce_ms: i64) -> bool needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(stamp_path) catch {
+        std.sys.IoError { .. } => return false,
+        std.Malformed { .. } => return false,
+    }
+    let _ = try { std.sys.Fs.remove(stamp_path)?; true } catch { std.sys.IoError { .. } => false }
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return false }
+    let stamp_s: view str = trimmed
+    if want_slug.len() > 0u64 {
+        let sp = try { trimmed.find(" ")? } catch { std.NotFound { .. } => return false }
+        let slug: view str = trimmed[0u64..sp]
+        if slug != want_slug { return false }
+        let rest: view str = trimmed[(sp + 1u64)..trimmed.len()]
+        stamp_s = rest.trim_view()
+    }
+    let stamp_opt: Option<i64> = try { .Some(stamp_s.parse_i64()?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+    let .Some(stamp) = stamp_opt else { return false }
+    let .Some(now_ms) = uptime_monotonic_ms() else { return false }
+    let delta = now_ms - stamp
+    delta >= 0 && delta < debounce_ms
+}

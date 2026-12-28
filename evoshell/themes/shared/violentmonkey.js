@@ -14,7 +14,7 @@
 // @grant       GM_setValue
 // @version     2.4.86
 // @author      Seb Day
-// @description Hot-reloads themes for multiple sites using darkhttpd.
+// @description Hot-reloads themes for multiple sites using evotheme serve.
 // ==/UserScript==
 
 (function() {

@@ -66,14 +66,11 @@ priv fn send_polkit_reply(line: str, home: str) needs { std.sys.Env, std.sys.Uni
 priv fn cancel_polkit_if_active(mut s: OverlayUiState, home: str) needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
     if s.polkit.cookie.len() > 0u64 {
         let ck = s.polkit.cookie.clone()
-        s.polkit.wipe_password()
         s.polkit.cookie = ""
         s.polkit.error = ""
         s.polkit.program = ""
         s.polkit.command_line = ""
         send_polkit_reply("CANCEL\t${ck}\n", home)
-    } else if s.polkit.password.len() > 0u64 {
-        s.polkit.wipe_password()
     }
 }
 
@@ -95,16 +92,13 @@ priv fn run_builtin_cmd(cmd_id: str, home: str) needs { std.sys.Process } {
     else if cmd_id == "cmd_off" { proc.spawn_detached(evo, ["system", "shutdown"]) }
 }
 
-priv fn apply_msg(mut s: OverlayUiState, msg: Msg, dirs: OverlayDirs, now_ns: u64) needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Process } {
+priv fn apply_msg(mut s: OverlayUiState, msg: Msg, dirs: OverlayDirs, now_ns: u64) needs { std.sys.Fs, std.sys.Process } {
     let home = dirs.home
     let evoshell_root = dirs.evoshell_root
     let state_dir = dirs.state_dir
     let config_dir = dirs.config_dir
     match msg {
         Msg.Dismiss => {
-            if s.ctrl.active == OV_POLKIT {
-                cancel_polkit_if_active(mut s, home)
-            }
             if s.ctrl.dismiss(OV_NONE) {
                 s.ui_rev = s.ui_rev.wrapping_add(1u64)
             }
@@ -363,31 +357,6 @@ priv fn apply_msg(mut s: OverlayUiState, msg: Msg, dirs: OverlayDirs, now_ns: u6
                 proc.spawn_detached(run_prog, run_args)
             }
         },
-        Msg.PolkitSubmit => {
-            if s.polkit.cookie.len() > 0u64 && s.polkit.password.len() > 0u64 {
-                let ck = s.polkit.cookie.clone()
-                let reply = std.bytes.Bytes.with_capacity(ck.len() + s.polkit.password.len() + 8u64)
-                reply.push_str("OK\t")
-                reply.push_str(ck)
-                reply.push_byte(9u8)
-                reply.push_bytes(s.polkit.password.view_of())
-                reply.push_byte(10u8)
-                s.polkit.wipe_password()
-                s.polkit.error = ""
-                s.ui_rev = s.ui_rev.wrapping_add(1u64)
-                send_polkit_reply_bytes(reply.view_of(), home)
-                if reply.len() > 0u64 {
-                    let sl = reply.slice_mut(0u64, reply.len())
-                    std.mem.volatile_zero(mut sl)
-                }
-                reply.zeroize()
-            }
-        },
-        Msg.PolkitCancel => {
-            cancel_polkit_if_active(mut s, home)
-            let _ = s.ctrl.dismiss(OV_POLKIT)
-            s.ui_rev = s.ui_rev.wrapping_add(1u64)
-        },
     }
 }
 
@@ -456,11 +425,6 @@ priv fn append_overlay_text(mut s: OverlayUiState, chunk: str, dirs: OverlayDirs
         next.push(chunk)
         s.runner_query = next
         sync_runner_query_state(mut s, dirs)
-    } else if s.ctrl.active == OV_POLKIT {
-        if s.polkit.push_password_text(chunk) {
-            s.polkit.error = ""
-            s.ui_rev = s.ui_rev.wrapping_add(1u64)
-        }
     }
 }
 
@@ -468,7 +432,7 @@ priv fn handle_overlay_enter(
     mut s: OverlayUiState,
     dirs: OverlayDirs,
     now_ns: u64,
-) -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Process } {
+) -> bool needs { std.sys.Fs, std.sys.Process } {
     if s.ctrl.active == OV_POWER {
         apply_msg(mut s, Msg.PowerRun { idx: s.power_sel }, dirs, now_ns)
         return true
@@ -519,9 +483,6 @@ priv fn handle_overlay_enter(
             apply_msg(mut s, Msg.RunnerRun { idx: safe }, dirs, now_ns)
             return true
         }
-    } else if s.ctrl.active == OV_POLKIT {
-        apply_msg(mut s, Msg.PolkitSubmit, dirs, now_ns)
-        return true
     }
     false
 }

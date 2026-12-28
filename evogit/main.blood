@@ -5,6 +5,9 @@ priv fn run_tui() -> u8 needs {
     std.sys.Fs,
     std.sys.Env,
     std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
     std.sys.Process,
     std.sys.Stdio,
     std.os.Libc,
@@ -304,6 +307,95 @@ priv fn run_tui() -> u8 needs {
     0u8
 }
 
+priv fn self_evogit_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    let env_bin = std.sys.Env.var("EVOGIT_BIN") ?? ""
+    if env_bin.len() > 0u64 && (std.sys.Fs.exists(env_bin) ?? false) {
+        return env_bin
+    }
+    try { std.sys.Fs.read_link("/proc/self/exe")? } catch { std.sys.IoError { .. } => "evogit-tui" }
+}
+
+priv fn close_evogit_windows() -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let addrs = sys.hypr_find_panel_addrs(["GitHub"], ["com.mitchellh.ghostty"], ["evo.git", "evogit"], "")
+    let closed = false
+    for i in 0u64..addrs.len() {
+        if sys.hypr_close_window(addrs[i]) {
+            closed = true
+        }
+    }
+    closed
+}
+
+priv fn run_launcher(cmd_in: str) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    let cmd = if cmd_in.len() == 0u64 { "toggle" } else { cmd_in.clone() }
+    if cmd != "toggle" && cmd != "open" && cmd != "close" {
+        std.sys.Stdio.eprintln("usage: evogit [toggle|open|close]")
+        return 1u8
+    }
+    let rt = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
+    let stamp = "${rt}/evogit-dismissed"
+    let deb_s = std.sys.Env.var("EVOGIT_DISMISS_DEBOUNCE_MS") ?? "350"
+    let deb_ms = (try { Option.Some(deb_s.parse_i64()?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }) ?? 350
+
+    if cmd == "close" {
+        if close_evogit_windows() {
+            let _ = try { std.sys.Fs.remove(stamp)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        return 0u8
+    }
+    if cmd == "toggle" {
+        if close_evogit_windows() {
+            let _ = try { std.sys.Fs.remove(stamp)?; true } catch { std.sys.IoError { .. } => false }
+            return 0u8
+        }
+        if sys.hypr_recently_dismissed(stamp, "", deb_ms) {
+            return 0u8
+        }
+    }
+
+    let _ = try { std.sys.Fs.remove(stamp)?; true } catch { std.sys.IoError { .. } => false }
+    let existing = sys.hypr_find_panel_addrs(["GitHub"], ["com.mitchellh.ghostty"], ["evo.git", "evogit"], "")
+    if existing.len() > 0u64 {
+        return 0u8
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let root = std.sys.Env.var("EVOSHELL_REPO") ?? "${home}/Projects/evoshell"
+    let bin = self_evogit_bin()
+    let (ok, _, _) = try {
+        proc.capture_output("/usr/bin/ghostty", [
+            "+new-window",
+            "--working-directory=${root}",
+            "--title=GitHub",
+            "-e",
+            bin.clone(),
+        ], 256u64, 3000000000u64)?
+    } catch {
+        std.sys.IoError { .. } => (false, "", ""),
+    }
+    if ok {
+        return 0u8
+    }
+    proc.spawn_detached("/usr/bin/ghostty", [
+        "--gtk-single-instance=false",
+        "--class=evo.git",
+        "--title=GitHub",
+        "--window-width=40",
+        "--window-height=26",
+        "-e",
+        bin,
+    ])
+    0u8
+}
+
 pub fn main() -> u8 {
     provide {
         std.sys.Host,
@@ -313,6 +405,11 @@ pub fn main() -> u8 {
         terminal.TermWakeCtlSys,
         sys.Host,
     } {
+        let a0 = std.sys.Env.arg(0u64) ?? ""
+        if a0 == "--launch" {
+            let a1 = std.sys.Env.arg(1u64) ?? ""
+            return run_launcher(a1)
+        }
         run_tui()
     }
 }

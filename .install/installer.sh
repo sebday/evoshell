@@ -140,8 +140,8 @@ install_aur_packages() {
     yay -Sy --noconfirm "${aur_packages[@]}"
 }
 
-# Configure darkhttpd for stylus theme hot-reloading
-configure_darkhttpd() {
+# Configure evotheme serve for browser theme hot-reloading
+configure_evotheme_server() {
     local user
     user=$(whoami)
     # Enable lingering for the user to run services at boot without login.
@@ -149,9 +149,9 @@ configure_darkhttpd() {
     sudo loginctl enable-linger "$user"
 
     # Enable the user service.
-    log "Enabling darkhttpd user service..."
+    log "Enabling evotheme user service..."
     systemctl --user daemon-reload
-    systemctl --user enable --now darkhttpd
+    systemctl --user enable --now evotheme.service
 }
 
 # Configure networking with systemd-networkd.
@@ -568,7 +568,7 @@ main() {
     configure_greetd
     install_mise_tools
     install_grok
-    configure_darkhttpd
+    configure_evotheme_server
     configure_networking
     configure_timesync
     configure_realtime

@@ -117,3 +117,85 @@ priv fn parse_ipc_cmd(line: str) -> IpcRequest {
     if cmd == "shutdown" { return IpcRequest.Shutdown }
     IpcRequest.Invalid { reason: "unknown_cmd" }
 }
+
+// ---- 6. Polkit Metadata (UI lives exclusively in `evopanel polkit`) ----
+
+pub struct PolkitPromptState {
+    pub cookie: str,
+    pub message: str,
+    pub user: str,
+    pub program: str,
+    pub command_line: str,
+    pub error: str,
+    pub expected_program: str,
+    pub expected_label: str,
+    pub expected_until_ns: u64,
+}
+
+pub fn PolkitPromptState.empty() -> PolkitPromptState {
+    PolkitPromptState {
+        cookie: "",
+        message: "",
+        user: "",
+        program: "",
+        command_line: "",
+        error: "",
+        expected_program: "",
+        expected_label: "",
+        expected_until_ns: 0u64,
+    }
+}
+
+priv fn polkit_basename(p: str) -> str {
+    let last_slash: i64 = -1
+    for i in 0u64..p.len() {
+        if p.byte(i) == 47u8 { last_slash = i.to_i64() }
+    }
+    if last_slash >= 0 && (last_slash.to_u64() + 1u64) < p.len() {
+        let tail: view str = p[last_slash.to_u64() + 1u64..p.len()]
+        tail.to_owned()
+    } else {
+        p.clone()
+    }
+}
+
+priv fn polkit_split_first_space(s: str) -> (str, str) {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 32u8 {
+            let head: view str = s[0u64..i]
+            let rest: view str = s[i + 1u64..s.len()]
+            return (head.to_owned(), rest.trim())
+        }
+    }
+    (s.clone(), "")
+}
+
+priv fn polkit_expected_matches(expected_program: str, prompt_program: str, prompt_cmd_line: str) -> bool {
+    let exp = expected_program.trim()
+    let prog = prompt_program.trim()
+    let cmd = prompt_cmd_line.trim()
+    if exp.len() == 0u64 || (prog.len() == 0u64 && cmd.len() == 0u64) {
+        return false
+    }
+    if cmd.len() > 0u64 && exp == cmd {
+        return true
+    }
+    if prog.len() > 0u64 && exp == prog {
+        return true
+    }
+    if !exp.starts_with("/") {
+        let (exp_bin, exp_args) = polkit_split_first_space(exp)
+        if !exp_bin.contains("/") {
+            if cmd.len() > 0u64 {
+                let (cmd_bin, cmd_args) = polkit_split_first_space(cmd)
+                if polkit_basename(cmd_bin) == exp_bin && cmd_args == exp_args {
+                    return true
+                }
+            }
+            if prog.len() > 0u64 && exp_args.len() == 0u64 && polkit_basename(prog) == exp_bin {
+                return true
+            }
+        }
+    }
+    false
+}

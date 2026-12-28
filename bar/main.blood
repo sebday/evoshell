@@ -3,46 +3,9 @@ namespace bar
 pub enum Msg {
     Tick
     TogglePopout { id: u8 }
-    DismissPopout
     TogglePlayback
-    PlaybackNext
-    PlaybackPrev
-    PlayTrack { path: str }
-    SetVolume { percent: i64 }
     StepVolume { delta: i64 }
-    ToggleMute
-    MoveBarPlacement { output: str, pos: str }
-    MoveNotifPlacement { output: str, pos: str, align: str }
-    ToggleBluetooth
-    ToggleBtDevice { mac: str, connected: bool }
-    OpenSecmonAgent
-    EvoSyncTogglePause { pair_id: str, paused: bool }
-    EvoSyncOpenFolder { pair_id: str }
-    EvoSyncOpenFolders { pair_id: str }
-    EvoSyncCloseFolders
-    EvoSyncToggleFolder { pair_id: str, folder: str, included: bool }
-    WatchSetTab { tab: u8 }
-    WatchSelectShow { idx: i64 }
-    WatchSelectSeason { idx: i64 }
-    WatchPlayFile { path: str }
-    WatchPlayFolder { path: str }
-    WatchRefresh
-    CalStepMonth { delta: i64 }
-    CalGoToday
-    GithubCommitRepo { path: str }
-    GithubPushRepo { path: str }
-    GithubCommitAll
-    GithubPushAll
-    OpenUrl { url: str }
-    TogglePlayer
     ToggleGithubTui
-    SetPowerProfile { profile: str }
-    ToggleWifi
-    WifiRescan
-    WifiDisconnect
-    WifiSelectNetwork { ssid: str, needs_pass: bool }
-    WifiCancelPrompt
-    WifiSubmitPassword
     TaskbarToggleStart
     TaskbarClickPin { idx: u64 }
     TaskbarDragStart { address: str }
@@ -61,8 +24,6 @@ pub service Feed {
     fn zone_offset_sec(wall_ns: i64) -> i64
     fn query_evoplayer() -> str
     fn evoplayer_rpc(method: str)
-    fn query_scrobble_history(evoshell_root: str) -> str
-    fn play_track(path: str)
     fn query_hypr_ws() -> (str, str)
     fn query_hypr_monitors() -> str
     fn query_hypr_clients() -> str
@@ -73,188 +34,14 @@ pub service Feed {
     fn taskbar_launch_pin(id: str, exec_cmd: str, terminal: bool)
     fn load_taskbar_assets(home: str, config_dir: str, evoshell_root: str) -> (Vec<DesktopEntryLite>, Vec<TaskbarPin>, Map<str, str>)
     fn query_wpctl_volume() -> str
-    fn wpctl_set_volume(percent: i64, unmute: bool)
     fn step_volume(up: bool)
-    fn wpctl_toggle_mute()
     fn query_evosync(evoshell_root: str) -> str
-    fn evosync_toggle_pause(evoshell_root: str, pair_id: str, pause: bool)
-    fn evosync_open(evoshell_root: str, pair_id: str)
-    fn evosync_folders(evoshell_root: str, pair_id: str) -> str
-    fn evosync_set_folder(evoshell_root: str, pair_id: str, folder: str, include: bool)
-    fn trigger_watch_refresh(evoshell_root: str, home: str)
-    fn watch_play(evoshell_root: str, path: str, is_folder: bool)
-    fn github_commit_repos(evoshell_root: str, paths: Vec<str>)
-    fn query_github_committing() -> Vec<str>
-    fn github_push_repos(evoshell_root: str, paths: Vec<str>)
-    fn trigger_github_dirty_refresh(evoshell_root: str)
-    fn query_bluetooth(evoshell_root: str) -> (str, str, str, str)
-    fn set_bluetooth_power(on: bool)
-    fn toggle_bt_device(mac: str, connect: bool)
     fn query_battery(with_profile: bool) -> BatterySnapshot
-    fn set_power_profile(profile: str)
     fn query_wifi(full_scan: bool) -> WifiSnapshot
-    fn set_wifi_radio(on: bool)
-    fn wifi_rescan()
-    fn wifi_connect(ssid: str, password: str)
-    fn wifi_disconnect(device: str)
-    fn save_shell_placement(config_dir: str, bar_out: str, bar_pos: str, notif_out: str, notif_pos: str, notif_align: str)
     fn fetch_open_meteo(lat: f64, lon: f64) -> str
-    fn trigger_radar_refresh(evoshell_root: str, lat: f64, lon: f64)
-    fn trigger_market_refresh(evoshell_root: str, is_btc: bool)
     fn trigger_secmon_refresh(home: str)
-    fn cursor_pos() -> (i64, i64, bool)
-    fn is_super_down() -> bool
-    fn detach_panel_into_target(slug: str, ws_id: i64, target_addr: str, split_dir: str)
-    fn close_detached_panel(slug: str)
-    fn open_url(url: str)
-    fn open_secmon_agent(evoshell_root: str)
-    fn toggle_player()
     fn toggle_github_tui()
     fn toggle_panel_tui(slug: str)
-}
-
-priv fn run_detached_panel(mut s: State, pid: u8) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, sys.Host, Feed } {
-    let _ = s.ctrl.toggle_popout(pid)
-    refresh_popout_data(mut s, pid)
-    let (pw, ph) = popout_size(pid)
-    let title = popout_title(pid)
-
-    let win = ui.Window.open(pw, ph, title, .Dark, .Standard {})
-    if !win.is_open() { return 1u8 }
-    theme.register_window_fonts(mut win)
-    defer win.close()
-
-    let theme_watcher = sys.DirWatcher.open()
-    let _ = theme_watcher.watch_dir("${s.paths.home}/.themes")
-    let _ = theme_watcher.watch_dir(s.paths.theme_dir)
-    let _ = theme_watcher.watch_dir(s.paths.state_dir)
-    let _ = theme_watcher.watch_dir(s.paths.config_dir)
-    let theme_wake = if theme_watcher.is_open() { win.watch_fd(theme_watcher.raw_fd(), 901u32) } else { Option<ui.FdWake>.None }
-    let shot_watcher = sys.DirWatcher.open()
-    let rt_dir = config.runtime_evoshell_dir()
-    if rt_dir.len() > 0u64 {
-        let _ = shot_watcher.watch_dir(rt_dir)
-    }
-    let shot_wake = if shot_watcher.is_open() { win.watch_fd(shot_watcher.raw_fd(), 902u32) } else { Option<ui.FdWake>.None }
-    defer {
-        match move theme_wake { .Some(w) => { let ww = move w; ww.close() }, .None => {} }
-        match move shot_wake { .Some(w) => { let ww = move w; ww.close() }, .None => {} }
-        theme_watcher.close()
-        shot_watcher.close()
-    }
-
-    let sc = ui.Scene.open<Msg>(4096u64, pw, ph)
-    let evs: Vec<ui.engine.HostEvent> = []
-    for k in 0u64..32u64 {
-        evs.push(ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
-    }
-
-    let cur_w: f32 = pw
-    let cur_h: f32 = ph
-    let last_rev: u64 = 0u64
-    let last_tick_ns = std.sys.Clock.now()
-    let active_font = theme.load_font_family()
-
-    while win.is_open() && !s.quit {
-        if pid == POPOUT_WEATHER {
-            let (mw, mh) = radar_box_dims(cur_w, cur_h)
-            sync_radar_texture(mut win, mut s, mw, mh)
-        } else if pid == POPOUT_NOWPLAYING {
-            sync_now_playing_textures(mut win, mut s)
-        } else if pid == POPOUT_WATCH {
-            sync_watch_textures(mut win, mut s)
-        }
-
-        let gh_spinning = pid == POPOUT_GITHUB && s.github_committing.len() > 0u64
-        if last_rev != s.ui_rev {
-            last_rev = s.ui_rev
-            sc.invalidate()
-        }
-        let kind = sc.step_host_with(s, mut win, { st, mut v =>
-            cur_w = v.width()
-            cur_h = v.height()
-            draw_detached_panel(st, mut v, pid)
-        })
-        if !(kind is ui.engine.FrameKind.Idle) {
-            let _ = ui.Window.present(mut win, mut sc, kind, false)
-        }
-
-        let wait_ms: u64 = if s.watch_thumbs_pending { 4u64 } else if gh_spinning { 16u64 } else { 250u64 }
-        let n = win.poll(wait_ms, mut evs)
-        let theme_dirty = false
-        let shot_dirty = false
-        let i: u64 = 0u64
-        while i < n {
-            let ev = evs[i]
-            if ev.kind == ui.engine.EV_QUIT {
-                s.quit = true
-                break
-            }
-            if ev.kind == 901u32 {
-                theme_dirty = true
-                i += 1u64
-                continue
-            }
-            if ev.kind == 902u32 {
-                shot_dirty = true
-                i += 1u64
-                continue
-            }
-            if handle_wifi_password_event(mut win, mut s, pid, ev) {
-                i += 1u64
-                continue
-            }
-            if ev.kind == ui.engine.EV_MOVE && (i + 1u64) < n && evs[i + 1u64].kind == ui.engine.EV_MOVE {
-                i += 1u64
-                continue
-            }
-            let _ = ui.engine.dispatch_host_event_with(ev, mut sc, mut s, { st, mut v =>
-                draw_detached_panel(st, mut v, pid)
-            }, { mut st, move msg, move cmds =>
-                if msg is Msg.Quit {
-                    st.quit = true
-                } else {
-                    st.pending_msgs.push(move msg)
-                }
-                move cmds
-            })
-            i += 1u64
-        }
-        if theme_dirty {
-            let _ = theme_watcher.drain()
-            s.pal = Feed.load_palette(s.paths.theme_dir, s.paths.state_dir, s.paths.config_dir)
-            let next_font = theme.load_font_family()
-            if next_font != active_font {
-                active_font = next_font.clone()
-                theme.register_window_fonts_family(mut win, next_font)
-            }
-            s.ui_rev = s.ui_rev.wrapping_add(1u64)
-            sc.invalidate()
-            match theme_wake { .Some(w) => { let _ = w.rearm() }, .None => {} }
-        }
-        let prev_rev = s.ui_rev
-        drain_pending_msgs(mut s)
-        if s.ui_rev != prev_rev {
-            sc.invalidate()
-        }
-        let cur = if !sc.hovered().is_none() { ui.PointerCursor.Pointer } else { ui.PointerCursor.Default }
-        let _ = win.set_cursor(cur)
-
-        let now_ns = std.sys.Clock.now()
-        if now_ns >= last_tick_ns && (now_ns - last_tick_ns) >= 1000000000u64 {
-            last_tick_ns = now_ns
-            refresh_bar(mut s)
-            if s.tick_count % 5u64 == 0u64 && pid != POPOUT_WEATHER && pid != POPOUT_WATCH {
-                refresh_popout_data(mut s, pid)
-            }
-        }
-        if shot_dirty {
-            let _ = shot_watcher.drain()
-            match shot_wake { .Some(w) => { let _ = w.rearm() }, .None => {} }
-        }
-        service_detached_screenshot(mut win, s, pid)
-    }
-    0u8
 }
 
 pub fn main() -> u8 {
@@ -262,20 +49,6 @@ pub fn main() -> u8 {
         std.sys.Process.ignore_sigpipe()
         let p = config.load_paths()
         let s = load_bar_state(p)
-
-        // Detached Hyprland tiling window mode: `evobar --panel <slug>`
-        // Note: `std.sys.Env.arg(0)` is the first CLI argument (`argv[1]`).
-        let a0 = std.sys.Env.arg(0u64) ?? ""
-        let a1 = std.sys.Env.arg(1u64) ?? ""
-        let a2 = std.sys.Env.arg(2u64) ?? ""
-        let det_slug = if a0 == "--panel" { a1 } else if a1 == "--panel" { a2 } else { "" }
-        if det_slug.len() > 0u64 {
-            let pid = parse_popout_slug(det_slug)
-            if pid != POPOUT_NONE {
-                return run_detached_panel(mut s, pid)
-            }
-            return 1u8
-        }
 
         let env_out = std.sys.Env.var("EVO_BAR_OUTPUT") ?? ""
         let out_name = if env_out.len() > 0u64 {
@@ -297,7 +70,6 @@ pub fn main() -> u8 {
                 s.bar_mon_x = mrects[mi].x
                 s.bar_mon_w = mrects[mi].w
                 s.bar_mon_h = mrects[mi].h
-                s.popout_anchor_x = mrects[mi].w / 2
                 break true
             }
         } else { false }
@@ -306,7 +78,6 @@ pub fn main() -> u8 {
             s.bar_mon_x = mrects[0].x
             s.bar_mon_w = mrects[0].w
             s.bar_mon_h = mrects[0].h
-            s.popout_anchor_x = mrects[0].w / 2
         }
         s.bar_output = out_name.clone()
         s.bar_pos = pos.clone()
@@ -340,62 +111,18 @@ pub fn main() -> u8 {
         let active_bar_pos = pos.clone()
         let bar_scene = ui.Scene.open<Msg>(1024u64, s.bar_mon_w.to_f32(), bar_h)
         let bar_evs: Vec<ui.engine.HostEvent> = []
-        let pop_evs: Vec<ui.engine.HostEvent> = []
         for ek in 0u64..32u64 {
             bar_evs.push(ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
-            pop_evs.push(ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
-        }
-        let dismiss_win = ui.Window.headless(.Dark)
-        let dismiss_scene = ui.Scene.open<Msg>(64u64, s.bar_mon_w.to_f32(), s.bar_mon_h.to_f32())
-        let dismiss_open = false
-        let dismiss_evs: Vec<ui.engine.HostEvent> = []
-        for sck in 0u64..8u64 {
-            dismiss_evs.push(ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
-        }
-        let pop_win = ui.Window.headless(.Dark)
-        let pop_scene = ui.Scene.open<Msg>(2048u64, 430.0, 310.0)
-        let opened_popout: u8 = POPOUT_NONE
-        let pop_open_w: f32 = 0.0
-        let pop_open_h: f32 = 0.0
-        let pop_meas_rev: u64 = 0u64
-        let drop_win = ui.Window.headless(.Dark)
-        let drop_scene = ui.Scene.open<Msg>(256u64, 2560.0, 1440.0)
-        let drop_mon: str = ""
-        let last_drop_rev: u64 = 0u64
-        let drop_evs: Vec<ui.engine.HostEvent> = []
-        for dk in 0u64..8u64 {
-            drop_evs.push(ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
-        }
-        defer {
-            if drop_mon.len() > 0u64 && drop_win.is_open() {
-                drop_win.close()
-            }
-            if opened_popout != POPOUT_NONE && pop_win.is_open() {
-                pop_win.close()
-            }
-            if dismiss_open && dismiss_win.is_open() {
-                dismiss_win.close()
-            }
         }
 
         let last_tick_ns = std.sys.Clock.now()
         let last_taskbar_ns = last_tick_ns
         let last_bar_rev: u64 = 0u64
-        let last_pop_rev: u64 = 0u64
         let active_font = theme.load_font_family()
 
         while bar_win.is_open() && !s.quit {
             // Reconcile bar monitor / top-vs-bottom placement / windowMode height live
             if active_bar_out != s.bar_output || active_bar_pos != s.bar_pos || active_window_mode != s.window_mode {
-                if opened_popout != POPOUT_NONE && pop_win.is_open() {
-                    pop_win.close()
-                    opened_popout = POPOUT_NONE
-                }
-                if dismiss_open && dismiss_win.is_open() {
-                    dismiss_win.close()
-                    dismiss_open = false
-                }
-                let _ = s.ctrl.dismiss_popout()
                 match move theme_wake { .Some(w) => { let ww = move w; ww.close() }, .None => {} }
                 match move shot_wake { .Some(w) => { let ww = move w; ww.close() }, .None => {} }
                 theme_wake = Option<ui.FdWake>.None
@@ -413,7 +140,6 @@ pub fn main() -> u8 {
                         s.bar_mon_x = mr2[k2].x
                         s.bar_mon_w = mr2[k2].w
                         s.bar_mon_h = mr2[k2].h
-                        s.popout_anchor_x = mr2[k2].w / 2
                         break
                     }
                 }
@@ -425,123 +151,10 @@ pub fn main() -> u8 {
                     refresh_taskbar_windows(mut s)
                 }
                 s.bar_rev = s.bar_rev.wrapping_add(1u64)
-                s.ui_rev = s.ui_rev.wrapping_add(1u64)
             }
 
             if s.window_mode && bar_win.is_open() {
                 sync_taskbar_textures(mut bar_win, mut s)
-            }
-
-            // Reconcile on-demand layer-shell popout window + click-outside dismiss scrim
-            if opened_popout != s.ctrl.active_popout {
-                s.drag_active = false
-                s.drag_ready = false
-                s.pop_focused = false
-                s.wifi_prompt_ssid = ""
-                s.wifi_prompt_pass = ""
-                s.drop_preview = empty_drop_preview()
-                if opened_popout != POPOUT_NONE && pop_win.is_open() {
-                    pop_win.close()
-                }
-                if dismiss_open && dismiss_win.is_open() {
-                    dismiss_win.close()
-                    dismiss_open = false
-                }
-                opened_popout = s.ctrl.active_popout
-                s.radar_img = .None
-                s.radar_img_time = -1
-                s.radar_img_aspect = 0
-                s.np_cover_img = .None
-                s.np_cover_path = ""
-                s.hist_imgs = []
-                s.hist_img_paths = []
-                s.watch_imgs = []
-                s.watch_img_paths = []
-                s.watch_img_view = ""
-                s.watch_tex_map.clear()
-                s.watch_thumbs_pending = false
-                last_pop_rev = 0u64
-                if opened_popout != POPOUT_NONE {
-                    // Open transparent click-catcher scrim FIRST so pop_win stacks ABOVE it
-                    dismiss_win = open_dismiss_scrim_window(s.bar_mon_w.to_f32(), s.bar_mon_h.to_f32(), bar_h, active_bar_pos, out_idx)
-                    dismiss_scene = ui.Scene.open<Msg>(64u64, s.bar_mon_w.to_f32(), s.bar_mon_h.to_f32() - bar_h)
-                    dismiss_open = dismiss_win.is_open()
-                    let (pw, ph0) = measure_popout_size_live(opened_popout, s, bar_win.host_text())
-                    let ph = if opened_popout == POPOUT_EVOSYNC {
-                        let avail_h = if s.bar_mon_h > 160 { s.bar_mon_h.to_f32() - bar_h - 48.0 } else { 680.0 }
-                        let cap_h = if avail_h > 720.0 { 720.0 } else { avail_h }
-                        if cap_h > ph0 { cap_h } else { ph0 }
-                    } else {
-                        ph0
-                    }
-                    pop_win = open_popout_window(pw, ph, bar_h, active_bar_pos, out_idx, s.popout_anchor_x, s.bar_mon_w)
-                    pop_scene = ui.Scene.open<Msg>(4096u64, pw, ph)
-                    pop_open_w = pw
-                    pop_open_h = ph
-                    pop_meas_rev = s.ui_rev
-                } else {
-                    pop_open_w = 0.0
-                    pop_open_h = 0.0
-                    pop_meas_rev = 0u64
-                }
-            } else if opened_popout != POPOUT_NONE && pop_win.is_open() && pop_meas_rev != s.ui_rev && !s.drag_active && !s.drag_ready {
-                pop_meas_rev = s.ui_rev
-                let (nw, nh0) = measure_popout_size_live(opened_popout, s, bar_win.host_text())
-                let nh = if opened_popout == POPOUT_EVOSYNC {
-                    let avail_h = if s.bar_mon_h > 160 { s.bar_mon_h.to_f32() - bar_h - 48.0 } else { 680.0 }
-                    let cap_h = if avail_h > 720.0 { 720.0 } else { avail_h }
-                    if cap_h > nh0 { cap_h } else { nh0 }
-                } else {
-                    nh0
-                }
-                let dw = if nw > pop_open_w { nw - pop_open_w } else { pop_open_w - nw }
-                let dh = if nh > pop_open_h { nh - pop_open_h } else { pop_open_h - nh }
-                if dw > 1.5 || dh > 1.5 {
-                    pop_win.close()
-                    s.radar_img = .None
-                    s.radar_img_time = -1
-                    s.radar_img_aspect = 0
-                    s.np_cover_img = .None
-                    s.np_cover_path = ""
-                    s.hist_imgs = []
-                    s.hist_img_paths = []
-                    s.watch_imgs = []
-                    s.watch_img_paths = []
-                    s.watch_img_view = ""
-                    s.watch_tex_map.clear()
-                    s.watch_thumbs_pending = false
-                    pop_win = open_popout_window(nw, nh, bar_h, active_bar_pos, out_idx, s.popout_anchor_x, s.bar_mon_w)
-                    pop_scene = ui.Scene.open<Msg>(4096u64, nw, nh)
-                    pop_open_w = nw
-                    pop_open_h = nh
-                    last_pop_rev = 0u64
-                }
-            }
-            if opened_popout == POPOUT_WEATHER && pop_win.is_open() {
-                let (pw, ph) = popout_size(POPOUT_WEATHER)
-                let (mw, mh) = radar_box_dims(pw, ph)
-                sync_radar_texture(mut pop_win, mut s, mw, mh)
-            } else if opened_popout == POPOUT_NOWPLAYING && pop_win.is_open() {
-                sync_now_playing_textures(mut pop_win, mut s)
-            } else if opened_popout == POPOUT_WATCH && pop_win.is_open() {
-                sync_watch_textures(mut pop_win, mut s)
-            }
-
-            // Reconcile wireframe drop-zone overlay across monitors during active drag
-            let want_drop_mon = if s.drag_ready && s.drop_preview.active { s.drop_preview.mon_name.clone() } else { "" }
-            if drop_mon != want_drop_mon {
-                if drop_mon.len() > 0u64 && drop_win.is_open() {
-                    drop_win.close()
-                }
-                drop_mon = want_drop_mon
-                last_drop_rev = 0u64
-                if drop_mon.len() > 0u64 {
-                    let d_out = sys.wl_output_index(drop_mon)
-                    let dw = s.drop_preview.mon_w
-                    let dh = s.drop_preview.mon_h
-                    drop_win = open_drop_overlay_window(dw, dh, d_out)
-                    drop_scene = ui.Scene.open<Msg>(256u64, dw, dh)
-                }
             }
 
             // Step & present bar (invalidate only when bar-visible revision advances or an icon pulses!)
@@ -568,55 +181,12 @@ pub fn main() -> u8 {
                 let _ = ui.Window.present(mut bar_win, mut bar_scene, bar_kind, false)
             }
 
-            // Step & present transparent dismiss scrim (click anywhere outside popout closes it!)
-            if dismiss_open && dismiss_win.is_open() {
-                let sc_kind = dismiss_scene.step_host_with(s, mut dismiss_win, draw_dismiss_scrim)
-                if !(sc_kind is ui.engine.FrameKind.Idle) {
-                    let _ = ui.Window.present(mut dismiss_win, mut dismiss_scene, sc_kind, false)
-                }
-                let dn = dismiss_win.poll(0u64, mut dismiss_evs)
-                for di in 0u64..dn {
-                    if dismiss_evs[di].kind == ui.engine.EV_DOWN && !s.drag_active && !s.drag_ready {
-                        let _ = s.ctrl.dismiss_popout()
-                        s.bar_rev = s.bar_rev.wrapping_add(1u64)
-                        s.ui_rev = s.ui_rev.wrapping_add(1u64)
-                        break
-                    }
-                }
-            }
-
-            // Step & present popout when open (live v.canvas animates without full rebuild!)
-            let gh_pop_spinning = opened_popout == POPOUT_GITHUB && s.github_committing.len() > 0u64
-            if opened_popout != POPOUT_NONE && pop_win.is_open() {
-                if last_pop_rev != s.ui_rev {
-                    last_pop_rev = s.ui_rev
-                    pop_scene.invalidate()
-                }
-                let pop_kind = pop_scene.step_host_with(s, mut pop_win, draw_popout)
-                if !(pop_kind is ui.engine.FrameKind.Idle) {
-                    let _ = ui.Window.present(mut pop_win, mut pop_scene, pop_kind, false)
-                }
-            }
-
-            // Step & present wireframe drop overlay when armed (invalidate whenever split/target changes!)
-            if drop_mon.len() > 0u64 && drop_win.is_open() {
-                let _ = drop_win.poll(0u64, mut drop_evs)
-                if last_drop_rev != s.drop_rev {
-                    last_drop_rev = s.drop_rev
-                    drop_scene.invalidate()
-                }
-                let dw_kind = drop_scene.step_host_with(s, mut drop_win, draw_drop_wireframe)
-                if !(dw_kind is ui.engine.FrameKind.Idle) {
-                    let _ = ui.Window.present(mut drop_win, mut drop_scene, dw_kind, false)
-                }
-            }
-
-            // Poll events (4ms while streaming thumbnails, 16ms when spinning, 20ms when popout open, 33ms when pulsing, 120ms in window mode, 250ms idle)
-            let wait_ms: u64 = if s.watch_thumbs_pending { 4u64 } else if gh_pop_spinning { 16u64 } else if opened_popout != POPOUT_NONE { 20u64 } else if evosync_pulsing || network_pulsing { 33u64 } else if s.window_mode { 120u64 } else { 250u64 }
-            let (_, bar_theme_dirty, bar_shot_dirty) = pump_bar(mut bar_win, mut bar_scene, mut s, mut bar_evs, if opened_popout != POPOUT_NONE { 0u64 } else { wait_ms })
+            // Poll events (33ms when pulsing, 120ms in window mode, 250ms idle)
+            let wait_ms: u64 = if evosync_pulsing || network_pulsing { 33u64 } else if s.window_mode { 120u64 } else { 250u64 }
+            let (_, bar_theme_dirty, bar_shot_dirty) = pump_bar(mut bar_win, mut bar_scene, mut s, mut bar_evs, wait_ms)
             if bar_shot_dirty {
                 let _ = shot_watcher.drain()
-                service_bar_screenshot(mut bar_win, mut pop_win, opened_popout != POPOUT_NONE && pop_win.is_open(), s, opened_popout)
+                service_bar_screenshot(mut bar_win, s)
                 match shot_wake { .Some(w) => { let _ = w.rearm() }, .None => {} }
             }
             if bar_theme_dirty {
@@ -634,20 +204,10 @@ pub fn main() -> u8 {
                 if next_font != active_font {
                     active_font = next_font.clone()
                     theme.register_window_fonts_family(mut bar_win, next_font)
-                    if opened_popout != POPOUT_NONE && pop_win.is_open() {
-                        theme.register_window_fonts_family(mut pop_win, next_font)
-                    }
                 }
                 s.bar_rev = s.bar_rev.wrapping_add(1u64)
-                s.ui_rev = s.ui_rev.wrapping_add(1u64)
                 bar_scene.invalidate()
-                if opened_popout != POPOUT_NONE && pop_win.is_open() {
-                    pop_scene.invalidate()
-                }
                 match theme_wake { .Some(w) => { let _ = w.rearm() }, .None => {} }
-            }
-            if opened_popout != POPOUT_NONE && pop_win.is_open() {
-                let _ = pump_popout(mut pop_win, mut pop_scene, mut s, mut pop_evs, wait_ms)
             }
 
             // 500ms taskbar window poll in Windows mode + 1-second live telemetry tick
@@ -660,7 +220,7 @@ pub fn main() -> u8 {
                 last_tick_ns = now_ns
                 refresh_bar(mut s)
             }
-            service_bar_screenshot(mut bar_win, mut pop_win, opened_popout != POPOUT_NONE && pop_win.is_open(), s, opened_popout)
+            service_bar_screenshot(mut bar_win, s)
         }
         0u8
     }

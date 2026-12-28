@@ -37,6 +37,8 @@ typedef struct {
     uint32_t error;
     uint32_t muted;
     float radius;
+    float font_px;
+    char font_family[128];
 } LockPalette;
 
 typedef struct LockApp LockApp;
@@ -595,10 +597,12 @@ static void render_output(LockOutput *out) {
     } else {
         const char *label = checking ? "Checking..." : (has_err ? err_copy : "Enter Password");
         uint32_t txt_rgb = checking ? app->pal.fg : (has_err ? app->pal.error : app->pal.muted);
-        cairo_select_font_face(cr, "CaskaydiaMono Nerd Font",
+        const char *font_fam = app->pal.font_family[0] ? app->pal.font_family : "monospace";
+        double font_sz = (app->pal.font_px > 6.0f && app->pal.font_px < 64.0f) ? (double)app->pal.font_px : 18.67;
+        cairo_select_font_face(cr, font_fam,
             has_err ? CAIRO_FONT_SLANT_ITALIC : CAIRO_FONT_SLANT_NORMAL,
             CAIRO_FONT_WEIGHT_BOLD);
-        cairo_set_font_size(cr, 18.0);
+        cairo_set_font_size(cr, font_sz);
         cairo_text_extents_t ext;
         cairo_text_extents(cr, label, &ext);
         double tx = fx + (fw - ext.width) * 0.5 - ext.x_bearing;
@@ -916,6 +920,8 @@ int32_t evo_lock_pam_ready(const uint8_t *pam_dir, uint64_t pam_dir_len) {
 int32_t evo_lock_run(
     const uint8_t *user, uint64_t user_len,
     const uint8_t *pam_dir, uint64_t pam_dir_len,
+    const uint8_t *font_family, uint64_t font_family_len,
+    float font_px,
     uint32_t bg_rgb, uint32_t fg_rgb, uint32_t accent_rgb, uint32_t err_rgb, uint32_t muted_rgb,
     float corner_radius,
     const uint8_t *bg_rgba, uint64_t bg_rgba_len,
@@ -944,6 +950,11 @@ int32_t evo_lock_run(
     app.pal.error = err_rgb;
     app.pal.muted = muted_rgb;
     app.pal.radius = corner_radius;
+    app.pal.font_px = font_px;
+    if (font_family && font_family_len > 0 && font_family_len < sizeof(app.pal.font_family) - 1) {
+        memcpy(app.pal.font_family, font_family, (size_t)font_family_len);
+        app.pal.font_family[font_family_len] = '\0';
+    }
     app.repeat_rate = 25;
     app.repeat_delay = 400;
 

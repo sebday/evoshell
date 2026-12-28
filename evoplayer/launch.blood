@@ -1,0 +1,127 @@
+namespace evoplayer
+
+priv fn daemon_ready(sock_path: str) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !(std.sys.Fs.exists(sock_path) ?? false) {
+        return false
+    }
+    call_daemon(sock_path, "state.get", std.json.Value.Null).ok
+}
+
+priv fn resolve_daemon_bin(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let env_bin = std.sys.Env.var("EVOPLAYER_BIN") ?? ""
+    if env_bin.len() > 0u64 && (std.sys.Fs.exists(env_bin) ?? false) {
+        return env_bin
+    }
+    let repo = std.sys.Env.var("EVOPLAYER_REPO") ?? "${home}/Projects/evoplayer"
+    let built = "${repo}/.build/evoplayer"
+    if std.sys.Fs.exists(built) ?? false {
+        return built
+    }
+    let local = "${home}/.local/bin/evoplayer"
+    if std.sys.Fs.exists(local) ?? false {
+        return try { std.sys.Fs.read_link(local)? } catch { std.sys.IoError { .. } => local }
+    }
+    built
+}
+
+priv fn resolve_tui_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    let env_bin = std.sys.Env.var("EVOPLAYER_TUI_BIN") ?? ""
+    if env_bin.len() > 0u64 && (std.sys.Fs.exists(env_bin) ?? false) {
+        return env_bin
+    }
+    try { std.sys.Fs.read_link("/proc/self/exe")? } catch { std.sys.IoError { .. } => "evoplayer" }
+}
+
+priv fn ensure_daemon_running(sock_path: str, home: str) -> bool needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    if daemon_ready(sock_path) {
+        return true
+    }
+    let dbin = resolve_daemon_bin(home)
+    if !(std.sys.Fs.exists(dbin) ?? false) {
+        std.sys.Stdio.eprintln("evoplayer: missing ${dbin}")
+        return false
+    }
+    if std.sys.Fs.exists(sock_path) ?? false {
+        let _ = try { proc.capture_output(dbin, ["daemon", "stop"], 256u64, 2000000000u64)?; true } catch { std.sys.IoError { .. } => false }
+        for _ in 0u64..20u64 {
+            if !(std.sys.Fs.exists(sock_path) ?? false) { break }
+            std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+        }
+    }
+    let st_home = std.sys.Env.var("XDG_STATE_HOME") ?? "${home}/.local/state"
+    let _ = try { std.sys.Fs.make_dir_all("${st_home}/evoplayer")?; true } catch { std.sys.IoError { .. } => false }
+    proc.spawn_detached(dbin, ["serve"])
+    for _ in 0u64..40u64 {
+        if daemon_ready(sock_path) {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 100000000 })
+    }
+    std.sys.Stdio.eprintln("evoplayer: daemon socket did not appear at ${sock_path}")
+    false
+}
+
+priv fn close_player_windows() -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let addrs = sys.hypr_find_windows_by_class(["evo.player", "evoplayer"])
+    let closed = false
+    for i in 0u64..addrs.len() {
+        if sys.hypr_close_window(addrs[i]) {
+            closed = true
+        }
+    }
+    closed
+}
+
+pub fn run_launcher(cmd_in: str) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    let cmd = if cmd_in.len() == 0u64 { "toggle" } else { cmd_in.clone() }
+    if cmd != "toggle" && cmd != "open" && cmd != "close" {
+        std.sys.Stdio.eprintln("usage: evoplayer [toggle|open|close]")
+        return 1u8
+    }
+    if cmd == "close" {
+        let _ = close_player_windows()
+        return 0u8
+    }
+    if cmd == "toggle" {
+        if close_player_windows() {
+            return 0u8
+        }
+    } else {
+        let existing = sys.hypr_find_windows_by_class(["evo.player", "evoplayer"])
+        if existing.len() > 0u64 {
+            return 0u8
+        }
+    }
+    let home = home_dir()
+    let sock = load_socket_path()
+    if !ensure_daemon_running(sock, home) {
+        return 1u8
+    }
+    let tui_bin = resolve_tui_bin()
+    proc.spawn_detached("/usr/bin/ghostty", [
+        "--gtk-single-instance=false",
+        "--class=evo.player",
+        "--title=Evoplayer",
+        "-e",
+        tui_bin,
+    ])
+    0u8
+}

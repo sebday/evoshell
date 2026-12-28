@@ -2,15 +2,6 @@ namespace bar
 
 // ---- Wireframe Drag-to-Tile Drop Preview ----
 
-pub struct TiledClient {
-    pub addr: str,
-    pub ws_id: i64,
-    pub x: i64,
-    pub y: i64,
-    pub w: i64,
-    pub h: i64,
-}
-
 pub struct MonitorRect {
     pub name: str,
     pub ws_id: i64,
@@ -19,30 +10,6 @@ pub struct MonitorRect {
     pub w: i64,
     pub h: i64,
     pub scale: f64,
-}
-
-pub struct DropPreview {
-    pub active: bool,
-    pub mon_name: str,
-    pub mon_w: f32,
-    pub mon_h: f32,
-    pub ws_id: i64,
-    pub target_addr: str,
-    /// Hyprland dwindle preselect direction: `"l"`, `"r"`, `"u"`, `"d"`, or `""` (empty workspace).
-    pub split_dir: str,
-    /// Wireframe rect in monitor-local logical coordinates (`0..mon_w`, `0..mon_h`).
-    pub rx: f32,
-    pub ry: f32,
-    pub rw: f32,
-    pub rh: f32,
-}
-
-pub fn empty_drop_preview() -> DropPreview {
-    DropPreview {
-        active: false, mon_name: "", mon_w: 0.0, mon_h: 0.0,
-        ws_id: 0, target_addr: "", split_dir: "",
-        rx: 0.0, ry: 0.0, rw: 0.0, rh: 0.0,
-    }
 }
 
 pub fn parse_monitor_rects(raw: str) -> Vec<MonitorRect> {
@@ -78,142 +45,6 @@ pub fn parse_monitor_rects(raw: str) -> Vec<MonitorRect> {
     out
 }
 
-pub fn parse_tiled_clients(raw: str) -> Vec<TiledClient> {
-    let out: Vec<TiledClient> = []
-    let trimmed = raw.trim_view()
-    if trimmed.len() == 0u64 { return out }
-    let d = try { std.json.Doc.parse(trimmed)? } catch { std.json.Bad { .. } => return out }
-    let arr = d.root()
-    if !arr.is_array() { return out }
-    let it = arr.elems()
-    while it.next(arr) is .Some(c) {
-        if !j_bool(c, "floating") && !j_bool(c, "hidden") {
-            let ws_id = match c.get("workspace") { .Some(w) => j_i64(w, "id"), .None => 0 }
-            let cx: i64 = 0
-            let cy: i64 = 0
-            let cw: i64 = 0
-            let ch: i64 = 0
-            match c.get("at") {
-                .Some(at) => {
-                    cx = match at.at(0u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
-                    cy = match at.at(1u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
-                },
-                .None => {},
-            }
-            match c.get("size") {
-                .Some(sz) => {
-                    cw = match sz.at(0u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
-                    ch = match sz.at(1u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
-                },
-                .None => {},
-            }
-            if cw > 10 && ch > 10 && ws_id > 0 {
-                out.push(TiledClient {
-                    addr: config.plain_text(j_str(c, "address"), 32u64),
-                    ws_id,
-                    x: cx,
-                    y: cy,
-                    w: cw,
-                    h: ch,
-                })
-            }
-        }
-    }
-    out
-}
-
-/// Computes the exact wireframe drop rectangle and Hyprland dwindle `preselect` direction
-/// (`l`, `r`, `u`, `d`) for cursor `(cx, cy)` across all monitors and tiled clients.
-pub fn compute_drop_preview(
-    mons: Vec<MonitorRect>,
-    clients: Vec<TiledClient>,
-    cx: i64,
-    cy: i64,
-) -> DropPreview {
-    for mi in 0u64..mons.len() {
-        let m = mons[mi]
-        if cx >= m.x && cx < m.x + m.w && cy >= m.y && cy < m.y + m.h {
-            let mw = m.w.to_f32()
-            let mh = m.h.to_f32()
-            // Search tiled clients on this monitor's active workspace
-            for ci in 0u64..clients.len() {
-                let c = clients[ci]
-                if c.ws_id == m.ws_id && cx >= c.x && cx < c.x + c.w && cy >= c.y && cy < c.y + c.h {
-                    // Normalized position [0..1] inside the target tiled window
-                    let u = (cx - c.x).to_f64() / c.w.to_f64()
-                    let v = (cy - c.y).to_f64() / c.h.to_f64()
-                    let dl = u
-                    let dr = 1.0 - u
-                    let du = v
-                    let dd = 1.0 - v
-                    let lx = (c.x - m.x).to_f32()
-                    let ly = (c.y - m.y).to_f32()
-                    let lw = c.w.to_f32()
-                    let lh = c.h.to_f32()
-                    let dir = "r"
-                    let rx = lx + lw * 0.5
-                    let ry = ly
-                    let rw = lw * 0.5
-                    let rh = lh
-                    if dl <= dr && dl <= du && dl <= dd {
-                        dir = "l"
-                        rx = lx
-                        ry = ly
-                        rw = lw * 0.5
-                        rh = lh
-                    } else if dr <= dl && dr <= du && dr <= dd {
-                        dir = "r"
-                        rx = lx + lw * 0.5
-                        ry = ly
-                        rw = lw * 0.5
-                        rh = lh
-                    } else if du <= dl && du <= dr && du <= dd {
-                        dir = "u"
-                        rx = lx
-                        ry = ly
-                        rw = lw
-                        rh = lh * 0.5
-                    } else {
-                        dir = "d"
-                        rx = lx
-                        ry = ly + lh * 0.5
-                        rw = lw
-                        rh = lh * 0.5
-                    }
-                    return DropPreview {
-                        active: true,
-                        mon_name: m.name.clone(),
-                        mon_w: mw,
-                        mon_h: mh,
-                        ws_id: m.ws_id,
-                        target_addr: c.addr.clone(),
-                        split_dir: dir,
-                        rx, ry, rw, rh,
-                    }
-                }
-            }
-            // Empty workspace on this monitor: preview full workspace area with inset
-            let pad: f32 = 12.0
-            return DropPreview {
-                active: true,
-                mon_name: m.name.clone(),
-                mon_w: mw,
-                mon_h: mh,
-                ws_id: m.ws_id,
-                target_addr: "",
-                split_dir: "",
-                rx: pad,
-                ry: pad,
-                rw: if mw > pad * 2.0 { mw - pad * 2.0 } else { mw },
-                rh: if mh > pad * 2.0 { mh - pad * 2.0 } else { mh },
-            }
-        }
-    }
-    empty_drop_preview()
-}
-
-// ---- Window Mode & Default Monitor Helpers ----
-
 /// Parses `"windowMode"` boolean from `${config_dir}/hypr-looks.json` (defaults to `false`).
 pub fn parse_window_mode(raw: str) -> bool {
     let trimmed = raw.trim_view()
@@ -236,4 +67,3 @@ pub fn first_connected_monitor(mons: Vec<MonitorItem>) -> str {
 }
 
 // ---- Battery Model & Pure Sysfs Parser ----
-

@@ -5,6 +5,9 @@ priv fn run_tui(panel: u8) -> u8 needs {
     std.sys.Fs,
     std.sys.Env,
     std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
     std.sys.Process,
     std.sys.Stdio,
     std.os.Libc,
@@ -278,6 +281,137 @@ priv fn run_tui(panel: u8) -> u8 needs {
     0u8
 }
 
+priv fn normalize_launch_slug(raw: str) -> str {
+    if raw == "auth" || raw == "authenticate" { return "polkit" }
+    if raw == "volume" { return "audio" }
+    if raw == "clock" { return "calendar" }
+    if raw == "cloudsync" { return "evosync" }
+    if raw == "evosec" || raw == "security" { return "secmon" }
+    if raw == "evotorrent" || raw == "torrent" || raw == "downloads" { return "network" }
+    if raw == "displays" { return "display" }
+    if raw == "wi-fi" || raw == "evo.wifi" { return "wifi" }
+    if raw == "evo.battery" { return "battery" }
+    raw.clone()
+}
+
+priv fn launch_title_for(slug: str) -> str {
+    if slug == "polkit" { return "Authenticate" }
+    let pid = parse_panel(slug)
+    if pid == 0u8 { return "" }
+    panel_title(pid)
+}
+
+priv fn all_panel_titles() -> Vec<str> {
+    [
+        "GitHub", "Steam", "EvoSync", "Watch", "Security", "Network",
+        "Wi-Fi", "Bluetooth", "Displays", "Volume", "Battery", "BTC",
+        "SPCX", "Weather", "Calendar",
+    ]
+}
+
+priv fn self_panel_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    let env_bin = std.sys.Env.var("EVOPANEL_BIN") ?? ""
+    if env_bin.len() > 0u64 && (std.sys.Fs.exists(env_bin) ?? false) {
+        return env_bin
+    }
+    try { std.sys.Fs.read_link("/proc/self/exe")? } catch { std.sys.IoError { .. } => "evopanel-tui" }
+}
+
+priv fn launch_close_addrs(addrs: Vec<str>) -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let closed = false
+    for i in 0u64..addrs.len() {
+        if sys.hypr_close_window(addrs[i]) {
+            closed = true
+        }
+    }
+    closed
+}
+
+priv fn run_launcher(a1: str, a2: str) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    let cmd = "toggle"
+    let raw_slug = a1.clone()
+    if a1 == "toggle" || a1 == "open" || a1 == "close" {
+        cmd = a1.clone()
+        raw_slug = a2.clone()
+    }
+    let slug = normalize_launch_slug(raw_slug)
+    let title = launch_title_for(slug)
+    if title.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: evopanel [toggle|open|close] <panel>")
+        return 1u8
+    }
+    let rt = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
+    let stamp = "${rt}/evopanel-dismissed"
+    let deb_s = std.sys.Env.var("EVOPANEL_DISMISS_DEBOUNCE_MS") ?? "350"
+    let deb_ms = (try { Option.Some(deb_s.parse_i64()?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }) ?? 350
+    let classes: Vec<str> = ["com.mitchellh.ghostty", "evo.panel"]
+
+    if cmd == "close" {
+        let addrs = sys.hypr_find_panel_addrs([title], classes, [], "")
+        if launch_close_addrs(addrs) {
+            let _ = try { std.sys.Fs.remove(stamp)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        return 0u8
+    }
+    if cmd == "toggle" {
+        let addrs = sys.hypr_find_panel_addrs([title.clone()], classes, [], "")
+        if launch_close_addrs(addrs) {
+            let _ = try { std.sys.Fs.remove(stamp)?; true } catch { std.sys.IoError { .. } => false }
+            return 0u8
+        }
+        if sys.hypr_recently_dismissed(stamp, slug, deb_ms) {
+            return 0u8
+        }
+    }
+
+    let _ = try { std.sys.Fs.remove(stamp)?; true } catch { std.sys.IoError { .. } => false }
+    let existing = sys.hypr_find_panel_addrs([title.clone()], classes, [], "")
+    if existing.len() > 0u64 {
+        return 0u8
+    }
+    if slug != "polkit" {
+        let others = sys.hypr_find_panel_addrs(all_panel_titles(), classes, ["evo.git", "evogit"], title)
+        let _ = launch_close_addrs(others)
+    }
+
+    let home = std.sys.Env.var("HOME") ?? ""
+    let root = std.sys.Env.var("EVOSHELL_REPO") ?? "${home}/Projects/evoshell"
+    let bin = self_panel_bin()
+    let (ok, _, _) = try {
+        proc.capture_output("/usr/bin/ghostty", [
+            "+new-window",
+            "--working-directory=${root}",
+            "--title=${title}",
+            "-e",
+            bin.clone(),
+            slug.clone(),
+        ], 256u64, 3000000000u64)?
+    } catch {
+        std.sys.IoError { .. } => (false, "", ""),
+    }
+    if ok {
+        return 0u8
+    }
+    proc.spawn_detached("/usr/bin/ghostty", [
+        "--gtk-single-instance=false",
+        "--class=evo.panel",
+        "--title=${title}",
+        "-e",
+        bin,
+        slug,
+    ])
+    0u8
+}
+
 pub fn main() -> u8 {
     provide {
         std.sys.Host,
@@ -287,11 +421,16 @@ pub fn main() -> u8 {
         terminal.TermWakeCtlSys,
         sys.Host,
     } {
-        let slug = std.sys.Env.arg(0u64) ?? ""
-        if slug == "polkit" || slug == "auth" || slug == "authenticate" {
+        let a0 = std.sys.Env.arg(0u64) ?? ""
+        if a0 == "--launch" {
+            let a1 = std.sys.Env.arg(1u64) ?? ""
+            let a2 = std.sys.Env.arg(2u64) ?? ""
+            return run_launcher(a1, a2)
+        }
+        if a0 == "polkit" || a0 == "auth" || a0 == "authenticate" {
             return run_polkit_tui()
         }
-        let panel = parse_panel(slug)
+        let panel = parse_panel(a0)
         if panel == 0u8 {
             std.sys.Stdio.eprintln("usage: evopanel <polkit|steam|evosync|watch|secmon|wifi|bluetooth|display|audio|battery|btc|spcx|nowplaying|weather|calendar>")
             return 1u8
