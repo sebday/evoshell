@@ -9,9 +9,13 @@ priv struct TorrentWire {
     status: Option<str> = .None,
     progress: Option<f64> = .None,
     sizeBytes: Option<i64> = .None,
+    downloadedBytes: Option<i64> = .None,
     downBps: Option<i64> = .None,
     upBps: Option<i64> = .None,
     eta: Option<str> = .None,
+    peers: Option<i64> = .None,
+    seeders: Option<i64> = .None,
+    leechers: Option<i64> = .None,
     error: Option<str> = .None,
 }
 
@@ -51,6 +55,50 @@ priv fn read_torrent_snapshot(s: PanelState) -> str needs { std.sys.Fs, std.sys.
 priv fn append_offline_queue(mut s: PanelState) {
     let rows: Vec<RowItem> = []
     s.sections.push(new_section("Queue", "Offline", TONE_ORANGE, move rows))
+}
+
+priv fn format_torrent_sub(t: TorrentWire, err: str) -> str {
+    let parts: Vec<str> = []
+    let seeders = t.seeders ?? 0
+    let leechers = t.leechers ?? 0
+    let peers = t.peers ?? 0
+    if seeders > 0 || leechers > 0 {
+        parts.push("S:${seeders} L:${leechers}")
+    } else if peers > 0 {
+        parts.push("${peers} peers")
+    } else {
+        parts.push("S:0 L:0")
+    }
+    if peers > 0 && (seeders > 0 || leechers > 0) {
+        parts.push("${peers}p")
+    }
+    let total = t.sizeBytes ?? 0
+    let done = t.downloadedBytes ?? 0
+    if total > 0 {
+        if done > 0 && done < total {
+            parts.push("${bytes_label(done)} / ${bytes_label(total)}")
+        } else {
+            parts.push(bytes_label(total))
+        }
+    }
+    let up = t.upBps ?? 0
+    let down = t.downBps ?? 0
+    if up > 0 && down > 0 {
+        parts.push("↑ ${rate_label(up.to_u64())}/s")
+    }
+    let eta = t.eta ?? ""
+    if down > 0 && eta.len() > 0u64 && eta != "—" {
+        parts.push("ETA ${eta}")
+    }
+    if err.len() > 0u64 {
+        parts.push(config.plain_text(err, 36u64))
+    }
+    let out = ""
+    for i in 0u64..parts.len() {
+        if i > 0u64 { out.push(" · ") }
+        out.push(parts[i])
+    }
+    out
 }
 
 priv fn append_network_torrents(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
@@ -116,7 +164,7 @@ priv fn append_network_torrents(mut s: PanelState) needs { std.sys.Fs, std.sys.P
                 } else {
                     TONE_YELLOW
                 }
-                rows.push(new_row(
+                let row = new_row(
                     "${id}",
                     if torrent_is_stopped(status) { "▶" } else { "↓" },
                     name,
@@ -125,7 +173,9 @@ priv fn append_network_torrents(mut s: PanelState) needs { std.sys.Fs, std.sys.P
                     badge,
                     "torrent-toggle",
                     RowFlags { active: status == "downloading" || status == "seeding", dim: torrent_is_stopped(status) },
-                ))
+                )
+                row.sub = format_torrent_sub(t, err)
+                rows.push(row)
             }
         },
         .None => {},
