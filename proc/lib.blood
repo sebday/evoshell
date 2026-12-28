@@ -191,7 +191,13 @@ pub fn run_stdin(program: str, args: Vec<str>, stdin_data: [u8], limit: u64) -> 
 }
 
 pub fn spawn_detached(program: str, args: Vec<str>) needs { std.sys.Process } {
-    let cmd = std.sys.command(program)
+    if program.len() == 0u64 { return }
+    // Double-fork via `setsid -f` and reap the short-lived wrapper immediately so
+    // long-running daemons (`evobar`, `evodesk`, `evodash`) never accumulate zombies.
+    let cmd = std.sys.command("/usr/bin/setsid")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, program)
     for a in args {
         std.sys.arg(mut cmd, a)
     }
@@ -199,9 +205,9 @@ pub fn spawn_detached(program: str, args: Vec<str>) needs { std.sys.Process } {
         stdin: .Null,
         stdout: .Null,
         stderr: .Null,
-        own_group: true,
+        own_group: false,
         reset_sigpipe: true,
-        detached: true,
+        detached: false,
     }
     let child_opt: Option<std.sys.IoChild> = try {
         .Some(std.sys.spawn_io(cmd, opts)?)
@@ -210,12 +216,13 @@ pub fn spawn_detached(program: str, args: Vec<str>) needs { std.sys.Process } {
     }
     match move child_opt {
         .None => {},
-        .Some(child) => match move std.sys.IoChild.detach(move child) {
-            .Ok(_) => {},
-            .Err(de) => {
-                let std.sys.IoDetachError { child: ch2, error: _ } = move de
-                std.sys.IoChild.abort(move ch2)
-            },
+        .Some(child) => {
+            let _ = try {
+                let _ = std.sys.IoChild.close_exit(move child)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
         },
     }
 }

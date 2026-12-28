@@ -6,7 +6,7 @@ Native Blood (`0.0.25`) Hyprland desktop shell, TUIs, C bridges, themes, and Arc
 
 ## Workspace
 
-- **Shared libs**: `theme/` (GPU tokens/primitives), `evotui/` (TUI palette/fieldset/widgets), `charts/`, `config/`, `ipc/`, `proc/`, `sys/`
+- **Shared libs**: `theme/` (GPU tokens/primitives), `evotui/` (TUI palette/fieldset/widgets), `config/`, `ipc/`, `proc/`, `sys/`
 - **GPU daemons**: `bar/` (`evobar`), `overlays/` (`evodesk`), `lock/` (`evolock`), `bridges/` (C bridges spawned by `evodesk`: clip, idle, notify, polkit, tray)
 - **CLI & TUIs**: `evoctl/` (`evo`/`evoctl`), `evopanel/`, `evogit/`, `evodash/`, `evoplayer/` (TUI), `evotop/` (`evotop` daemon/CLI + `evotop-tui`)
 - **Assets & dotfiles**: `evoshell/` (themes, units, helper scripts), `.config/` (Hyprland, Ghostty, Yazi, mimeapps), `.install/`, `scripts/`
