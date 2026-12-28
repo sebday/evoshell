@@ -60,20 +60,21 @@ Never hardcode hex colors in views. Map state strictly to semantic palette roles
 
 - **Surfaces**: `bg` (window), `mantle` (FieldsetBox / input interior), `divider` (1px borders & rules)
 - **Ink**: `fg` (primary text), `muted` (secondary metadata, legends, inactive labels), `on_fill(col, pal)` (WCAG-checked ink on filled accent/status buttons)
-- **Semantic status**:
-  - `accent` — active selection, focus border, primary CTA
-  - `green` — healthy, connected, active download, positive delta
-  - `cyan` — informational / neutral active state
-  - `yellow` / `orange` — queued, warning, degraded, syncing
-  - `urgent` — error, destructive action, offline/failed
+- **Unified `Tone` enum** (`theme.Tone` on GPU, `evotui.Tone` on TUI, resolved via `tone_color(pal, tone)`):
+  - `Fg` / `Muted` — primary and secondary text
+  - `Accent` — active selection, focus border, primary CTA
+  - `Green` — healthy, connected, active download, positive delta
+  - `Blue` / `Cyan` / `Magenta` — informational / neutral accents
+  - `Yellow` / `Orange` — queued, warning, degraded, syncing
+  - `Urgent` — error, destructive action, offline/failed
 
 ---
 
 ## 6. Component Rules & Do / Don't
 
-### Fieldset Framing (GPU `open_fieldset`/`close_fieldset`, TUI `evotui` notched box)
+### Fieldset Framing (GPU `open_fieldset` / `fieldset_legend_meta`, TUI `evotui.NotchText`)
 - **Do** frame logical sections with a rounded FieldsetBox, bold legend in the top-left border cutout (plus optional superscript hotkey `¹`–`⁹` in TUI).
-- **Do** place concise section-level metadata in the **top-right border notch** (e.g. IP address `192.168.2.150`, `1 active · ↓ 505 KB/s`) instead of spending an extra summary row inside the box.
+- **Do** place concise section-level metadata in the **top-right border notch** (GPU `theme.fieldset_legend_meta(mut v, label, meta, p)`, TUI `evotui.NotchText { left, right }`) instead of spending an extra summary row inside the box.
 - **Don't** nest FieldsetBoxes inside FieldsetBoxes.
 
 ### Lists & Rows
@@ -84,7 +85,7 @@ Never hardcode hex colors in views. Map state strictly to semantic palette roles
 ### Multi-Line Progress Cards (e.g. Torrents, Sync Transfers)
 Use a clean 3-line vertical rhythm:
 1. **Title** — full width, truncated cleanly with `…`.
-2. **Progress bar + status badge** — horizontal bar (`progress_bar`) alongside percentage and compact status badge (`Down`, `Queued`, `Error`).
+2. **Progress bar + status badge** — horizontal bar (`theme.progress_bar` on GPU, `evotui.solid_bar` / `evotui.draw_meter_bar` on TUI) alongside percentage and compact status badge (`Down`, `Queued`, `Error`).
 3. **Stats line** — muted single line with `·`-separated telemetry (e.g. `S:8 L:5 · 29p · 1.5 GB / 1.6 GB · ↓ 505 KB/s · ETA 52s`).
 
 ### Buttons, Controls & Forms
@@ -100,6 +101,17 @@ Use a clean 3-line vertical rhythm:
 
 ## 7. Verification Checklist (Required Before Finishing UI Changes)
 
-1. `blood check --all-errors && blood test && blood lint --no-color && blood lint --dead --no-color` — `0` findings, `0` dead, purity & TUI layout audits green.
+1. `blood check --all-errors && blood test && blood lint --no-color && blood lint --dead --no-color` — `0` findings, `0` dead, purity, HIG, WCAG, and TUI layout audits green.
 2. **GPU windows**: capture live with `evo ipc shell screenshot /tmp/shot.png [bar|popout|overlay|osd|notify]` and visually inspect the image.
 3. **Full desktop / monitor**: capture with `evosnap -f -s -o /tmp/screen.png` (never `grim`).
+
+---
+
+## 8. Deterministic Enforcement
+
+These HIG rules are mechanically enforced on every `blood test` run — violations fail the build automatically:
+
+- **[config/hig_tests.blood](../config/hig_tests.blood)** — Auto-scans every `.blood` file under `bar/`, `overlays/`, `evopanel/`, `evogit/`, `evodash/`, `evoplayer/`, and `evotop/tui/` to reject raw `size_pt:` font literals, hardcoded RGB/hex color literals, redundant modal help footers (`Enter/Ctrl+S`, `Ctrl+S save`), legacy external tool invocations (`grim`, `wl-copy`, `cliphist`, `notify-send`), and GPU/TUI toolkit API drift (`Tone`, `tone_color`, `fieldset_legend_meta`, `solid_bar`).
+- **[config/purity_tests.blood](../config/purity_tests.blood)** — Enforces `<= 800` lines/file and pure view boundaries (zero `proc.`, `std.sys.Process`, `std.sys.Net`, or `extern` in GPU/TUI views).
+- **[theme/verify_tests.blood](../theme/verify_tests.blood)** — Verifies strict monotonicity of all typography/spacing/radius/border/icon scales, runs headless `ui.lint_layout_frame` on GPU primitives, and checks WCAG AA contrast floors (`fg/bg >= 4.5`, `muted/bg >= 3.0`, `on_fill >= 3.0`) across **every shipped theme** in `evoshell/themes/`.
+- **Per-TUI layout audits** (`evopanel`, `evogit`, `evodash`, `evoplayer`, `evotop/tui`) — Headless `tui.audit_frame` + `tui.lint_layout` across desktop and compact widths.
