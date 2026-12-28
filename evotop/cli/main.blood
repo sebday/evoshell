@@ -130,10 +130,18 @@ priv fn print_daemon_status(data: std.json.Value, as_json: bool) needs { std.sys
 }
 
 priv fn run_status(p: evotop_paths.Paths, cfg: evotop_config.AppConfig, as_json: bool) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, sys.Host } {
-    // Fast path: query running headless daemon in <5ms
+    // Fast path: query lightweight `state.summary` (~500B) for text status, or full `state.get` for `--json`.
+    let rpc_method = if as_json { "state.get" } else { "state.summary" }
     let live: Option<std.json.Value> = try {
-        let resp = ipc.call(p.socket_path, 1, "state.get", std.json.Value.Null)?
-        if resp.ok { Option.Some(resp.data) } else { Option.None }
+        let resp = ipc.call(p.socket_path, 1, rpc_method, std.json.Value.Null)?
+        if resp.ok {
+            Option.Some(resp.data)
+        } else if !as_json {
+            let fallback = ipc.call(p.socket_path, 2, "state.get", std.json.Value.Null)?
+            if fallback.ok { Option.Some(fallback.data) } else { Option.None }
+        } else {
+            Option.None
+        }
     } catch {
         std.sys.IoError { .. } => Option.None,
         std.Malformed { .. } => Option.None,

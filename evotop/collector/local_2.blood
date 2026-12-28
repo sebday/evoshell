@@ -145,6 +145,7 @@ pub fn LocalCollector.sample(mut lc: LocalCollector) -> evotop_model.HostSample 
 
     // Processes
     let cur_procs = Map.new<i32, ProcPrev>()
+    let cur_meta = Map.new<i32, ProcMeta>()
     let procs: Vec<evotop_model.ProcRow> = []
     let total_procs: u32 = 0u32
     let proc_entries = std.sys.Fs.list("/proc") ?? []
@@ -174,13 +175,34 @@ pub fn LocalCollector.sample(mut lc: LocalCollector) -> evotop_model.HostSample 
         let rss_pages = parse_i64_clean(f[21])
         let rss_bytes = if rss_pages > 0 { rss_pages.to_u64() * lc.page_size } else { 0u64 }
 
-        let uid = sys.stat_uid(base) ?? 0u64
-        let user = match lc.uid_map.lookup(uid) {
-            .Some(u) => u,
-            .None => "${uid}",
+        let (uid, user, cmd) = match lc.proc_meta.get_view(pid) {
+            .Some(cached) => if cached.start_t == start_t {
+                (cached.uid, cached.user.clone(), cached.cmd.clone())
+            } else {
+                let u_id = sys.stat_uid(base) ?? 0u64
+                let u_name = match lc.uid_map.lookup(u_id) {
+                    .Some(u) => u,
+                    .None => "${u_id}",
+                }
+                let c_str = read_cmdline_clean("${base}/cmdline", pname, mut lc.scratch)
+                (u_id, u_name, c_str)
+            },
+            .None => {
+                let u_id = sys.stat_uid(base) ?? 0u64
+                let u_name = match lc.uid_map.lookup(u_id) {
+                    .Some(u) => u,
+                    .None => "${u_id}",
+                }
+                let c_str = read_cmdline_clean("${base}/cmdline", pname, mut lc.scratch)
+                (u_id, u_name, c_str)
+            },
         }
-        let cmd = read_cmdline_clean("${base}/cmdline", pname, mut lc.scratch)
-        let (io_r, io_w) = parse_proc_io(read_into_str_opt("${base}/io", mut lc.scratch) ?? "")
+        cur_meta.insert(pid, ProcMeta { start_t, uid, user: user.clone(), cmd: cmd.clone() })
+        let (io_r, io_w) = if uid == lc.my_uid || lc.my_uid == 0u64 {
+            parse_proc_io(read_into_str_opt("${base}/io", mut lc.scratch) ?? "")
+        } else {
+            (0u64, 0u64)
+        }
 
         let ticks = ut + st
         let io_tot = io_r + io_w
@@ -229,6 +251,7 @@ pub fn LocalCollector.sample(mut lc: LocalCollector) -> evotop_model.HostSample 
         })
     }
     lc.prev_procs = cur_procs
+    lc.proc_meta = cur_meta
 
     evotop_model.HostSample {
         hostname: lc.hostname.clone(),

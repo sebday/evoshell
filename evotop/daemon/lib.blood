@@ -58,6 +58,17 @@ pub fn ConnPool.len(p: ConnPool) -> u64 {
     p.live_count
 }
 
+fn ConnPool.has_subscribers(p: ConnPool) -> bool {
+    if p.live_count == 0u64 { return false }
+    for i in 0u64..p.slots.len() {
+        match p.slots[i] {
+            .Some(c) => if c.subscribed { return true },
+            .None => {},
+        }
+    }
+    false
+}
+
 priv fn ConnPool.alloc_slot(mut p: ConnPool, move c: Conn) -> Option<u64> needs { std.sys.Net } {
     if p.live_count >= MAX_CONNS {
         let Conn { fd, .. } = move c
@@ -258,6 +269,41 @@ priv fn sample_to_value(s: evotop_model.HostSample) -> std.json.Value {
     }
 }
 
+pub fn build_summary_json(s: Server) -> std.json.Value {
+    let o = std.json.object()
+    o.push("protocol_version", std.json.Value.from_u64(ipc.PROTOCOL_VERSION))
+    o.push("interval_ms", std.json.Value.from_u64(s.interval_ms))
+    let arr: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(s.hosts.len())
+    for i in 0u64..s.hosts.len() {
+        let hs = s.hosts[i]
+        let (st_str, att, err) = status_to_json(hs.status)
+        let ho = std.json.object()
+        ho.push("cfg", host_cfg_json(hs.config))
+        ho.push("status", std.json.Value.Str(st_str))
+        ho.push("attempt", std.json.Value.from_u64(att.to_u64()))
+        ho.push("error", std.json.Value.Str(err))
+        ho.push("sample_count", std.json.Value.from_u64(hs.sample_count))
+        let sm = std.json.object()
+        let cpu_o = std.json.object()
+        cpu_o.push("total_pct", std.json.Value.from_f64(hs.sample.cpu.total_pct))
+        match hs.sample.cpu.pkg_temp_c {
+            .Some(t) => cpu_o.push("pkg_temp_c", std.json.Value.from_f64(t)),
+            .None => {},
+        }
+        sm.push("cpu", cpu_o.finish())
+        let mem_o = std.json.object()
+        mem_o.push("total_bytes", std.json.Value.from_u64(hs.sample.mem.total_bytes))
+        mem_o.push("used_bytes", std.json.Value.from_u64(hs.sample.mem.used_bytes))
+        sm.push("mem", mem_o.finish())
+        sm.push("total_procs", std.json.Value.from_u64(hs.sample.total_procs.to_u64()))
+        sm.push("uptime_sec", std.json.Value.from_u64(hs.sample.uptime_sec))
+        ho.push("sample", sm.finish())
+        arr.push(ho.finish())
+    }
+    o.push("hosts", std.json.Value.List { items: arr.items })
+    o.finish()
+}
+
 pub fn build_snapshot_json(s: Server, include_history: bool) -> std.json.Value {
     let o = std.json.object()
     o.push("protocol_version", std.json.Value.from_u64(ipc.PROTOCOL_VERSION))
@@ -357,6 +403,9 @@ pub fn handle_rpc(mut s: Server, req: ipc.Request) -> RpcOutcome {
         d.push("pong", std.json.Value.Bool(true))
         d.push("protocol_version", std.json.Value.from_u64(ipc.PROTOCOL_VERSION))
         return rpc_ok(d.finish())
+    }
+    if req.method == "state.summary" {
+        return rpc_ok(build_summary_json(s))
     }
     if req.method == "state.get" {
         let with_hist = param_bool(req.params, "history", false)

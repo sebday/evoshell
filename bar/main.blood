@@ -130,9 +130,17 @@ priv fn run_detached_panel(mut s: State, pid: u8) -> u8 needs { ui.WindowHost, s
     let _ = theme_watcher.watch_dir(s.paths.state_dir)
     let _ = theme_watcher.watch_dir(s.paths.config_dir)
     let theme_wake = if theme_watcher.is_open() { win.watch_fd(theme_watcher.raw_fd(), 901u32) } else { Option<ui.FdWake>.None }
+    let shot_watcher = sys.DirWatcher.open()
+    let rt_dir = config.runtime_evoshell_dir()
+    if rt_dir.len() > 0u64 {
+        let _ = shot_watcher.watch_dir(rt_dir)
+    }
+    let shot_wake = if shot_watcher.is_open() { win.watch_fd(shot_watcher.raw_fd(), 902u32) } else { Option<ui.FdWake>.None }
     defer {
         match move theme_wake { .Some(w) => { let ww = move w; ww.close() }, .None => {} }
+        match move shot_wake { .Some(w) => { let ww = move w; ww.close() }, .None => {} }
         theme_watcher.close()
+        shot_watcher.close()
     }
 
     let sc = ui.Scene.open<Msg>(4096u64, pw, ph)
@@ -174,6 +182,7 @@ priv fn run_detached_panel(mut s: State, pid: u8) -> u8 needs { ui.WindowHost, s
         let wait_ms: u64 = if s.watch_thumbs_pending { 4u64 } else if gh_spinning { 16u64 } else { 250u64 }
         let n = win.poll(wait_ms, mut evs)
         let theme_dirty = false
+        let shot_dirty = false
         let i: u64 = 0u64
         while i < n {
             let ev = evs[i]
@@ -183,6 +192,11 @@ priv fn run_detached_panel(mut s: State, pid: u8) -> u8 needs { ui.WindowHost, s
             }
             if ev.kind == 901u32 {
                 theme_dirty = true
+                i += 1u64
+                continue
+            }
+            if ev.kind == 902u32 {
+                shot_dirty = true
                 i += 1u64
                 continue
             }
@@ -233,6 +247,10 @@ priv fn run_detached_panel(mut s: State, pid: u8) -> u8 needs { ui.WindowHost, s
             if s.tick_count % 5u64 == 0u64 && pid != POPOUT_WEATHER && pid != POPOUT_WATCH {
                 refresh_popout_data(mut s, pid)
             }
+        }
+        if shot_dirty {
+            let _ = shot_watcher.drain()
+            match shot_wake { .Some(w) => { let _ = w.rearm() }, .None => {} }
         }
         service_detached_screenshot(mut win, s, pid)
     }
@@ -305,9 +323,17 @@ pub fn main() -> u8 {
         let _ = theme_watcher.watch_dir(s.paths.state_dir)
         let _ = theme_watcher.watch_dir(s.paths.config_dir)
         let theme_wake = if theme_watcher.is_open() { bar_win.watch_fd(theme_watcher.raw_fd(), 901u32) } else { Option<ui.FdWake>.None }
+        let shot_watcher = sys.DirWatcher.open()
+        let rt_dir = config.runtime_evoshell_dir()
+        if rt_dir.len() > 0u64 {
+            let _ = shot_watcher.watch_dir(rt_dir)
+        }
+        let shot_wake = if shot_watcher.is_open() { bar_win.watch_fd(shot_watcher.raw_fd(), 902u32) } else { Option<ui.FdWake>.None }
         defer {
             match move theme_wake { .Some(w) => { let ww = move w; ww.close() }, .None => {} }
+            match move shot_wake { .Some(w) => { let ww = move w; ww.close() }, .None => {} }
             theme_watcher.close()
+            shot_watcher.close()
         }
 
         let active_bar_out = out_name.clone()
@@ -371,7 +397,9 @@ pub fn main() -> u8 {
                 }
                 let _ = s.ctrl.dismiss_popout()
                 match move theme_wake { .Some(w) => { let ww = move w; ww.close() }, .None => {} }
+                match move shot_wake { .Some(w) => { let ww = move w; ww.close() }, .None => {} }
                 theme_wake = Option<ui.FdWake>.None
+                shot_wake = Option<ui.FdWake>.None
                 bar_win.close()
                 s.taskbar_tex_map.clear()
                 active_bar_out = s.bar_output.clone()
@@ -391,6 +419,7 @@ pub fn main() -> u8 {
                 }
                 bar_win = open_bar_window(s.bar_mon_w.to_f32(), bar_h, active_bar_pos, out_idx)
                 theme_wake = if theme_watcher.is_open() { bar_win.watch_fd(theme_watcher.raw_fd(), 901u32) } else { Option<ui.FdWake>.None }
+                shot_wake = if shot_watcher.is_open() { bar_win.watch_fd(shot_watcher.raw_fd(), 902u32) } else { Option<ui.FdWake>.None }
                 bar_scene = ui.Scene.open<Msg>(1024u64, s.bar_mon_w.to_f32(), bar_h)
                 if active_window_mode {
                     refresh_taskbar_windows(mut s)
@@ -584,7 +613,12 @@ pub fn main() -> u8 {
 
             // Poll events (4ms while streaming thumbnails, 16ms when spinning, 20ms when popout open, 33ms when pulsing, 120ms in window mode, 250ms idle)
             let wait_ms: u64 = if s.watch_thumbs_pending { 4u64 } else if gh_pop_spinning { 16u64 } else if opened_popout != POPOUT_NONE { 20u64 } else if evosync_pulsing || network_pulsing { 33u64 } else if s.window_mode { 120u64 } else { 250u64 }
-            let (_, bar_theme_dirty) = pump_bar(mut bar_win, mut bar_scene, mut s, mut bar_evs, if opened_popout != POPOUT_NONE { 0u64 } else { wait_ms })
+            let (_, bar_theme_dirty, bar_shot_dirty) = pump_bar(mut bar_win, mut bar_scene, mut s, mut bar_evs, if opened_popout != POPOUT_NONE { 0u64 } else { wait_ms })
+            if bar_shot_dirty {
+                let _ = shot_watcher.drain()
+                service_bar_screenshot(mut bar_win, mut pop_win, opened_popout != POPOUT_NONE && pop_win.is_open(), s, opened_popout)
+                match shot_wake { .Some(w) => { let _ = w.rearm() }, .None => {} }
+            }
             if bar_theme_dirty {
                 let _ = theme_watcher.drain()
                 s.pal = Feed.load_palette(s.paths.theme_dir, s.paths.state_dir, s.paths.config_dir)
