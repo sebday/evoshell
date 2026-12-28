@@ -204,7 +204,7 @@ install_hypr_bin() {
 install_blood_toolchain() {
     local ver arch asset url sums_url root tc_dir tmp
     ver="$(sed -n 's/^[[:space:]]*toolchain:[[:space:]]*"\([^"]*\)".*/\1/p' "${EVOSHELL_ROOT}/workspace.blood" | head -n 1)"
-    ver="${ver:-0.0.25}"
+    ver="${ver:-0.0.26}"
     case "$(uname -m)" in
         x86_64)  arch="linux-x86_64" ;;
         aarch64) arch="linux-arm64" ;;
@@ -309,6 +309,7 @@ build_evoshell() {
     mkdir -p "${EVOSHELL_ROOT}/.build"
     (
         cd "$EVOSHELL_ROOT"
+        unset BLOOD_CC
         blood pkg fetch || true
         local entry target out
         for entry in \
@@ -319,11 +320,10 @@ build_evoshell() {
             "evocollect.main:evocollect" \
             "evotheme.main:evotheme" \
             "evodash.main:evodash" \
-            "evogit.main:evogit" \
             "evopanel.main:evopanel" \
+            "evorun.main:evorun" \
             "evoplayer.main:evoplayer" \
-            "evotop.main:evotop" \
-            "evotop_tui.main:evotop-tui"
+            "evotop.main:evotop"
         do
             target="${entry%%:*}"
             out="${entry#*:}"
@@ -332,23 +332,23 @@ build_evoshell() {
             mv -f ".build/${out}.tmp" ".build/${out}"
         done
 
-        clang -std=c23 -O2 -Wall -Wextra bridges/clip_bridge.c bridges/protocols/ext-data-control-v1-protocol.c \
+        clang -std=c23 -O2 -Wall -Wextra -Werror bridges/clip_bridge.c bridges/clip_store.c bridges/protocols/ext-data-control-v1-protocol.c \
             -Ibridges/protocols -o .build/evo-clip-bridge.tmp $(pkg-config --cflags --libs wayland-client)
         mv -f .build/evo-clip-bridge.tmp .build/evo-clip-bridge
 
-        clang -O2 -Wall -Wextra bridges/idle_bridge.c bridges/protocols/ext-idle-notify-v1-protocol.c \
+        clang -O2 -Wall -Wextra -Werror bridges/idle_bridge.c bridges/protocols/ext-idle-notify-v1-protocol.c \
             -Ibridges/protocols -o .build/evo-idle-bridge.tmp $(pkg-config --cflags --libs wayland-client)
         mv -f .build/evo-idle-bridge.tmp .build/evo-idle-bridge
 
-        clang -O2 -Wall -Wextra bridges/notify_bridge.c \
+        clang -O2 -Wall -Wextra -Werror bridges/notify_bridge.c \
             -o .build/evo-notify-bridge.tmp $(pkg-config --cflags --libs dbus-1)
         mv -f .build/evo-notify-bridge.tmp .build/evo-notify-bridge
 
-        clang -O2 -Wall -Wextra bridges/polkit_bridge.c \
+        clang -O2 -Wall -Wextra -Werror bridges/polkit_bridge.c \
             -o .build/evo-polkit-bridge.tmp $(pkg-config --cflags --libs polkit-agent-1)
         mv -f .build/evo-polkit-bridge.tmp .build/evo-polkit-bridge
 
-        clang -O2 -Wall -Wextra bridges/tray_bridge.c \
+        clang -O2 -Wall -Wextra -Werror bridges/tray_bridge.c \
             -o .build/evo-tray-bridge.tmp $(pkg-config --cflags --libs dbus-1)
         mv -f .build/evo-tray-bridge.tmp .build/evo-tray-bridge
     )

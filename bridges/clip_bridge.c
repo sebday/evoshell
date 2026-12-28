@@ -1,42 +1,13 @@
 /*
- * evo-clip-bridge: native Wayland ext-data-control-v1 clipboard daemon & history store.
- * Replaces wl-clipboard (wl-copy / wl-paste) and cliphist for evoshell:
- *   - Watches Wayland selections and persists text/PNG/JPEG history under
- *     $EVOSHELL_STATE/clipboard/{index.tsv,items/<id>.<ext>} (0600, max 60 items).
- *   - Skips password-manager secrets (x-kde-passwordManagerHint).
- *   - Serves clipboard ownership and history operations over
- *     $XDG_RUNTIME_DIR/evoshell/clip.sock (0600).
+ * evo-clip-bridge: native Wayland ext-data-control-v1 clipboard daemon & Unix IPC server.
+ * Persistent history storage and previews live in clip_store.c.
  *
  * Build:
- *   clang -std=c23 -O2 -Wall -Wextra bridges/clip_bridge.c \
+ *   clang -std=c23 -O2 -Wall -Wextra -Werror bridges/clip_bridge.c bridges/clip_store.c \
  *     bridges/protocols/ext-data-control-v1-protocol.c \
  *     -Ibridges/protocols -o .build/evo-clip-bridge $(pkg-config --cflags --libs wayland-client)
  */
-#define _GNU_SOURCE
-#include <ctype.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <poll.h>
-#include <pwd.h>
-#include <signal.h>
-#include <stdbool.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/prctl.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/un.h>
-#include <time.h>
-#include <unistd.h>
-#include <wayland-client.h>
-
-#include "ext-data-control-v1-client-protocol.h"
-
-#define MAX_HISTORY 60
-#define MAX_CLIP_BYTES (16u * 1024u * 1024u)
-#define MAX_PREVIEW_LEN 180
+#include "clip_internal.h"
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -45,400 +16,13 @@ static void on_sig(int sig) {
     g_stop = 1;
 }
 
-typedef struct {
-    uint64_t id;
-    char ext[8];
-    char mime[64];
-    char preview[256];
-    uint64_t hash;
-    size_t byte_len;
-} ClipEntry;
-
-typedef struct {
-    struct ext_data_control_offer_v1 *offer;
-    bool has_png;
-    bool has_jpeg;
-    bool has_utf8;
-    bool has_utf8_string;
-    bool has_text;
-    bool is_sensitive;
-    bool is_self;
-} OfferState;
-
-typedef struct {
-    struct wl_display *dpy;
-    struct wl_registry *reg;
-    struct wl_seat *seat;
-    struct ext_data_control_manager_v1 *mgr;
-    struct ext_data_control_device_v1 *dev;
-
-    struct ext_data_control_source_v1 *owned_src;
-    uint8_t *owned_data;
-    size_t owned_len;
-    char owned_mime[64];
-
-    char state_dir[512];
-    char items_dir[560];
-    char index_path[560];
-    char sock_path[560];
-    int sock_fd;
-
-    ClipEntry entries[MAX_HISTORY];
-    size_t count;
-    uint64_t next_id;
-} ClipCtx;
-
-static uint64_t fnv1a64(const uint8_t *data, size_t len) {
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < len; i++) {
-        h ^= (uint64_t)data[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
-
-static void mkdir_p(const char *path, mode_t mode) {
-    char tmp[600];
-    size_t n = strlen(path);
-    if (n == 0 || n >= sizeof(tmp)) return;
-    memcpy(tmp, path, n + 1);
-    for (size_t i = 1; i < n; i++) {
-        if (tmp[i] == '/') {
-            tmp[i] = '\0';
-            (void)mkdir(tmp, mode);
-            tmp[i] = '/';
-        }
-    }
-    (void)mkdir(tmp, mode);
-}
-
-static bool write_all_fd(int fd, const uint8_t *buf, size_t len) {
-    size_t off = 0;
-    while (off < len) {
-        ssize_t n = write(fd, buf + off, len - off);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                struct pollfd p = { .fd = fd, .events = POLLOUT };
-                if (poll(&p, 1, 2000) <= 0) return false;
-                continue;
-            }
-            return false;
-        }
-        if (n == 0) return false;
-        off += (size_t)n;
-    }
-    return true;
-}
-
-static bool write_file_atomic(const char *path, const uint8_t *data, size_t len) {
-    char tmp[640];
-    snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid());
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (fd < 0) return false;
-    bool ok = write_all_fd(fd, data, len);
-    if (close(fd) != 0) ok = false;
-    if (!ok) {
-        unlink(tmp);
-        return false;
-    }
-    if (rename(tmp, path) != 0) {
-        unlink(tmp);
-        return false;
-    }
-    return true;
-}
-
-static uint8_t *read_file_all(const char *path, size_t *out_len) {
-    *out_len = 0;
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return NULL;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < 0 || (size_t)st.st_size > MAX_CLIP_BYTES) {
-        close(fd);
-        return NULL;
-    }
-    size_t sz = (size_t)st.st_size;
-    uint8_t *buf = malloc(sz > 0 ? sz : 1);
-    if (!buf) {
-        close(fd);
-        return NULL;
-    }
-    size_t off = 0;
-    while (off < sz) {
-        ssize_t n = read(fd, buf + off, sz - off);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            free(buf);
-            close(fd);
-            return NULL;
-        }
-        if (n == 0) break;
-        off += (size_t)n;
-    }
-    close(fd);
-    *out_len = off;
-    return buf;
-}
-
-static void parse_png_dims(const uint8_t *data, size_t len, uint32_t *w, uint32_t *h) {
-    *w = 0; *h = 0;
-    static const uint8_t sig[8] = { 137, 80, 78, 71, 13, 10, 26, 10 };
-    if (len < 24 || memcmp(data, sig, 8) != 0) return;
-    *w = ((uint32_t)data[16] << 24) | ((uint32_t)data[17] << 16) | ((uint32_t)data[18] << 8) | (uint32_t)data[19];
-    *h = ((uint32_t)data[20] << 24) | ((uint32_t)data[21] << 16) | ((uint32_t)data[22] << 8) | (uint32_t)data[23];
-}
-
-static void parse_jpeg_dims(const uint8_t *data, size_t len, uint32_t *w, uint32_t *h) {
-    *w = 0; *h = 0;
-    if (len < 4 || data[0] != 0xFF || data[1] != 0xD8) return;
-    size_t i = 2;
-    while (i + 9 < len) {
-        if (data[i] != 0xFF) { i++; continue; }
-        while (i < len && data[i] == 0xFF) i++;
-        if (i >= len) break;
-        uint8_t marker = data[i++];
-        if (marker == 0xD9 || marker == 0xDA) break;
-        if (i + 2 > len) break;
-        uint16_t seglen = (uint16_t)(((uint16_t)data[i] << 8) | data[i + 1]);
-        if (seglen < 2 || i + seglen > len) break;
-        if (marker == 0xC0 || marker == 0xC1 || marker == 0xC2) {
-            if (i + 7 <= len) {
-                *h = ((uint32_t)data[i + 3] << 8) | (uint32_t)data[i + 4];
-                *w = ((uint32_t)data[i + 5] << 8) | (uint32_t)data[i + 6];
-            }
-            return;
-        }
-        i += seglen;
-    }
-}
-
-static void make_preview(const char *mime, const uint8_t *data, size_t len, char *out, size_t cap) {
-    if (strcmp(mime, "image/png") == 0) {
-        uint32_t w = 0, h = 0;
-        parse_png_dims(data, len, &w, &h);
-        size_t kib = (len + 1023) / 1024;
-        if (kib == 0) kib = 1;
-        snprintf(out, cap, "[[ binary data %zu KiB png %ux%u ]]", kib, w, h);
-        return;
-    }
-    if (strcmp(mime, "image/jpeg") == 0) {
-        uint32_t w = 0, h = 0;
-        parse_jpeg_dims(data, len, &w, &h);
-        size_t kib = (len + 1023) / 1024;
-        if (kib == 0) kib = 1;
-        snprintf(out, cap, "[[ binary data %zu KiB jpg %ux%u ]]", kib, w, h);
-        return;
-    }
-    size_t o = 0;
-    bool last_sp = true;
-    for (size_t i = 0; i < len && o + 1 < cap && o < MAX_PREVIEW_LEN; i++) {
-        uint8_t b = data[i];
-        if (b == '\r' || b == '\n' || b == '\t') {
-            if (!last_sp) { out[o++] = ' '; last_sp = true; }
-        } else if (b < 0x20 || b == 0x7F) {
-            continue;
-        } else if (b == ' ') {
-            if (!last_sp) { out[o++] = ' '; last_sp = true; }
-        } else {
-            out[o++] = (char)b;
-            last_sp = false;
-        }
-    }
-    while (o > 0 && out[o - 1] == ' ') o--;
-    /* Keep valid UTF-8 boundary when truncated */
-    while (o > 0 && (((uint8_t)out[o - 1]) & 0xC0) == 0x80) o--;
-    if (o > 0 && (((uint8_t)out[o - 1]) & 0x80) != 0) {
-        uint8_t lead = (uint8_t)out[o - 1];
-        if ((lead & 0xE0) == 0xC0 || (lead & 0xF0) == 0xE0 || (lead & 0xF8) == 0xF0) o--;
-    }
-    out[o] = '\0';
-}
-
-static void entry_file_path(const ClipCtx *ctx, const ClipEntry *e, char *out, size_t cap) {
-    snprintf(out, cap, "%s/%llu.%s", ctx->items_dir, (unsigned long long)e->id, e->ext);
-}
-
-static void save_index(const ClipCtx *ctx) {
-    size_t cap = ctx->count * 320 + 64;
-    char *buf = malloc(cap);
-    if (!buf) return;
-    size_t off = 0;
-    for (size_t i = 0; i < ctx->count; i++) {
-        int n = snprintf(buf + off, cap - off, "%llu\t%s\n",
-                         (unsigned long long)ctx->entries[i].id,
-                         ctx->entries[i].preview);
-        if (n > 0 && (size_t)n < cap - off) off += (size_t)n;
-    }
-    (void)write_file_atomic(ctx->index_path, (const uint8_t *)buf, off);
-    free(buf);
-}
-
-static const char *ext_for_mime(const char *mime) {
-    if (strcmp(mime, "image/png") == 0) return "png";
-    if (strcmp(mime, "image/jpeg") == 0) return "jpg";
-    return "txt";
-}
-
-static const char *mime_for_ext(const char *ext) {
-    if (strcmp(ext, "png") == 0) return "image/png";
-    if (strcmp(ext, "jpg") == 0) return "image/jpeg";
-    return "text/plain;charset=utf-8";
-}
-
-static void load_index(ClipCtx *ctx) {
-    size_t len = 0;
-    uint8_t *raw = read_file_all(ctx->index_path, &len);
-    if (!raw) return;
-    char *s = malloc(len + 1);
-    if (!s) { free(raw); return; }
-    memcpy(s, raw, len);
-    s[len] = '\0';
-    free(raw);
-
-    char *p = s;
-    while (*p && ctx->count < MAX_HISTORY) {
-        char *nl = strchr(p, '\n');
-        if (nl) *nl = '\0';
-        char *tab = strchr(p, '\t');
-        if (tab) {
-            *tab = '\0';
-            uint64_t id = strtoull(p, NULL, 10);
-            const char *prev = tab + 1;
-            if (id > 0 && prev[0]) {
-                const char *ext = "txt";
-                if (strstr(prev, "[[ binary data ") && strstr(prev, " png ")) ext = "png";
-                else if (strstr(prev, "[[ binary data ") && strstr(prev, " jpg ")) ext = "jpg";
-
-                ClipEntry e;
-                memset(&e, 0, sizeof(e));
-                e.id = id;
-                snprintf(e.ext, sizeof(e.ext), "%s", ext);
-                snprintf(e.mime, sizeof(e.mime), "%s", mime_for_ext(ext));
-                snprintf(e.preview, sizeof(e.preview), "%s", prev);
-
-                char fpath[640];
-                entry_file_path(ctx, &e, fpath, sizeof(fpath));
-                struct stat st;
-                if (stat(fpath, &st) == 0 && st.st_size > 0) {
-                    e.byte_len = (size_t)st.st_size;
-                    size_t flen = 0;
-                    uint8_t *fdata = read_file_all(fpath, &flen);
-                    if (fdata) {
-                        e.hash = fnv1a64(fdata, flen);
-                        free(fdata);
-                    }
-                    ctx->entries[ctx->count++] = e;
-                    if (id >= ctx->next_id) ctx->next_id = id + 1;
-                }
-            }
-        }
-        if (!nl) break;
-        p = nl + 1;
-    }
-    free(s);
-}
-
-static uint64_t store_entry(ClipCtx *ctx, const char *mime, const uint8_t *data, size_t len) {
-    if (!data || len == 0 || len > MAX_CLIP_BYTES) return 0;
-    const char *ext = ext_for_mime(mime);
-    char preview[256];
-    make_preview(mime, data, len, preview, sizeof(preview));
-    if (preview[0] == '\0') return 0;
-
-    uint64_t h = fnv1a64(data, len);
-    /* Deduplicate: if identical entry already exists, move it to top */
-    for (size_t i = 0; i < ctx->count; i++) {
-        if (ctx->entries[i].hash == h && ctx->entries[i].byte_len == len && strcmp(ctx->entries[i].ext, ext) == 0) {
-            ClipEntry found = ctx->entries[i];
-            if (i > 0) {
-                memmove(&ctx->entries[1], &ctx->entries[0], i * sizeof(ClipEntry));
-                ctx->entries[0] = found;
-                save_index(ctx);
-            }
-            return found.id;
-        }
-    }
-
-    ClipEntry e;
-    memset(&e, 0, sizeof(e));
-    e.id = ctx->next_id++;
-    snprintf(e.ext, sizeof(e.ext), "%s", ext);
-    snprintf(e.mime, sizeof(e.mime), "%s", mime);
-    snprintf(e.preview, sizeof(e.preview), "%s", preview);
-    e.hash = h;
-    e.byte_len = len;
-
-    char fpath[640];
-    entry_file_path(ctx, &e, fpath, sizeof(fpath));
-    if (!write_file_atomic(fpath, data, len)) return 0;
-
-    if (ctx->count == MAX_HISTORY) {
-        char old_path[640];
-        entry_file_path(ctx, &ctx->entries[MAX_HISTORY - 1], old_path, sizeof(old_path));
-        unlink(old_path);
-        ctx->count--;
-    }
-    if (ctx->count > 0) {
-        memmove(&ctx->entries[1], &ctx->entries[0], ctx->count * sizeof(ClipEntry));
-    }
-    ctx->entries[0] = e;
-    ctx->count++;
-    save_index(ctx);
-    return e.id;
-}
-
-static bool delete_entry_by_id(ClipCtx *ctx, uint64_t id) {
-    for (size_t i = 0; i < ctx->count; i++) {
-        if (ctx->entries[i].id == id) {
-            char fpath[640];
-            entry_file_path(ctx, &ctx->entries[i], fpath, sizeof(fpath));
-            unlink(fpath);
-            if (i + 1 < ctx->count) {
-                memmove(&ctx->entries[i], &ctx->entries[i + 1], (ctx->count - i - 1) * sizeof(ClipEntry));
-            }
-            ctx->count--;
-            save_index(ctx);
-            return true;
-        }
-    }
-    return false;
-}
-
-static void release_owned_selection(ClipCtx *ctx, bool clear_wayland) {
-    if (!ctx) return;
-    if (clear_wayland && ctx->dev) {
-        ext_data_control_device_v1_set_selection(ctx->dev, NULL);
-        if (ctx->dpy) wl_display_flush(ctx->dpy);
-    }
-    if (ctx->owned_src) {
-        ext_data_control_source_v1_destroy(ctx->owned_src);
-        ctx->owned_src = NULL;
-    }
-    free(ctx->owned_data);
-    ctx->owned_data = NULL;
-    ctx->owned_len = 0;
-    ctx->owned_mime[0] = '\0';
-}
-
-static void clear_entries(ClipCtx *ctx) {
-    for (size_t i = 0; i < ctx->count; i++) {
-        char fpath[640];
-        entry_file_path(ctx, &ctx->entries[i], fpath, sizeof(fpath));
-        unlink(fpath);
-    }
-    ctx->count = 0;
-    save_index(ctx);
-    release_owned_selection(ctx, true);
-}
-
 /* ---- Wayland ext_data_control_source_v1 (selection ownership) ---- */
 
 static void on_source_send(void *data, struct ext_data_control_source_v1 *src, const char *mime, int32_t fd) {
     (void)mime;
     ClipCtx *ctx = (ClipCtx *)data;
     if (ctx && ctx->owned_src == src && ctx->owned_data && ctx->owned_len > 0) {
-        (void)write_all_fd(fd, ctx->owned_data, ctx->owned_len);
+        (void)clip_write_all_fd(fd, ctx->owned_data, ctx->owned_len);
     }
     close(fd);
 }
@@ -623,7 +207,7 @@ static void on_dev_selection(void *data, struct ext_data_control_device_v1 *dev,
             size_t len = 0;
             uint8_t *bytes = receive_offer_bytes(ctx, id, pick_mime, &len);
             if (bytes && len > 0) {
-                (void)store_entry(ctx, store_mime, bytes, len);
+                (void)clip_store_entry(ctx, store_mime, bytes, len);
             }
             free(bytes);
         }
@@ -713,7 +297,7 @@ static void handle_client(ClipCtx *ctx, int cfd) {
 
     if (strcmp(header, "PING") == 0) {
         const char *ok = "OK\n";
-        (void)write_all_fd(cfd, (const uint8_t *)ok, strlen(ok));
+        (void)clip_write_all_fd(cfd, (const uint8_t *)ok, strlen(ok));
         return;
     }
 
@@ -722,30 +306,30 @@ static void handle_client(ClipCtx *ctx, int cfd) {
         unsigned long long blen = 0;
         if (sscanf(header + 5, "%63s %llu", mime, &blen) != 2 || blen > MAX_CLIP_BYTES) {
             const char *err = "ERR bad_copy\n";
-            (void)write_all_fd(cfd, (const uint8_t *)err, strlen(err));
+            (void)clip_write_all_fd(cfd, (const uint8_t *)err, strlen(err));
             return;
         }
         uint8_t *buf = malloc(blen > 0 ? (size_t)blen : 1);
         if (!buf) {
             const char *err = "ERR oom\n";
-            (void)write_all_fd(cfd, (const uint8_t *)err, strlen(err));
+            (void)clip_write_all_fd(cfd, (const uint8_t *)err, strlen(err));
             return;
         }
         if (blen > 0 && !read_exact_fd(cfd, buf, (size_t)blen)) {
             free(buf);
             const char *err = "ERR short_read\n";
-            (void)write_all_fd(cfd, (const uint8_t *)err, strlen(err));
+            (void)clip_write_all_fd(cfd, (const uint8_t *)err, strlen(err));
             return;
         }
         uint64_t id = 0;
         if (blen > 0) {
             (void)set_wayland_selection(ctx, mime, buf, (size_t)blen);
-            id = store_entry(ctx, mime, buf, (size_t)blen);
+            id = clip_store_entry(ctx, mime, buf, (size_t)blen);
         }
         free(buf);
         char resp[64];
         int rn = snprintf(resp, sizeof(resp), "OK %llu\n", (unsigned long long)id);
-        (void)write_all_fd(cfd, (const uint8_t *)resp, (size_t)rn);
+        (void)clip_write_all_fd(cfd, (const uint8_t *)resp, (size_t)rn);
         return;
     }
 
@@ -754,20 +338,20 @@ static void handle_client(ClipCtx *ctx, int cfd) {
         for (size_t i = 0; i < ctx->count; i++) {
             if (ctx->entries[i].id == id) {
                 char fpath[640];
-                entry_file_path(ctx, &ctx->entries[i], fpath, sizeof(fpath));
+                clip_entry_file_path(ctx, &ctx->entries[i], fpath, sizeof(fpath));
                 size_t len = 0;
-                uint8_t *bytes = read_file_all(fpath, &len);
+                uint8_t *bytes = clip_read_file_all(fpath, &len);
                 if (bytes && len > 0) {
                     (void)set_wayland_selection(ctx, ctx->entries[i].mime, bytes, len);
                     if (i > 0) {
                         ClipEntry found = ctx->entries[i];
                         memmove(&ctx->entries[1], &ctx->entries[0], i * sizeof(ClipEntry));
                         ctx->entries[0] = found;
-                        save_index(ctx);
+                        clip_save_index(ctx);
                     }
                     free(bytes);
                     const char *ok = "OK\n";
-                    (void)write_all_fd(cfd, (const uint8_t *)ok, strlen(ok));
+                    (void)clip_write_all_fd(cfd, (const uint8_t *)ok, strlen(ok));
                     return;
                 }
                 free(bytes);
@@ -775,7 +359,7 @@ static void handle_client(ClipCtx *ctx, int cfd) {
             }
         }
         const char *err = "ERR not_found\n";
-        (void)write_all_fd(cfd, (const uint8_t *)err, strlen(err));
+        (void)clip_write_all_fd(cfd, (const uint8_t *)err, strlen(err));
         return;
     }
 
@@ -783,21 +367,21 @@ static void handle_client(ClipCtx *ctx, int cfd) {
         if (ctx->owned_src && ctx->owned_data && ctx->owned_len > 0) {
             char hdr[128];
             int hn = snprintf(hdr, sizeof(hdr), "OK %s %zu\n", ctx->owned_mime, ctx->owned_len);
-            if (write_all_fd(cfd, (const uint8_t *)hdr, (size_t)hn)) {
-                (void)write_all_fd(cfd, ctx->owned_data, ctx->owned_len);
+            if (clip_write_all_fd(cfd, (const uint8_t *)hdr, (size_t)hn)) {
+                (void)clip_write_all_fd(cfd, ctx->owned_data, ctx->owned_len);
             }
             return;
         }
         if (ctx->count > 0) {
             char fpath[640];
-            entry_file_path(ctx, &ctx->entries[0], fpath, sizeof(fpath));
+            clip_entry_file_path(ctx, &ctx->entries[0], fpath, sizeof(fpath));
             size_t len = 0;
-            uint8_t *bytes = read_file_all(fpath, &len);
+            uint8_t *bytes = clip_read_file_all(fpath, &len);
             if (bytes && len > 0) {
                 char hdr[128];
                 int hn = snprintf(hdr, sizeof(hdr), "OK %s %zu\n", ctx->entries[0].mime, len);
-                if (write_all_fd(cfd, (const uint8_t *)hdr, (size_t)hn)) {
-                    (void)write_all_fd(cfd, bytes, len);
+                if (clip_write_all_fd(cfd, (const uint8_t *)hdr, (size_t)hn)) {
+                    (void)clip_write_all_fd(cfd, bytes, len);
                 }
                 free(bytes);
                 return;
@@ -805,7 +389,7 @@ static void handle_client(ClipCtx *ctx, int cfd) {
             free(bytes);
         }
         const char *err = "ERR empty\n";
-        (void)write_all_fd(cfd, (const uint8_t *)err, strlen(err));
+        (void)clip_write_all_fd(cfd, (const uint8_t *)err, strlen(err));
         return;
     }
 
@@ -821,7 +405,7 @@ static void handle_client(ClipCtx *ctx, int cfd) {
             int ln = snprintf(line, sizeof(line), "%llu\t%s\n",
                               (unsigned long long)ctx->entries[i].id,
                               ctx->entries[i].preview);
-            if (ln > 0 && !write_all_fd(cfd, (const uint8_t *)line, (size_t)ln)) break;
+            if (ln > 0 && !clip_write_all_fd(cfd, (const uint8_t *)line, (size_t)ln)) break;
         }
         return;
     }
@@ -831,10 +415,10 @@ static void handle_client(ClipCtx *ctx, int cfd) {
         for (size_t i = 0; i < ctx->count; i++) {
             if (ctx->entries[i].id == id && (strcmp(ctx->entries[i].ext, "png") == 0 || strcmp(ctx->entries[i].ext, "jpg") == 0)) {
                 char fpath[640];
-                entry_file_path(ctx, &ctx->entries[i], fpath, sizeof(fpath));
+                clip_entry_file_path(ctx, &ctx->entries[i], fpath, sizeof(fpath));
                 char line[660];
                 int ln = snprintf(line, sizeof(line), "%s\n", fpath);
-                (void)write_all_fd(cfd, (const uint8_t *)line, (size_t)ln);
+                (void)clip_write_all_fd(cfd, (const uint8_t *)line, (size_t)ln);
                 return;
             }
         }
@@ -843,20 +427,20 @@ static void handle_client(ClipCtx *ctx, int cfd) {
 
     if (strncmp(header, "DELETE ", 7) == 0) {
         uint64_t id = strtoull(header + 7, NULL, 10);
-        const char *resp = delete_entry_by_id(ctx, id) ? "OK\n" : "ERR not_found\n";
-        (void)write_all_fd(cfd, (const uint8_t *)resp, strlen(resp));
+        const char *resp = clip_delete_entry_by_id(ctx, id) ? "OK\n" : "ERR not_found\n";
+        (void)clip_write_all_fd(cfd, (const uint8_t *)resp, strlen(resp));
         return;
     }
 
     if (strcmp(header, "CLEAR") == 0) {
-        clear_entries(ctx);
+        clip_clear_entries(ctx);
         const char *ok = "OK\n";
-        (void)write_all_fd(cfd, (const uint8_t *)ok, strlen(ok));
+        (void)clip_write_all_fd(cfd, (const uint8_t *)ok, strlen(ok));
         return;
     }
 
     const char *err = "ERR unknown\n";
-    (void)write_all_fd(cfd, (const uint8_t *)err, strlen(err));
+    (void)clip_write_all_fd(cfd, (const uint8_t *)err, strlen(err));
 }
 
 static int open_listen_socket(const char *path) {
@@ -865,7 +449,7 @@ static int open_listen_socket(const char *path) {
     char *slash = strrchr(dir, '/');
     if (slash) {
         *slash = '\0';
-        mkdir_p(dir, 0700);
+        clip_mkdir_p(dir, 0700);
     }
     unlink(path);
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
@@ -923,8 +507,8 @@ int main(void) {
     }
     snprintf(ctx.items_dir, sizeof(ctx.items_dir), "%s/items", ctx.state_dir);
     snprintf(ctx.index_path, sizeof(ctx.index_path), "%s/index.tsv", ctx.state_dir);
-    mkdir_p(ctx.items_dir, 0700);
-    load_index(&ctx);
+    clip_mkdir_p(ctx.items_dir, 0700);
+    clip_load_index(&ctx);
 
     const char *xdg_rt = getenv("XDG_RUNTIME_DIR");
     if (xdg_rt && xdg_rt[0]) {

@@ -1,5 +1,73 @@
 namespace evopanel
 
+priv fn wake_watch_disk(watch_root: str, sample_file: str) needs { std.sys.Process } {
+    // Non-blocking read-only 4 KiB direct read to spin up /mnt/external while browsing the Watch panel.
+    proc.spawn_detached("/usr/bin/bash", [
+        "-c",
+        "f=\"$$1\"; root=\"$$2\"; [ -f \"$$f\" ] || f=$$(find \"$$root\" -maxdepth 3 -type f -print -quit 2>/dev/null); if [ -n \"$$f\" ]; then dd if=\"$$f\" of=/dev/null bs=4096 count=1 iflag=direct 2>/dev/null || head -c 4096 \"$$f\" >/dev/null 2>&1; else ls -f \"$$root\" >/dev/null 2>&1; fi; true",
+        "_",
+        sample_file.clone(),
+        watch_root.clone(),
+    ])
+}
+
+priv fn first_watch_sample_path(doc: std.json.DocNode, watch_root: str) -> str {
+    let pick_rel = ""
+    match doc.get("tv") {
+        .Some(tarr) => {
+            if tarr.is_array() {
+                let tit = tarr.elems()
+                while pick_rel.len() == 0u64 && (tit.next(tarr) is .Some(sh)) {
+                    match sh.get("entries") {
+                        .Some(earr) => {
+                            if earr.is_array() {
+                                let eit = earr.elems()
+                                while pick_rel.len() == 0u64 && (eit.next(earr) is .Some(ent)) {
+                                    if j_str(ent, "kind") == "file" {
+                                        pick_rel = j_str(ent, "path")
+                                    } else if ent.get("entries") is .Some(eparr) {
+                                        if eparr.is_array() {
+                                            let epit = eparr.elems()
+                                            if epit.next(eparr) is .Some(ep) {
+                                                pick_rel = j_str(ep, "path")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    if pick_rel.len() == 0u64 {
+        let farr_opt: Option<std.json.DocNode> = match doc.get("films") {
+            .Some(a) => .Some(a),
+            .None => doc.get("movies"),
+        }
+        if farr_opt is .Some(farr) {
+            if farr.is_array() {
+                let fit = farr.elems()
+                if fit.next(farr) is .Some(fl) {
+                    pick_rel = j_str(fl, "path")
+                }
+            }
+        }
+    }
+    if pick_rel.len() == 0u64 { return "" }
+    if pick_rel.starts_with("/") { return pick_rel }
+    let trimmed = if pick_rel.starts_with("Videos/") {
+        let v: view str = pick_rel[7u64..pick_rel.len()]
+        v.to_owned()
+    } else {
+        pick_rel
+    }
+    "${watch_root}/${trimmed}"
+}
+
 priv fn trigger_watch_cache_refresh(_evoshell_root: str, home: str) needs { std.sys.Process } {
     let cache_dir = "${home}/.cache/evo-watch"
     let bin = "${home}/.local/bin/evocollect"
@@ -46,7 +114,9 @@ priv fn count_show_episodes(show_node: std.json.DocNode) -> (i64, i64) {
     (seasons_n, eps_n)
 }
 
-priv fn load_watch(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
+priv fn load_watch(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let first_open = !s.loaded
+    let watch_root = std.sys.Env.var("WATCH_ROOT") ?? "/mnt/external/Videos"
     let cache_path = "${s.paths.home}/.cache/evo-watch/library.json"
     let raw = read_optional(cache_path)
     if raw.trim_view().len() == 0u64 {
@@ -79,6 +149,9 @@ priv fn load_watch(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
         },
     }
     let doc = d.root()
+    if first_open {
+        wake_watch_disk(watch_root, first_watch_sample_path(doc, watch_root))
+    }
     if !j_bool(doc, "ok") {
         s.subtitle = "Unmounted"
         let err = j_str(doc, "error")
