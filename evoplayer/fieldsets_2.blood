@@ -1,0 +1,180 @@
+namespace evoplayer
+
+
+/// Returns `Msg.SeekFraction` when a left-click lands inside `wave_canvas`.
+pub fn hit_wave_seek(
+    decl: tui.engine.Decl,
+    laid: tui.engine.Laid,
+    s: Model,
+    col: i16,
+    row: i16,
+) -> Option<Msg> {
+    if col < 0i16 || row < 0i16 || s.duration_sec <= 0.0 {
+        return .None
+    }
+    match evotui.find_keyed_node(decl, "wave_canvas") {
+        .Some(node) => {
+            let area = tui.node_visible_rect(decl, laid, node)
+            if area.w == 0u16 || area.h == 0u16 {
+                return .None
+            }
+            let c = col.to_i64()
+            let r = row.to_i64()
+            let x0 = area.x.to_i64()
+            let y0 = area.y.to_i64()
+            let w = area.w.to_i64()
+            let h = area.h.to_i64()
+            if c >= x0 && c < x0 + w && r >= y0 && r < y0 + h {
+                let offset = c - x0
+                let permille = (offset * 1000) / w
+                let clamped = if permille < 0 { 0 } else if permille > 1000 { 1000 } else { permille }
+                return .Some(Msg.SeekFraction { permille: clamped })
+            }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+priv fn fieldset_top_notch_hit(
+    decl: tui.engine.Decl,
+    laid: tui.engine.Laid,
+    key: str,
+    col: i16,
+    row: i16,
+) -> bool {
+    if col < 0i16 || row < 0i16 {
+        return false
+    }
+    match evotui.find_keyed_node(decl, key) {
+        .Some(node) => {
+            let area = tui.node_visible_rect(decl, laid, node)
+            if area.w < 8u16 || area.h < 2u16 {
+                return false
+            }
+            if row.to_i64() != area.y.to_i64() {
+                return false
+            }
+            let c = col.to_u64()
+            let x0 = area.x.to_u64() + 1u64
+            let x1 = area.x.to_u64() + area.w.to_u64() - 1u64
+            c >= x0 && c < x1
+        },
+        .None => false,
+    }
+}
+
+/// Returns an action when a left-click lands on a clickable fieldset border notch.
+pub fn hit_fieldset_msg(
+    decl: tui.engine.Decl,
+    laid: tui.engine.Laid,
+    s: Model,
+    col: i16,
+    row: i16,
+) -> Option<Msg> {
+    if fieldset_top_notch_hit(decl, laid, "now_panel", col, row) {
+        return .Some(Msg.Toggle)
+    }
+    if col >= 0i16 && row >= 0i16 {
+        if evotui.find_keyed_node(decl, "list_panel") is .Some(node) {
+            let area = tui.node_visible_rect(decl, laid, node)
+            if area.w >= 8u16 && area.h >= 2u16 && row.to_i64() == area.y.to_i64() {
+                let c = col.to_u64()
+                let content_x = area.x.to_u64() + 2u64
+                let max_right = area.x.to_u64() + area.w.to_u64() - 2u64
+                let right_limit = list_panel_right_limit(s, area.w.to_u64(), max_right)
+                let pal = s.pal
+                let search_on = s.search_focus || is_search_active(s)
+                let title_c = if search_on { evotui.title_color(pal, pal.accent, true) } else { view_accent(s.view, pal) }
+                let (tabs, _) = compute_list_tab_notches(s, content_x, right_limit, title_c)
+                for ti in 0u64..tabs.len() {
+                    let tab = tabs[ti]
+                    if c >= tab.x && c < tab.x + tab.w {
+                        if tab.kind == 0u8 { return .Some(Msg.Back) }
+                        if tab.kind == 1u8 { return .Some(Msg.ShowQueue) }
+                        if tab.kind == 2u8 { return .Some(Msg.ShowPlaylists) }
+                        if tab.kind == 3u8 { return .Some(Msg.ShowGenres) }
+                        if tab.kind == 4u8 { return .Some(Msg.ShowMixes) }
+                        if tab.kind == 5u8 {
+                            if !s.search_focus && s.query.len() > 0u64 && c + 3u64 >= tab.x + tab.w {
+                                return .Some(Msg.CloseSearch)
+                            }
+                            return .Some(Msg.OpenSearch)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn tag_field_input_key(f: TagField) -> str {
+    match f {
+        .Title => "tag_field_title_in",
+        .Artist => "tag_field_artist_in",
+        .Album => "tag_field_album_in",
+        .Genre => "tag_field_genre_in",
+        .Year => "tag_field_year_in",
+        .Label => "tag_field_label_in",
+        .Tags => "tag_field_tags_in",
+    }
+}
+
+/// Maps a mouse click on any tag editor input box to `(TagField, byte_offset)`.
+pub fn hit_tag_field_pos(
+    decl: tui.engine.Decl,
+    laid: tui.engine.Laid,
+    s: Model,
+    col: i16,
+    row: i16,
+) -> Option<(TagField, u64)> {
+    if col < 0i16 || row < 0i16 {
+        return .None
+    }
+    let fields: Vec<TagField> = [
+        TagField.Title,
+        TagField.Artist,
+        TagField.Album,
+        TagField.Genre,
+        TagField.Year,
+        TagField.Label,
+        TagField.Tags,
+    ]
+    let c = col.to_i64()
+    let r = row.to_i64()
+    for i in 0u64..fields.len() {
+        let f = fields[i]
+        if keyed_node_rect(decl, laid, tag_field_input_key(f)) is .Some(area) {
+            let x0 = area.x.to_i64()
+            let y0 = area.y.to_i64()
+            let x1 = x0 + area.w.to_i64()
+            let y1 = y0 + area.h.to_i64()
+            if c >= x0 && c < x1 && r >= y0 && r < y1 {
+                let eff_w: u64 = if area.w > 2u16 { area.w.to_u64() - 2u64 } else { 1u64 }
+                let rel_col = c - (x0 + 1)
+                let val = tag_field_value(s, f)
+                let cur = if s.tag_field == f { s.tag_cursor } else { 0u64 }
+                let pos = tag_col_to_byte(val, cur, eff_w, rel_col, false)
+                return .Some((f, pos))
+            }
+        }
+    }
+    .None
+}
+
+/// Maps a horizontal drag on the active tag editor input box to a byte offset.
+pub fn drag_tag_field_pos(
+    decl: tui.engine.Decl,
+    laid: tui.engine.Laid,
+    s: Model,
+    col: i16,
+) -> Option<u64> {
+    if keyed_node_rect(decl, laid, tag_field_input_key(s.tag_field)) is .Some(area) {
+        let eff_w: u64 = if area.w > 2u16 { area.w.to_u64() - 2u64 } else { 1u64 }
+        let rel_col = col.to_i64() - (area.x.to_i64() + 1)
+        let val = tag_field_value(s, s.tag_field)
+        return .Some(tag_col_to_byte(val, s.tag_cursor, eff_w, rel_col, true))
+    }
+    .None
+}

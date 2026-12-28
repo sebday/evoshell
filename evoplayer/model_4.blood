@@ -1,0 +1,70 @@
+namespace evoplayer
+
+
+pub fn load_settings_data(mut s: Model) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let eq_resp = call_daemon(s.socket, "eq.get", std.json.Value.Null)
+    if eq_resp.ok {
+        apply_eq_json(mut s, eq_resp.data)
+    }
+    let job_resp = call_daemon(s.socket, "job.status", std.json.Value.Null)
+    if job_resp.ok {
+        let _ = apply_job_json(mut s, job_resp.data)
+    }
+    let inc_resp = call_daemon(s.socket, "library.incoming.list", std.json.Value.Null)
+    if inc_resp.ok {
+        apply_incoming_json(mut s, inc_resp.data)
+    }
+    let flt_resp = call_daemon(s.socket, "library.playlist.filter", std.json.Value.Null)
+    if flt_resp.ok {
+        s.liked_only = json_bool(flt_resp.data, "liked_only")
+    }
+}
+
+pub fn push_eq_state(mut s: Model) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let items: Vec<std.json.Value> = []
+    for i in 0u64..10u64 {
+        let g = if i < s.eq_gains.len() { clamp_eq_db(s.eq_gains[i]) } else { 0 }
+        items.push(std.json.Value.from_f64(g.to_f64()))
+    }
+    let params = std.json.object()
+    params.push("enabled", std.json.Value.Bool(s.eq_enabled))
+    params.push("preamp", std.json.Value.from_f64(clamp_eq_db(s.eq_preamp).to_f64()))
+    params.push("bands", std.json.Value.List { items: items.items })
+    let resp = call_daemon(s.socket, "eq.set", params.finish())
+    if resp.ok {
+        apply_eq_json(mut s, resp.data)
+        s.error = ""
+    } else {
+        s.error = resp.error.clone()
+    }
+}
+
+pub fn poll_settings_job(mut s: Model) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let prev = s.job_status.clone()
+    let resp = call_daemon(s.socket, "job.status", std.json.Value.Null)
+    if !resp.ok {
+        return false
+    }
+    let changed = apply_job_json(mut s, resp.data)
+    if prev == "running" && s.job_status != "running" {
+        let inc_resp = call_daemon(s.socket, "library.incoming.list", std.json.Value.Null)
+        if inc_resp.ok {
+            apply_incoming_json(mut s, inc_resp.data)
+        }
+        refresh_counts(mut s)
+        if s.job_status == "done" {
+            if s.job_name == "download-url" || s.job_name == "download" {
+                s.status_msg = "✓ Downloaded & imported"
+                if !s.search_focus && s.view != ViewTab.Settings {
+                    load_view(mut s)
+                }
+            } else {
+                s.status_msg = "✓ Job complete"
+            }
+        } else if s.job_status == "error" && s.job_error.len() > 0u64 {
+            s.error = s.job_error.clone()
+        }
+        return true
+    }
+    changed
+}

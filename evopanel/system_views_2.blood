@@ -1,0 +1,165 @@
+namespace evopanel
+
+
+priv fn render_and_audit_sys(s: PanelState, cols: u16, rows: u16) -> str {
+    let caps = terminal.caps_for("xterm-256color", "truecolor", .None, .Some("ghostty"))
+    let cfg = tui.RunConfig { alt_screen: true, mouse: true, kitty: true, probes: false, title: s.title.clone(), init_cap: 128u64 }
+    let rt = tui.Runtime.new<Msg>(cols, rows, ui.tokens.Theme.Dark, caps, cfg)
+    rt.set_theme(evotui.to_tui_theme(s.pal, caps.color))
+    let _ = rt.render_with_canvas(1000u64, { mut v =>
+        draw_panel(s, mut v)
+    }, { decl, laid, mut grid =>
+        paint_panel_canvases(decl, laid, mut grid, s)
+    })
+    let errs = tui.audit_frame(rt.view.decl, rt.laid, rt.grid)
+    assert errs.len() == 0u64
+    let full = ""
+    for r in 0u64..rt.grid.rows {
+        for c in 0u64..rt.grid.cols {
+            full.push(terminal.cell_text(rt.grid, c, r))
+        }
+        full.push("\n")
+    }
+    assert !full.contains("? help")
+    full
+}
+
+test "all 5 system panels render cleanly with zero audit errors and superscript fieldsets" {
+    let pal = evotui.default_palette()
+
+    // 1. Network
+    let net = empty_state(PANEL_NETWORK, sys_test_paths(), pal.clone())
+    net.loading = false
+    net.loaded = true
+    net.subtitle = "enp0s25 · 1G"
+    net.extra_str_c = "GW 192.0.2.1  ·  DNS 127.0.0.53"
+    net.kpis.push(make_kpi("Link", "enp0s25 1G", TONE_GREEN))
+    net.kpis.push(make_kpi("IP", "192.0.2.10", TONE_FG))
+    net.kpis.push(make_kpi("▼ Down", "2.4 MB/s", TONE_CYAN))
+    net.kpis.push(make_kpi("▲ Up", "420 KB/s", TONE_ORANGE))
+    net.chart_split = true
+    net.chart_tone = TONE_CYAN
+    net.chart_secondary_tone = TONE_ORANGE
+    net.chart_label_l = "▼ Down 2.4 MB/s"
+    net.chart_label_r = "▲ Up 420 KB/s"
+    net.chart_primary = [120.0, 480.0, 1200.0, 2400.0, 900.0, 1800.0]
+    net.chart_secondary = [40.0, 120.0, 200.0, 420.0, 150.0, 310.0]
+    let tor_rows: Vec<RowItem> = [
+        make_row("1", "↓", "Example Film", TONE_GREEN, "42% · ↓ 24 KB/s", "Down", "torrent-toggle", RowFlags { active: true, dim: false }),
+    ]
+    net.sections.push(make_section("Queue", "1 active · ↓ 24 KB/s", TONE_ORANGE, move tor_rows))
+    net.status = "Enter/p pause · o Downloads · c copy IP · r sync"
+    let net_h = network_desired_rows(net, 62u16)
+    let net_txt = render_and_audit_sys(net, 62u16, net_h)
+    assert net_txt.contains("¹Network") && net_txt.contains("²Queue") && net_txt.contains("Example Film")
+
+    // 2. Wi-Fi (including inline masked password bar)
+    let wifi = empty_state(PANEL_WIFI, sys_test_paths(), pal.clone())
+    wifi.loading = false
+    wifi.loaded = true
+    wifi.extra_i64_a = 1
+    wifi.extra_bool_a = true
+    wifi.subtitle = "Studio5G · 5180 MHz"
+    wifi.kpis.push(make_kpi("Radio", "On", TONE_GREEN))
+    wifi.kpis.push(make_kpi("SSID", "Studio5G", TONE_CYAN))
+    wifi.kpis.push(make_kpi("Signal", "82% ▂▄▆█", TONE_GREEN))
+    wifi.actions.push(make_action("wifi-toggle", "Radio", "t", true, TONE_GREEN, "toggle"))
+    wifi.actions.push(make_action("wifi-scan", "Scan", "s", false, TONE_BLUE, "scan"))
+    wifi.actions.push(make_action("wifi-disconnect", "Disconnect", "d", false, TONE_ORANGE, "disconnect"))
+    wifi.input_active = true
+    wifi.input_prompt = "Password for GuestNet"
+    wifi.input_masked = true
+    wifi.input_text = "secret"
+    let wifi_rows: Vec<RowItem> = [
+        make_row("111|82|Studio5G", "▂▄▆█", "Studio5G", TONE_GREEN, "82% · 5180 MHz", "Connected", "wifi-net", RowFlags { active: true, dim: false }),
+        make_row("001|58|GuestNet", "▂▄▆·", "GuestNet", TONE_MUTED, "58% · 2437 MHz", "WPA2", "wifi-net", RowFlags { active: false, dim: false }),
+    ]
+    wifi.sections.push(make_section("Networks", "2 found", TONE_BLUE, move wifi_rows))
+    wifi.status = "t radio · s scan · d disconnect"
+    let wifi_txt = render_and_audit_sys(wifi, 62u16, 24u16)
+    assert wifi_txt.contains("¹Wi-Fi") && wifi_txt.contains("²Networks") && wifi_txt.contains("••••••")
+
+    // 3. Bluetooth (with devices and empty 40x4 fitted state)
+    let bt = empty_state(PANEL_BLUETOOTH, sys_test_paths(), pal.clone())
+    bt.loading = false
+    bt.loaded = true
+    bt.extra_bool_a = true
+    bt.kpis.push(make_kpi("Radio", "On", TONE_GREEN))
+    bt.kpis.push(make_kpi("Scan", "Idle", TONE_MUTED))
+    bt.kpis.push(make_kpi("Connected", "1", TONE_GREEN))
+    bt.kpis.push(make_kpi("Paired", "2", TONE_BLUE))
+    let bt_rows: Vec<RowItem> = [
+        make_row("C|AA:BB:CC:DD:EE:01", "󰋋", "WH-1000XM5", TONE_GREEN, "󰁹 85% · AA:BB:CC:DD:EE:01", "Connected", "bt-device", RowFlags { active: true, dim: false }),
+        make_row("P|AA:BB:CC:DD:EE:02", "󰌌", "Keychron Q1", TONE_BLUE, "AA:BB:CC:DD:EE:02", "Paired", "bt-device", RowFlags { active: false, dim: false }),
+    ]
+    bt.sections.push(make_section("Devices", "", TONE_BLUE, move bt_rows))
+    bt.status = "p power · s scan · Enter connect"
+    assert bluetooth_desired_rows(bt) == 8u16
+    let bt_txt = render_and_audit_sys(bt, 40u16, 8u16)
+    assert bt_txt.contains("¹Bluetooth") && bt_txt.contains("²Devices")
+    assert !bt_txt.contains("[p] Power") && !bt_txt.contains("[s] Scan") && !bt_txt.contains("2 devices")
+
+    let bt_empty = empty_state(PANEL_BLUETOOTH, sys_test_paths(), pal.clone())
+    bt_empty.loading = false
+    bt_empty.loaded = true
+    bt_empty.extra_bool_a = true
+    bt_empty.kpis.push(make_kpi("Radio", "On", TONE_GREEN))
+    bt_empty.kpis.push(make_kpi("Scan", "Idle", TONE_MUTED))
+    bt_empty.kpis.push(make_kpi("Connected", "0", TONE_MUTED))
+    bt_empty.kpis.push(make_kpi("Paired", "0", TONE_MUTED))
+    let bt_none: Vec<RowItem> = []
+    bt_empty.sections.push(make_section("Devices", "", TONE_BLUE, move bt_none))
+    assert bluetooth_desired_rows(bt_empty) == 4u16
+    let bt_empty_txt = render_and_audit_sys(bt_empty, 40u16, 4u16)
+    assert bt_empty_txt.contains("¹Bluetooth") && bt_empty_txt.contains("Radio On") && bt_empty_txt.contains("Scan Idle")
+    assert !bt_empty_txt.contains("²Devices") && !bt_empty_txt.contains("No devices") && !bt_empty_txt.contains("[p] Power")
+
+    // 4. Displays (Bar & Notifications sections with per-monitor Top/Bottom, fitted height)
+    let dsp = empty_state(PANEL_DISPLAY, sys_test_paths(), pal.clone())
+    dsp.loading = false
+    dsp.loaded = true
+    dsp.subtitle = ""
+    dsp.extra_str_a = "HDMI-A-1"
+    dsp.extra_str_b = "bottom"
+    dsp.extra_str_c = "HDMI-A-1|bottom"
+    let dsp_bar_rows: Vec<RowItem> = [
+        make_row("HDMI-A-1|2560|1440|60|2560|-1440|100|0|1|10|bottom", "●", "HDMI-A-1", TONE_GREEN, "2560×1440", "bottom", "disp-bar-mon", RowFlags { active: true, dim: false }),
+        make_row("DP-1|3840|2160|144|0|0|150|0|0|1|", "󰍹", "DP-1", TONE_MUTED, "3840×2160", "", "disp-bar-mon", RowFlags { active: false, dim: false }),
+    ]
+    let dsp_notif_rows: Vec<RowItem> = [
+        make_row("HDMI-A-1|2560|1440|60|2560|-1440|100|0|1|10|bottom", "●", "HDMI-A-1", TONE_CYAN, "2560×1440", "bottom", "disp-notif-mon", RowFlags { active: true, dim: false }),
+        make_row("DP-1|3840|2160|144|0|0|150|0|0|1|", "󰍹", "DP-1", TONE_MUTED, "3840×2160", "", "disp-notif-mon", RowFlags { active: false, dim: false }),
+    ]
+    dsp.sections.push(make_section("Bar", "", TONE_GREEN, move dsp_bar_rows))
+    dsp.sections.push(make_section("Notifications", "", TONE_CYAN, move dsp_notif_rows))
+    dsp.status = "Click Top/Bottom · Enter assign · t/b edge"
+    assert display_desired_rows(dsp) == 8u16
+    let dsp_txt = render_and_audit_sys(dsp, 40u16, 8u16)
+    assert dsp_txt.contains("¹Bar") && dsp_txt.contains("²Notifications") && dsp_txt.contains("Top") && dsp_txt.contains("Bottom")
+    assert dsp_txt.contains("HDMI-A-1") && dsp_txt.contains("DP-1")
+
+    // 5. Battery (laptop with meter + desktop fallback)
+    let bat = empty_state(PANEL_BATTERY, sys_test_paths(), pal.clone())
+    bat.loading = false
+    bat.loaded = true
+    bat.extra_bool_a = true
+    bat.meter_show = true
+    bat.meter_pct = 78.0
+    bat.meter_max = 100.0
+    bat.meter_label = "78%"
+    bat.meter_tone = TONE_GREEN
+    bat.subtitle = "BAT0 · Health 94%"
+    bat.kpis.push(make_kpi("Charge", "78%", TONE_GREEN))
+    bat.kpis.push(make_kpi("Status", "Discharging", TONE_YELLOW))
+    bat.kpis.push(make_kpi("Draw", "11.4 W", TONE_CYAN))
+    bat.kpis.push(make_kpi("Est", "4h 15m", TONE_FG))
+    let bat_rows: Vec<RowItem> = [
+        make_row("performance", "○", "Performance", TONE_MUTED, "Max CPU clock & boost", "", "power-profile", RowFlags { active: false, dim: false }),
+        make_row("balanced", "●", "Balanced", TONE_CYAN, "Adaptive performance & power", "● active", "power-profile", RowFlags { active: true, dim: false }),
+        make_row("power-saver", "○", "Power Saver", TONE_MUTED, "Lower clocks & extended runtime", "", "power-profile", RowFlags { active: false, dim: false }),
+    ]
+    bat.sections.push(make_section("Power Profile", "balanced", TONE_GREEN, move bat_rows))
+    bat.status = "Enter switch profile · r sync"
+    let bat_txt = render_and_audit_sys(bat, 62u16, 24u16)
+    assert bat_txt.contains("¹Battery") && bat_txt.contains("²Power Profile") && bat_txt.contains("● active")
+}

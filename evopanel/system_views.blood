@@ -395,7 +395,7 @@ priv fn draw_display_target_row(
     let show_mode = mode_txt.len() > 0u64 && iw >= ico_w + std.text.str_width(mon) + std.text.str_width(mode_txt) + chips_w + 4u64
     let mode_w: u64 = if show_mode { std.text.str_width(mode_txt) + 2u64 } else { 0u64 }
     let name_cap: u64 = if iw > ico_w + chips_w + mode_w + 2u64 { iw - ico_w - chips_w - mode_w - 1u64 } else { 6u64 }
-    let name_s = evotui.truncate_width(mon.clone(), name_cap)
+    let name_s = evotui.truncate_width(mon, name_cap)
     let ico_col = if info.disabled { muted } else if is_here { accent } else { pal.muted }
     let name_col = if info.disabled { muted } else if is_here { accent } else { pal.fg }
     let pfx = if is_bar { "disp-bar-set:" } else { "disp-notif-set:" }
@@ -665,7 +665,9 @@ priv fn draw_battery_panel(s: PanelState, mut v: tui.View<Msg>) {
 // ---- System View & Fieldset Dispatchers ----
 
 pub fn draw_system_panel(s: PanelState, mut v: tui.View<Msg>) {
-    if s.panel == PANEL_WIFI {
+    if s.panel == PANEL_NETWORK {
+        draw_network_panel(s, mut v)
+    } else if s.panel == PANEL_WIFI {
         draw_wifi_panel(s, mut v)
     } else if s.panel == PANEL_BLUETOOTH {
         draw_bluetooth_panel(s, mut v)
@@ -711,13 +713,15 @@ pub fn paint_system_fieldsets(
         s.subtitle.clone()
     }
     let hdr_focused = s.focused_section == 0u8 || s.input_active
-    paint_section_fieldset(decl, laid, mut grid, "panel_header", 1u64, s.title.clone(), hdr_right, hdr_hue, hdr_focused, pal)
+    paint_section_fieldset(decl, laid, mut grid, "panel_header", 1u64, s.title, hdr_right, hdr_hue, hdr_focused, pal)
 
     if s.panel == PANEL_BLUETOOTH && total_row_count(s) == 0u64 {
         return
     }
 
-    let default_body_title = if s.panel == PANEL_WIFI {
+    let default_body_title = if s.panel == PANEL_NETWORK {
+        "Queue"
+    } else if s.panel == PANEL_WIFI {
         "Networks"
     } else if s.panel == PANEL_BLUETOOTH {
         "Devices"
@@ -742,7 +746,7 @@ pub fn paint_system_fieldsets(
         if cnt > 0u64 { "${cnt}" } else { "" }
     }
     let body_focused = s.focused_section == 1u8 && !s.input_active
-    let body_title = panel_body_notch_title(decl, laid, "panel_body", 2u64, raw_body_title, body_right.clone(), s.subview_depth)
+    let body_title = panel_body_notch_title(decl, laid, "panel_body", 2u64, raw_body_title, body_right, s.subview_depth)
     paint_section_fieldset(decl, laid, mut grid, "panel_body", 2u64, body_title, body_right, body_hue, body_focused, pal)
 }
 
@@ -757,141 +761,4 @@ priv fn sys_test_paths() -> config.Paths {
         cache_dir: "/tmp",
         theme_dir: "/tmp",
     }
-}
-
-priv fn render_and_audit_sys(s: PanelState, cols: u16, rows: u16) -> str {
-    let caps = terminal.caps_for("xterm-256color", "truecolor", .None, .Some("ghostty"))
-    let cfg = tui.RunConfig { alt_screen: true, mouse: true, kitty: true, probes: false, title: s.title.clone(), init_cap: 128u64 }
-    let rt = tui.Runtime.new<Msg>(cols, rows, ui.tokens.Theme.Dark, caps, cfg)
-    rt.set_theme(evotui.to_tui_theme(s.pal, caps.color))
-    let _ = rt.render_with_canvas(1000u64, { mut v =>
-        draw_panel(s, mut v)
-    }, { decl, laid, mut grid =>
-        paint_panel_canvases(decl, laid, mut grid, s)
-    })
-    let errs = tui.audit_frame(rt.view.decl, rt.laid, rt.grid)
-    assert errs.len() == 0u64
-    let full = ""
-    for r in 0u64..rt.grid.rows {
-        for c in 0u64..rt.grid.cols {
-            full.push(terminal.cell_text(rt.grid, c, r))
-        }
-        full.push("\n")
-    }
-    assert !full.contains("? help")
-    full
-}
-
-test "all 4 system panels render cleanly with zero audit errors and superscript fieldsets" {
-    let pal = evotui.default_palette()
-
-    // 1. Wi-Fi (including inline masked password bar)
-    let wifi = empty_state(PANEL_WIFI, sys_test_paths(), pal.clone())
-    wifi.loading = false
-    wifi.loaded = true
-    wifi.extra_i64_a = 1
-    wifi.extra_bool_a = true
-    wifi.subtitle = "Studio5G · 5180 MHz"
-    wifi.kpis.push(make_kpi("Radio", "On", TONE_GREEN))
-    wifi.kpis.push(make_kpi("SSID", "Studio5G", TONE_CYAN))
-    wifi.kpis.push(make_kpi("Signal", "82% ▂▄▆█", TONE_GREEN))
-    wifi.actions.push(make_action("wifi-toggle", "Radio", "t", true, TONE_GREEN, "toggle"))
-    wifi.actions.push(make_action("wifi-scan", "Scan", "s", false, TONE_BLUE, "scan"))
-    wifi.actions.push(make_action("wifi-disconnect", "Disconnect", "d", false, TONE_ORANGE, "disconnect"))
-    wifi.input_active = true
-    wifi.input_prompt = "Password for GuestNet"
-    wifi.input_masked = true
-    wifi.input_text = "secret"
-    let wifi_rows: Vec<RowItem> = [
-        make_row("111|82|Studio5G", "▂▄▆█", "Studio5G", "82% · 5180 MHz", "Connected", TONE_GREEN, "wifi-net", true, false),
-        make_row("001|58|GuestNet", "▂▄▆·", "GuestNet", "58% · 2437 MHz", "WPA2", TONE_MUTED, "wifi-net", false, false),
-    ]
-    wifi.sections.push(make_section("Networks", "2 found", TONE_BLUE, move wifi_rows))
-    wifi.status = "t radio · s scan · d disconnect"
-    let wifi_txt = render_and_audit_sys(wifi, 62u16, 24u16)
-    assert wifi_txt.contains("¹Wi-Fi") && wifi_txt.contains("²Networks") && wifi_txt.contains("••••••")
-
-    // 3. Bluetooth (with devices and empty 40x4 fitted state)
-    let bt = empty_state(PANEL_BLUETOOTH, sys_test_paths(), pal.clone())
-    bt.loading = false
-    bt.loaded = true
-    bt.extra_bool_a = true
-    bt.kpis.push(make_kpi("Radio", "On", TONE_GREEN))
-    bt.kpis.push(make_kpi("Scan", "Idle", TONE_MUTED))
-    bt.kpis.push(make_kpi("Connected", "1", TONE_GREEN))
-    bt.kpis.push(make_kpi("Paired", "2", TONE_BLUE))
-    let bt_rows: Vec<RowItem> = [
-        make_row("C|AA:BB:CC:DD:EE:01", "󰋋", "WH-1000XM5", "󰁹 85% · AA:BB:CC:DD:EE:01", "Connected", TONE_GREEN, "bt-device", true, false),
-        make_row("P|AA:BB:CC:DD:EE:02", "󰌌", "Keychron Q1", "AA:BB:CC:DD:EE:02", "Paired", TONE_BLUE, "bt-device", false, false),
-    ]
-    bt.sections.push(make_section("Devices", "", TONE_BLUE, move bt_rows))
-    bt.status = "p power · s scan · Enter connect"
-    assert bluetooth_desired_rows(bt) == 8u16
-    let bt_txt = render_and_audit_sys(bt, 40u16, 8u16)
-    assert bt_txt.contains("¹Bluetooth") && bt_txt.contains("²Devices")
-    assert !bt_txt.contains("[p] Power") && !bt_txt.contains("[s] Scan") && !bt_txt.contains("2 devices")
-
-    let bt_empty = empty_state(PANEL_BLUETOOTH, sys_test_paths(), pal.clone())
-    bt_empty.loading = false
-    bt_empty.loaded = true
-    bt_empty.extra_bool_a = true
-    bt_empty.kpis.push(make_kpi("Radio", "On", TONE_GREEN))
-    bt_empty.kpis.push(make_kpi("Scan", "Idle", TONE_MUTED))
-    bt_empty.kpis.push(make_kpi("Connected", "0", TONE_MUTED))
-    bt_empty.kpis.push(make_kpi("Paired", "0", TONE_MUTED))
-    let bt_none: Vec<RowItem> = []
-    bt_empty.sections.push(make_section("Devices", "", TONE_BLUE, move bt_none))
-    assert bluetooth_desired_rows(bt_empty) == 4u16
-    let bt_empty_txt = render_and_audit_sys(bt_empty, 40u16, 4u16)
-    assert bt_empty_txt.contains("¹Bluetooth") && bt_empty_txt.contains("Radio On") && bt_empty_txt.contains("Scan Idle")
-    assert !bt_empty_txt.contains("²Devices") && !bt_empty_txt.contains("No devices") && !bt_empty_txt.contains("[p] Power")
-
-    // 4. Displays (Bar & Notifications sections with per-monitor Top/Bottom, fitted height)
-    let dsp = empty_state(PANEL_DISPLAY, sys_test_paths(), pal.clone())
-    dsp.loading = false
-    dsp.loaded = true
-    dsp.subtitle = ""
-    dsp.extra_str_a = "HDMI-A-1"
-    dsp.extra_str_b = "bottom"
-    dsp.extra_str_c = "HDMI-A-1|bottom"
-    let dsp_bar_rows: Vec<RowItem> = [
-        make_row("HDMI-A-1|2560|1440|60|2560|-1440|100|0|1|10|bottom", "●", "HDMI-A-1", "2560×1440", "bottom", TONE_GREEN, "disp-bar-mon", true, false),
-        make_row("DP-1|3840|2160|144|0|0|150|0|0|1|", "󰍹", "DP-1", "3840×2160", "", TONE_MUTED, "disp-bar-mon", false, false),
-    ]
-    let dsp_notif_rows: Vec<RowItem> = [
-        make_row("HDMI-A-1|2560|1440|60|2560|-1440|100|0|1|10|bottom", "●", "HDMI-A-1", "2560×1440", "bottom", TONE_CYAN, "disp-notif-mon", true, false),
-        make_row("DP-1|3840|2160|144|0|0|150|0|0|1|", "󰍹", "DP-1", "3840×2160", "", TONE_MUTED, "disp-notif-mon", false, false),
-    ]
-    dsp.sections.push(make_section("Bar", "", TONE_GREEN, move dsp_bar_rows))
-    dsp.sections.push(make_section("Notifications", "", TONE_CYAN, move dsp_notif_rows))
-    dsp.status = "Click Top/Bottom · Enter assign · t/b edge"
-    assert display_desired_rows(dsp) == 8u16
-    let dsp_txt = render_and_audit_sys(dsp, 40u16, 8u16)
-    assert dsp_txt.contains("¹Bar") && dsp_txt.contains("²Notifications") && dsp_txt.contains("Top") && dsp_txt.contains("Bottom")
-    assert dsp_txt.contains("HDMI-A-1") && dsp_txt.contains("DP-1")
-
-    // 5. Battery (laptop with meter + desktop fallback)
-    let bat = empty_state(PANEL_BATTERY, sys_test_paths(), pal.clone())
-    bat.loading = false
-    bat.loaded = true
-    bat.extra_bool_a = true
-    bat.meter_show = true
-    bat.meter_pct = 78.0
-    bat.meter_max = 100.0
-    bat.meter_label = "78%"
-    bat.meter_tone = TONE_GREEN
-    bat.subtitle = "BAT0 · Health 94%"
-    bat.kpis.push(make_kpi("Charge", "78%", TONE_GREEN))
-    bat.kpis.push(make_kpi("Status", "Discharging", TONE_YELLOW))
-    bat.kpis.push(make_kpi("Draw", "11.4 W", TONE_CYAN))
-    bat.kpis.push(make_kpi("Est", "4h 15m", TONE_FG))
-    let bat_rows: Vec<RowItem> = [
-        make_row("performance", "○", "Performance", "Max CPU clock & boost", "", TONE_MUTED, "power-profile", false, false),
-        make_row("balanced", "●", "Balanced", "Adaptive performance & power", "● active", TONE_CYAN, "power-profile", true, false),
-        make_row("power-saver", "○", "Power Saver", "Lower clocks & extended runtime", "", TONE_MUTED, "power-profile", false, false),
-    ]
-    bat.sections.push(make_section("Power Profile", "balanced", TONE_GREEN, move bat_rows))
-    bat.status = "Enter switch profile · r sync"
-    let bat_txt = render_and_audit_sys(bat, 62u16, 24u16)
-    assert bat_txt.contains("¹Battery") && bat_txt.contains("²Power Profile") && bat_txt.contains("● active")
 }

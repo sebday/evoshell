@@ -19,10 +19,9 @@ end
 local window_mode = require("mode").window_mode
 
 hl.on("hyprland.start", function()
-	hl.exec_cmd("systemctl --user set-environment XCURSOR_THEME=Vimix-cursors XCURSOR_SIZE=24")
-	hl.exec_cmd("systemctl --user start evoshell.service")
-	hl.exec_cmd("systemctl --user start evobar.service")
-	hl.exec_cmd("systemctl --user start evodesk.service")
+	-- Export the live Wayland/Hyprland env synchronously before (re)starting the
+	-- Blood shell daemons so evobar and evodesk never bind headless without a display.
+	hl.exec_cmd("bash -c 'systemctl --user import-environment WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE XDG_CURRENT_DESKTOP DISPLAY; systemctl --user set-environment XCURSOR_THEME=Vimix-cursors XCURSOR_SIZE=24; systemctl --user start evoshell.service; systemctl --user restart evobar.service evodesk.service'")
 	-- logind powers off on the power button unless the session holds this lock.
 	-- The XF86PowerOff bind then opens the evoshell power menu instead.
 	hl.exec_cmd("systemd-inhibit --what=handle-power-key --who=hyprland --why=power-menu --mode=block sleep infinity")

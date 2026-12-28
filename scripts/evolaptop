@@ -8,6 +8,8 @@ EVOSHELL_REPO="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
 PROJECTS_DIR="$(dirname "$EVOSHELL_REPO")"
 EVOSYNC_REPO="${EVOLAPTOP_EVOSYNC:-${PROJECTS_DIR}/evosync}"
 EVOPLAYER_REPO="${EVOLAPTOP_EVOPLAYER:-${PROJECTS_DIR}/evoplayer}"
+EVOSNAP_REPO="${EVOLAPTOP_EVOSNAP:-${PROJECTS_DIR}/evosnap}"
+EVOTORRENT_REPO="${EVOLAPTOP_EVOTORRENT:-${PROJECTS_DIR}/evotorrent}"
 CONF_FILE="${EVOLAPTOP_CONF:-${XDG_CONFIG_HOME:-${HOME}/.config}/evoshell/laptop.conf}"
 WGPU_LIB="/usr/local/lib/libwgpu_native.so"
 
@@ -123,15 +125,16 @@ EOF
 }
 
 build_local_binaries() {
-  local blood_bin blood_cc
+  local blood_bin
   export PATH="${HOME}/.blood/bin:${PATH}"
   blood_bin="$(command -v blood 2>/dev/null || echo "${HOME}/.blood/bin/blood")"
-  blood_cc="${BLOOD_CC:-${HOME}/.local/libexec/blood-cc}"
   if [[ ! -x "$blood_bin" ]]; then
     echo "evolaptop: blood compiler not found (${blood_bin}); use --no-build to push existing binaries" >&2
     exit 1
   fi
-  export BLOOD_CC="$blood_cc"
+  if [[ -n "${BLOOD_CC:-}" ]]; then
+    export BLOOD_CC
+  fi
 
   echo "==> Building evoshell Blood release binaries on $(uname -n)..."
   mkdir -p "${EVOSHELL_REPO}/.build"
@@ -191,6 +194,26 @@ build_local_binaries() {
       mv -f .build/evoplayer.tmp .build/evoplayer
       clang -O2 -Wall -Wextra mpris/bridge.c -o .build/evoplayer-mpris.tmp $(pkg-config --cflags --libs dbus-1)
       mv -f .build/evoplayer-mpris.tmp .build/evoplayer-mpris
+    )
+  fi
+
+  if [[ -f "${EVOSNAP_REPO}/workspace.blood" ]]; then
+    echo "==> Building evosnap..."
+    mkdir -p "${EVOSNAP_REPO}/.build"
+    (
+      cd "$EVOSNAP_REPO"
+      "$blood_bin" build --release --lto thin evosnap.main -o .build/evosnap.tmp
+      mv -f .build/evosnap.tmp .build/evosnap
+    )
+  fi
+
+  if [[ -f "${EVOTORRENT_REPO}/workspace.blood" ]]; then
+    echo "==> Building evotorrent..."
+    mkdir -p "${EVOTORRENT_REPO}/.build"
+    (
+      cd "$EVOTORRENT_REPO"
+      "$blood_bin" build --release --lto thin evotorrent.main -o .build/evotorrent.tmp
+      mv -f .build/evotorrent.tmp .build/evotorrent
     )
   fi
 }
@@ -488,6 +511,17 @@ EOF
       rsync -a "${EVOPLAYER_REPO}/share/" "${stage_local}/companions/evoplayer/share/"
     fi
   fi
+  if [[ -x "${EVOSNAP_REPO}/.build/evosnap" ]]; then
+    mkdir -p "${stage_local}/companions/evosnap/.build"
+    cp -a "${EVOSNAP_REPO}/.build/evosnap" "${stage_local}/companions/evosnap/.build/evosnap"
+  fi
+  if [[ -x "${EVOTORRENT_REPO}/.build/evotorrent" ]]; then
+    mkdir -p "${stage_local}/companions/evotorrent/.build"
+    cp -a "${EVOTORRENT_REPO}/.build/evotorrent" "${stage_local}/companions/evotorrent/.build/evotorrent"
+    if [[ -d "${EVOTORRENT_REPO}/deploy" ]]; then
+      rsync -a "${EVOTORRENT_REPO}/deploy/" "${stage_local}/companions/evotorrent/deploy/"
+    fi
+  fi
 
   echo "==> Uploading staged payload to ${HOST}:${stage_remote}..."
   ssh_run "mkdir -p '${stage_remote}' && chmod 755 '${stage_remote}'"
@@ -576,6 +610,14 @@ for u in "$@"; do
     run_root mkdir -p "${uhome}/Projects/evoplayer"
     run_root rsync -a "${stage}/companions/evoplayer/" "${uhome}/Projects/evoplayer/"
   fi
+  if [[ -d "${stage}/companions/evosnap" ]]; then
+    run_root mkdir -p "${uhome}/Projects/evosnap"
+    run_root rsync -a "${stage}/companions/evosnap/" "${uhome}/Projects/evosnap/"
+  fi
+  if [[ -d "${stage}/companions/evotorrent" ]]; then
+    run_root mkdir -p "${uhome}/Projects/evotorrent"
+    run_root rsync -a "${stage}/companions/evotorrent/" "${uhome}/Projects/evotorrent/"
+  fi
 
   if [[ "$u" != "$ssh_user" ]]; then
     sudo chown -R "${uid}:${gid}" "${uhome}/Projects"
@@ -643,11 +685,25 @@ UNITEOF"
       run_as ln -sfn "${uhome}/Projects/evoplayer/.build/evoplayer-mpris" "${uhome}/.local/lib/evoplayer/evoplayer-mpris"
     fi
   fi
+  if run_root test -x "${uhome}/Projects/evosnap/.build/evosnap"; then
+    run_as ln -sfn "${uhome}/Projects/evosnap/.build/evosnap" "${uhome}/.local/bin/evosnap"
+  fi
+  if run_root test -x "${uhome}/Projects/evotorrent/.build/evotorrent"; then
+    run_as ln -sfn "${uhome}/Projects/evotorrent/.build/evotorrent" "${uhome}/.local/bin/evotorrent"
+    if run_root test -f "${uhome}/Projects/evotorrent/deploy/evotorrent-magnet.desktop"; then
+      run_as install -Dm644 "${uhome}/Projects/evotorrent/deploy/evotorrent-magnet.desktop" \
+        "${uhome}/.local/share/applications/evotorrent-magnet.desktop"
+    fi
+  fi
+  if run_root test -x "${uhome}/.local/bin/evotheme"; then
+    run_as env HOME="$uhome" "${uhome}/.local/bin/evotheme" refresh >/dev/null 2>&1 || true
+  fi
 
   # Reload systemd --user, disable legacy quickshell units, restart Blood services
   if (( has_bus == 1 )); then
     sysu daemon-reload || true
     for legacy in quickshell.service hyprdots-shell.service qs.service evo-overlays.service evooverlays.service; do
+      sysu stop "$legacy" >/dev/null 2>&1 || true
       sysu disable --now "$legacy" >/dev/null 2>&1 || true
     done
     while IFS= read -r qs_unit; do
@@ -655,11 +711,16 @@ UNITEOF"
       sysu disable --now "$qs_unit" >/dev/null 2>&1 || true
     done < <(sysu list-unit-files '*quickshell*' --no-legend 2>/dev/null | awk '{print $1}' || true)
 
+    run_as rm -f "${uhome}/.config/systemd/user/default.target.wants/evoshell.service" \
+                 "${uhome}/.config/systemd/user/default.target.wants/evobar.service" \
+                 "${uhome}/.config/systemd/user/default.target.wants/evodesk.service"
+    sysu daemon-reload || true
     sysu enable evoshell.service evobar.service evodesk.service >/dev/null 2>&1 || true
     # Only start graphical services if the user's systemd environment has WAYLAND_DISPLAY
     if sysu show-environment 2>/dev/null | grep -q '^WAYLAND_DISPLAY='; then
       sysu restart evoshell.service evobar.service evodesk.service || true
     else
+      sysu stop evobar.service evodesk.service >/dev/null 2>&1 || true
       echo "  (no WAYLAND_DISPLAY in systemd --user env for ${u}; Blood services enabled for next graphical login)"
     fi
     if run_root test -e "${uhome}/.config/systemd/user/evosync.service" && run_root test -d "${uhome}/.config/evosync"; then

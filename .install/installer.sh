@@ -372,6 +372,18 @@ link_evosync() {
     EVOSYNC_ROOT="$evosync_root" bash "${EVOSHELL_ROOT}/scripts/link-evosync"
 }
 
+link_evosnap() {
+    log "Installing evosnap..."
+    local evosnap_root="${EVOSNAP_ROOT:-${PROJECTS_DIR}/evosnap}"
+    EVOSNAP_ROOT="$evosnap_root" bash "${EVOSHELL_ROOT}/scripts/link-evosnap"
+}
+
+link_evotorrent() {
+    log "Installing evotorrent..."
+    local evotorrent_root="${EVOTORRENT_ROOT:-${PROJECTS_DIR}/evotorrent}"
+    EVOTORRENT_ROOT="$evotorrent_root" bash "${EVOSHELL_ROOT}/scripts/link-evotorrent"
+}
+
 # Limit journal size and trim old logs (audit: journald was ~4 GB before vacuum).
 configure_journald() {
     log "Configuring journald..."
@@ -551,6 +563,8 @@ main() {
     link_evoshell
     link_evoplayer
     link_evosync
+    link_evosnap
+    link_evotorrent
     configure_greetd
     install_mise_tools
     install_grok

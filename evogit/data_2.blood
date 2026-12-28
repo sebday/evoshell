@@ -1,0 +1,144 @@
+namespace evogit
+
+
+pub fn reload_caches(mut s: GhTuiState) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let ops_changed = sync_active_ops(mut s)
+    let (gh_raw, dirty_raw) = read_github_raw_files(s.paths)
+    let data_changed = false
+    if gh_raw != s.raw_gh || dirty_raw != s.raw_dirty {
+        let had_cells = s.gh.cells.len()
+        let was_at_today = had_cells == 0u64 || s.selected_day + 1u64 >= had_cells
+        let use_gh = if gh_raw.trim_view().len() > 0u64 { gh_raw.clone() } else { s.raw_gh.clone() }
+        let parsed = parse_github_snapshot(use_gh, dirty_raw)
+        if !parsed.ok && s.gh.ok && gh_raw != s.raw_gh && !parsed.error.contains("Auth") && !parsed.error.contains("token") {
+            let fallback = parse_github_snapshot(s.raw_gh, dirty_raw)
+            if fallback.ok {
+                s.gh = fallback
+                s.raw_dirty = dirty_raw
+                clamp_selections(mut s)
+                data_changed = true
+            }
+        } else if parsed.ok || parsed.repos.len() > 0u64 || parsed.error.len() > 0u64 {
+            s.gh = parsed
+            s.raw_gh = use_gh
+            s.raw_dirty = dirty_raw
+            if was_at_today && s.gh.cells.len() > 0u64 {
+                s.selected_day = s.gh.cells.len() - 1u64
+            }
+            clamp_selections(mut s)
+            s.refreshing = false
+            data_changed = true
+        }
+    }
+    ops_changed || data_changed
+}
+
+// ---- Detached Background Actions (matching bar/main.blood) ----
+
+pub fn trigger_refresh_scripts(paths: config.Paths, force: bool) needs { std.sys.Process } {
+    let bin = "${paths.home}/.local/bin/evocollect"
+    let lock_dir = if paths.cache_dir.len() > 0u64 { paths.cache_dir.clone() } else { "/tmp" }
+    let cmd = if force {
+        "mkdir -p \"$2\" 2>/dev/null || true; flock -n \"$2/evogit-status.lock\" \"$1\" github --refresh >/dev/null 2>&1 & flock -n \"$2/evogit-dirty.lock\" \"$1\" repo-dirty --refresh >/dev/null 2>&1 &"
+    } else {
+        "mkdir -p \"$2\" 2>/dev/null || true; flock -n \"$2/evogit-status.lock\" \"$1\" github >/dev/null 2>&1 & flock -n \"$2/evogit-dirty.lock\" \"$1\" repo-dirty --refresh >/dev/null 2>&1 &"
+    }
+    proc.spawn_detached("/usr/bin/bash", ["-c", cmd, "_", bin, lock_dir])
+}
+
+pub fn spawn_commit_repos(evoshell_root: str, paths: Vec<str>) needs { std.sys.Process, std.sys.Env } {
+    if evoshell_root.len() == 0u64 || paths.len() == 0u64 {
+        return
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let single_script = "${evoshell_root}/modules/github/bin/repo-agent-commit"
+    let col_bin = "${home}/.local/bin/evocollect"
+    let lock_dir = github_commit_lock_dir()
+    let msg = if paths.len() == 1u64 {
+        "Committing changes with agent…"
+    } else {
+        "Committing ${paths.len()} repos with agent…"
+    }
+    let args: Vec<str> = [
+        "-c",
+        "s=$$1; col=$$2; msg=$$3; ldir=$$4; shift 4; mkdir -p \"$$ldir\"; locks=(); idx=0; for d in \"$$@\"; do lf=\"$$ldir/$$$$-$$idx.lock\"; printf '%s\\n' \"$$d\" > \"$$lf\"; locks+=(\"$$lf\"); idx=$$((idx + 1)); done; cleanup() { rm -f -- \"$${locks[@]}\" 2>/dev/null || true; }; trap cleanup EXIT; notify-send -a evo.github -t 4000 'GitHub' \"$$msg\" >/dev/null 2>&1 || true; idx=0; for d in \"$$@\"; do bash \"$$s\" \"$$d\" || true; rm -f -- \"$${locks[$$idx]}\" 2>/dev/null || true; \"$$col\" repo-dirty --refresh >/dev/null 2>&1 || true; idx=$$((idx + 1)); done",
+        "_",
+        single_script,
+        col_bin,
+        msg,
+        lock_dir,
+    ]
+    let added: u64 = 0u64
+    for i in 0u64..paths.len() {
+        if paths[i].len() > 0u64 {
+            args.push(paths[i].clone())
+            added += 1u64
+        }
+    }
+    if added == 0u64 {
+        return
+    }
+    proc.spawn_detached("/usr/bin/bash", args)
+}
+
+pub fn spawn_push_repos(evoshell_root: str, paths: Vec<str>) needs { std.sys.Process, std.sys.Env } {
+    if evoshell_root.len() == 0u64 || paths.len() == 0u64 {
+        return
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let push_script = "${evoshell_root}/modules/github/bin/repo-git-push"
+    let col_bin = "${home}/.local/bin/evocollect"
+    let lock_dir = github_push_lock_dir()
+    let msg = if paths.len() == 1u64 {
+        "Pushing repository…"
+    } else {
+        "Pushing ${paths.len()} repos…"
+    }
+    let args: Vec<str> = [
+        "-c",
+        "s=$$1; col=$$2; msg=$$3; ldir=$$4; shift 4; mkdir -p \"$$ldir\"; locks=(); idx=0; for d in \"$$@\"; do lf=\"$$ldir/$$$$-$$idx.lock\"; printf '%s\\n' \"$$d\" > \"$$lf\"; locks+=(\"$$lf\"); idx=$$((idx + 1)); done; cleanup() { rm -f -- \"$${locks[@]}\" 2>/dev/null || true; }; trap cleanup EXIT; notify-send -a evo.github -t 3000 'GitHub' \"$$msg\" >/dev/null 2>&1 || true; idx=0; for d in \"$$@\"; do bash \"$$s\" \"$$d\" || true; rm -f -- \"$${locks[$$idx]}\" 2>/dev/null || true; \"$$col\" repo-dirty --refresh >/dev/null 2>&1 || true; idx=$$((idx + 1)); done",
+        "_",
+        push_script,
+        col_bin,
+        msg,
+        lock_dir,
+    ]
+    let added: u64 = 0u64
+    for i in 0u64..paths.len() {
+        if paths[i].len() > 0u64 {
+            args.push(paths[i].clone())
+            added += 1u64
+        }
+    }
+    if added == 0u64 {
+        return
+    }
+    proc.spawn_detached("/usr/bin/bash", args)
+}
+
+pub fn open_url_xdg(url: str) needs { std.sys.Process } {
+    let clean = config.sanitize_https_url(url)
+    if clean.len() == 0u64 {
+        return
+    }
+    proc.spawn_detached("/usr/bin/xdg-open", [clean])
+}
+
+pub fn open_repo_action(repo: RepoEntry) needs { std.sys.Process } {
+    if repo.path.len() > 0u64 {
+        let title = if repo.name.len() > 0u64 { "lazygit · ${repo.name}" } else { "lazygit" }
+        proc.spawn_detached("/usr/bin/ghostty", [
+            "--gtk-single-instance=false",
+            "--title=${title}",
+            "-e",
+            "lazygit",
+            "-p",
+            repo.path.clone(),
+        ])
+        return
+    }
+    let web = remote_to_https_url(repo.remote)
+    if web.len() > 0u64 {
+        open_url_xdg(web)
+    }
+}

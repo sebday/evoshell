@@ -144,6 +144,37 @@ pub fn draw_kpi_strip(mut v: tui.View<Msg>, s: PanelState, inner_w: u16) {
 }
 
 /// Renders a row of clickable tinted action chips (`[hotkey] Label` / `[Label]`).
+priv fn action_chip_text(chip: ActionChip) -> str {
+    if chip.hotkey.len() > 0u64 {
+        " [${chip.hotkey}] ${chip.label} "
+    } else {
+        " ${chip.label} "
+    }
+}
+
+priv fn draw_action_chip(mut v: tui.View<Msg>, i: u64, chip: ActionChip, pal: evotui.TuiPalette) {
+    let hue = tone_color(pal, chip.tone)
+    let txt = action_chip_text(chip)
+    let cw = std.text.str_width(txt)
+    let bg = if chip.active { chip_active_bg(pal, hue) } else { chip_bg(pal, hue) }
+    let hbg = chip_hover_bg(pal, hue)
+    let fg = if chip.active { evotui.on_fill(pal, bg) } else { hue }
+    v.box_keyed("act_${i}", tui.Box {
+        background: bg,
+        hover_background: hbg,
+        width: .Fixed { cells: cw.to_u16() },
+        height: .Fixed { cells: 1u16 },
+    }) { mut v =>
+        v.on_click(Msg.RunAction { id: chip.id.clone() })
+        v.text(txt, tui.TextOptions {
+            foreground: fg,
+            background: tui.Color.default(),
+            width: .Fixed { cells: cw.to_u16() },
+            bold: true,
+        })
+    }
+}
+
 pub fn draw_action_chips(mut v: tui.View<Msg>, s: PanelState, inner_w: u16) {
     let n = s.actions.len()
     if n == 0u64 { return }
@@ -159,35 +190,44 @@ pub fn draw_action_chips(mut v: tui.View<Msg>, s: PanelState, inner_w: u16) {
     }) { mut v =>
         for i in 0u64..n {
             let chip = s.actions[i]
-            let hue = tone_color(pal, chip.tone)
-            let txt = if chip.hotkey.len() > 0u64 {
-                " [${chip.hotkey}] ${chip.label} "
-            } else {
-                " ${chip.label} "
-            }
-            let cw = std.text.str_width(txt)
+            let cw = std.text.str_width(action_chip_text(chip))
             if used > 0u64 && used + 1u64 + cw > max_w {
                 break
             }
             used += if used > 0u64 { 1u64 + cw } else { cw }
-            let bg = if chip.active { chip_active_bg(pal, hue) } else { chip_bg(pal, hue) }
-            let hbg = chip_hover_bg(pal, hue)
-            let fg = if chip.active { evotui.on_fill(pal, bg) } else { hue }
-            v.box_keyed("act_${i}", tui.Box {
-                background: bg,
-                hover_background: hbg,
-                width: .Fixed { cells: cw.to_u16() },
-                height: .Fixed { cells: 1u16 },
-            }) { mut v =>
-                v.on_click(Msg.RunAction { id: chip.id.clone() })
-                v.text(txt, tui.TextOptions {
-                    foreground: fg,
-                    background: tui.Color.default(),
-                    width: .Fixed { cells: cw.to_u16() },
-                    bold: true,
-                })
+            draw_action_chip(mut v, i, chip, pal)
+        }
+    }
+}
+
+pub fn draw_action_chips_wrap(mut v: tui.View<Msg>, s: PanelState, inner_w: u16) {
+    let n = s.actions.len()
+    if n == 0u64 { return }
+    let pal = s.pal
+    let max_w = inner_w.to_u64()
+    let row: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let start = i
+        let used: u64 = 0u64
+        while i < n {
+            let cw = std.text.str_width(action_chip_text(s.actions[i]))
+            if used > 0u64 && used + 1u64 + cw > max_w { break }
+            used += if used > 0u64 { 1u64 + cw } else { cw }
+            i += 1u64
+        }
+        if i == start { i += 1u64 }
+        v.row_keyed("action_chips_${row}", tui.Box {
+            background: pal.bg,
+            width: .Fill,
+            height: .Fixed { cells: 1u16 },
+            gap: 1u8,
+        }) { mut v =>
+            for j in start..i {
+                draw_action_chip(mut v, j, s.actions[j], pal)
             }
         }
+        row += 1u64
     }
 }
 
@@ -725,295 +765,4 @@ pub fn hit_scroll_row_index(
 
 pub fn has_header_content(s: PanelState) -> bool {
     s.kpis.len() > 0u64 || s.meter_show || s.chart_primary.len() > 1u64 || s.actions.len() > 0u64 || s.input_active || s.error.len() > 0u64
-}
-
-pub fn draw_default_panel(s: PanelState, mut v: tui.View<Msg>) {
-    let cols = v.width()
-    let rows = v.height()
-    let pal = s.pal
-    let muted = evotui.muted_text(pal)
-    let hue = tone_color(pal, s.accent_hint)
-    let body_hue = if s.sections.len() > 0u64 { tone_color(pal, s.sections[0u64].hue_tone) } else { pal.blue }
-    let inner_w: u16 = if cols > 4u16 { cols - 4u16 } else { 20u16 }
-    let scroll_w: u16 = if cols > 5u16 { cols - 5u16 } else { 20u16 }
-    let show_hdr = has_header_content(s)
-    let has_rows = total_row_count(s) > 0u64
-
-    v.col_keyed("panel_root", tui.Box {
-        background: pal.bg,
-        width: .Fill,
-        height: .Fill,
-    }) { mut v =>
-        if show_hdr {
-            let hdr_focused = s.focused_section == 0u8
-            let hdr_h_fill = !has_rows && s.sections.len() == 0u64
-            v.col_keyed("panel_header", tui.Box {
-                background: pal.bg,
-                border: .Rounded,
-                border_color: evotui.border_color(pal, hue, hdr_focused),
-                padding: tui.Insets.x(1u8),
-                width: .Fill,
-                height: if hdr_h_fill { .Fill } else { .Hug },
-            }) { mut v =>
-                if s.error.len() > 0u64 {
-                    v.text(s.error, tui.TextOptions { foreground: pal.urgent, background: pal.bg, width: .Fill, bold: true })
-                }
-                if s.kpis.len() > 0u64 {
-                    draw_kpi_strip(mut v, s, inner_w)
-                }
-                if s.meter_show {
-                    if s.kpis.len() > 0u64 {
-                        v.spacer(.Fill, .Fixed { cells: 1u16 })
-                    }
-                    draw_meter_bar(mut v, s, inner_w)
-                }
-                if s.chart_primary.len() > 1u64 {
-                    let ch: u16 = if hdr_h_fill && rows >= 14u16 {
-                        (rows - 6u16)
-                    } else if rows >= 22u16 {
-                        5u16
-                    } else {
-                        3u16
-                    }
-                    if s.kpis.len() > 0u64 || s.meter_show {
-                        v.spacer(.Fill, .Fixed { cells: 1u16 })
-                    }
-                    draw_braille_chart_canvas(mut v, s, ch)
-                }
-                if s.actions.len() > 0u64 {
-                    if s.kpis.len() > 0u64 || s.meter_show || s.chart_primary.len() > 1u64 {
-                        v.spacer(.Fill, .Fixed { cells: 1u16 })
-                    }
-                    draw_action_chips(mut v, s, inner_w)
-                }
-                if s.input_active {
-                    v.spacer(.Fill, .Fixed { cells: 1u16 })
-                    draw_input_bar(mut v, s, inner_w)
-                }
-            }
-            if hdr_h_fill {
-                return
-            }
-        }
-
-        let body_focused = if show_hdr { s.focused_section == 1u8 } else { true }
-        v.col_keyed("panel_body", tui.Box {
-            background: pal.bg,
-            border: .Rounded,
-            border_color: evotui.border_color(pal, body_hue, body_focused),
-            padding: tui.Insets.x(1u8),
-            width: .Fill,
-            height: .Fill,
-        }) { mut v =>
-            if !has_rows {
-                v.col(tui.Box {
-                    background: pal.bg,
-                    width: .Fill,
-                    height: .Fill,
-                    justify: .Center,
-                    align: .Center,
-                }) { mut v =>
-                    let msg = if s.loading && !s.loaded {
-                        "${evotui.spinner_frame(s.spinner_tick)} Loading ${s.title}…"
-                    } else if s.error.len() > 0u64 {
-                        s.error.clone()
-                    } else if s.status.len() > 0u64 {
-                        s.status.clone()
-                    } else {
-                        "Nothing to show"
-                    }
-                    let col = if s.error.len() > 0u64 { pal.urgent } else { muted }
-                    v.text(msg, tui.TextOptions { foreground: col, background: pal.bg, width: .Fill, align: .Center })
-                }
-                return
-            }
-
-            v.scroll("panel_scroll", tui.Scroll {
-                background: pal.bg,
-                offset_y: s.scroll,
-                width: .Fill,
-                height: .Fill,
-                scrollbar: true,
-            }) { mut v =>
-                v.col_keyed("panel_rows", tui.Box {
-                    background: pal.bg,
-                    width: .Fill,
-                    height: .Hug,
-                }) { mut v =>
-                    if s.sections.len() > 0u64 {
-                        let flat: u64 = 0u64
-                        for si in 0u64..s.sections.len() {
-                            let sec = s.sections[si]
-                            if si > 0u64 {
-                                v.spacer(.Fill, .Fixed { cells: 1u16 })
-                            }
-                            if s.sections.len() > 1u64 && sec.title.len() > 0u64 {
-                                let sh = tone_color(pal, sec.hue_tone)
-                                v.row(tui.Box { background: pal.bg, width: .Fill, height: .Fixed { cells: 1u16 }, justify: .SpaceBetween }) { mut v =>
-                                    v.text(sec.title, tui.TextOptions { foreground: sh, background: pal.bg, bold: true })
-                                    if sec.subtitle.len() > 0u64 {
-                                        v.text(sec.subtitle, tui.TextOptions { foreground: muted, background: pal.bg })
-                                    }
-                                }
-                            }
-                            for ri in 0u64..sec.rows.len() {
-                                draw_item_row(mut v, flat, sec.rows[ri], s, scroll_w)
-                                flat += 1u64
-                            }
-                        }
-                    } else {
-                        for ri in 0u64..s.rows.len() {
-                            draw_item_row(mut v, ri, s.rows[ri], s, scroll_w)
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-pub fn paint_default_fieldsets(
-    decl: tui.engine.Decl,
-    laid: tui.engine.Laid,
-    mut grid: terminal.Grid,
-    s: PanelState,
-) {
-    let pal = s.pal
-    let hue = tone_color(pal, s.accent_hint)
-    let body_hue = if s.sections.len() > 0u64 { tone_color(pal, s.sections[0u64].hue_tone) } else { pal.blue }
-    let show_hdr = has_header_content(s)
-    let has_rows = total_row_count(s) > 0u64
-    let hdr_only = show_hdr && !has_rows && s.sections.len() == 0u64
-
-    let sub_right = if s.refreshing && !s.loaded {
-        "${evotui.spinner_frame(s.spinner_tick)} syncing"
-    } else {
-        s.subtitle.clone()
-    }
-
-    if show_hdr {
-        paint_section_fieldset(decl, laid, mut grid, "panel_header", 1u64, s.title.clone(), sub_right.clone(), hue, s.focused_section == 0u8, pal)
-        if hdr_only {
-            return
-        }
-    }
-
-    let raw_body_title = if s.sections.len() > 0u64 && s.sections[0u64].title.len() > 0u64 {
-        s.sections[0u64].title.clone()
-    } else if !show_hdr {
-        s.title.clone()
-    } else {
-        "Items"
-    }
-    let body_right = if s.sections.len() > 0u64 && s.sections[0u64].subtitle.len() > 0u64 {
-        s.sections[0u64].subtitle.clone()
-    } else if !show_hdr {
-        sub_right
-    } else {
-        let cnt = total_row_count(s)
-        if cnt > 0u64 { "${cnt}" } else { "" }
-    }
-    let body_hk: u64 = if show_hdr { 2u64 } else { 1u64 }
-    let body_focused = if show_hdr { s.focused_section == 1u8 } else { true }
-    let body_title = panel_body_notch_title(decl, laid, "panel_body", body_hk, raw_body_title, body_right.clone(), s.subview_depth)
-
-    paint_section_fieldset(decl, laid, mut grid, "panel_body", body_hk, body_title, body_right, body_hue, body_focused, pal)
-}
-
-// ---- Master View, Fieldset & Canvas Dispatchers ----
-
-pub fn draw_panel(s: PanelState, mut v: tui.View<Msg>) {
-    if is_system_panel(s.panel) {
-        draw_system_panel(s, mut v)
-    } else if is_media_panel(s.panel) {
-        draw_media_panel(s, mut v)
-    } else if is_info_panel(s.panel) {
-        draw_info_panel(s, mut v)
-    } else {
-        draw_default_panel(s, mut v)
-    }
-}
-
-pub fn paint_panel_fieldset(
-    decl: tui.engine.Decl,
-    laid: tui.engine.Laid,
-    mut grid: terminal.Grid,
-    s: PanelState,
-) {
-    if is_system_panel(s.panel) {
-        paint_system_fieldsets(decl, laid, mut grid, s)
-    } else if is_media_panel(s.panel) {
-        paint_media_fieldsets(decl, laid, mut grid, s)
-    } else if is_info_panel(s.panel) {
-        paint_info_fieldsets(decl, laid, mut grid, s)
-    } else {
-        paint_default_fieldsets(decl, laid, mut grid, s)
-    }
-}
-
-pub fn paint_panel_canvases(
-    decl: tui.engine.Decl,
-    laid: tui.engine.Laid,
-    mut grid: terminal.Grid,
-    s: PanelState,
-) {
-    tui.paint_each_canvas(decl, laid, mut grid) { slot, area, mut g =>
-        if area.w == 0u16 || area.h == 0u16 {
-            return
-        }
-        if slot.tag == CANVAS_CHART {
-            paint_braille_chart(mut g, area, s)
-        } else if slot.tag == CANVAS_RADAR {
-            paint_weather_radar(mut g, area, s)
-        }
-    }
-    paint_panel_fieldset(decl, laid, mut grid, s)
-}
-
-/// Resolves clicks on top fieldset border notches (`panel_header` -> section 0, `panel_body` -> section 1,
-/// or `Msg.Back` when clicking `panel_body` while drilled into a subview).
-pub fn hit_panel_fieldset_msg(
-    decl: tui.engine.Decl,
-    laid: tui.engine.Laid,
-    s: PanelState,
-    col: i16,
-    row: i16,
-) -> Option<Msg> {
-    if s.panel == PANEL_SECMON {
-        let raw_body_title = if s.sections.len() > 0u64 && s.sections[0u64].title.len() > 0u64 {
-            s.sections[0u64].title.clone()
-        } else {
-            "Open"
-        }
-        let body_title = panel_body_notch_title(decl, laid, "panel_body", 1u64, raw_body_title, "", s.subview_depth)
-        let hdr_l = evotui.NotchText { key: "panel_body", hotkey: "¹", left: body_title, right: "" }
-        if evotui.top_left_hit(decl, laid, hdr_l).contains_i16(col, row) {
-            return .Some(Msg.RunAction { id: "secmon-report" })
-        }
-        return .None
-    }
-    if evotui.top_left_hit(decl, laid, evotui.NotchText { key: "panel_header", hotkey: "¹", left: s.title.clone(), right: s.subtitle.clone() }).contains_i16(col, row) {
-        return .Some(Msg.FocusSection { idx: 0u8 })
-    }
-    let raw_body_title = if s.sections.len() > 0u64 && s.sections[0u64].title.len() > 0u64 {
-        s.sections[0u64].title.clone()
-    } else {
-        "Items"
-    }
-    let body_right = if s.panel == PANEL_EVOSYNC || s.panel == PANEL_SECMON {
-        ""
-    } else if s.sections.len() > 0u64 && s.sections[0u64].subtitle.len() > 0u64 {
-        s.sections[0u64].subtitle.clone()
-    } else {
-        let cnt = total_row_count(s)
-        if cnt > 0u64 { "${cnt}" } else { "" }
-    }
-    let body_title = panel_body_notch_title(decl, laid, "panel_body", 2u64, raw_body_title, body_right.clone(), s.subview_depth)
-    if evotui.top_left_hit(decl, laid, evotui.NotchText { key: "panel_body", hotkey: "²", left: body_title, right: body_right }).contains_i16(col, row) {
-        if s.subview_depth > 0u8 {
-            return .Some(Msg.Back)
-        }
-        return .Some(Msg.FocusSection { idx: 1u8 })
-    }
-    .None
 }

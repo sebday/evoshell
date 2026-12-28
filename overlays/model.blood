@@ -283,7 +283,7 @@ priv fn parse_osd_payload(payload: str, now_ns: u64) -> OsdData {
 }
 
 priv fn osd_for_volume(pct: i64, muted: bool, now_ns: u64) -> OsdData {
-    let clamped = if pct < 0 { 0 } else if pct > 100 { 100 } else { pct }
+    let clamped = if pct < 0 { 0 } else if pct > 150 { 150 } else { pct }
     let icon_key = if muted { "volume-muted" } else { "" }
     let msg = if muted { "Muted" } else { "${pct}%" }
     OsdData {
@@ -291,7 +291,7 @@ priv fn osd_for_volume(pct: i64, muted: bool, now_ns: u64) -> OsdData {
         icon: osd_icon_for(icon_key, if muted { 0 } else { clamped }),
         message: msg,
         value: if muted { 0 } else { clamped },
-        max_value: 100,
+        max_value: 150,
         has_progress: true,
         duration_ms: 1200u64,
         deadline_ns: now_ns + 1200000000u64,
@@ -352,7 +352,7 @@ priv fn clean_calc_input(raw: str) -> str {
     ((try { Option.Some(std.bytes.to_str(bytes.view_of())?) } catch { std.Malformed { .. } => .None }) ?? "")
 }
 
-struct CalcParser {
+priv struct CalcParser {
     src: str,
     pos: u64,
     depth: u64,
@@ -753,121 +753,4 @@ priv fn serialize_pins_json(pins: Vec<str>) -> str {
     let out = std.json.encode_pretty(pins)
     out.push("\n")
     out
-}
-
-priv fn resolve_dock_pins(pins: Vec<str>, apps: Vec<DesktopApp>, idx_map: Map<str, str>, cache_dir: str) -> Vec<DesktopApp> {
-    let out: Vec<DesktopApp> = []
-    for pi in 0u64..pins.len() {
-        let want = ascii_lower(strip_desktop_suffix(pins[pi]))
-        let best: i64 = -1
-        for ai in 0u64..apps.len() {
-            let aid = ascii_lower(strip_desktop_suffix(apps[ai].id))
-            let aname = ascii_lower(apps[ai].name)
-            if aid == want || aname == want {
-                best = ai.to_i64()
-                break
-            }
-            if best < 0 && (aid.contains(want) || aname.contains(want)) {
-                best = ai.to_i64()
-            }
-        }
-        if best >= 0 {
-            let src = apps[best.to_u64()]
-            let png_idx = lookup_icon_in_map(idx_map, cache_dir, src.icon)
-            let png = if png_idx.len() > 0u64 { png_idx } else { src.icon_png_path.clone() }
-            out.push(DesktopApp {
-                id: src.id.clone(),
-                name: src.name.clone(),
-                exec_cmd: src.exec_cmd.clone(),
-                icon: src.icon.clone(),
-                icon_png_path: png,
-                terminal: src.terminal,
-                keywords: src.keywords.clone(),
-            })
-        }
-    }
-    out
-}
-
-// ---- 5. NDJSON IPC Request Parser ----
-
-pub enum IpcRequest {
-    Ping
-    Status
-    Toggle { panel: str, payload: str }
-    Summon { panel: str, payload: str }
-    Hide { panel: str }
-    Osd { payload: str }
-    Audio { action: str }
-    Notify { raw_json: str }
-    NotifyClose { id: i64 }
-    WallpaperSet { path: str }
-    Screenshot { path: str, target: str }
-    PolkitPrompt { cookie: str, message: str, user: str, program: str, command_line: str, error: str }
-    PolkitClose { cookie: str }
-    PolkitExpect { program: str, label: str }
-    LockEngage
-    LockRelease
-    Shutdown
-    Invalid { reason: str }
-}
-
-priv fn parse_ipc_cmd(line: str) -> IpcRequest {
-    let trimmed = line.trim_view()
-    if trimmed.len() == 0u64 || trimmed.len() > 16384u64 {
-        return IpcRequest.Invalid { reason: "empty_or_oversized" }
-    }
-    let doc = try { std.json.Doc.parse(trimmed)? } catch { std.json.Bad { .. } => return IpcRequest.Invalid { reason: "bad_json" } }
-    let root = doc.root()
-    if !root.is_object() {
-        return IpcRequest.Invalid { reason: "expected_object" }
-    }
-    let cmd = j_str_field(root, "cmd", 64u64)
-    let panel = j_str_field(root, "panel", 128u64)
-    let payload = j_raw_str_field(root, "payload", 4096u64)
-    let action = j_str_field(root, "action", 128u64)
-    if cmd == "ping" { return IpcRequest.Ping }
-    if cmd == "status" { return IpcRequest.Status }
-    if cmd == "toggle" { return IpcRequest.Toggle { panel, payload } }
-    if cmd == "summon" { return IpcRequest.Summon { panel, payload } }
-    if cmd == "hide" || cmd == "dismiss" { return IpcRequest.Hide { panel } }
-    if cmd == "osd" { return IpcRequest.Osd { payload } }
-    if cmd == "audio" { return IpcRequest.Audio { action } }
-    if cmd == "notify" { return IpcRequest.Notify { raw_json: trimmed.to_owned() } }
-    if cmd == "notify_close" {
-        let id = j_i64_field(root, "id") ?? 0
-        return IpcRequest.NotifyClose { id }
-    }
-    if cmd == "wallpaper" {
-        let path = j_str_field(root, "path", 4096u64)
-        return IpcRequest.WallpaperSet { path }
-    }
-    if cmd == "screenshot" {
-        let path = j_str_field(root, "path", 512u64)
-        let target = j_str_field(root, "target", 32u64)
-        return IpcRequest.Screenshot { path, target }
-    }
-    if cmd == "polkit_prompt" {
-        return IpcRequest.PolkitPrompt {
-            cookie: j_str_field(root, "cookie", 256u64),
-            message: j_str_field(root, "message", 512u64),
-            user: j_str_field(root, "user", 128u64),
-            program: j_str_field(root, "program", 512u64),
-            command_line: j_str_field(root, "command_line", 4096u64),
-            error: j_str_field(root, "error", 256u64),
-        }
-    }
-    if cmd == "polkit_close" {
-        return IpcRequest.PolkitClose { cookie: j_str_field(root, "cookie", 256u64) }
-    }
-    if cmd == "polkit_expect" {
-        return IpcRequest.PolkitExpect {
-            program: j_str_field(root, "program", 4096u64),
-            label: j_str_field(root, "label", 256u64),
-        }
-    }
-    if cmd == "lock" { return IpcRequest.LockEngage }
-    if cmd == "unlock" { return IpcRequest.LockRelease }
-    if cmd == "shutdown" { return IpcRequest.Shutdown }
-    IpcRequest.Invalid { reason: "unknown_cmd" }
 }

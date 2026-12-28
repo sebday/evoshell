@@ -1,0 +1,306 @@
+namespace evotop_tui
+
+
+pub fn apply_msg(mut s: AppState, move msg: Msg, now_ns: i64) -> bool {
+    let expired = false
+    if s.toast_until_ns > 0 && now_ns > s.toast_until_ns {
+        s.toast_text = ""
+        s.toast_until_ns = 0
+        expired = true
+    }
+    match move msg {
+        .DaemonConnected => {
+            if !s.daemon_connected {
+                s.daemon_connected = true
+                return true
+            }
+            expired
+        },
+        .DaemonDisconnected => {
+            if s.daemon_connected {
+                s.daemon_connected = false
+                return true
+            }
+            expired
+        },
+        .DaemonLine { line } => {
+            let changed = apply_daemon_line(mut s, line, now_ns)
+            changed || expired
+        },
+        .RpcError { message } => {
+            s.toast_text = if message.len() > 0u64 { message } else { "RPC failed" }
+            s.toast_ok = false
+            s.toast_until_ns = now_ns + 4000000000
+            true
+        },
+        .ClockTick { hms } => {
+            if s.clock_hms != hms {
+                s.clock_hms = hms
+                return true
+            }
+            expired
+        },
+        .ThemeTick => true,
+        .SelectHost { idx } => {
+            if idx < s.hosts.len() {
+                s.active_host = idx
+                s.selected_pid = 0
+                s.selected_idx = 0
+                s.proc_scroll = 0u64
+                s.modal = ModalKind.None
+                clear_pending_sig(mut s)
+                s.procs_dirty = true
+                return true
+            }
+            expired
+        },
+        .NextHost => {
+            if s.hosts.len() > 0u64 {
+                s.active_host = (s.active_host + 1u64) % s.hosts.len()
+                s.selected_pid = 0
+                s.selected_idx = 0
+                s.proc_scroll = 0u64
+                s.modal = ModalKind.None
+                clear_pending_sig(mut s)
+                s.procs_dirty = true
+                return true
+            }
+            expired
+        },
+        .PrevHost => {
+            if s.hosts.len() > 0u64 {
+                s.active_host = (s.active_host + s.hosts.len() - 1u64) % s.hosts.len()
+                s.selected_pid = 0
+                s.selected_idx = 0
+                s.proc_scroll = 0u64
+                s.modal = ModalKind.None
+                clear_pending_sig(mut s)
+                s.procs_dirty = true
+                return true
+            }
+            expired
+        },
+        .StepInterval { delta } => {
+            let next = step_interval_ms(s.interval_ms, delta)
+            if next != s.interval_ms {
+                s.interval_ms = next
+                let p = std.json.object()
+                p.push("ms", std.json.Value.from_u64(next))
+                s.pending_rpcs.push(PendingRpc { method: "config.interval", params: p.finish() })
+                s.toast_text = "Update interval: ${next}ms"
+                s.toast_ok = true
+                s.toast_until_ns = now_ns + 2000000000
+                return true
+            }
+            expired
+        },
+        .TypeFilterChar { ch } => {
+            if s.filter.len() < 48u64 {
+                s.filter = append_ascii_char(s.filter, ch)
+                s.selected_idx = 0
+                s.selected_pid = 0
+                s.proc_scroll = 0u64
+                s.procs_dirty = true
+                return true
+            }
+            expired
+        },
+        .BackspaceFilter => {
+            if s.filter.len() > 0u64 {
+                s.filter = pop_last_char(s.filter)
+                s.selected_idx = 0
+                s.selected_pid = 0
+                s.proc_scroll = 0u64
+                s.procs_dirty = true
+                return true
+            }
+            expired
+        },
+        .ClearFilter => {
+            if s.filter.len() > 0u64 {
+                s.filter = ""
+                s.selected_idx = 0
+                s.selected_pid = 0
+                s.proc_scroll = 0u64
+                s.procs_dirty = true
+                return true
+            }
+            expired
+        },
+        .FocusFilter => {
+            s.filter_focused = true
+            s.modal = ModalKind.None
+            clear_pending_sig(mut s)
+            true
+        },
+        .BlurFilter => {
+            s.filter_focused = false
+            true
+        },
+        .ClearFilterOrClose => {
+            if s.modal != ModalKind.None {
+                s.modal = ModalKind.None
+                clear_pending_sig(mut s)
+            } else if s.filter_focused {
+                s.filter_focused = false
+            } else if s.filter.len() > 0u64 {
+                s.filter = ""
+                s.selected_idx = 0
+                s.selected_pid = 0
+                s.proc_scroll = 0u64
+                s.procs_dirty = true
+            } else if s.show_proc_detail {
+                s.show_proc_detail = false
+            }
+            true
+        },
+        .SelectProcRow { pid } => {
+            ensure_proc_cache(mut s)
+            for i in 0u64..s.cached_procs.len() {
+                if s.cached_procs[i].row.pid == pid {
+                    if s.selected_pid == pid {
+                        s.show_proc_detail = !s.show_proc_detail
+                    } else {
+                        s.selected_idx = i.to_i64()
+                        s.selected_pid = pid
+                        clamp_proc_scroll(mut s, s.cached_procs.len(), i)
+                    }
+                    return true
+                }
+            }
+            expired
+        },
+        .StepProc { delta } => {
+            ensure_proc_cache(mut s)
+            let n = s.cached_procs.len().to_i64()
+            if n > 0 {
+                let cur = selected_proc_index(s, s.cached_procs).to_i64()
+                let next = cur + delta
+                let cl = if next < 0 { 0 } else if next >= n { n - 1 } else { next }
+                s.selected_idx = cl
+                s.selected_pid = s.cached_procs[cl.to_u64()].row.pid
+                clamp_proc_scroll(mut s, s.cached_procs.len(), cl.to_u64())
+                return true
+            }
+            expired
+        },
+        .ToggleProcDetail => {
+            s.show_proc_detail = !s.show_proc_detail
+            true
+        },
+        .CloseProcDetail => {
+            if s.show_proc_detail {
+                s.show_proc_detail = false
+                return true
+            }
+            expired
+        },
+        .CycleSort { delta } => {
+            s.sort = if delta >= 0 { evotop_model.next_sort_field(s.sort) } else { evotop_model.prev_sort_field(s.sort) }
+            s.procs_dirty = true
+            true
+        },
+        .SetSort { field } => {
+            if s.sort == field { s.reverse = !s.reverse } else { s.sort = field; s.reverse = false }
+            s.procs_dirty = true
+            true
+        },
+        .ToggleReverse => {
+            s.reverse = !s.reverse
+            s.procs_dirty = true
+            true
+        },
+        .ToggleTree => {
+            s.tree = !s.tree
+            s.procs_dirty = true
+            true
+        },
+        .TogglePerCore => {
+            s.per_core = !s.per_core
+            s.procs_dirty = true
+            true
+        },
+        .SetChartGpu { gpu } => {
+            if s.chart_gpu != gpu {
+                s.chart_gpu = gpu
+                true
+            } else {
+                expired
+            }
+        },
+        .CycleNetIface { delta } => {
+            if s.active_host < s.hosts.len() {
+                let nets = s.hosts[s.active_host].sample.nets
+                let n = nets.len()
+                if n > 1u64 {
+                    let cur = evotop_model.select_net_index(nets.view_of(), s.hosts[s.active_host].net_iface)
+                    let next = if delta >= 0 { (cur + 1u64) % n } else { (cur + n - 1u64) % n }
+                    s.hosts[s.active_host].net_iface = nets[next].iface.clone()
+                    s.hosts[s.active_host].history.net_rx.clear()
+                    s.hosts[s.active_host].history.net_tx.clear()
+                    return true
+                }
+            }
+            expired
+        },
+        .ToggleMemUnits => {
+            s.mem_show_bytes = !s.mem_show_bytes
+            true
+        },
+        .AskTerm => {
+            if pin_selected_proc(mut s) {
+                s.modal = ModalKind.ConfirmTerm
+                return true
+            }
+            expired
+        },
+        .AskKill => {
+            if pin_selected_proc(mut s) {
+                s.modal = ModalKind.ConfirmKill
+                return true
+            }
+            expired
+        },
+        .ConfirmSignal => {
+            if s.modal == ModalKind.ConfirmTerm {
+                s.modal = ModalKind.None
+                queue_signal_rpc(mut s, 15, now_ns)
+                return true
+            }
+            if s.modal == ModalKind.ConfirmKill {
+                s.modal = ModalKind.None
+                queue_signal_rpc(mut s, 9, now_ns)
+                return true
+            }
+            expired
+        },
+        .CancelModal => {
+            if s.modal != ModalKind.None {
+                s.modal = ModalKind.None
+                clear_pending_sig(mut s)
+                return true
+            }
+            expired
+        },
+        .ToggleHelp => {
+            if s.modal == ModalKind.Help {
+                s.modal = ModalKind.None
+            } else {
+                s.modal = ModalKind.Help
+                clear_pending_sig(mut s)
+            }
+            true
+        },
+        .ReconnectAll => {
+            s.pending_rpcs.push(PendingRpc { method: "host.reconnect", params: std.json.Value.Null })
+            s.toast_text = "Reconnecting remote SSH hosts…"
+            s.toast_ok = true
+            s.toast_until_ns = now_ns + 2500000000
+            true
+        },
+        .Quit => {
+            s.should_quit = true
+            true
+        },
+    }
+}

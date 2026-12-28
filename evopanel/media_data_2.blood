@@ -1,0 +1,613 @@
+namespace evopanel
+
+
+priv fn load_nowplaying(mut s: PanelState) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let raw = unix_line_rpc(player_sock(), "{\"id\":1,\"method\":\"state.get\"}\n")
+    clear_panel_slots(mut s)
+    s.subview_depth = 0u8
+    s.chart_secondary = []
+    let trimmed = raw.trim_view()
+
+    if trimmed.len() == 0u64 {
+        if load_nowplaying_playerctl_fallback(mut s) {
+            let hrows: Vec<RowItem> = []
+            let _ = append_history_section(s, mut hrows, 10u64)
+            if hrows.len() > 0u64 {
+                s.sections.push(make_section("Recent History", "${hrows.len()}", TONE_BLUE, move hrows))
+            } else {
+                let fallback_rows: Vec<RowItem> = [
+                    make_row("open", "󰎈", "Open Evoplayer TUI", TONE_MAGENTA, "Full player", "Launch", "player-open", RowFlags { active: false, dim: false }),
+                ]
+                s.sections.push(make_section("Controls", "MPRIS", TONE_MAGENTA, move fallback_rows))
+            }
+            s.status = "Space play · p/n track · o player"
+            return
+        }
+        s.extra_bool_a = false
+        s.extra_bool_b = false
+        s.extra_str_a = ""
+        s.extra_str_b = "Nothing playing"
+        s.extra_str_c = "Evoplayer offline"
+        s.meter_show = false
+        s.chart_primary = []
+        s.subtitle = "Offline"
+        s.kpis.push(make_kpi("Player", "Offline", TONE_MUTED))
+        s.actions.push(make_action("player-open", "Open Player", "o", false, TONE_MAGENTA, "open"))
+        let rows_with_h: Vec<RowItem> = [
+            make_row("player", "󰎈", "Open Evoplayer", TONE_MAGENTA, "Launch music player", "Launch", "player-open", RowFlags { active: false, dim: false }),
+        ]
+        let scrobbles = append_history_section(s, mut rows_with_h, 10u64)
+        if scrobbles > 0 {
+            s.kpis.push(make_kpi("Scrobbles", format_commas(scrobbles), TONE_CYAN))
+        }
+        s.sections.push(make_section("Player & History", "${rows_with_h.len()}", TONE_MAGENTA, move rows_with_h))
+        s.status = "o open player · Enter play track"
+        return
+    }
+
+    let d_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    let d = match d_opt {
+        .Some(doc_ok) => doc_ok,
+        .None => {
+            s.subtitle = "Offline"
+            s.error = "Invalid evoplayer response"
+            return
+        },
+    }
+    let root = d.root()
+    let data = match root.get("data") { .Some(inner) => inner, .None => root }
+    let st = j_str(data, "state")
+    let playing = st == "playing"
+    let path = j_str(data, "path")
+    let title = config.plain_text(j_str(data, "title"), 54u64)
+    let artist = config.plain_text(j_str(data, "artist"), 36u64)
+    let album = config.plain_text(j_str(data, "album"), 36u64)
+    let year = config.plain_text(j_str(data, "year"), 8u64)
+    let genre = config.plain_text(j_str(data, "genre"), 20u64)
+    let wave_path = j_str(data, "waveform")
+    let pos_sec = j_f64(data, "position")
+    let dur_sec = j_f64(data, "duration")
+    let pos_lbl_raw = j_str(data, "position_label")
+    let dur_lbl_raw = j_str(data, "duration_label")
+    let pos_lbl = if pos_lbl_raw.len() > 0u64 { pos_lbl_raw } else { format_mmss(pos_sec.to_i64()) }
+    let dur_lbl = if dur_lbl_raw.len() > 0u64 { dur_lbl_raw } else { format_mmss(dur_sec.to_i64()) }
+    let vol = j_i64(data, "volume")
+    let shuffle = j_bool(data, "shuffle")
+    let repeat = j_bool(data, "repeat")
+    let liked = j_bool(data, "liked")
+    let pl_pos = j_i64(data, "playlist_pos")
+    let pl_cnt = j_i64(data, "playlist_count")
+
+    let flags: i64 = (if shuffle { NP_FLAG_SHUFFLE } else { 0 })
+        | (if repeat { NP_FLAG_REPEAT } else { 0 })
+        | (if liked { NP_FLAG_LIKED } else { 0 })
+    let pct = if dur_sec > 0.1 {
+        let p = (pos_sec / dur_sec) * 100.0
+        if p < 0.0 { 0.0 } else if p > 100.0 { 100.0 } else { p }
+    } else {
+        0.0
+    }
+
+    s.extra_bool_a = playing
+    s.extra_bool_b = false
+    s.extra_i64_a = flags
+    s.extra_i64_b = vol
+    s.extra_u64_a = if dur_sec > 0.0 { (dur_sec * 1000.0).to_u64() } else { 0u64 }
+    s.extra_u64_b = if pos_sec > 0.0 { (pos_sec * 1000.0).to_u64() } else { 0u64 }
+    s.extra_str_a = path.clone()
+    s.extra_str_b = if title.len() > 0u64 { title.clone() } else { "Nothing playing" }
+
+    let meta_b = std.text.Builder.with_capacity(96u64)
+    if artist.len() > 0u64 { meta_b.push_str(artist) }
+    if album.len() > 0u64 {
+        if meta_b.len() > 0u64 { meta_b.push_str(" · ") }
+        meta_b.push_str(album)
+    }
+    if year.len() > 0u64 {
+        if meta_b.len() > 0u64 { meta_b.push_str(" · ") }
+        meta_b.push_str(year)
+    }
+    if meta_b.len() == 0u64 && genre.len() > 0u64 {
+        meta_b.push_str(genre)
+    }
+    s.extra_str_c = meta_b.finish()
+
+    s.subtitle = if playing { "Playing" } else if title.len() > 0u64 { "Paused" } else { "Idle" }
+    s.meter_show = dur_sec > 0.1
+    s.meter_pct = pct
+    s.meter_max = 100.0
+    s.meter_muted = !playing
+    s.meter_label = "${pos_lbl} / ${dur_lbl}"
+    s.meter_tone = if playing { TONE_MAGENTA } else { TONE_YELLOW }
+
+    let peaks = load_waveform_peaks(wave_path, path)
+    s.chart_primary = peaks
+    s.chart_min = 0.0
+    s.chart_max = 100.0
+    s.chart_tone = if playing { TONE_MAGENTA } else { TONE_YELLOW }
+    s.chart_label_l = pos_lbl
+    s.chart_label_r = dur_lbl
+
+    if artist.len() > 0u64 { s.kpis.push(make_kpi("Artist", artist, TONE_CYAN)) }
+    if year.len() > 0u64 { s.kpis.push(make_kpi("Year", year, TONE_FG)) }
+    else if genre.len() > 0u64 { s.kpis.push(make_kpi("Genre", genre, TONE_FG)) }
+    if pl_cnt > 0 { s.kpis.push(make_kpi("Queue", "${pl_pos + 1}/${pl_cnt}", TONE_BLUE)) }
+    s.kpis.push(make_kpi("Vol", "${vol}%", TONE_MAGENTA))
+
+    s.actions.push(make_action("player-prev", "⏮", "", false, TONE_BLUE, "prev"))
+    s.actions.push(make_action("player-toggle", if playing { "❚❚" } else { "▶" }, "", playing, TONE_MAGENTA, "toggle"))
+    s.actions.push(make_action("player-next", "⏭", "", false, TONE_BLUE, "next"))
+    s.actions.push(make_action("player-shuffle", "⇄", "", shuffle, if shuffle { TONE_CYAN } else { TONE_MUTED }, "shuffle"))
+    s.actions.push(make_action("player-repeat", "↻", "", repeat, if repeat { TONE_CYAN } else { TONE_MUTED }, "repeat"))
+    s.actions.push(make_action("player-like", if liked { "♥" } else { "♡" }, "", liked, if liked { TONE_URGENT } else { TONE_MUTED }, "like"))
+    s.actions.push(make_action("player-open", "Player", "o", false, TONE_GREEN, "open"))
+
+    // Upcoming queue tracks via `queue.up_next`
+    let up_rows: Vec<RowItem> = []
+    let q_raw = player_rpc_raw("queue.up_next", "{\"limit\":6}")
+    let qt = q_raw.trim_view()
+    if qt.len() > 0u64 {
+        let qd_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(qt)?) } catch { std.json.Bad { .. } => .None }
+        match qd_opt {
+            .Some(qd) => {
+                let qroot = qd.root()
+                let qdata = match qroot.get("data") { .Some(inner) => inner, .None => qroot }
+                let arr_opt: Option<std.json.DocNode> = if qdata.is_array() { .Some(qdata) } else { qdata.get("tracks") }
+                match arr_opt {
+                    .Some(arr) => {
+                        if arr.is_array() {
+                            let it = arr.elems()
+                            while it.next(arr) is .Some(tr) {
+                                if up_rows.len() >= 6u64 { break }
+                                let tp = j_str(tr, "path")
+                                let tt = config.plain_text(j_str(tr, "title"), 42u64)
+                                let ta = config.plain_text(j_str(tr, "artist"), 26u64)
+                                let tdur = j_f64(tr, "duration")
+                                let tliked = j_bool(tr, "liked")
+                                if tp.len() > 0u64 {
+                                    let lbl = if ta.len() > 0u64 && tt.len() > 0u64 {
+                                        "${ta} — ${tt}"
+                                    } else if tt.len() > 0u64 {
+                                        tt
+                                    } else {
+                                        tp.clone()
+                                    }
+                                    let dmeta = if tdur > 0.5 { format_mmss(tdur.to_i64()) } else { "" }
+                                    up_rows.push(make_row(
+                                        tp,
+                                        if tliked { "♥" } else { "▸" },
+                                        lbl,
+                                        if tliked { TONE_URGENT } else { TONE_MAGENTA },
+                                        dmeta,
+                                        "",
+                                        "player-queue-play",
+                                        RowFlags { active: false, dim: false },
+                                    ))
+                                }
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+
+    let hist_rows: Vec<RowItem> = []
+    let scrobbles = append_history_section(s, mut hist_rows, 8u64)
+    if scrobbles > 0 && s.kpis.len() < 4u64 {
+        s.kpis.push(make_kpi("Scrobbles", format_commas(scrobbles), TONE_CYAN))
+    }
+
+    if up_rows.len() > 0u64 {
+        s.sections.push(make_section("Up Next", "${up_rows.len()} queued", TONE_MAGENTA, move up_rows))
+    }
+    if hist_rows.len() > 0u64 {
+        s.sections.push(make_section("Recent History", "${hist_rows.len()}", TONE_BLUE, move hist_rows))
+    }
+    if s.sections.len() == 0u64 {
+        let ctl_rows: Vec<RowItem> = [
+            make_row("toggle", if playing { "❚❚" } else { "▶" }, if playing { "Pause Playback" } else { "Resume Playback" }, TONE_MAGENTA, "", if playing { "Playing" } else { "Paused" }, "player-toggle", RowFlags { active: playing, dim: false }),
+            make_row("open", "󰎈", "Open Evoplayer TUI", TONE_GREEN, "Full library & EQ", "Open", "player-open", RowFlags { active: false, dim: false }),
+        ]
+        s.sections.push(make_section("Controls", "Evoplayer", TONE_MAGENTA, move ctl_rows))
+    }
+    s.status = "Space play · ←/→ seek · s/e/f mode · o player"
+}
+
+// ============================================================================
+// 3. EvoSync (`PANEL_EVOSYNC`)
+// ============================================================================
+
+pub fn section_title_at_flat(s: PanelState, idx: u64) -> str {
+    let rem = idx
+    for i in 0u64..s.sections.len() {
+        let n = s.sections[i].rows.len()
+        if rem < n {
+            return s.sections[i].title.clone()
+        }
+        rem -= n
+    }
+    ""
+}
+
+pub fn section_first_flat(s: PanelState, sec_idx: u64) -> Option<u64> {
+    if sec_idx >= s.sections.len() || s.sections[sec_idx].rows.len() == 0u64 {
+        return .None
+    }
+    let off: u64 = 0u64
+    for i in 0u64..sec_idx {
+        off += s.sections[i].rows.len()
+    }
+    .Some(off)
+}
+
+pub fn evosync_folder_meta(pair_local: str, folder_name: str, folder_path: str, moved: bool, home: str) -> str {
+    let clean_path = trim_trailing_slash(folder_path)
+    if clean_path.len() == 0u64 {
+        return ""
+    }
+    let clean_local = trim_trailing_slash(pair_local)
+    let expected = if clean_local.len() > 0u64 { "${clean_local}/${folder_name}" } else { "" }
+    let is_custom = moved || (expected.len() > 0u64 && clean_path != expected)
+    if !is_custom {
+        return ""
+    }
+    config.plain_text(shorten_home_path(clean_path, home), 48u64)
+}
+
+priv fn load_evosync(mut s: PanelState) needs { std.sys.Clock, std.sys.Process } {
+    let now_s = wall_now_sec()
+    clear_panel_slots(mut s)
+    s.meter_show = false
+    s.chart_primary = []
+    s.chart_secondary = []
+
+    if s.extra_str_a.len() > 0u64 {
+        s.subview_depth = 1u8
+        let pair_id = s.extra_str_a.clone()
+        let pair_lbl = if s.extra_str_b.len() > 0u64 { s.extra_str_b.clone() } else { pair_id.clone() }
+        let raw = capture("${s.paths.evoshell_root}/modules/evosync/bin/evosync-status", ["folders", pair_id.clone()], 65536u64, 3000u64)
+        let pair_local = ""
+
+        let rows: Vec<RowItem> = []
+        let synced_n: i64 = 0
+        let excl_n: i64 = 0
+        let trimmed = raw.trim_view()
+        if trimmed.len() > 0u64 {
+            let d_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
+            match d_opt {
+                .Some(d) => {
+                    let doc = d.root()
+                    if !doc.is_array() {
+                        pair_local = trim_trailing_slash(j_str(doc, "local"))
+                    }
+                    let arr_opt: Option<std.json.DocNode> = if doc.is_array() { .Some(doc) } else { doc.get("folders") }
+                    match arr_opt {
+                        .Some(arr) => {
+                            if arr.is_array() {
+                                let it = arr.elems()
+                                while it.next(arr) is .Some(f) {
+                                    let raw_name = j_str(f, "name")
+                                    let name = config.plain_text(raw_name, 44u64)
+                                    let included = j_bool(f, "included")
+                                    let moved = j_bool(f, "moved")
+                                    let fpath = j_str(f, "path")
+                                    if raw_name.len() > 0u64 {
+                                        if included { synced_n += 1 } else { excl_n += 1 }
+                                        let meta = evosync_folder_meta(pair_local, raw_name, fpath, moved, s.paths.home)
+                                        rows.push(make_row(
+                                            raw_name,
+                                            "",
+                                            name,
+                                            if included { TONE_GREEN } else { TONE_MUTED },
+                                            meta,
+                                            if included { "✓" } else { "○" },
+                                            "sync-folder",
+                                            RowFlags { active: included, dim: !included },
+                                        ))
+                                    }
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+        s.subtitle = ""
+        s.kpis.push(make_kpi("Pair", evotui.truncate_width(pair_lbl, 22u64), TONE_CYAN))
+        s.kpis.push(make_kpi("Synced", "${synced_n}", TONE_GREEN))
+        s.kpis.push(make_kpi("Excluded", "${excl_n}", TONE_MUTED))
+
+        let sec_title = evotui.truncate_width(pair_lbl, 26u64)
+        s.sections.push(make_section(sec_title, "", TONE_CYAN, move rows))
+        s.status = "Enter toggle folder · o open · Esc back"
+        return
+    }
+
+    s.subview_depth = 0u8
+    let raw = capture("${s.paths.evoshell_root}/modules/evosync/bin/evosync-status", [], 65536u64, 2500u64)
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 {
+        s.subtitle = "Offline"
+        s.kpis.push(make_kpi("State", "Offline", TONE_URGENT))
+        s.actions.push(make_action("sync-now", "Start Sync", "s", false, TONE_CYAN, "sync"))
+        s.status = "EvoSync daemon did not answer · s start · r refresh"
+        return
+    }
+    let d_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    let d = match d_opt {
+        .Some(doc_ok) => doc_ok,
+        .None => {
+            s.subtitle = "Offline"
+            s.error = "Invalid EvoSync status JSON"
+            return
+        },
+    }
+    let doc = d.root()
+    if !j_bool(doc, "ok") {
+        s.subtitle = "Offline"
+        let err = j_str(doc, "error")
+        s.error = if err.len() > 0u64 { err } else { "EvoSync reported an error" }
+        s.actions.push(make_action("sync-now", "Start Sync", "s", false, TONE_CYAN, "sync"))
+        return
+    }
+
+    let daemon_running = match doc.get("daemon") {
+        .Some(dn) => dn.as_bool() ?? true,
+        .None => true,
+    }
+    let first_err: str = match doc.get("errors") {
+        .Some(earr) => {
+            if earr.is_array() {
+                let eit = earr.elems()
+                match eit.next(earr) {
+                    .Some(en) => config.plain_text(en.as_str() ?? "", 96u64),
+                    .None => "",
+                }
+            } else {
+                ""
+            }
+        },
+        .None => "",
+    }
+    if first_err.len() > 0u64 {
+        s.error = first_err
+    }
+
+    let paused = j_bool(doc, "paused")
+    let status_txt = config.plain_text(j_str(doc, "status"), 20u64)
+    let synced_files = j_i64(doc, "syncedFiles")
+    let synced_bytes = j_i64(doc, "syncedBytes")
+    let xfer_rows: Vec<RowItem> = []
+    let xfer_pairs: Vec<str> = []
+    match doc.get("files") {
+        .Some(farr) => {
+            if farr.is_array() {
+                let fit = farr.elems()
+                while fit.next(farr) is .Some(fi) {
+                    let fname = config.plain_text(j_str(fi, "name"), 48u64)
+                    let dir = j_str(fi, "direction")
+                    let pair = config.plain_text(j_str(fi, "pair"), 32u64)
+                    let pct = j_i64(fi, "percent")
+                    let detail = config.plain_text(j_str(fi, "detail"), 16u64)
+                    let ic = if dir == "up" { "↑" } else if dir == "down" { "↓" } else { "⇄" }
+                    let bdg = if pct > 0 && pct <= 100 {
+                        "${pct}%"
+                    } else if detail.len() > 0u64 {
+                        detail
+                    } else {
+                        "syncing"
+                    }
+                    let btone = if dir == "down" { TONE_GREEN } else { TONE_YELLOW }
+                    if fname.len() > 0u64 {
+                        xfer_pairs.push(pair.clone())
+                        xfer_rows.push(make_row(
+                            if pair.len() > 0u64 { pair } else { fname.clone() },
+                            ic,
+                            fname,
+                            btone,
+                            "",
+                            bdg,
+                            "sync-open",
+                            RowFlags { active: true, dim: false },
+                        ))
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    let pending_n: i64 = xfer_rows.len().to_i64()
+    let last_at: i64 = match doc.get("recent") {
+        .Some(rarr) => {
+            if rarr.is_array() {
+                let rit = rarr.elems()
+                match rit.next(rarr) {
+                    .Some(first) => j_i64(first, "at"),
+                    .None => j_i64(doc, "generatedAt"),
+                }
+            } else {
+                j_i64(doc, "generatedAt")
+            }
+        },
+        .None => j_i64(doc, "generatedAt"),
+    }
+    let last_lbl = format_rel_ago(last_at, now_s)
+
+    s.extra_bool_a = paused
+    let state_lbl = if !daemon_running {
+        "Offline"
+    } else if paused {
+        "Paused"
+    } else if pending_n > 0 {
+        "Syncing"
+    } else if status_txt.len() > 0u64 {
+        status_txt
+    } else {
+        "Idle"
+    }
+    let state_tone = if !daemon_running || state_lbl == "Error" || state_lbl == "error" || s.error.len() > 0u64 {
+        TONE_URGENT
+    } else if paused || state_lbl == "Setup needed" {
+        TONE_YELLOW
+    } else if pending_n > 0 || state_lbl == "Syncing" || state_lbl == "syncing" {
+        TONE_CYAN
+    } else {
+        TONE_GREEN
+    }
+    s.subtitle = ""
+    if !daemon_running {
+        if s.error.len() == 0u64 {
+            s.error = "EvoSync daemon is not running"
+        }
+        s.actions.push(make_action("sync-now", "Start Sync", "s", false, TONE_CYAN, "sync"))
+    }
+
+    s.kpis.push(make_kpi("", state_lbl, state_tone))
+    if synced_bytes > 0 {
+        s.kpis.push(make_kpi("", format_bytes_human(synced_bytes), TONE_CYAN))
+    }
+    if synced_files > 0 {
+        s.kpis.push(make_kpi("Files", format_commas(synced_files), TONE_BLUE))
+    }
+    if pending_n > 0 {
+        s.kpis.push(make_kpi("Pending", "${pending_n}", TONE_YELLOW))
+    } else if last_lbl.len() > 0u64 {
+        s.kpis.push(make_kpi("Last", last_lbl, TONE_FG))
+    }
+
+    let xfer_used: Vec<bool> = Vec.with_capacity<bool>(xfer_rows.len())
+    for _ in 0u64..xfer_rows.len() {
+        xfer_used.push(false)
+    }
+
+    let acc_rows: Vec<RowItem> = []
+    match doc.get("accounts") {
+        .Some(arr) => {
+            if arr.is_array() {
+                let it = arr.elems()
+                while it.next(arr) is .Some(a) {
+                    let id = config.plain_text(j_str(a, "id"), 32u64)
+                    let email = config.plain_text(j_str(a, "email"), 40u64)
+                    let aname = config.plain_text(j_str(a, "name"), 32u64)
+                    let ap = j_bool(a, "paused")
+                    let astate = config.plain_text(j_str(a, "state"), 20u64)
+                    let lbl = if email.len() > 0u64 { email } else if aname.len() > 0u64 { aname } else { id.clone() }
+                    if id.len() > 0u64 {
+                        let acc_xfers: Vec<RowItem> = []
+                        for xi in 0u64..xfer_rows.len() {
+                            if !xfer_used[xi] && xfer_pairs[xi] == id {
+                                acc_xfers.push(xfer_rows[xi].clone())
+                                xfer_used[xi] = true
+                            }
+                        }
+                        let bdg = if ap {
+                            "Paused"
+                        } else if acc_xfers.len() > 0u64 {
+                            ""
+                        } else if astate == "syncing" {
+                            "Syncing"
+                        } else if astate == "needs sign-in" {
+                            "Sign in"
+                        } else if astate == "error" || astate == "Error" {
+                            "Error"
+                        } else if !daemon_running {
+                            "Offline"
+                        } else {
+                            "✓"
+                        }
+                        let btone = if ap {
+                            TONE_YELLOW
+                        } else if acc_xfers.len() > 0u64 {
+                            TONE_YELLOW
+                        } else if astate == "syncing" {
+                            TONE_CYAN
+                        } else if astate == "needs sign-in" || astate == "error" || astate == "Error" || !daemon_running {
+                            TONE_URGENT
+                        } else {
+                            TONE_GREEN
+                        }
+                        acc_rows.push(make_row(
+                            id,
+                            "",
+                            lbl,
+                            btone,
+                            "",
+                            bdg,
+                            "sync-account",
+                            RowFlags { active: !ap, dim: ap },
+                        ))
+                        for ax in acc_xfers {
+                            acc_rows.push(ax.clone())
+                        }
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+
+    for xi in 0u64..xfer_rows.len() {
+        if !xfer_used[xi] {
+            acc_rows.push(xfer_rows[xi].clone())
+        }
+    }
+    if acc_rows.len() > 0u64 {
+        s.sections.push(make_section("Accounts", "", TONE_BLUE, move acc_rows))
+    }
+    s.status = "Enter folders · p pause · o open · d Drive"
+}
+
+// ============================================================================
+// 5. Watch (`PANEL_WATCH`) — real `/mnt/external/Videos` cache (`~/.cache/evo-watch/library.json`)
+// ============================================================================
+
+priv fn trigger_watch_cache_refresh(_evoshell_root: str, home: str) needs { std.sys.Process } {
+    let cache_dir = "${home}/.cache/evo-watch"
+    let bin = "${home}/.local/bin/evocollect"
+    proc.spawn_detached("/usr/bin/bash", [
+        "-c",
+        "mkdir -p \"$1\" && \"$2\" watch list > \"$1/library.json.tmp\" && mv -f \"$1/library.json.tmp\" \"$1/library.json\"",
+        "_",
+        cache_dir,
+        bin,
+    ])
+}
+
+priv fn count_show_episodes(show_node: std.json.DocNode) -> (i64, i64) {
+    let seasons_n: i64 = 0
+    let eps_n: i64 = 0
+    let direct_eps: i64 = 0
+    match show_node.get("entries") {
+        .Some(earr) => {
+            if earr.is_array() {
+                let eit = earr.elems()
+                while eit.next(earr) is .Some(ent) {
+                    let kind = j_str(ent, "kind")
+                    if kind == "file" {
+                        direct_eps += 1
+                        eps_n += 1
+                    } else {
+                        seasons_n += 1
+                        match ent.get("entries") {
+                            .Some(eparr) => {
+                                if eparr.is_array() {
+                                    let epit = eparr.elems()
+                                    while epit.next(eparr) is .Some(_) { eps_n += 1 }
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    if direct_eps > 0 { seasons_n += 1 }
+    (seasons_n, eps_n)
+}

@@ -1,0 +1,100 @@
+namespace evotheme
+
+
+pub fn apply_photocraft_theme(theme_path: str, theme_name: str, home: str) needs { std.sys.Fs, sys.SysHost } {
+    let cfg_dir = "${home}/.config/photocraft"
+    if !sys.is_regular_file(sys.stat_meta("/usr/bin/photocraft", true)) && !sys.is_dir(sys.stat_meta(cfg_dir, true)) {
+        return
+    }
+    let toml_txt = read_text_opt("${theme_path}/colors.toml") ?? ""
+    if toml_txt.len() == 0u64 { return }
+
+    let resolved_name = if theme_name.len() > 0u64 {
+        theme_name
+    } else {
+        (read_text_opt("${theme_path}/.theme-name") ?? "").trim_view().to_owned()
+    }
+
+    // 1. Write user theme to the Craft suite library (watched live by craft-theme-watch)
+    let lib_path = "${home}/.config/ArtCraft/themes/library/evoshell.active.json"
+    let theme_json = build_photocraft_theme_json(toml_txt, resolved_name)
+    let prev_json = read_text_opt(lib_path) ?? ""
+    if prev_json != theme_json {
+        let _ = atomic_write_text(lib_path, theme_json, 420u32)
+    }
+
+    // 2. Select evoshell.active for PhotoCraft only via its own config.toml
+    //    (leaving ~/.config/ArtCraft/themes/selection.json untouched so WordCraft/VectorCraft stay unaffected)
+    let cfg_path = "${cfg_dir}/config.toml"
+    if read_text_opt(cfg_path) is .Some(prev_cfg) {
+        let c = parse_colors_toml(toml_txt)
+        let bg = canonical_hex6(color_need(c, "background", "#1e1e2e"))
+        let mode_str = if is_light_bg(bg) { "\"light\"" } else { "\"dark\"" }
+        let updates: Vec<(str, str)> = [
+            ("appearanceMode", mode_str),
+            ("darkTheme", "\"evoshell.active\""),
+            ("lightTheme", "\"evoshell.active\""),
+        ]
+        let next_cfg = toml_section_set_text(prev_cfg, "interface", updates)
+        if next_cfg != prev_cfg {
+            let _ = atomic_write_text(cfg_path, next_cfg, 384u32)
+        }
+    }
+}
+
+pub fn activate_gtk_and_icons(theme_name: str, theme_dir: str, paths: config.Paths) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, sys.SysHost } {
+    let home = paths.home
+    // 1. Activate icons via existing evo-theme-icons (handles Adwaita cache build on miss)
+    if theme_name.len() > 0u64 {
+        let icon_script = "${paths.evoshell_root}/bin/evo-theme-icons"
+        if sys.is_regular_file(sys.stat_meta(icon_script, true)) {
+            let _ = capture_cmd(icon_script, ["activate", theme_name.clone()], 4096u64, 15000u64)
+        }
+    }
+    // 2. Refresh duotone dock icons via native Blood evocollect
+    let col_bin = "${home}/.local/bin/evocollect"
+    if sys.is_regular_file(sys.stat_meta(col_bin, true)) {
+        proc.spawn_detached(col_bin, ["dock-icons"])
+    }
+    // 3. Determine icon theme name
+    let evo_icon = std.sys.Env.var("EVO_ICON_THEME") ?? "evo-current"
+    let icon_theme = if theme_name.len() > 0u64 && sys.stat_meta("${home}/.local/share/icons/evo-${theme_name}", true).ok {
+        "evo-${theme_name}"
+    } else {
+        evo_icon
+    }
+    let gtk3_ini = "${home}/.config/gtk-3.0/settings.ini"
+    let gtk4_ini = "${home}/.config/gtk-4.0/settings.ini"
+    ini_set(gtk3_ini, "gtk-theme-name", "current")
+    ini_set(gtk4_ini, "gtk-theme-name", "current")
+    ini_set(gtk3_ini, "gtk-icon-theme-name", icon_theme)
+    ini_set(gtk4_ini, "gtk-icon-theme-name", icon_theme)
+
+    let cur_gtk4 = "${theme_dir}/current/gtk-4.0"
+    if sys.is_dir(sys.stat_meta(cur_gtk4, true)) {
+        let _ = try { std.sys.Fs.make_dir_all("${home}/.config/gtk-4.0")?; true } catch { std.sys.IoError { .. } => false }
+        let _ = sys.symlink_atomic("${cur_gtk4}/gtk.css", "${home}/.config/gtk-4.0/gtk.css")
+        if sys.is_regular_file(sys.stat_meta("${cur_gtk4}/gtk-dark.css", true)) {
+            let _ = sys.symlink_atomic("${cur_gtk4}/gtk-dark.css", "${home}/.config/gtk-4.0/gtk-dark.css")
+        }
+        if sys.is_dir(sys.stat_meta("${cur_gtk4}/assets", true)) {
+            let _ = sys.symlink_atomic("${cur_gtk4}/assets", "${home}/.config/gtk-4.0/assets")
+        }
+    }
+
+    // 4. Sync dark/light portal scheme + force GTK reload via gsettings
+    let toml_txt = read_text_opt("${theme_dir}/current/colors.toml") ?? ""
+    let light = if toml_txt.len() > 0u64 {
+        let c = parse_colors_toml(toml_txt)
+        is_light_bg(color_need(c, "background", "#1e1e2e"))
+    } else { false }
+    let scheme = if light { "prefer-light" } else { "prefer-dark" }
+    let prefer = if light { "0" } else { "1" }
+    ini_set(gtk3_ini, "gtk-application-prefer-dark-theme", prefer)
+    ini_set(gtk4_ini, "gtk-application-prefer-dark-theme", prefer)
+
+    let _ = capture_cmd("gsettings", ["set", "org.gnome.desktop.interface", "gtk-theme", ""], 256u64, 1500u64)
+    std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+    let _ = capture_cmd("gsettings", ["set", "org.gnome.desktop.interface", "gtk-theme", "current"], 256u64, 1500u64)
+    let _ = capture_cmd("gsettings", ["set", "org.gnome.desktop.interface", "color-scheme", scheme], 256u64, 1500u64)
+}

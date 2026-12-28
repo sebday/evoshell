@@ -1,0 +1,384 @@
+namespace evoplayer
+
+
+pub fn run_tui() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    sys.SysHost,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    std.os.Libc,
+    std.os.ExitCleanup,
+} {
+        std.sys.Process.ignore_sigpipe()
+        let socket_path = load_socket_path()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let mut_state = blank_model(socket_path)
+        mut_state.home = home.clone()
+        mut_state.pal = evotui.load_live_palette(home)
+        mut_state.kitty = want_kitty()
+
+        let boot = call_daemon(mut_state.socket, "state.get", std.json.Value.Null)
+        if boot.ok {
+            apply_state(mut mut_state, boot.data)
+            sync_track_waveform(mut mut_state)
+        } else {
+            mut_state.error = boot.error.clone()
+        }
+        refresh_counts(mut mut_state)
+        load_view(mut mut_state)
+        warm_visible_art(mut mut_state)
+
+        let config = tui.RunConfig {
+            alt_screen: true,
+            mouse: true,
+            kitty: true,
+            probes: true,
+            tick_ms: 80u64,
+            title: "Evoplayer",
+            init_cap: 512u64,
+        }
+        let h = tui.open_host(config)
+        if !h.is_tty() {
+            std.sys.Stdio.eprintln("evoplayer: need a terminal")
+            let _ = terminal.Host.close(move h)
+            return 1u8
+        }
+
+        let ws = h.size()
+        let cols = if ws.ws_col > 0u16 { ws.ws_col } else { 80u16 }
+        let rows = if ws.ws_row > 0u16 { ws.ws_row } else { 24u16 }
+        let caps = terminal.caps_from_env()
+        let mode = if mut_state.pal.is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+        let rt = tui.Runtime.new<Msg>(cols, rows, mode, caps, config)
+        rt.set_ground_follow(false)
+        rt.set_theme(evotui.to_tui_theme(mut_state.pal, caps.color))
+        rt.set_title("Evoplayer")
+        rt.note_host_size(ws)
+        sync_layout_metrics(mut mut_state, cols, rows)
+
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let theme_watcher = evotui.ThemeWatcher.open(home)
+
+        let scratch_vec: Vec<u8> = Vec.with_capacity<u8>(4096u64)
+        for si in 0u64..4096u64 {
+            scratch_vec.push(0u8)
+        }
+        let empty_bytes: Vec<u8> = []
+        let events = Vec.with_capacity<terminal.Event>(32u64)
+
+        let stream = ipc.Stream.connect(mut_state.socket, mut_state.state == PlayState.Playing)
+        let now0 = h.now()
+        let last_reconnect_ns = now0
+        let next_theme_ns = now0 + THEME_POLL_NS
+        let next_job_ns = now0 + 500_000_000u64
+        let quit = false
+        let need_render = true
+
+        while !quit && h.is_tty() {
+            let now_loop = h.now()
+            if mut_state.status_msg.len() > 0u64 && mut_state.status_until_ns > 0u64 && now_loop >= mut_state.status_until_ns {
+                mut_state.status_msg = ""
+                mut_state.status_until_ns = 0u64
+                need_render = true
+            }
+            if mut_state.job_status == "running" && now_loop >= next_job_ns {
+                next_job_ns = now_loop + 500_000_000u64
+                if poll_settings_job(mut mut_state) {
+                    if mut_state.status_msg.len() > 0u64 {
+                        mut_state.status_until_ns = now_loop + STATUS_TOAST_NS
+                    }
+                    need_render = true
+                }
+            }
+            let refreshed = refresh_player(mut mut_state, move stream, now_loop, mut last_reconnect_ns)
+            stream = refreshed.0
+            if refreshed.1 {
+                need_render = true
+            }
+
+            if need_render || rt.is_dirty() {
+                if rt.is_dirty() {
+                    mut_state.art_dirty = true
+                }
+                warm_visible_art(mut mut_state)
+                sync_layout_metrics(mut mut_state, rt.cols, rt.rows)
+                let now_draw = h.now()
+                let _ = rt.render_with_canvas(
+                    now_draw,
+                    { mut v => draw_tui(mut_state, mut v) },
+                    { decl, laid, mut grid => paint_all_canvases(decl, laid, mut grid, mut_state) },
+                )
+                let _ = h.apply(mut rt.modes)
+                if !rt.flush(mut h) {
+                    break
+                }
+                if mut_state.pending_clip.len() > 0u64 {
+                    let seq = terminal.clip_seq(mut_state.pending_clip)
+                    let _ = h.write(std.bytes.of_str(seq).view_of())
+                    mut_state.pending_clip = ""
+                }
+                place_visible_art(mut mut_state, rt, mut h)
+                need_render = false
+            }
+
+            let now_wait = h.now()
+            let poll_step = if mut_state.state == PlayState.Playing { ACTIVE_POLL_NS } else { IDLE_POLL_NS }
+            let app_deadline = if !theme_watcher.is_open() {
+                min_u64(now_wait + poll_step, next_theme_ns)
+            } else {
+                now_wait + poll_step
+            }
+            if mut_state.status_msg.len() > 0u64 && mut_state.status_until_ns > 0u64 {
+                app_deadline = min_u64(app_deadline, mut_state.status_until_ns)
+            }
+            let target_deadline = rt.keys.wait_deadline(app_deadline)
+            let wait_ns: i64 = if target_deadline > now_wait {
+                let d = target_deadline - now_wait
+                if d > IDLE_POLL_NS { IDLE_POLL_NS.to_i64() } else { d.to_i64() }
+            } else {
+                0
+            }
+
+            let wait_rc = wake.wait_host(mut h, theme_watcher.raw_fd(), wait_ns)
+            let wake_now = h.now()
+            if wait_rc == -std.os.EINTR {
+                continue
+            }
+            if wait_rc < 0i32 {
+                break
+            }
+
+            if (wait_rc & terminal.WAIT_EXTRA) != 0i32 {
+                if theme_watcher.poll_reload(mut_state.pal) is .Some(fresh_pal) {
+                    mut_state.pal = fresh_pal
+                    mut_state.overlay_sent = false
+                    mut_state.art_dirty = true
+                    sync_runtime_theme(mut rt, mut_state.pal)
+                    need_render = true
+                }
+            }
+
+            if (wait_rc & terminal.WAIT_RESIZE) != 0i32 || (wait_rc & terminal.WAIT_RESUMED) != 0i32 {
+                let next_ws = h.size()
+                rt.note_host_size(next_ws)
+                if next_ws.ws_col > 0u16 && next_ws.ws_row > 0u16 {
+                    sync_layout_metrics(mut mut_state, next_ws.ws_col, next_ws.ws_row)
+                }
+                if (wait_rc & terminal.WAIT_RESUMED) != 0i32 {
+                    rt.enc.note_resume()
+                    terminal.redraw(mut rt.grid, mut rt.enc)
+                }
+                mut_state.art_dirty = true
+                rt.mark_dirty()
+                need_render = true
+            }
+
+            events.clear()
+            if (wait_rc & terminal.WAIT_INPUT) != 0i32 {
+                let dst = scratch_vec.items.slice_mut(0u64, 4096u64)
+                let n = h.read(wake_now, mut dst)
+                if n < 0 {
+                    break
+                }
+                if n > 0 {
+                    let got = scratch_vec.items.slice_mut(0u64, n.to_u64())
+                    rt.step_host_bytes(got, h.last_read_was_report(), wake_now, mut events)
+                }
+            } else if rt.keys.deadline != 0u64 && wake_now >= rt.keys.deadline {
+                rt.step_bytes(empty_bytes.view_of(), wake_now, mut events)
+            }
+
+            loop (ei: u64 = 0u64) {
+                if ei >= events.len() {
+                    break
+                }
+                let ev = events[ei]
+                match ev {
+                    .Resize { cols: rc, rows: rr, .. } => {
+                        if rc > 0u32 && rr > 0u32 {
+                            rt.resize(rc.to_u16(), rr.to_u16())
+                            sync_layout_metrics(mut mut_state, rc.to_u16(), rr.to_u16())
+                            mut_state.art_dirty = true
+                            rt.mark_dirty()
+                            need_render = true
+                        }
+                    },
+                    .Paste { span } => {
+                        let off = span.off.to_u64()
+                        let slen = span.len.to_u64()
+                        let rx = rt.rx.view_of()
+                        if off <= rx.len() && slen <= rx.len() - off {
+                            let pasted = std.text.from_utf8_lossy(rx[off..off + slen])
+                            if apply_pasted_text(mut mut_state, pasted) {
+                                need_render = true
+                            }
+                        }
+                    },
+                    .Key { .. } => {
+                        let prev_status = mut_state.status_msg.clone()
+                        let modal_open = mut_state.search_focus || mut_state.tag_open || mut_state.help_open
+                        if map_terminal_event(mut_state, ev) is .Some(kmsg) {
+                            let act = handle_msg(mut mut_state, move kmsg)
+                            if act is .Quit { quit = true }
+                            if act is .Redraw { need_render = true }
+                        } else if !modal_open {
+                            if rt.route_event(ev) is .Some(ix) {
+                                if rt.msg_at(ix) is .Some(rmsg) {
+                                    let act = handle_msg(mut mut_state, move rmsg)
+                                    if act is .Quit { quit = true }
+                                    if act is .Redraw { need_render = true }
+                                }
+                            }
+                        }
+                        if mut_state.status_msg.len() > 0u64 && mut_state.status_msg != prev_status {
+                            mut_state.status_until_ns = wake_now + STATUS_TOAST_NS
+                        }
+                    },
+                    .Mouse { kind: mk, button: btn, col: mc, row: mr, .. } => {
+                        mut_state.now_ns = wake_now
+                        let prev_status = mut_state.status_msg.clone()
+                        let tag_mouse_handled = false
+                        if mut_state.tag_open {
+                            if mk == terminal.MOUSE_PRESS && btn == 0u8 {
+                                if hit_tag_field_pos(rt.view.decl, rt.laid, mut_state, mc.to_i16(), mr.to_i16()) is .Some((f, pos)) {
+                                    let is_dbl = mut_state.tag_last_click_field == f
+                                        && mut_state.tag_last_click_ns > 0u64
+                                        && wake_now >= mut_state.tag_last_click_ns
+                                        && (wake_now - mut_state.tag_last_click_ns) <= 400_000_000u64
+                                    mut_state.tag_field = f
+                                    mut_state.tag_last_click_field = f
+                                    mut_state.tag_last_click_ns = wake_now
+                                    if is_dbl {
+                                        let _ = tag_select_all(mut mut_state)
+                                        mut_state.tag_dragging = false
+                                        let sel = tag_selected_text(mut_state)
+                                        if sel.len() > 0u64 {
+                                            mut_state.pending_clip = sel
+                                            mut_state.status_msg = "✓ Copied"
+                                        }
+                                    } else {
+                                        mut_state.tag_cursor = pos
+                                        mut_state.tag_sel_anchor = pos
+                                        mut_state.tag_dragging = true
+                                    }
+                                    need_render = true
+                                    tag_mouse_handled = true
+                                }
+                            } else if mk == terminal.MOUSE_DRAG && mut_state.tag_dragging {
+                                if drag_tag_field_pos(rt.view.decl, rt.laid, mut_state, mc.to_i16()) is .Some(pos) {
+                                    if pos != mut_state.tag_cursor {
+                                        mut_state.tag_cursor = pos
+                                        need_render = true
+                                    }
+                                }
+                                tag_mouse_handled = true
+                            } else if mk == terminal.MOUSE_RELEASE && mut_state.tag_dragging {
+                                mut_state.tag_dragging = false
+                                let sel = tag_selected_text(mut_state)
+                                if sel.len() > 0u64 {
+                                    mut_state.pending_clip = sel
+                                    mut_state.status_msg = "✓ Copied"
+                                    need_render = true
+                                }
+                                tag_mouse_handled = true
+                            }
+                        }
+                        if !tag_mouse_handled {
+                            if !mut_state.help_open && !mut_state.tag_open && !mut_state.search_focus && (mk == terminal.MOUSE_SCROLL_UP || mk == terminal.MOUSE_SCROLL_DOWN) {
+                                if mut_state.view == ViewTab.Settings && !is_search_active(mut_state) {
+                                    if hit_eq_fader_index(rt.view.decl, rt.laid, mc.to_i16(), mr.to_i16()) is .Some(fi) {
+                                        mut_state.eq_sel = fi
+                                        let delta = if mk == terminal.MOUSE_SCROLL_UP { 1 } else { -1 }
+                                        let act = handle_msg(mut mut_state, Msg.EqStepFader { delta })
+                                        if act is .Redraw { need_render = true }
+                                    }
+                                } else if map_terminal_event(mut_state, ev) is .Some(mmsg) {
+                                    let act = handle_msg(mut mut_state, move mmsg)
+                                    if act is .Redraw { need_render = true }
+                                }
+                            }
+                            if rt.route_event(ev) is .Some(ix) {
+                                if rt.msg_at(ix) is .Some(cmsg) {
+                                    let act = handle_msg(mut mut_state, move cmsg)
+                                    if act is .Quit { quit = true }
+                                    if act is .Redraw { need_render = true }
+                                }
+                            } else if !mut_state.help_open && !mut_state.tag_open && !mut_state.search_focus && mk == terminal.MOUSE_PRESS && btn == 2u8 {
+                                if hit_track_row_index(rt.view.decl, rt.laid, mut_state, mc.to_i16(), mr.to_i16()) is .Some(row_idx) {
+                                    let act = handle_msg(mut mut_state, Msg.OpenTagEditor { index: row_idx })
+                                    if act is .Redraw { need_render = true }
+                                }
+                            } else if !mut_state.help_open && !mut_state.tag_open && !mut_state.search_focus && mk == terminal.MOUSE_PRESS && btn == 0u8 {
+                                if mut_state.view == ViewTab.Settings && !is_search_active(mut_state) && hit_eq_fader(rt.view.decl, rt.laid, mc.to_i16(), mr.to_i16()) is .Some(emsg) {
+                                    let act = handle_msg(mut mut_state, move emsg)
+                                    if act is .Redraw { need_render = true }
+                                } else if hit_vol_bar(rt.view.decl, rt.laid, mc.to_i16(), mr.to_i16()) is .Some(vmsg) {
+                                    let act = handle_msg(mut mut_state, move vmsg)
+                                    if act is .Redraw { need_render = true }
+                                } else if hit_wave_seek(rt.view.decl, rt.laid, mut_state, mc.to_i16(), mr.to_i16()) is .Some(smsg) {
+                                    let act = handle_msg(mut mut_state, move smsg)
+                                    if act is .Redraw { need_render = true }
+                                } else if hit_fieldset_msg(rt.view.decl, rt.laid, mut_state, mc.to_i16(), mr.to_i16()) is .Some(fmsg) {
+                                    let act = handle_msg(mut mut_state, move fmsg)
+                                    if act is .Quit { quit = true }
+                                    if act is .Redraw { need_render = true }
+                                }
+                            }
+                        }
+                        if mut_state.status_msg.len() > 0u64 && mut_state.status_msg != prev_status {
+                            mut_state.status_until_ns = wake_now + STATUS_TOAST_NS
+                        }
+                    },
+                    _ => {
+                        if rt.route_event(ev) is .Some(ix) {
+                            if rt.msg_at(ix) is .Some(omsg) {
+                                let act = handle_msg(mut mut_state, move omsg)
+                                if act is .Quit { quit = true }
+                                if act is .Redraw { need_render = true }
+                            }
+                        }
+                    },
+                }
+                if quit {
+                    break
+                }
+                continue(ei + 1u64)
+            }
+            rt.compact_rx()
+
+            let tick_now = h.now()
+            if !theme_watcher.is_open() && tick_now >= next_theme_ns {
+                next_theme_ns = tick_now + THEME_POLL_NS
+                let fresh_pal = evotui.load_live_palette(mut_state.home)
+                if mut_state.pal != fresh_pal {
+                    mut_state.pal = fresh_pal
+                    sync_runtime_theme(mut rt, mut_state.pal)
+                    mut_state.overlay_sent = false
+                    mut_state.art_dirty = true
+                    need_render = true
+                }
+            }
+        }
+
+        theme_watcher.close()
+        if mut_state.kitty {
+            let _ = h.write(std.bytes.of_str(kitty_clear_all()).view_of())
+        }
+        ipc.Stream.close(move stream)
+        let _ = terminal.Host.close(move h)
+        0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, sys.SysHost } {
+        run_tui()
+    }
+}

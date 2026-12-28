@@ -67,7 +67,7 @@ bindd("XF86AudioPrev", "Previous media track", hl.dsp.exec_cmd(lib .. "/evo-medi
 bindd("XF86MonBrightnessUp", "Brightness up", hl.dsp.exec_cmd("brightnessctl set +5%"), { locked = true, repeating = true })
 bindd("XF86MonBrightnessDown", "Brightness down", hl.dsp.exec_cmd("brightnessctl set 5%-"), { locked = true, repeating = true })
 bindd("XF86PowerOff", "Power menu", hl.dsp.exec_cmd(shell_ipc .. " shell toggle evo.power"), { locked = true })
-bindd("PRINT", "Screenshot", hl.dsp.exec_cmd("omasnap"))
+bindd("PRINT", "Screenshot", hl.dsp.exec_cmd("evosnap"))
 -- Lid close locks even when logind ignores the switch, such as while docked.
 -- Suspend still belongs to logind; the lock service locks again before sleep.
 bindd("switch:on:Lid Switch", "Lock on lid close", hl.dsp.exec_cmd(evo .. " system lock"), { locked = true })
@@ -117,7 +117,7 @@ if window_mode then
 	bindd("SUPER + V", "Clipboard", hl.dsp.exec_cmd(shell_ipc .. " shell toggle evo.sys.clipboard"))
 	bindd("SUPER + Home", "Theme picker", hl.dsp.exec_cmd(shell_ipc .. " shell toggle evo.sys.runner '{\"view\":\"themes\"}'"))
 
-	bindd("SUPER + SHIFT + S", "Screenshot", hl.dsp.exec_cmd("omasnap"))
+	bindd("SUPER + SHIFT + S", "Screenshot", hl.dsp.exec_cmd("evosnap"))
 
 	bindd("SUPER + E", "Files (Yazi)", hl.dsp.exec_cmd(terminal .. " --gtk-single-instance=false --title=Yazi -e yazi"))
 	bindd("SUPER + Return", "Terminal", hl.dsp.exec_cmd(terminal))

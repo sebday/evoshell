@@ -1,0 +1,483 @@
+namespace evodash
+
+
+pub fn shopify_cache_path(p: config.Paths, api_url: str) -> str {
+    let slug = ""
+    for i in 0u64..api_url.len() {
+        let b = api_url.byte(i)
+        if b == 47u8 || b == 58u8 || b == 64u8 || b == 126u8 || b == 32u8 || b >= 128u8 {
+            slug.push_byte(95u8)
+        } else {
+            slug.push_byte(b)
+        }
+    }
+    "${p.cache_dir}/shopify/bar/shopify-${slug}-dashboard.json"
+}
+
+priv fn read_optional(path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.len() == 0u64 {
+        return .None
+    }
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn empty_state(move pal: evotui.TuiPalette) -> DashTuiState {
+    DashTuiState {
+        paths: config.Paths {
+            home: "",
+            evoshell_root: "",
+            config_dir: "",
+            state_dir: "",
+            cache_dir: "",
+            theme_dir: "",
+        },
+        cfg: config.default_shopify(),
+        monitor_url: "",
+        pal,
+        shopify: ShopifySnapshot { stores: [], error: "" },
+        monitor: MonitorSnapshot {
+            ok: false,
+            error: "Monitor unavailable",
+            apps_pill: "",
+            scraping_pill: "",
+            apps: [],
+            scraping: [],
+        },
+        cloudflare: CloudflareSnapshot {
+            ok: false,
+            account_id: "",
+            zones: 0,
+            zone_requests: 0,
+            worker_requests: 0,
+            worker_errors: 0,
+            r2_bytes: 0,
+            r2_objects: 0,
+            d1_reads: 0,
+            kv_ops: 0,
+            ai_neurons: 0,
+            ai_free_neurons: 10000,
+            spend_usd: 0.0,
+            workers: 0,
+            pages: 0,
+            buckets: 0,
+            databases: 0,
+            namespaces: 0,
+            queues: 0,
+            daily_bars: [],
+            daily_dates: [],
+            worker_hours: [],
+            page_hours: [],
+            r2_op_hours: [],
+            d1_read_hours: [],
+            kv_hours: [],
+            neurons_card: make_neurons_card(false, "", 0, 10000),
+        },
+        usage: UsageSnapshot {
+            ok: false,
+            tokens_total: 0,
+            cursor_left_pct: -1,
+            grok_days_left: -1,
+            usage_period_end: "",
+            gemini_week_pct: -1,
+            gemini_week_reset: "",
+            gemini_5h_pct: -1,
+            gemini_5h_reset: "",
+            claude_week_pct: -1,
+            claude_week_reset: "",
+            claude_5h_pct: -1,
+            claude_5h_reset: "",
+            daily_bars: [],
+            daily_dates: [],
+        },
+        raw_shop: "",
+        raw_mon: "",
+        raw_cf: "",
+        raw_usage: "",
+        focused_section: SECTION_STORE_0,
+        store_offset: 0u8,
+        prev_store_offset: 0u8,
+        solo_store: UNFOCUSED_STORE,
+        scroll_y: 0u32,
+        refreshing: false,
+        help_open: false,
+        status_text: "cached",
+        now_ns: 0,
+        last_refresh_ns: 0,
+    }
+}
+
+priv fn sec_j_str(node: std.json.DocNode, key: str) -> str {
+    match node.get(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn sec_j_i64(node: std.json.DocNode, key: str) -> i64 {
+    match node.get(key) {
+        .Some(v) => match v.as_i64() {
+            .Some(n) => n,
+            .None => match v.as_f64() {
+                .Some(f) => if std.f64.is_finite(f) { f.to_i64() } else { 0 },
+                .None => 0,
+            },
+        },
+        .None => 0,
+    }
+}
+
+priv fn sec_j_bool(node: std.json.DocNode, key: str) -> bool {
+    match node.get(key) {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+priv fn sec_month_short(m: i64) -> str {
+    match m {
+        1 => "Jan", 2 => "Feb", 3 => "Mar", 4 => "Apr", 5 => "May", 6 => "Jun",
+        7 => "Jul", 8 => "Aug", 9 => "Sep", 10 => "Oct", 11 => "Nov", 12 => "Dec",
+        _ => "",
+    }
+}
+
+priv fn format_sec_checked_short(iso: str) -> str {
+    if iso.len() < 16u64 { return "" }
+    if iso.byte(4u64) != 45u8 || iso.byte(7u64) != 45u8 { return "" }
+    let m_a = iso.floor_char_boundary(5u64)
+    let m_b = iso.floor_char_boundary(7u64)
+    let d_a = iso.floor_char_boundary(8u64)
+    let d_b = iso.floor_char_boundary(10u64)
+    let hm_a = iso.floor_char_boundary(11u64)
+    let hm_b = iso.floor_char_boundary(16u64)
+    let m_s: view str = iso[m_a..m_b]
+    let d_s: view str = iso[d_a..d_b]
+    let hm_s: view str = iso[hm_a..hm_b]
+    let m = (try std.num.parse_i64(m_s.to_owned())).ok() ?? 0
+    let d = (try std.num.parse_i64(d_s.to_owned())).ok() ?? 0
+    let mon = sec_month_short(m)
+    if mon.len() > 0u64 && d > 0 {
+        "${mon} ${d} ${hm_s.to_owned()}"
+    } else {
+        hm_s.to_owned()
+    }
+}
+
+pub fn parse_security_snapshot(raw: str) -> SecuritySnapshot {
+    let empty = empty_security_snapshot()
+    let trimmed = std.text.trim_view(raw)
+    if trimmed.len() == 0u64 {
+        return empty
+    }
+    let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(doc_w) = d_opt else { return empty }
+    let doc = doc_w.root()
+    if !doc.is_object() { return empty }
+
+    let attacks = sec_j_i64(doc, "attacks24h")
+    let gen_at = format_sec_checked_short(sec_j_str(doc, "generatedAt"))
+    let raw_url = config.sanitize_https_url(sec_j_str(doc, "reportUrl"))
+    let report_url = if raw_url.len() > 0u64 { raw_url } else { DEFAULT_SECMON_URL }
+
+    let low_c: i64 = 0
+    let med_c: i64 = 0
+    let sev_c: i64 = 0
+    if doc.get("counts") is .Some(c) {
+        low_c = sec_j_i64(c, "low")
+        med_c = sec_j_i64(c, "medium")
+        sev_c = sec_j_i64(c, "high") + sec_j_i64(c, "critical")
+    }
+
+    let has_net = false
+    let net_on: i64 = 0
+    let net_tot: i64 = 0
+    if doc.get("network") is .Some(net) {
+        if net.get("summary") is .Some(sm) {
+            has_net = true
+            net_on = sec_j_i64(sm, "online")
+            net_tot = sec_j_i64(sm, "total")
+        }
+    }
+
+    let has_audit = false
+    let audit_ok = true
+    let audit_fc: i64 = 0
+    let audit_at = ""
+    if doc.get("audit") is .Some(au) {
+        has_audit = true
+        audit_ok = sec_j_bool(au, "ok")
+        audit_fc = sec_j_i64(au, "findingCount")
+        audit_at = format_sec_checked_short(sec_j_str(au, "auditedAt"))
+    }
+
+    let hosts: i64 = 0
+    if doc.get("targets") is .Some(tarr) {
+        if tarr.is_array() {
+            let it = tarr.elems()
+            while it.next(tarr) is .Some(t) {
+                if sec_j_str(t, "name").len() > 0u64 { hosts += 1 }
+            }
+        }
+    }
+    if doc.get("apps") is .Some(apps) {
+        if apps.get("hosts") is .Some(harr) {
+            if harr.is_array() {
+                let it = harr.elems()
+                while it.next(harr) is .Some(h) {
+                    if sec_j_str(h, "name").len() > 0u64 { hosts += 1 }
+                }
+            }
+        }
+    }
+
+    let checked = if gen_at.len() > 0u64 { gen_at } else { audit_at }
+    SecuritySnapshot {
+        ok: true,
+        report_url,
+        severe: if sev_c < 0 { 0 } else { sev_c },
+        warn: if med_c < 0 { 0 } else { med_c },
+        low: if low_c < 0 { 0 } else { low_c },
+        attacks_24h: if attacks < 0 { 0 } else { attacks },
+        hosts,
+        has_net,
+        net_online: if net_on < 0 { 0 } else { net_on },
+        net_total: if net_tot < 0 { 0 } else { net_tot },
+        has_audit,
+        audit_ok,
+        audit_findings: if audit_fc < 0 { 0 } else { audit_fc },
+        checked,
+    }
+}
+
+pub fn load_cached_state(move p: config.Paths, move cfg: config.ShopifyConfig) -> DashTuiState needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let pal = evotui.load_live_palette_dirs(p.theme_dir, p.state_dir)
+    let now_ns = std.sys.Clock.wall().ns
+    let s = empty_state(move pal)
+    s.paths = move p
+    s.cfg = move cfg
+    s.now_ns = now_ns
+
+    let mon_url = config.load_monitor_url()
+    let shop_raw = read_optional(shopify_cache_path(s.paths, s.cfg.api_url)) ?? ""
+    let mon_raw = read_optional("${s.paths.cache_dir}/shopify/bar/monitor-status.json") ?? ""
+    let cf_raw = read_optional("${s.paths.cache_dir}/cloudflare/status.json") ?? ""
+    let usage_raw = read_optional("${s.paths.cache_dir}/cursor/panel.json") ?? ""
+    let sec_raw = read_optional("${s.paths.cache_dir}/secmon/status.json") ?? ""
+
+    let shop = parse_shopify_snapshot_with_url(shop_raw, mon_url)
+    let mon = parse_monitor_snapshot_with_url(mon_raw, mon_url)
+    let cf = parse_cloudflare_snapshot(cf_raw)
+    let usage = parse_usage_snapshot(usage_raw)
+    let sec = parse_security_snapshot(sec_raw)
+    let has_data = shop.stores.len() > 0u64 || mon.ok || cf.ok || usage.ok || sec.ok
+
+    s.monitor_url = mon_url
+    s.shopify = shop
+    s.monitor = mon
+    s.cloudflare = cf
+    s.usage = usage
+    s.security = sec
+    s.raw_shop = shop_raw
+    s.raw_mon = mon_raw
+    s.raw_cf = cf_raw
+    s.raw_usage = usage_raw
+    s.raw_sec = sec_raw
+    s.status_text = if has_data { "live" } else { "loading…" }
+    s
+}
+
+pub fn reload_theme(mut s: DashTuiState) -> bool needs { std.sys.Fs } {
+    let next = evotui.load_live_palette_dirs(s.paths.theme_dir, s.paths.state_dir)
+    if next != s.pal {
+        s.pal = next
+        return true
+    }
+    false
+}
+
+pub fn reload_caches(mut s: DashTuiState) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    s.now_ns = std.sys.Clock.wall().ns
+    let changed = false
+
+    let shop_raw = read_optional(shopify_cache_path(s.paths, s.cfg.api_url)) ?? ""
+    if shop_raw.len() > 0u64 && shop_raw != s.raw_shop {
+        let parsed = parse_shopify_snapshot_with_url(shop_raw, s.monitor_url)
+        if parsed.stores.len() > 0u64 || (parsed.error.len() > 0u64 && s.shopify.stores.len() == 0u64) {
+            s.shopify = parsed
+            s.raw_shop = shop_raw
+            changed = true
+        }
+    }
+
+    let mon_raw = read_optional("${s.paths.cache_dir}/shopify/bar/monitor-status.json") ?? ""
+    if mon_raw.len() > 0u64 && mon_raw != s.raw_mon {
+        let parsed = parse_monitor_snapshot_with_url(mon_raw, s.monitor_url)
+        if parsed.ok {
+            s.monitor = parsed
+            s.raw_mon = mon_raw
+            changed = true
+        }
+    }
+
+    let cf_raw = read_optional("${s.paths.cache_dir}/cloudflare/status.json") ?? ""
+    if cf_raw.len() > 0u64 && cf_raw != s.raw_cf {
+        let parsed = parse_cloudflare_snapshot(cf_raw)
+        if parsed.ok {
+            s.cloudflare = parsed
+            s.raw_cf = cf_raw
+            changed = true
+        }
+    }
+
+    let usage_raw = read_optional("${s.paths.cache_dir}/cursor/panel.json") ?? ""
+    if usage_raw.len() > 0u64 && usage_raw != s.raw_usage {
+        let parsed = parse_usage_snapshot(usage_raw)
+        if parsed.ok {
+            s.usage = parsed
+            s.raw_usage = usage_raw
+            changed = true
+        }
+    }
+
+    let sec_raw = read_optional("${s.paths.cache_dir}/secmon/status.json") ?? ""
+    if sec_raw.len() > 0u64 && sec_raw != s.raw_sec {
+        let parsed = parse_security_snapshot(sec_raw)
+        if parsed.ok {
+            s.security = parsed
+            s.raw_sec = sec_raw
+            changed = true
+        }
+    }
+
+    let n = s.shopify.stores.len()
+    if n == 0u64 {
+        s.store_offset = 0u8
+        s.prev_store_offset = 0u8
+        s.solo_store = UNFOCUSED_STORE
+    } else {
+        if s.store_offset.to_u64() >= n {
+            s.store_offset = 0u8
+        }
+        if s.prev_store_offset.to_u64() >= n {
+            s.prev_store_offset = 0u8
+        }
+        if s.solo_store != UNFOCUSED_STORE && s.solo_store.to_u64() >= n {
+            s.solo_store = UNFOCUSED_STORE
+        }
+    }
+    if s.focused_section == SECTION_STORE_1 && visible_store_indices(s).1.is_none() {
+        s.focused_section = SECTION_STORE_0
+    }
+
+    if changed {
+        s.refreshing = false
+        s.status_text = "live"
+    }
+    changed
+}
+
+pub fn trigger_refresh_scripts(paths: config.Paths, force: bool) needs { std.sys.Process } {
+    let bin = "${paths.home}/.local/bin/evocollect"
+    let cf_arg = if force { "--fresh" } else { "status" }
+    let lock_dir = if paths.cache_dir.len() > 0u64 { paths.cache_dir.clone() } else { "/tmp" }
+    let cmd = if force {
+        "mkdir -p \"$3\" 2>/dev/null || true; flock -n \"$3/evodash-shopify.lock\" \"$1\" shopify refresh >/dev/null 2>&1 & flock -n \"$3/evodash-monitor.lock\" \"$1\" monitor refresh >/dev/null 2>&1 & flock -n \"$3/evodash-cloudflare.lock\" \"$1\" cloudflare \"$2\" >/dev/null 2>&1 & flock -n \"$3/evodash-usage.lock\" \"$1\" cursor --force >/dev/null 2>&1 &"
+    } else {
+        "mkdir -p \"$3\" 2>/dev/null || true; flock -n \"$3/evodash-shopify.lock\" \"$1\" shopify refresh >/dev/null 2>&1 & flock -n \"$3/evodash-monitor.lock\" \"$1\" monitor refresh >/dev/null 2>&1 & flock -n \"$3/evodash-cloudflare.lock\" \"$1\" cloudflare \"$2\" >/dev/null 2>&1 & flock -n \"$3/evodash-usage.lock\" \"$1\" cursor >/dev/null 2>&1 &"
+    }
+    proc.spawn_detached("bash", [
+        "-c",
+        cmd,
+        "_",
+        bin,
+        cf_arg,
+        lock_dir,
+    ])
+}
+
+pub fn open_url_brave(url: str) needs { std.sys.Process } {
+    if !url.starts_with("https://") {
+        return
+    }
+    proc.spawn_detached("/usr/bin/brave", ["--app=${url}"])
+}
+
+pub fn spawn_secmon_agent(evoshell_root: str) needs { std.sys.Process } {
+    let script = "${evoshell_root}/modules/secmon/bin/secmon-baseline-agent"
+    proc.spawn_detached("/usr/bin/ghostty", [
+        "--gtk-single-instance=false",
+        "--class=TUI.float",
+        "-e",
+        "/usr/bin/bash",
+        script,
+    ])
+}
+
+pub fn sec_report_url(s: DashTuiState) -> str {
+    if s.security.report_url.len() > 0u64 {
+        s.security.report_url.clone()
+    } else {
+        DEFAULT_SECMON_URL
+    }
+}
+
+pub fn monitor_base_url(s: DashTuiState) -> str {
+    effective_monitor_url(s.monitor_url)
+}
+
+pub fn visible_store_indices(s: DashTuiState) -> (Option<u64>, Option<u64>) {
+    let n = s.shopify.stores.len()
+    if n == 0u64 {
+        return (.None, .None)
+    }
+    if s.solo_store != UNFOCUSED_STORE && s.solo_store.to_u64() < n {
+        return (.Some(s.solo_store.to_u64()), .None)
+    }
+    let first = s.store_offset.to_u64() % n
+    if n == 1u64 {
+        return (.Some(first), .None)
+    }
+    let second = (first + 1u64) % n
+    (.Some(first), .Some(second))
+}
+
+pub fn cf_dash_url(account_id: str, path: str) -> str {
+    if is_valid_cf_account_id(account_id) {
+        if path.len() > 0u64 {
+            "https://dash.cloudflare.com/${account_id}/${path}"
+        } else {
+            "https://dash.cloudflare.com/${account_id}"
+        }
+    } else {
+        "https://dash.cloudflare.com/"
+    }
+}
+
+pub fn focused_section_url(s: DashTuiState) -> str {
+    let (s0, s1) = visible_store_indices(s)
+    let mon_base = monitor_base_url(s)
+    match s.focused_section {
+        0u8 => match s0 {
+            .Some(ix) => s.shopify.stores[ix].url.clone(),
+            .None => "",
+        },
+        1u8 => match s1 {
+            .Some(ix) => s.shopify.stores[ix].url.clone(),
+            .None => match s0 {
+                .Some(ix) => s.shopify.stores[ix].url.clone(),
+                .None => "",
+            },
+        },
+        2u8 => if mon_base.len() > 0u64 { "${mon_base}/apps" } else { "" },
+        3u8 => if mon_base.len() > 0u64 { "${mon_base}/scraping" } else { "" },
+        4u8 => "https://gemini.google.com/u/1/usage",
+        5u8 => cf_dash_url(s.cloudflare.account_id, "home"),
+        6u8 => sec_report_url(s),
+        _ => "",
+    }
+}

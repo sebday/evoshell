@@ -1,0 +1,266 @@
+namespace evoplayer
+
+test "headless render: compact 80x24 and tiny 48x16 and help modal render cleanly" {
+    let s = make_fixture_model()
+    let (_, compact) = render_headless(mut s, 80u16, 24u16)
+    assert(compact.contains("╭"))
+    assert(compact.contains("▶ Archangel"))
+
+    let (_, tiny) = render_headless(mut s, 48u16, 16u16)
+    assert(tiny.len() > 0u64)
+
+    s.help_open = true
+    let (_, help_txt) = render_headless(mut s, 100u16, 32u16)
+    assert(help_txt.contains("Keyboard & Mouse Shortcuts"))
+    assert(help_txt.contains("[Esc / ?] Close"))
+
+    let filtered = filter_playlist_rows([
+        IndexRow { name: "current", count: 1851, kind: "system", thumb: "" },
+        IndexRow { name: "liked", count: 42, kind: "system", thumb: "" },
+        IndexRow { name: "techno", count: 18, kind: "tag", thumb: "" },
+    ])
+    assert(filtered.len() == 2u64)
+    assert(filtered[0u64].name == "liked")
+    assert(filtered[1u64].name == "techno")
+
+    // Verify Playlists & Genres render as a multi-column artwork card grid
+    let ps = make_fixture_model()
+    ps.view = ViewTab.Playlists
+    ps.index_rows = filtered
+    ps.sel = 0
+    let (prt, ptxt) = render_headless(mut ps, 120u16, 36u16)
+    assert(ptxt.contains("liked"))
+    assert(ptxt.contains("techno"))
+    assert(ptxt.contains("2 playlists"))
+    assert(!ptxt.contains("PLAYLIST"))
+    assert(!ptxt.contains("share"))
+    match (keyed_node_rect(prt.view.decl, prt.laid, "ix_0"), keyed_node_rect(prt.view.decl, prt.laid, "ix_1"), keyed_node_rect(prt.view.decl, prt.laid, "ix_art_0")) {
+        (.Some(c0), .Some(c1), .Some(art0)) => {
+            assert(c0.y == c1.y)
+            assert(c1.x > c0.x)
+            // Borderless card: 5 art rows + 1 name row = 6 rows (no border box, no count)
+            assert(c0.h == 6u16)
+            assert(art0.w == 10u16)
+            assert(art0.h == 5u16)
+            assert(terminal.cell_text(prt.grid, c0.x.to_u64(), c0.y.to_u64()) != "╭")
+        },
+        _ => assert(false),
+    }
+
+    // Verify grid 2D keyboard navigation (left/right by 1, up/down by grid_cols)
+    assert(map_terminal_event(ps, key_ev(terminal.KEY_RIGHT, 0u8)) == .Some(Msg.StepSel { delta: 1 }))
+    assert(map_terminal_event(ps, key_ev(terminal.KEY_LEFT, 0u8)) == .Some(Msg.StepSel { delta: -1 }))
+    assert(map_terminal_event(ps, key_ev(terminal.KEY_DOWN, 0u8)) == .Some(Msg.StepSel { delta: index_grid_cols(120u16) }))
+    assert(map_terminal_event(ps, key_ev(terminal.KEY_UP, 0u8)) == .Some(Msg.StepSel { delta: -index_grid_cols(120u16) }))
+    // 'e' does nothing on Playlists index grid
+    assert(map_terminal_event(ps, key_ev(101u32, 0u8)) == .None)
+}
+
+test "tag editor modal: open, keyboard/mouse editing, key trap, cancel, and save transitions" {
+    let s = make_fixture_model()
+    assert(path_basename("/music/burial/02-archangel.flac") == "02-archangel.flac")
+    assert(path_basename("plain.mp3") == "plain.mp3")
+
+    // Open tag editor on track 1 (currently playing track)
+    assert(open_tag_editor_from_row(mut s, 1))
+    assert(s.tag_open)
+    assert(s.tag_path == "/music/burial/02-archangel.flac")
+    assert(s.tag_title == "Archangel")
+    assert(s.tag_artist == "Burial")
+    assert(s.tag_album == "Untrue")
+    assert(s.tag_genre == "Dubstep")
+    assert(s.tag_year == "2007")
+    assert(s.tag_label == "Hyperdub")
+    assert(s.tag_field == TagField.Title)
+
+    // Populate tags from RPC JSON payload
+    let rpc_json = std.json.Value.parse("{\"title\":\"Archangel\",\"artist\":\"Burial\",\"album\":\"Untrue\",\"genre\":\"Dubstep\",\"year\":\"2007\",\"label\":\"Hyperdub\",\"tags\":\"ukg, dark\"}") ?? std.json.Value.Null
+    apply_tag_details_json(mut s, rpc_json)
+    assert(s.tag_tags == "ukg, dark")
+
+    // Key trapping while tag modal is open
+    assert(map_terminal_event(s, key_ev(113u32, 0u8)) == .Some(Msg.TagChar { ch: 113u32 })) // 'q' types, does NOT quit
+    assert(map_terminal_event(s, key_ev(32u32, 0u8)) == .Some(Msg.TagChar { ch: 32u32 }))   // Space types, does NOT toggle play
+    assert(map_terminal_event(s, key_ev(53u32, 0u8)) == .Some(Msg.TagChar { ch: 53u32 }))   // '5' types, does NOT open search
+    assert(map_terminal_event(s, key_ev(47u32, 0u8)) == .Some(Msg.TagChar { ch: 47u32 }))   // '/' types, does NOT open search
+    assert(map_terminal_event(s, key_ev(terminal.KEY_TAB, 0u8)) == .Some(Msg.TagNextField))
+    assert(map_terminal_event(s, key_ev(terminal.KEY_TAB, terminal.MOD_SHIFT)) == .Some(Msg.TagPrevField))
+    assert(map_terminal_event(s, key_ev(terminal.KEY_DOWN, 0u8)) == .Some(Msg.TagNextField))
+    assert(map_terminal_event(s, key_ev(terminal.KEY_UP, 0u8)) == .Some(Msg.TagPrevField))
+    assert(map_terminal_event(s, key_ev(terminal.KEY_BACKSPACE, 0u8)) == .Some(Msg.TagBackspace))
+    assert(map_terminal_event(s, key_ev(terminal.KEY_ENTER, 0u8)) == .Some(Msg.TagSave))
+    assert(map_terminal_event(s, key_ev(115u32, terminal.MOD_CTRL)) == .Some(Msg.TagSave))  // Ctrl+S saves
+    assert(map_terminal_event(s, key_ev(terminal.KEY_ESCAPE, 0u8)) == .Some(Msg.TagCancel))
+    assert(map_terminal_event(s, key_ev(99u32, terminal.MOD_CTRL)) == .Some(Msg.Quit))      // Ctrl+C still quits
+    assert(map_terminal_event(s, key_ev(100u32, terminal.MOD_CTRL)) == .None)
+    let scroll_ev = terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0u8, mods: 0u8, col: 10u32, row: 10u32 }
+    assert(map_terminal_event(s, scroll_ev) == .None)
+
+    // Field cycling and UTF-8 editing
+    assert(apply_ui_msg(mut s, Msg.TagNextField) == .Some(tui.Action.Redraw))
+    assert(s.tag_field == TagField.Artist)
+    assert(apply_ui_msg(mut s, Msg.TagPrevField) == .Some(tui.Action.Redraw))
+    assert(s.tag_field == TagField.Title)
+    assert(apply_ui_msg(mut s, Msg.TagFocus { field: TagField.Tags }) == .Some(tui.Action.Redraw))
+    assert(s.tag_field == TagField.Tags)
+    assert(apply_ui_msg(mut s, Msg.TagChar { ch: 44u32 }) == .Some(tui.Action.Redraw))
+    assert(apply_ui_msg(mut s, Msg.TagChar { ch: 32u32 }) == .Some(tui.Action.Redraw))
+    assert(tag_push_paste(mut s, "café\u{1b}[31m"))
+    assert(s.tag_tags == "ukg, dark, café")
+    assert(apply_ui_msg(mut s, Msg.TagBackspace) == .Some(tui.Action.Redraw))
+    assert(s.tag_tags == "ukg, dark, caf")
+
+    // Headless render of tag modal overlay + mouse click focus & buttons
+    let (rt, txt) = render_headless(mut s, 120u16, 36u16)
+    assert(txt.contains("Edit Track Tags"))
+    assert(txt.contains("02-archangel.flac"))
+    assert(txt.contains("Title"))
+    assert(txt.contains("Artist"))
+    assert(txt.contains("Album"))
+    assert(txt.contains("Genre"))
+    assert(txt.contains("Year"))
+    assert(txt.contains("Tags"))
+    assert(txt.contains("[Save]"))
+    assert(txt.contains("[Cancel]"))
+    assert(click_keyed_msg(mut rt, "tag_field_genre") == .Some(Msg.TagFocus { field: TagField.Genre }))
+    assert(click_keyed_msg(mut rt, "tag_field_year") == .Some(Msg.TagFocus { field: TagField.Year }))
+    assert(click_keyed_msg(mut rt, "tag_btn_save") == .Some(Msg.TagSave))
+    assert(click_keyed_msg(mut rt, "tag_btn_cancel") == .Some(Msg.TagCancel))
+
+    // Selection, Shift+arrows, Ctrl+A, Ctrl+C copy, Ctrl+X cut, and replacing selection
+    assert(apply_ui_msg(mut s, Msg.TagFocus { field: TagField.Title }) == .Some(tui.Action.Redraw))
+    assert(apply_ui_msg(mut s, Msg.TagSelectLeft) == .Some(tui.Action.Redraw))
+    assert(apply_ui_msg(mut s, Msg.TagSelectLeft) == .Some(tui.Action.Redraw))
+    assert(tag_selected_text(s) == "el")
+    assert(s.pending_clip == "el")
+    assert(map_terminal_event(s, key_ev(99u32, terminal.MOD_CTRL)) == .Some(Msg.TagCopy))
+    assert(apply_ui_msg(mut s, Msg.TagCut) == .Some(tui.Action.Redraw))
+    assert(s.tag_title == "Archang")
+    assert(apply_ui_msg(mut s, Msg.TagSelectAll) == .Some(tui.Action.Redraw))
+    assert(tag_selected_text(s) == "Archang")
+    assert(tag_push_paste(mut s, "Timeless"))
+    assert(s.tag_title == "Timeless")
+
+    // Cancel closes modal without mutating track list
+    assert(apply_ui_msg(mut s, Msg.TagCancel) == .Some(tui.Action.Redraw))
+    assert(!s.tag_open)
+    assert(s.tracks[1u64].title == "Archangel")
+
+    // Re-open, edit Title + Genre, and apply local save update + toast confirmation
+    assert(open_tag_editor_from_row(mut s, 1))
+    s.tag_title = "Archangel (VIP)"
+    s.tag_genre = "Future Garage"
+    apply_saved_tags_local(mut s)
+    assert(!s.tag_open)
+    assert(s.tracks[1u64].title == "Archangel (VIP)")
+    assert(s.tracks[1u64].genre == "Future Garage")
+    assert(s.title == "Archangel (VIP)")
+    assert(s.genre == "Future Garage")
+    assert(s.status_msg == "✓ Saved tags")
+
+    let (_, after_txt) = render_headless(mut s, 120u16, 36u16)
+    assert(after_txt.contains("✓ Saved tags"))
+    assert(after_txt.contains("▶ Archangel (VIP)"))
+    assert(!after_txt.contains("Archangel (VIP) · Burial"))
+
+    // Cursor navigation (Home/End/Left/Right/Delete/Ctrl+U) and Kitty PUA functional key rejection
+    assert(open_tag_editor_from_row(mut s, 1))
+    s.tag_title = "abc"
+    s.tag_cursor = 3u64
+    assert(map_terminal_event(s, terminal.Event.Key { code: terminal.KEY_HOME, mods: 0u8, kind: terminal.KEY_PRESS }) == .Some(Msg.TagHome))
+    assert(map_terminal_event(s, terminal.Event.Key { code: terminal.KEY_END, mods: 0u8, kind: terminal.KEY_PRESS }) == .Some(Msg.TagEnd))
+    assert(map_terminal_event(s, terminal.Event.Key { code: terminal.KEY_LEFT, mods: 0u8, kind: terminal.KEY_PRESS }) == .Some(Msg.TagLeft))
+    assert(map_terminal_event(s, terminal.Event.Key { code: terminal.KEY_RIGHT, mods: 0u8, kind: terminal.KEY_PRESS }) == .Some(Msg.TagRight))
+    assert(map_terminal_event(s, terminal.Event.Key { code: terminal.KEY_DELETE, mods: 0u8, kind: terminal.KEY_PRESS }) == .Some(Msg.TagDelete))
+    // Unknown PUA functional keys (e.g. PageUp / Insert / F1 in 0xE000..0xF8FF) must NOT insert text
+    assert(map_terminal_event(s, terminal.Event.Key { code: 0xE015u32, mods: 0u8, kind: terminal.KEY_PRESS }).is_none())
+    assert(!is_text_input_code(0xE015u32))
+    assert(!is_text_input_code(0xF0001u32))
+    assert(apply_ui_msg(mut s, Msg.TagHome) == .Some(tui.Action.Redraw))
+    assert(s.tag_cursor == 0u64)
+    assert(apply_ui_msg(mut s, Msg.TagChar { ch: 88u32 }) == .Some(tui.Action.Redraw))
+    assert(s.tag_title == "Xabc" && s.tag_cursor == 1u64)
+    assert(apply_ui_msg(mut s, Msg.TagRight) == .Some(tui.Action.Redraw))
+    assert(apply_ui_msg(mut s, Msg.TagDelete) == .Some(tui.Action.Redraw))
+    assert(s.tag_title == "Xac" && s.tag_cursor == 2u64)
+    assert(apply_ui_msg(mut s, Msg.TagEnd) == .Some(tui.Action.Redraw))
+    assert(s.tag_cursor == 3u64)
+    assert(apply_ui_msg(mut s, Msg.TagClear) == .Some(tui.Action.Redraw))
+    assert(s.tag_title == "" && s.tag_cursor == 0u64)
+}
+
+test "settings page: EQ deck, library tools, incoming rows, fader hit-testing, and keyboard navigation" {
+    let s = make_fixture_model()
+    s.view = ViewTab.Settings
+    s.eq_enabled = true
+    s.eq_preamp = 2
+    s.eq_gains = [3, 2, 1, 0, -1, 0, 1, 2, 3, 2]
+    s.eq_presets_set = [true, false, true]
+    s.liked_only = false
+    s.job_status = "running"
+    s.job_name = "cache"
+    s.job_done = 12
+    s.job_total = 40
+    s.job_log = "scanning /music\nindexed 12 tracks\n"
+    s.incoming = [
+        IncomingRow { path: "/music/incoming/test.mp3", title: "Midnight", artist: "Bicep", folder: "House", genre: "House", needs_genre: false },
+    ]
+    s.incoming_folders = ["House", "Techno", "DnB"]
+
+    let (rt, txt) = render_headless(mut s, 120u16, 36u16)
+    assert(txt.contains("Settings · ← Esc"))
+    assert(txt.contains("EQ ON"))
+    assert(txt.contains("Flat"))
+    assert(txt.contains("Save"))
+    assert(txt.contains("vol"))
+    assert(txt.contains("pre"))
+    assert(txt.contains("16k"))
+    assert(txt.contains("Rebuild"))
+    assert(txt.contains("Import"))
+    assert(txt.contains("Sync Likes"))
+    assert(txt.contains("All Tracks"))
+    assert(txt.contains("Rebuild Library"))
+    assert(txt.contains("Bicep — Midnight"))
+    assert(txt.contains("EQ ON · All Tracks"))
+
+    assert(click_keyed_msg(mut rt, "eq_btn_on") == .Some(Msg.EqToggle))
+    assert(click_keyed_msg(mut rt, "eq_btn_flat") == .Some(Msg.EqReset))
+    assert(click_keyed_msg(mut rt, "eq_btn_save") == .Some(Msg.EqArmSave))
+    assert(click_keyed_msg(mut rt, "eq_btn_p1") == .Some(Msg.EqPreset { slot: 1 }))
+    assert(click_keyed_msg(mut rt, "tool_rebuild") == .Some(Msg.RebuildLibrary))
+    assert(click_keyed_msg(mut rt, "tool_import") == .Some(Msg.ImportIncoming))
+    assert(click_keyed_msg(mut rt, "tool_sync") == .Some(Msg.SyncLikes))
+    assert(click_keyed_msg(mut rt, "tool_filter") == .Some(Msg.FilterLiked))
+    assert(click_keyed_msg(mut rt, "job_stop") == .Some(Msg.CancelJob))
+    assert(click_keyed_msg(mut rt, "in_row_0") == .Some(Msg.PlayIncoming { index: 0 }))
+    assert(click_keyed_msg(mut rt, "inf_0_1") == .Some(Msg.SetIncomingFolder { index: 0, folder_index: 1 }))
+
+    // Verify clicking eq_canvas hits vol, pre, and 16k faders cleanly
+    match keyed_node_rect(rt.view.decl, rt.laid, "eq_canvas") {
+        .Some(a) => {
+            assert(hit_eq_fader(rt.view.decl, rt.laid, a.x.to_i16(), (a.y + 1u16).to_i16()) == .Some(Msg.SetVolume { volume: 100 }))
+            assert(hit_eq_fader(rt.view.decl, rt.laid, (a.x + a.w - 1u16).to_i16(), (a.y + 1u16).to_i16()) == .Some(Msg.SetEqBand { band: 9, value: 12 }))
+        },
+        .None => assert(false),
+    }
+
+    // Verify compact settings layout renders cleanly without panic or overflow
+    let (_, compact) = render_headless(mut s, 60u16, 20u16)
+    assert(compact.contains("Settings"))
+    assert(compact.contains("Rebuild"))
+
+    // Verify keyboard navigation & fader-only wheel scrolling on Settings page
+    assert(map_terminal_event(s, key_ev(115u32, 0u8)) == .Some(Msg.ToggleSettings))
+    assert(map_terminal_event(s, key_ev(104u32, 0u8)) == .Some(Msg.ToggleHelp))
+    assert(map_terminal_event(s, terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_UP, button: 0u8, mods: 0u8, col: 5u32, row: 5u32 }) == .None)
+    match keyed_node_rect(rt.view.decl, rt.laid, "eq_canvas") {
+        .Some(a) => {
+            assert(hit_eq_fader_index(rt.view.decl, rt.laid, a.x.to_i16(), (a.y + 1u16).to_i16()) == .Some(0))
+            assert(hit_eq_fader_index(rt.view.decl, rt.laid, 0i16, 0i16) == .None)
+        },
+        .None => assert(false),
+    }
+    assert(map_terminal_event(s, key_ev(terminal.KEY_RIGHT, 0u8)) == .Some(Msg.EqSelectFader { index: 2 }))
+    assert(map_terminal_event(s, key_ev(terminal.KEY_UP, 0u8)) == .Some(Msg.EqStepFader { delta: 1 }))
+    assert(map_terminal_event(s, key_ev(terminal.KEY_ESCAPE, 0u8)) == .Some(Msg.Back))
+}

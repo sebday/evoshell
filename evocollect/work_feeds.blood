@@ -47,11 +47,11 @@ priv fn shop_parse_block(node: std.json.DocNode, mut cfg: ShopConfig) {
     }
 }
 
-priv fn shop_resolve_config(paths: config.Paths) -> ShopConfig needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn shop_resolve_config(paths: config.Paths) -> ShopConfig needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let cfg = ShopConfig { api_url: "", tz: "", stores: [] }
     let env_cfg = std.sys.Env.var("EVO_SHOPIFY_CONFIG") ?? ""
     if env_cfg.len() > 0u64 {
-        let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(env_cfg)?) } catch { std.json.Bad { .. } => .None }
+        let d_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(env_cfg)?) } catch { std.json.Bad { .. } => .None }
         if d_opt is .Some(doc) {
             if doc.root().get("shopify") is .Some(sn) { shop_parse_block(sn, mut cfg) }
         }
@@ -59,7 +59,7 @@ priv fn shop_resolve_config(paths: config.Paths) -> ShopConfig needs { std.sys.E
         let files: Vec<str> = ["${paths.evoshell_root}/shell.json", "${paths.config_dir}/shell.json"]
         for fi in 0u64..files.len() {
             if read_text_opt(files[fi]) is .Some(txt) {
-                let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(txt)?) } catch { std.json.Bad { .. } => .None }
+                let d_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(txt)?) } catch { std.json.Bad { .. } => .None }
                 if d_opt is .Some(doc) {
                     if doc.root().get("shopify") is .Some(sn) { shop_parse_block(sn, mut cfg) }
                 }
@@ -290,7 +290,7 @@ priv fn push_site_payload(mut out: std.bytes.Bytes, site: std.json.DocNode, toda
     out.push_byte(125u8)
 }
 
-priv fn shop_api_headers(token: str, post: bool) -> Vec<str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn shop_api_headers(token: str, post: bool) -> Vec<str> needs { std.sys.Env, std.sys.Process } {
     let headers: Vec<str> = ["Authorization: Bearer ${token}"]
     if post {
         headers.push("Content-Type: application/json")
@@ -306,12 +306,20 @@ priv fn shop_api_headers(token: str, post: bool) -> Vec<str> needs { std.sys.Env
     headers
 }
 
-priv fn fetch_store_channels(api_url: str, token: str, key_lower: str, today: str, tz_enc: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock, sys.SysHost } {
-    if today.len() == 0u64 { return "" }
-    let url = "${api_url}/v1/sites/${key_lower}/kpi/summary?from=${today}&to=${today}&tz=${tz_enc}"
-    let resp = sys.http_request(false, url, shop_api_headers(token, false), "", 15000u64, 0u32, 262144u64)
+priv struct StoreChannelReq {
+    api_url: str,
+    token: str,
+    key_lower: str,
+    today: str,
+    tz_enc: str,
+}
+
+priv fn fetch_store_channels(req: StoreChannelReq) -> str needs { std.sys.Env, std.sys.Process, sys.SysHost } {
+    if req.today.len() == 0u64 { return "" }
+    let url = "${req.api_url}/v1/sites/${req.key_lower}/kpi/summary?from=${req.today}&to=${req.today}&tz=${req.tz_enc}"
+    let resp = sys.http_request(false, url, shop_api_headers(req.token, false), "", 15000u64, 0u32, 262144u64)
     if !resp.ok { return "" }
-    let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(resp.body)?) } catch { std.json.Bad { .. } => .None }
+    let d_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(resp.body)?) } catch { std.json.Bad { .. } => .None }
     let .Some(doc) = d_opt else { return "" }
     let root = doc.root()
     let ch_opt: Option<std.json.DocNode> = match root.get("channels") {
@@ -331,7 +339,7 @@ pub fn run_shopify(mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pro
     let paths = config.load_paths()
     let cfg = shop_resolve_config(paths)
     let cdir = std.sys.Env.var("EVO_BAR_CACHE_DIR") ?? "${paths.cache_dir}/shopify/bar"
-    let slug = shop_slug(cfg.api_url.clone())
+    let slug = shop_slug(cfg.api_url)
     let snap_path = "${cdir}/shopify-${slug}-dashboard.json"
     let sync_path = "${cdir}/shopify-${slug}-sync-today.json"
 
@@ -383,7 +391,7 @@ pub fn run_shopify(mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pro
         1048576u64,
     )
     if dresp.ok {
-        let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(dresp.body)?) } catch { std.json.Bad { .. } => .None }
+        let d_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(dresp.body)?) } catch { std.json.Bad { .. } => .None }
         if d_opt is .Some(doc) {
             let root = doc.root()
             let today = j_str(root, "today")
@@ -441,16 +449,16 @@ pub fn run_shopify(mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pro
                             if i > 0u64 { out.push_byte(44u8) }
                             let site = matched_nodes[i]
                             let eff_d = match site.get("today") {
-                                .Some(t) => { let td = j_str(t, "to"); if td.len() > 0u64 { td } else { today.clone() } },
-                                .None => today.clone(),
+                                .Some(t) => { let td = j_str(t, "to"); if td.len() > 0u64 { td } else { today } },
+                                .None => today,
                             }
-                            let ch_j = fetch_store_channels(cfg.api_url.clone(), token.clone(), ascii_lower(matched_keys[i].clone()), eff_d, tz_enc.clone())
+                            let ch_j = fetch_store_channels(StoreChannelReq { api_url: cfg.api_url.clone(), token: token.clone(), key_lower: ascii_lower(matched_keys[i]), today: eff_d.clone(), tz_enc: tz_enc.clone() })
                             out.push_str(j_esc(matched_keys[i]))
                             out.push_byte(58u8)
-                            push_site_payload(mut out, site, today.clone(), ch_j)
+                            push_site_payload(mut out, site, today, ch_j)
                         }
                         out.push_str("},\"cached\":false}")
-                        let snap_opt: Option<str> = try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+                        let snap_opt: Option<str> = try { Option.Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
                         if snap_opt is .Some(snap_s) {
                             let _ = atomic_write_text(snap_path, "${snap_s}\n", 384u32)
                             println_out(snap_s)
@@ -470,7 +478,7 @@ pub fn run_shopify(mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pro
     0u8
 }
 
-pub fn run_monitor_status(mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, sys.SysHost } {
+pub fn run_monitor_status(mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sys.SysHost } {
     let paths = config.load_paths()
     let cdir = std.sys.Env.var("EVO_BAR_CACHE_DIR") ?? "${paths.cache_dir}/shopify/bar"
     let cfile = "${cdir}/monitor-status.json"
@@ -482,7 +490,7 @@ pub fn run_monitor_status(mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.
     }
     let resp = monitor_get(paths, "/api/summary")
     if resp.ok {
-        let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(resp.body)?) } catch { std.json.Bad { .. } => .None }
+        let d_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(resp.body)?) } catch { std.json.Bad { .. } => .None }
         if d_opt is .Some(doc) {
             if j_bool(doc.root(), "ok") {
                 let compact = resp.body.trim_view().to_owned()
@@ -553,7 +561,7 @@ priv fn push_docnode_json_cf(mut out: std.bytes.Bytes, node: std.json.DocNode) {
 }
 
 pub fn merge_cf_account_json(base_body: str, extra: Map<str, str>) -> str {
-    let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(base_body.clone())?) } catch { std.json.Bad { .. } => .None }
+    let d_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(base_body.clone())?) } catch { std.json.Bad { .. } => .None }
     let .Some(doc) = d_opt else { return base_body.clone() }
     let root = doc.root()
     if !root.is_object() { return base_body.clone() }
@@ -567,7 +575,7 @@ pub fn merge_cf_account_json(base_body: str, extra: Map<str, str>) -> str {
         let k = f.key_str()
         if !first_top { out.push_byte(44u8) }
         first_top = false
-        out.push_str(j_esc(k.clone()))
+        out.push_str(j_esc(k))
         out.push_byte(58u8)
         if k == "account" && f.value.is_object() {
             saw_acc = true
@@ -584,7 +592,7 @@ pub fn merge_cf_account_json(base_body: str, extra: Map<str, str>) -> str {
                 push_docnode_json_cf(mut out, af.value)
             }
             let eks = extra.keys_view()
-            for ei in 0u64..eks.len {
+            for ei in 0u64..eks.len() {
                 let ek = eks[ei]
                 let ev = extra.lookup(ek) ?? "null"
                 if !first_a { out.push_byte(44u8) }
@@ -602,7 +610,7 @@ pub fn merge_cf_account_json(base_body: str, extra: Map<str, str>) -> str {
         if !first_top { out.push_byte(44u8) }
         out.push_str("\"account\":{")
         let eks = extra.keys_view()
-        for ei in 0u64..eks.len {
+        for ei in 0u64..eks.len() {
             if ei > 0u64 { out.push_byte(44u8) }
             let ek = eks[ei]
             let ev = extra.lookup(ek) ?? "null"
@@ -614,223 +622,4 @@ pub fn merge_cf_account_json(base_body: str, extra: Map<str, str>) -> str {
     }
     out.push_byte(125u8)
     try { out.to_str()? } catch { std.Malformed { .. } => base_body.clone() }
-}
-
-pub fn run_cloudflare(mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, sys.SysHost } {
-    let paths = config.load_paths()
-    let cache_path = std.sys.Env.var("CLOUDFLARE_CACHE") ?? "${paths.cache_dir}/cloudflare/status.json"
-    if mode == "cache" {
-        if read_text_opt(cache_path) is .Some(raw) {
-            println_out(raw.trim_view().to_owned())
-            return 0u8
-        }
-        return 1u8
-    }
-    let req_p = if mode == "--fresh" || mode == "fresh" { "/api/cloudflare?fresh=1&wait=1" } else { "/api/cloudflare?wait=1" }
-    let resp = monitor_get(paths, req_p)
-    let ok_base = false
-    if resp.ok {
-        let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(resp.body)?) } catch { std.json.Bad { .. } => .None }
-        if d_opt is .Some(doc) { ok_base = j_bool(doc.root(), "ok") }
-    }
-    if !ok_base {
-        let err = "Could not reach monitor Cloudflare API"
-        let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(resp.body)?) } catch { std.json.Bad { .. } => .None }
-        if d_opt is .Some(doc) {
-            let e = j_str(doc.root(), "error")
-            if e.len() > 0u64 { err = e }
-        }
-        println_out("{\"ok\":false,\"error\":${j_esc(err)}}")
-        return 0u8
-    }
-
-    let base_body = resp.body.trim_view().to_owned()
-    let cf_tok = secret_get("CLOUDFLARE_API_TOKEN")
-    let cf_acc = secret_get("CLOUDFLARE_ACCOUNT_ID")
-    if !cf_is_hex32(cf_acc) { cf_acc = "" }
-
-    // Enrich existing .account object without clobbering monitor fields (loaded, workers, r2Bytes, d1Reads, kvOps, etc.)
-    let acc_extra = Map.new<str, str>()
-    if cf_acc.len() > 0u64 {
-        acc_extra.insert("id", j_esc(cf_acc.clone()))
-    }
-    acc_extra.insert("aiFreeNeurons", "10000")
-
-    if cf_tok.len() > 0u64 && cf_acc.len() > 0u64 {
-        let now_s = now_epoch_sec()
-        let day = utc_ymd_str(now_s)
-        let since = utc_ymd_str(now_s - 6 * 86400)
-
-        // 1. AI neurons today
-        let nq = "{\"query\":\"query{viewer{accounts(filter:{accountTag:\\\"${cf_acc}\\\"}){aiInferenceAdaptiveGroups(limit:50,filter:{date:\\\"${day}\\\"}){sum{totalNeurons}}}}}\"}"
-        let nresp = cf_api_post(cf_tok.clone(), "https://api.cloudflare.com/client/v4/graphql", nq)
-        if nresp.ok {
-            let nd: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(nresp.body)?) } catch { std.json.Bad { .. } => .None }
-            if nd is .Some(doc) {
-                let neurons: f64 = 0.0
-                if doc.root().get("data") is .Some(dn) {
-                    if dn.get("viewer") is .Some(vn) {
-                        if vn.get("accounts") is .Some(aarr) {
-                            let ait = aarr.elems()
-                            if ait.next(aarr) is .Some(a0) {
-                                if a0.get("aiInferenceAdaptiveGroups") is .Some(garr) {
-                                    let git = garr.elems()
-                                    while git.next(garr) is .Some(g) {
-                                        if g.get("sum") is .Some(sn) { neurons += j_f64(sn, "totalNeurons") }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                acc_extra.insert("aiNeurons", fmt_f64_fixed(neurons, 0u8))
-            }
-        }
-
-        // 2. Spend policies + billing period start
-        let from_date = day.clone()
-        let presp = cf_api_get(cf_tok.clone(), "https://api.cloudflare.com/client/v4/accounts/${cf_acc}/billing/spend-policies")
-        if presp.ok {
-            let pd: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(presp.body)?) } catch { std.json.Bad { .. } => .None }
-            if pd is .Some(doc) {
-                let pr = doc.root()
-                if j_bool(pr, "success") {
-                    let w_lim: f64 = -1.0
-                    let d_lim: f64 = -1.0
-                    if pr.get("result") is .Some(rarr) {
-                        let rit = rarr.elems()
-                        while rit.next(rarr) is .Some(pol) {
-                            if pol.get("current_state") is .Some(cs) {
-                                let bps = j_str(cs, "billing_period_start")
-                                if bps.len() >= 10u64 && from_date == day {
-                                    let v10: view str = bps[0u64..10u64]
-                                    from_date = v10.to_owned()
-                                }
-                            }
-                            let enabled = match pol.get("enabled") { .Some(e) => e.as_bool() ?? true, .None => true }
-                            if enabled && j_str(pol, "action") == "usage_block" {
-                                let pid = j_str(pol, "product_id")
-                                let usd = j_f64(pol, "threshold_cents") / 100.0
-                                if usd > 0.0 {
-                                    if pid == "workers" && w_lim < 0.0 { w_lim = usd }
-                                    if pid == "durable_objects" && d_lim < 0.0 { d_lim = usd }
-                                }
-                            }
-                        }
-                    }
-                    acc_extra.insert("workersLimitUsd", if w_lim > 0.0 { fmt_f64_fixed(w_lim, 2u8) } else { "null" })
-                    acc_extra.insert("durableLimitUsd", if d_lim > 0.0 { fmt_f64_fixed(d_lim, 2u8) } else { "null" })
-                }
-            }
-        }
-
-        // 3. Billable usage spend
-        let uresp = cf_api_get(cf_tok.clone(), "https://api.cloudflare.com/client/v4/accounts/${cf_acc}/billable-usage?from=${from_date}&to=${day}")
-        if uresp.ok {
-            let ud: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(uresp.body)?) } catch { std.json.Bad { .. } => .None }
-            if ud is .Some(doc) {
-                let ur = doc.root()
-                if j_bool(ur, "success") {
-                    if ur.get("result") is .Some(rarr) {
-                        if rarr.is_array() {
-                            let spend: f64 = 0.0
-                            let rit = rarr.elems()
-                            while rit.next(rarr) is .Some(it_u) { spend += j_f64(it_u, "BilledCost") }
-                            acc_extra.insert("spendUsd", fmt_f64_fixed(spend, 4u8))
-                        }
-                    }
-                }
-            }
-        }
-
-        // 4. Daily zone requests across 7 days
-        let zresp = cf_api_get(cf_tok.clone(), "https://api.cloudflare.com/client/v4/zones?account.id=${cf_acc}&per_page=50")
-        if zresp.ok {
-            let zd: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(zresp.body)?) } catch { std.json.Bad { .. } => .None }
-            if zd is .Some(doc) {
-                let zids = std.bytes.Bytes.with_capacity(256u64)
-                zids.push_byte(91u8)
-                let zcount: u64 = 0u64
-                if doc.root().get("result") is .Some(rarr) {
-                    let rit = rarr.elems()
-                    while rit.next(rarr) is .Some(z) {
-                        let zid = j_str(z, "id")
-                        if zid.len() > 0u64 {
-                            if zcount > 0u64 { zids.push_byte(44u8) }
-                            zids.push_str(j_esc(zid))
-                            zcount += 1u64
-                        }
-                    }
-                }
-                zids.push_byte(93u8)
-                if zcount > 0u64 {
-                    let z_str = try { zids.to_str()? } catch { std.Malformed { .. } => "[]" }
-                    let gq = "{\"query\":\"query($$z:[String!],$$s:Date!,$$u:Date!){viewer{zones(filter:{zoneTag_in:$$z}){httpRequests1dGroups(limit:10,orderBy:[date_ASC],filter:{date_geq:$$s,date_leq:$$u}){dimensions{date} sum{requests}}}}}\",\"variables\":{\"z\":${z_str},\"s\":${j_esc(since)},\"u\":${j_esc(day)}}}"
-                    let gresp = cf_api_post(cf_tok, "https://api.cloudflare.com/client/v4/graphql", gq)
-                    if gresp.ok {
-                        let gd: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(gresp.body)?) } catch { std.json.Bad { .. } => .None }
-                        if gd is .Some(gdoc) {
-                            let by_d = Map.new<str, i64>()
-                            if gdoc.root().get("data") is .Some(dn) {
-                                if dn.get("viewer") is .Some(vn) {
-                                    if vn.get("zones") is .Some(zarr) {
-                                        let zit = zarr.elems()
-                                        while zit.next(zarr) is .Some(zn) {
-                                            if zn.get("httpRequests1dGroups") is .Some(grps) {
-                                                let git = grps.elems()
-                                                while git.next(grps) is .Some(gr) {
-                                                    let dt = match gr.get("dimensions") { .Some(dm) => j_str(dm, "date"), .None => "" }
-                                                    let rq = match gr.get("sum") { .Some(sm) => j_i64(sm, "requests"), .None => 0 }
-                                                    if dt.len() > 0u64 {
-                                                        let prev = by_d.lookup(dt.clone()) ?? 0
-                                                        by_d.insert(dt, prev + rq)
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if by_d.len() > 0u64 {
-                                let dkeys: Vec<str> = []
-                                let kv = by_d.keys_view()
-                                for ki in 0u64..kv.len { dkeys.push(kv[ki].clone()) }
-                                for i in 1u64..dkeys.len() {
-                                    let j = i
-                                    while j > 0u64 && dkeys[j - 1u64] > dkeys[j] {
-                                        let a = dkeys[j - 1u64].clone()
-                                        let b = dkeys[j].clone()
-                                        dkeys[j - 1u64] = b
-                                        dkeys[j] = a
-                                        j -= 1u64
-                                    }
-                                }
-                                let db = std.bytes.Bytes.with_capacity(512u64)
-                                db.push_byte(91u8)
-                                for i in 0u64..dkeys.len() {
-                                    if i > 0u64 { db.push_byte(44u8) }
-                                    let rk = by_d.lookup(dkeys[i]) ?? 0
-                                    db.push_str("{\"date\":")
-                                    db.push_str(j_esc(dkeys[i]))
-                                    db.push_str(",\"requests\":")
-                                    db.push_i64(rk)
-                                    db.push_byte(125u8)
-                                }
-                                db.push_byte(93u8)
-                                let ds_opt: Option<str> = try { .Some(db.to_str()?) } catch { std.Malformed { .. } => .None }
-                                if ds_opt is .Some(ds) {
-                                    acc_extra.insert("dailyRequests", ds)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let final_json = merge_cf_account_json(base_body, acc_extra)
-    let _ = atomic_write_text(cache_path, "${final_json}\n", 384u32)
-    println_out(final_json)
-    0u8
 }

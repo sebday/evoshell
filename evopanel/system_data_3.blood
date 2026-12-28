@@ -1,0 +1,269 @@
+namespace evopanel
+
+
+pub fn activate_system_row(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
+    let item = match row_at_flat(s, s.selected) {
+        .Some(it) => it,
+        .None => return,
+    }
+    let action = item.action.clone()
+    let key = item.key.clone()
+
+    if action == "net-iface" {
+        let p = split_pipe(key)
+        let ifname = if p.len() > 0u64 { p[0].clone() } else { "" }
+        let is_up = p.len() > 2u64 && p[2] == "1"
+        toggle_net_interface(mut s, ifname, is_up)
+    } else if action == "wifi-net" {
+        let (active, saved, secured, _, ssid) = decode_wifi_row_key(key)
+        if ssid.len() == 0u64 { return }
+        if active {
+            run_system_action(mut s, "wifi-disconnect")
+        } else if saved || !secured {
+            wifi_exec_connect(s.extra_bool_b, s.extra_str_a, ssid, "")
+            s.status = "Connecting to ${ssid}…"
+        } else {
+            s.input_active = true
+            s.input_prompt = "Password for ${ssid}"
+            s.input_masked = true
+            s.input_ctx = ssid
+            s.input_text = ""
+            s.input_cursor = 0u64
+            s.status = "Enter connects · Esc cancels"
+        }
+    } else if action == "bt-device" {
+        let p = split_pipe(key)
+        let st = if p.len() > 0u64 { p[0].clone() } else { "P" }
+        let mac = if p.len() > 1u64 { p[1].clone() } else { key }
+        if mac.len() == 0u64 { return }
+        if st == "C" {
+            proc.spawn_detached("bluetoothctl", ["disconnect", mac])
+            s.status = "Disconnecting ${item.label}…"
+        } else if st == "P" {
+            proc.spawn_detached("bluetoothctl", ["connect", mac])
+            s.status = "Connecting ${item.label}…"
+        } else {
+            proc.spawn_detached("/usr/bin/bash", ["-c", "bluetoothctl pair \"$1\" && bluetoothctl trust \"$1\" && bluetoothctl connect \"$1\"", "--", mac])
+            s.status = "Pairing ${item.label}…"
+        }
+    } else if action == "disp-bar-mon" {
+        let info = decode_display_row_key(key)
+        apply_display_bar_target(mut s, info.name, "")
+    } else if action == "disp-notif-mon" {
+        let info = decode_display_row_key(key)
+        apply_display_notif_target(mut s, info.name, "")
+    } else if action == "disp-select-mon" {
+        apply_display_select_mon(mut s)
+    } else if action == "disp-scale" {
+        apply_display_scale(mut s, 1)
+    } else if action == "power-profile" {
+        apply_power_profile(mut s, key)
+    } else if action == "torrent-toggle" {
+        run_torrent_toggle(mut s)
+    }
+}
+
+pub fn run_system_action(mut s: PanelState, id: str) needs { std.sys.Fs, std.sys.Process } {
+    if id == "net-copy-ip" {
+        let ip = s.extra_str_a.clone()
+        match row_at_flat(s, s.selected) {
+            .Some(it) => {
+                let p = split_pipe(it.key)
+                if p.len() > 1u64 && p[1].len() > 0u64 {
+                    ip = p[1].clone()
+                }
+            },
+            .None => {},
+        }
+        if ip.len() > 0u64 {
+            proc.spawn_detached("wl-copy", [ip.clone()])
+            s.status = "Copied ${ip}"
+        } else {
+            s.status = "No IPv4 address to copy"
+        }
+    } else if id == "net-toggle" {
+        match row_at_flat(s, s.selected) {
+            .Some(it) => {
+                if it.action == "net-iface" {
+                    let p = split_pipe(it.key)
+                    let ifname = if p.len() > 0u64 { p[0].clone() } else { "" }
+                    let is_up = p.len() > 2u64 && p[2] == "1"
+                    toggle_net_interface(mut s, ifname, is_up)
+                }
+            },
+            .None => {},
+        }
+    } else if id == "net-refresh" {
+        load_network(mut s)
+    } else if id == "torrent-toggle" {
+        run_torrent_toggle(mut s)
+    } else if id == "torrent-open" {
+        proc.spawn_detached("xdg-open", ["${s.paths.home}/Downloads"])
+    } else if id == "wifi-toggle" {
+        if s.extra_i64_a == 0 { return }
+        let next_on = !s.extra_bool_a
+        let arg = if next_on { "on" } else { "off" }
+        if s.extra_bool_b {
+            let _ = capture("nmcli", ["radio", "wifi", arg], 256u64, 2500u64)
+        } else if s.extra_str_a.len() > 0u64 {
+            let _ = capture("iwctl", ["device", s.extra_str_a.clone(), "set-property", "Powered", arg], 256u64, 2500u64)
+        }
+        load_wifi(mut s)
+    } else if id == "wifi-scan" {
+        if s.extra_i64_a != 0 && s.extra_bool_a {
+            if s.extra_bool_b {
+                proc.spawn_detached("nmcli", ["device", "wifi", "rescan"])
+            } else if s.extra_str_a.len() > 0u64 {
+                proc.spawn_detached("iwctl", ["station", s.extra_str_a.clone(), "scan"])
+            }
+        }
+        load_wifi(mut s)
+        if s.extra_i64_a != 0 && s.extra_bool_a {
+            s.status = "Scanning Wi-Fi networks…"
+        }
+    } else if id == "wifi-disconnect" {
+        if s.extra_str_a.len() == 0u64 { return }
+        if s.extra_bool_b {
+            let _ = capture("nmcli", ["device", "disconnect", s.extra_str_a.clone()], 256u64, 2500u64)
+        } else {
+            let _ = capture("iwctl", ["station", s.extra_str_a.clone(), "disconnect"], 256u64, 2500u64)
+        }
+        load_wifi(mut s)
+        s.status = "Disconnected Wi-Fi"
+    } else if id == "bt-power" {
+        let on = !s.extra_bool_a
+        let _ = capture("bluetoothctl", ["power", if on { "on" } else { "off" }], 512u64, 2000u64)
+        load_bluetooth(mut s)
+    } else if id == "bt-scan" {
+        if !s.extra_bool_a { return }
+        if s.extra_bool_b {
+            let _ = capture("bluetoothctl", ["scan", "off"], 256u64, 1500u64)
+            load_bluetooth(mut s)
+            s.status = "Stopped Bluetooth scan"
+        } else {
+            proc.spawn_detached("bluetoothctl", ["--timeout", "15", "scan", "on"])
+            s.extra_bool_b = true
+            s.status = "Scanning Bluetooth (15s)…"
+        }
+    } else if id == "bt-refresh" {
+        load_bluetooth(mut s)
+    } else if id.starts_with("disp-bar-set:") {
+        let rest = slice_str(id, 13u64, id.len())
+        let parts = split_pipe(rest)
+        if parts.len() >= 2u64 {
+            apply_display_bar_target(mut s, parts[0].clone(), parts[1].clone())
+        }
+    } else if id.starts_with("disp-notif-set:") {
+        let rest = slice_str(id, 15u64, id.len())
+        let parts = split_pipe(rest)
+        if parts.len() >= 2u64 {
+            apply_display_notif_target(mut s, parts[0].clone(), parts[1].clone())
+        }
+    } else if id == "disp-bar-top" {
+        apply_display_bar_pos(mut s, "top")
+    } else if id == "disp-bar-bottom" {
+        apply_display_bar_pos(mut s, "bottom")
+    } else if id == "disp-notif-top" {
+        apply_display_notif_pos(mut s, "top")
+    } else if id == "disp-notif-bottom" {
+        apply_display_notif_pos(mut s, "bottom")
+    } else if id == "disp-scale" {
+        apply_display_scale(mut s, 1)
+    } else if id == "disp-toggle" {
+        apply_display_toggle(mut s)
+    } else if id == "disp-bar" {
+        apply_display_bar(mut s)
+    } else if id == "disp-refresh" {
+        load_display(mut s)
+    } else if id.starts_with("profile:") {
+        let prof = slice_str(id, 8u64, id.len())
+        for i in 0u64..total_row_count(s) {
+            if row_at_flat(s, i) is .Some(it) {
+                if it.key == prof {
+                    s.selected = i
+                    break
+                }
+            }
+        }
+        apply_power_profile(mut s, prof)
+    }
+}
+
+pub fn system_hotkey(mut s: PanelState, code: u32) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if s.panel == PANEL_BLUETOOTH {
+        if code == 112u32 || code == 80u32 { // p -> power toggle
+            run_system_action(mut s, "bt-power")
+            return true
+        }
+        if code == 115u32 || code == 83u32 { // s -> scan toggle
+            run_system_action(mut s, "bt-scan")
+            return true
+        }
+    } else if s.panel == PANEL_DISPLAY {
+        if code == 116u32 || code == 84u32 || code == 98u32 || code == 66u32 {
+            let pos = if code == 116u32 || code == 84u32 { "top" } else { "bottom" }
+            if row_at_flat(s, s.selected) is .Some(it) {
+                let info = decode_display_row_key(it.key)
+                if it.action == "disp-notif-mon" {
+                    apply_display_notif_target(mut s, info.name, pos)
+                } else {
+                    apply_display_bar_target(mut s, info.name, pos)
+                }
+                return true
+            }
+        }
+        if code == 110u32 || code == 78u32 {
+            let np_parts = split_pipe(s.extra_str_c)
+            let cur_pos = if np_parts.len() > 1u64 { np_parts[1].clone() } else { "bottom" }
+            let next_pos = if cur_pos == "top" { "bottom" } else { "top" }
+            apply_display_notif_pos(mut s, next_pos)
+            return true
+        }
+    }
+    false
+}
+
+pub fn system_back(mut s: PanelState) -> bool {
+    let _ = s
+    false
+}
+
+pub fn system_adjust(mut s: PanelState, delta: i64) needs { std.sys.Fs, std.sys.Process } {
+    if s.panel == PANEL_DISPLAY {
+        apply_display_scale(mut s, if delta >= 0 { 1 } else { -1 })
+    } else if s.panel == PANEL_BATTERY {
+        let n = total_row_count(s)
+        if n == 0u64 { return }
+        let cur = s.selected.to_i64()
+        let next = if delta >= 0 {
+            if cur + 1 < n.to_i64() { cur + 1 } else { 0 }
+        } else {
+            if cur > 0 { cur - 1 } else { n.to_i64() - 1 }
+        }
+        s.selected = next.to_u64()
+        match row_at_flat(s, s.selected) {
+            .Some(it) => apply_power_profile(mut s, it.key),
+            .None => {},
+        }
+    }
+}
+
+pub fn system_set_meter(mut s: PanelState, pct: i64) {
+    let _ = s
+    let _ = pct
+}
+
+pub fn system_toggle_mute(mut s: PanelState) {
+    let _ = s
+}
+
+pub fn system_submit_input(mut s: PanelState) needs { std.sys.Process } {
+    if s.panel == PANEL_WIFI {
+        let ssid = s.input_ctx.clone()
+        let pass = s.input_text.clone()
+        if ssid.len() > 0u64 {
+            wifi_exec_connect(s.extra_bool_b, s.extra_str_a, ssid, pass)
+            s.status = "Connecting to ${ssid}…"
+        }
+    }
+}

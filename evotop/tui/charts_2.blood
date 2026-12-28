@@ -1,0 +1,328 @@
+namespace evotop_tui
+
+
+priv fn paint_net_bottom_speeds_notch(
+    decl: tui.engine.Decl,
+    laid: tui.engine.Laid,
+    mut g: terminal.Grid,
+    rx_bps: f64,
+    tx_bps: f64,
+    border_c: tui.Color,
+    pal: evotui.TuiPalette,
+) {
+    let node = match evotui.find_keyed_node(decl, "net_panel") {
+        .Some(n) => n,
+        .None => return,
+    }
+    let saved = evotui.save_and_widen_clip(mut g)
+    let area = tui.node_visible_rect(decl, laid, node)
+    if area.w >= 8u16 && area.h >= 2u16 {
+        let area_x = area.x.to_u64()
+        let row = area.y.to_u64() + area.h.to_u64() - 1u64
+        if evotui.grid_corner_is(g, area_x, row, "╰") {
+            let left_x = area_x + 2u64
+            let max_right = area_x + area.w.to_u64() - 2u64
+            let avail = if max_right > left_x + 1u64 { max_right - left_x - 1u64 } else { 0u64 }
+
+            let dn_full = "▼ ${evotop_model.format_rate_iec(rx_bps)}"
+            let up_full = "▲ ${evotop_model.format_rate_iec(tx_bps)}"
+            let sep = " · "
+            let sep_w = display_width(sep)
+            let full_w = 4u64 + display_width(dn_full) + sep_w + display_width(up_full)
+
+            let dn_s = dn_full
+            let up_s = up_full
+            let notch_w = full_w
+            let ok = full_w <= avail
+            if !ok {
+                let dn_cmp = "▼ ${evotop_model.format_rate_compact(rx_bps)}"
+                let up_cmp = "▲ ${evotop_model.format_rate_compact(tx_bps)}"
+                let cmp_w = 4u64 + display_width(dn_cmp) + sep_w + display_width(up_cmp)
+                if cmp_w <= avail {
+                    dn_s = dn_cmp
+                    up_s = up_cmp
+                    notch_w = cmp_w
+                    ok = true
+                }
+            }
+
+            if ok && max_right >= notch_w {
+                let rx = max_right - notch_w
+                let border_st = evotui.fieldset_style(border_c, pal.bg, false)
+                let space_st = evotui.fieldset_style(pal.bg, pal.bg, false)
+                let dn_st = evotui.fieldset_style(pal.cyan, pal.bg, true)
+                let sep_st = evotui.fieldset_style(pal.faint, pal.bg, false)
+                let up_st = evotui.fieldset_style(pal.orange, pal.bg, true)
+
+                evotui.put_scalar_safe(mut g, rx, row, 0x2518u32, border_st)
+                let x = rx + 1u64
+                evotui.put_scalar_safe(mut g, x, row, 0x0020u32, space_st)
+                x += 1u64
+                let _ = terminal.put_str(mut g, x, row, dn_s, dn_st)
+                x += display_width(dn_s)
+                let _ = terminal.put_str(mut g, x, row, sep, sep_st)
+                x += sep_w
+                let _ = terminal.put_str(mut g, x, row, up_s, up_st)
+                x += display_width(up_s)
+                evotui.put_scalar_safe(mut g, x, row, 0x0020u32, space_st)
+                x += 1u64
+                evotui.put_scalar_safe(mut g, x, row, 0x2514u32, border_st)
+            }
+        }
+    }
+    evotui.restore_clip(mut g, saved)
+}
+
+/// Returns the `Msg` when a left-click lands on an interactive fieldset border notch
+/// (`procs_panel` bottom-right controls `[/filter] core rev tree [sort]` or top-border sortable column headers).
+pub fn hit_fieldset_msg(
+    decl: tui.engine.Decl,
+    laid: tui.engine.Laid,
+    s: AppState,
+    col: i16,
+    row: i16,
+) -> Option<Msg> {
+    if s.modal != ModalKind.None {
+        return .None
+    }
+    let lay = compute_proc_controls_notch_layout(decl, laid, s)
+    if lay.valid {
+        if lay.filter_hit.contains_i16(col, row) {
+            return .Some(Msg.FocusFilter)
+        }
+        if lay.core_hit.contains_i16(col, row) {
+            return .Some(Msg.TogglePerCore)
+        }
+        if lay.rev_hit.contains_i16(col, row) {
+            return .Some(Msg.ToggleReverse)
+        }
+        if lay.tree_hit.contains_i16(col, row) {
+            return .Some(Msg.ToggleTree)
+        }
+        if lay.sort_hit.contains_i16(col, row) {
+            return .Some(Msg.CycleSort { delta: 1 })
+        }
+    }
+    let hdrs = compute_proc_col_notches(decl, laid, s)
+    if hdrs.valid {
+        if hdrs.user_hit.contains_i16(col, row) {
+            return .Some(Msg.SetSort { field: evotop_model.SortField.User })
+        }
+        if hdrs.io_hit.contains_i16(col, row) {
+            return .Some(Msg.SetSort { field: evotop_model.SortField.Io })
+        }
+        if hdrs.mem_hit.contains_i16(col, row) {
+            return .Some(Msg.SetSort { field: evotop_model.SortField.Mem })
+        }
+        if hdrs.cpu_hit.contains_i16(col, row) {
+            return .Some(Msg.SetSort { field: evotop_model.SortField.Cpu })
+        }
+    }
+    .None
+}
+
+/// Stamps canonical `evotui` fieldset labels onto every keyed evotop panel after layout
+/// with built-in `grid.clip` safety (never clipped when only 1 canvas is mounted).
+pub fn paint_evotop_fieldsets(decl: tui.engine.Decl, laid: tui.engine.Laid, mut grid: terminal.Grid, s: AppState) {
+    let pal = s.pal
+    let root_id = tui.Id.root().child("root")
+    let fleet_id = root_id.child("fleet_strip")
+
+    for hi in 0u64..s.hosts.len() {
+        let hs = s.hosts[hi]
+        let active = s.active_host == hi
+        let border_c = evotui.border_color(pal, pal.accent, active)
+        let title_c = evotui.title_color(pal, pal.accent, active)
+        let safe_lbl = terminal.sanitize_visible(hs.cfg.label)
+        let _ = evotui.paint_top_notch_id(
+            decl,
+            laid,
+            mut grid,
+            fleet_id.child("hcard_${hi}"),
+            evotui.superscript_digit(hi + 1u64),
+            truncate_utf8(safe_lbl, 12u64),
+            "",
+            border_c,
+            title_c,
+            pal.urgent,
+            pal.muted,
+            pal.bg,
+        )
+    }
+
+    if s.active_host >= s.hosts.len() {
+        return
+    }
+    let hs = s.hosts[s.active_host]
+    let safe_host = terminal.sanitize_visible(hs.cfg.label)
+
+    let mem_bc = mem_border_color(pal)
+    let _ = evotui.paint_top_notch(decl, laid, mut grid, evotui.NotchText { key: "mem_panel", hotkey: "", left: "mem", right: "" }, mem_bc, pal.yellow, pal.urgent, pal.fg, pal.bg)
+    let disks_bc = disks_border_color(pal)
+    let _ = evotui.paint_top_notch(decl, laid, mut grid, evotui.NotchText { key: "disks_panel", hotkey: "", left: "disks", right: "" }, disks_bc, pal.orange, pal.urgent, pal.muted, pal.bg)
+
+    let nidx = evotop_model.select_net_index(hs.sample.nets.view_of(), hs.net_iface)
+    let has_net = nidx < hs.sample.nets.len()
+    let ifc_name = if has_net { terminal.sanitize_visible(hs.sample.nets[nidx].iface) } else { "none" }
+    let rx_bps = if has_net { hs.sample.nets[nidx].rx_bps } else { 0.0 }
+    let tx_bps = if has_net { hs.sample.nets[nidx].tx_bps } else { 0.0 }
+    let rx_tot = if has_net { hs.sample.nets[nidx].rx_total_bytes } else { 0u64 }
+    let tx_tot = if has_net { hs.sample.nets[nidx].tx_total_bytes } else { 0u64 }
+    let net_tot = if has_net && (rx_tot > 0u64 || tx_tot > 0u64) {
+        "Σ ${evotop_model.format_bytes_compact(rx_tot)}/${evotop_model.format_bytes_compact(tx_tot)}"
+    } else {
+        ""
+    }
+    let net_bc = net_border_color(pal)
+    let _ = evotui.paint_top_notch(decl, laid, mut grid, evotui.NotchText { key: "net_panel", hotkey: "", left: "net · ${truncate_utf8(ifc_name, 12u64)}", right: net_tot }, net_bc, pal.urgent, pal.urgent, pal.muted, pal.bg)
+    paint_net_bottom_speeds_notch(decl, laid, mut grid, rx_bps, tx_bps, net_bc, pal)
+
+    let proc_bc = proc_border_color(pal, s.filter_focused)
+    let proc_title_c = evotui.title_color(pal, pal.magenta, s.filter_focused)
+    let _ = evotui.paint_top_notch(decl, laid, mut grid, evotui.NotchText { key: "procs_panel", hotkey: "", left: "proc · ${safe_host}", right: "" }, proc_bc, proc_title_c, pal.urgent, pal.muted, pal.bg)
+    paint_proc_col_notches(decl, laid, mut grid, s, proc_bc, pal)
+    paint_proc_controls_notch(decl, laid, mut grid, s, proc_bc, pal)
+}
+
+// ---- Master canvas painter invoked via `rt.render_with_canvas` ----
+
+/// Paints all registered chart canvases (`CANVAS_CPU`, `CANVAS_NET`, `CANVAS_FLEET_BASE + host_idx`)
+/// directly into `grid` using post-layout rects from `(decl, laid)`.
+pub fn paint_all_canvases(decl: tui.engine.Decl, laid: tui.engine.Laid, mut grid: terminal.Grid, s: AppState) {
+    let pal = s.pal
+    tui.paint_each_canvas(decl, laid, mut grid) { slot, area, mut g =>
+        if area.w == 0u16 || area.h == 0u16 {
+            return
+        }
+        let tag = slot.tag
+
+        if tag == CANVAS_CPU {
+            if s.active_host >= s.hosts.len() { return }
+            let hs = s.hosts[s.active_host]
+            let has_gpu = hs.sample.gpu.is_some() && s.show_gpu
+            let grid_col = evotui.mix_color(pal.bg, pal.border, 0.55)
+            if has_gpu && s.chart_gpu {
+                let lo_base = evotui.mix_color(pal.bg, pal.magenta, 0.52)
+                paint_braille_area(
+                    mut g,
+                    area,
+                    hs.history.cpu_lower,
+                    hs.history.cap,
+                    100.0,
+                    lo_base,
+                    pal.magenta,
+                    pal.bg,
+                    grid_col,
+                    false,
+                    .None,
+                )
+            } else {
+                let cpu_col = evotui.pct_color(pal, hs.sample.cpu.total_pct)
+                let up_base = evotui.mix_color(pal.bg, cpu_col, 0.55)
+                paint_braille_area(
+                    mut g,
+                    area,
+                    hs.history.cpu_total,
+                    hs.history.cap,
+                    100.0,
+                    up_base,
+                    cpu_col,
+                    pal.bg,
+                    grid_col,
+                    false,
+                    .Some(pal.clone()),
+                )
+            }
+            return
+        }
+
+        if tag == CANVAS_NET {
+            if s.active_host >= s.hosts.len() { return }
+            let hs = s.hosts[s.active_host]
+            let (rx_top, tx_top) = compute_net_scale(s, hs)
+            paint_split_area(
+                mut g,
+                area,
+                hs.history.net_rx,
+                hs.history.net_tx,
+                hs.history.cap,
+                rx_top,
+                tx_top,
+                pal.cyan,
+                pal.orange,
+                pal.bg,
+                pal.border,
+                0.50,
+                .None,
+            )
+            return
+        }
+
+        if tag >= CANVAS_FLEET_BASE {
+            let idx = (tag - CANVAS_FLEET_BASE).to_u64()
+            if idx >= s.hosts.len() { return }
+            let hs = s.hosts[idx]
+            let card_bg = pal.bg
+            let col = if hs.status.is_online() {
+                evotui.pct_color(pal, hs.sample.cpu.total_pct)
+            } else {
+                pal.faint
+            }
+            let base_c = evotui.mix_color(card_bg, pal.border, 0.55)
+            paint_sparkline(mut g, area, hs.history.cpu_total, hs.history.cap, 100.0, col, card_bg, base_c)
+        }
+    }
+    paint_evotop_fieldsets(decl, laid, mut grid, s)
+}
+
+// ---- Unicode segmented meter bar & inline text sparkline helpers ----
+
+/// Emits a styled two-tone Unicode meter bar with explicit background color.
+pub fn draw_meter_bar_bg<Msg>(
+    mut v: tui.View<Msg>,
+    pct: f64,
+    width: u64,
+    fill_col: tui.Color,
+    track_col: tui.Color,
+    bg: tui.Color,
+) {
+    evotui.draw_meter_bar<Msg>(mut v, pct, width, fill_col, track_col, bg)
+}
+
+/// Compact 1-line Unicode vertical block sparkline (`▁▂▃▄▅▆▇█`) of cell width `width`.
+pub fn sparkline_str(values: Vec<f64>, width: u64, max_val: f64) -> str {
+    if width == 0u64 { return "" }
+    let n = values.len()
+    let b = std.text.Builder.with_capacity(width * 3u64)
+    if n == 0u64 {
+        for i in 0u64..width {
+            b.push_str("▁")
+        }
+        return b.finish()
+    }
+    let pad = if n < width { width - n } else { 0u64 }
+    for p in 0u64..pad {
+        b.push_str("▁")
+    }
+    let active = width - pad
+    for i in 0u64..active {
+        let s0 = if n > active { (i * n) / active } else { i }
+        let s1_raw = if n > active { ((i + 1u64) * n) / active } else { i + 1u64 }
+        let s1 = if s1_raw <= s0 { s0 + 1u64 } else if s1_raw > n { n } else { s1_raw }
+        let peak: f64 = 0.0
+        for j in s0..s1 {
+            let r = clamp_ratio(values[j], max_val)
+            if r > peak { peak = r }
+        }
+        let lvl = (peak * 7.0 + 0.5).to_u64()
+        if lvl == 0u64 { b.push_str("▁") }
+        else if lvl == 1u64 { b.push_str("▂") }
+        else if lvl == 2u64 { b.push_str("▃") }
+        else if lvl == 3u64 { b.push_str("▄") }
+        else if lvl == 4u64 { b.push_str("▅") }
+        else if lvl == 5u64 { b.push_str("▆") }
+        else if lvl == 6u64 { b.push_str("▇") }
+        else { b.push_str("█") }
+    }
+    b.finish()
+}

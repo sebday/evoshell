@@ -4,7 +4,7 @@ namespace evotheme
 
 pub fn resolve_theme_dir(paths: config.Paths) -> str needs { std.sys.Env, sys.SysHost } {
     let raw = std.sys.Env.var("THEME_DIR") ?? "${paths.home}/.themes"
-    sys.realpath(raw.clone()) ?? raw
+    sys.realpath(raw) ?? raw
 }
 
 pub fn current_theme_name(theme_dir: str) -> str needs { std.sys.Fs } {
@@ -64,7 +64,7 @@ priv fn expand_all_templates(stage_dir: str, theme_dir: str) needs { std.sys.Fs,
         let out_name_v: view str = nm[0u64..(nm.len() - 4u64)]
         let out_name = out_name_v.to_owned()
         let out_path = "${stage_dir}/${out_name}"
-        let force_overwrite = out_name == "obsidian.css" || out_name == "colors.css" || out_name == "shoelace-hex.css"
+        let force_overwrite = out_name == "obsidian.css" || out_name == "colors.css" || out_name == "shoelace-hex.css" || out_name == "yazi-theme.toml"
         if !force_overwrite && sys.is_regular_file(sys.stat_meta(out_path, true)) {
             continue
         }
@@ -76,21 +76,21 @@ priv fn expand_all_templates(stage_dir: str, theme_dir: str) needs { std.sys.Fs,
 }
 
 priv fn build_theme_staging(theme_name: str, theme_dir: str, next_path: str) needs { std.sys.Fs, sys.SysHost } {
-    rm_rf(next_path.clone())
-    let stamp = compute_build_stamp(theme_name.clone(), theme_dir.clone())
+    rm_rf(next_path)
+    let stamp = compute_build_stamp(theme_name, theme_dir)
     let cache_dir = "${theme_dir}/.build-cache/${theme_name}"
     let cached_stamp = (read_text_opt("${cache_dir}/.stamp") ?? "").trim_view().to_owned()
     if stamp.len() > 0u64 && cached_stamp == stamp && sys.is_regular_file(sys.stat_meta("${cache_dir}/.theme-name", true)) {
         copy_tree(cache_dir, next_path, true)
         return
     }
-    copy_tree("${theme_dir}/${theme_name}", next_path.clone(), false)
+    copy_tree("${theme_dir}/${theme_name}", next_path, false)
     let _ = atomic_write_text("${next_path}/.theme-name", "${theme_name}\n", 420u32)
-    expand_all_templates(next_path.clone(), theme_dir.clone())
-    build_gtk_theme(next_path.clone(), theme_dir.clone())
+    expand_all_templates(next_path, theme_dir)
+    build_gtk_theme(next_path, theme_dir)
     if stamp.len() > 0u64 {
-        rm_rf(cache_dir.clone())
-        copy_tree(next_path, cache_dir.clone(), true)
+        rm_rf(cache_dir)
+        copy_tree(next_path, cache_dir, true)
         let _ = atomic_write_text("${cache_dir}/.stamp", stamp, 420u32)
     }
 }
@@ -103,20 +103,20 @@ priv fn promote_theme_atomic(theme_dir: str, next_path: str) needs { std.sys.Fs,
     let slot = "${rev_dir}/current"
 
     let old_target = if sys.is_symlink(sys.stat_meta(cur_path, false)) {
-        sys.realpath(cur_path.clone()) ?? ""
+        sys.realpath(cur_path) ?? ""
     } else { "" }
 
     let _ = try { std.sys.Fs.make_dir_all(rev_dir)?; true } catch { std.sys.IoError { .. } => false }
-    let moved = try { std.sys.Fs.rename(next_path.clone(), slot.clone())?; true } catch { std.sys.IoError { .. } => false }
+    let moved = try { std.sys.Fs.rename(next_path, slot)?; true } catch { std.sys.IoError { .. } => false }
     if !moved { return }
 
     // If current is a legacy real directory, move it aside first
     let cur_st = sys.stat_meta(cur_path, false)
     if sys.is_dir(cur_st) && !sys.is_symlink(cur_st) {
         let legacy = "${cur_path}.prev"
-        rm_rf(legacy.clone())
-        let _ = try { std.sys.Fs.rename(cur_path.clone(), legacy.clone())?; true } catch { std.sys.IoError { .. } => false }
-        let _ = sys.symlink_atomic(".live/rev.${pid}/current", cur_path.clone())
+        rm_rf(legacy)
+        let _ = try { std.sys.Fs.rename(cur_path, legacy)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = sys.symlink_atomic(".live/rev.${pid}/current", cur_path)
         proc.spawn_detached("rm", ["-rf", legacy])
     } else {
         let _ = sys.symlink_atomic(".live/rev.${pid}/current", cur_path)
@@ -150,13 +150,13 @@ priv fn activate_theme(theme_name: str, wp_override: str, theme_dir: str, paths:
         }
     }
 
-    install_manifest_and_hypr(cur_path.clone(), paths)
-    sync_theme_json(cur_path.clone(), paths)
-    apply_brave_chrome(cur_path.clone())
-    sync_obsidian_modular(cur_path.clone(), theme_dir.clone(), paths.home)
-    apply_cursor_ide(cur_path.clone(), paths.home)
-    apply_grok_bot_css(cur_path.clone(), paths)
-    apply_photocraft_theme(cur_path.clone(), theme_name.clone(), paths.home)
+    install_manifest_and_hypr(cur_path, paths)
+    sync_theme_json(cur_path, paths)
+    apply_brave_chrome(cur_path)
+    sync_obsidian_modular(cur_path, theme_dir, paths.home)
+    apply_cursor_ide(cur_path, paths.home)
+    apply_grok_bot_css(cur_path, paths)
+    apply_photocraft_theme(cur_path, theme_name, paths.home)
     activate_gtk_and_icons(theme_name, theme_dir, paths)
 
     let webthemes = std.sys.Env.var("WEBTHEMES_SETUP") ?? "${paths.home}/Projects/webthemes/setup"
@@ -180,7 +180,16 @@ priv fn read_pending(path: str, now_s: i64) -> (i64, str, str, str) needs { std.
     (seq, parts[1u64].clone(), parts[2u64].clone(), wp)
 }
 
-pub fn queue_and_apply_theme(mode: str, arg1: str, arg2: str, theme_dir: str, paths: config.Paths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, sys.SysHost } {
+pub struct ThemeApplyReq {
+    pub mode: str,
+    pub arg1: str,
+    pub arg2: str,
+}
+
+pub fn queue_and_apply_theme(req: ThemeApplyReq, theme_dir: str, paths: config.Paths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, sys.SysHost } {
+    let mode = req.mode
+    let arg1 = req.arg1
+    let arg2 = req.arg2
     let _ = try { std.sys.Fs.make_dir_all(paths.state_dir)?; true } catch { std.sys.IoError { .. } => false }
     let theme_lock_p = "${paths.state_dir}/theme.lock"
     let queue_lock_p = "${paths.state_dir}/theme-queue.lock"
@@ -188,16 +197,16 @@ pub fn queue_and_apply_theme(mode: str, arg1: str, arg2: str, theme_dir: str, pa
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
 
     // Enqueue coalesced request under short-lived queue lock
-    let qlk_opt = sys.FileLock.acquire(queue_lock_p.clone(), false)
+    let qlk_opt = sys.FileLock.acquire(queue_lock_p, false)
     let .Some(qlk) = move qlk_opt else { return 1u8 }
-    let (prev_seq, _pm, prev_theme, _pwp) = read_pending(pending_p.clone(), now_s)
+    let (prev_seq, _pm, prev_theme, _pwp) = read_pending(pending_p, now_s)
     let seq = prev_seq + 1
     let target_theme = ""
     let target_wp = ""
     if mode == "cycle" {
-        let names = list_theme_names(theme_dir.clone())
+        let names = list_theme_names(theme_dir)
         if names.len() == 0u64 { qlk.release(); return 1u8 }
-        let base = if prev_theme.len() > 0u64 { prev_theme } else { current_theme_name(theme_dir.clone()) }
+        let base = if prev_theme.len() > 0u64 { prev_theme } else { current_theme_name(theme_dir) }
         let idx: i64 = -1
         for i in 0u64..names.len() {
             if names[i] == base { idx = i.to_i64(); break }
@@ -217,7 +226,7 @@ pub fn queue_and_apply_theme(mode: str, arg1: str, arg2: str, theme_dir: str, pa
             return 1u8
         }
     }
-    let _ = atomic_write_text(pending_p.clone(), "${seq}\t${mode}\t${target_theme}\t${target_wp}\n", 384u32)
+    let _ = atomic_write_text(pending_p, "${seq}\t${mode}\t${target_theme}\t${target_wp}\n", 384u32)
     qlk.release()
 
     // Non-blocking acquire on worker lock: if another worker is switching, it picks up our pending target
@@ -231,8 +240,8 @@ pub fn queue_and_apply_theme(mode: str, arg1: str, arg2: str, theme_dir: str, pa
         let cur_mode = ""
         let cur_theme = ""
         let cur_wp = ""
-        if sys.FileLock.acquire(queue_lock_p.clone(), false) is .Some(q2) {
-            let (s2, m2, t2, w2) = read_pending(pending_p.clone(), 0)
+        if sys.FileLock.acquire(queue_lock_p, false) is .Some(q2) {
+            let (s2, m2, t2, w2) = read_pending(pending_p, 0)
             cur_seq = s2
             cur_mode = m2
             cur_theme = t2
@@ -245,24 +254,24 @@ pub fn queue_and_apply_theme(mode: str, arg1: str, arg2: str, theme_dir: str, pa
         if cur_mode == "cycle" {
             std.sys.Clock.sleep(std.time.Duration { ns: 180_000_000 })
             let after_seq: i64 = 0
-            if sys.FileLock.acquire(queue_lock_p.clone(), false) is .Some(q3) {
-                let (s3, _, _, _) = read_pending(pending_p.clone(), 0)
+            if sys.FileLock.acquire(queue_lock_p, false) is .Some(q3) {
+                let (s3, _, _, _) = read_pending(pending_p, 0)
                 after_seq = s3
                 q3.release()
             }
             if after_seq != cur_seq { continue }
         }
-        let live_now = current_theme_name(theme_dir.clone())
+        let live_now = current_theme_name(theme_dir)
         if cur_theme != live_now || cur_wp.len() > 0u64 || cur_mode == "direct" {
-            build_theme_staging(cur_theme.clone(), theme_dir.clone(), next_path.clone())
-            promote_theme_atomic(theme_dir.clone(), next_path.clone())
-            activate_theme(cur_theme.clone(), cur_wp.clone(), theme_dir.clone(), paths)
+            build_theme_staging(cur_theme, theme_dir, next_path)
+            promote_theme_atomic(theme_dir, next_path)
+            activate_theme(cur_theme, cur_wp, theme_dir, paths)
         }
         let done_all = false
-        if sys.FileLock.acquire(queue_lock_p.clone(), false) is .Some(q4) {
-            let (end_seq, _, _, _) = read_pending(pending_p.clone(), 0)
+        if sys.FileLock.acquire(queue_lock_p, false) is .Some(q4) {
+            let (end_seq, _, _, _) = read_pending(pending_p, 0)
             if end_seq == cur_seq {
-                let _ = try { std.sys.Fs.remove(pending_p.clone())?; true } catch { std.sys.IoError { .. } => false }
+                let _ = try { std.sys.Fs.remove(pending_p)?; true } catch { std.sys.IoError { .. } => false }
                 done_all = true
             }
             q4.release()
@@ -335,21 +344,21 @@ pub fn main() -> u8 {
             return 0u8
         }
         if cmd == "photocraft" {
-            apply_photocraft_theme("${theme_dir}/current", current_theme_name(theme_dir.clone()), paths.home)
+            apply_photocraft_theme("${theme_dir}/current", current_theme_name(theme_dir), paths.home)
             return 0u8
         }
         if cmd == "next" || cmd == "prev" {
-            return queue_and_apply_theme("cycle", cmd, "", theme_dir, paths)
+            return queue_and_apply_theme(ThemeApplyReq { mode: "cycle", arg1: cmd.clone(), arg2: "" }, theme_dir, paths)
         }
         if cmd == "refresh" {
-            let cur = current_theme_name(theme_dir.clone())
+            let cur = current_theme_name(theme_dir)
             if cur.len() == 0u64 {
                 std.sys.Stdio.eprintln("evotheme: no current theme")
                 return 1u8
             }
-            return queue_and_apply_theme("direct", cur, "", theme_dir, paths)
+            return queue_and_apply_theme(ThemeApplyReq { mode: "direct", arg1: cur.clone(), arg2: "" }, theme_dir, paths)
         }
         let wp = if rest.len() > 0u64 { rest[0u64] } else { "" }
-        queue_and_apply_theme("direct", cmd, wp, theme_dir, paths)
+        queue_and_apply_theme(ThemeApplyReq { mode: "direct", arg1: cmd.clone(), arg2: wp.clone() }, theme_dir, paths)
     }
 }

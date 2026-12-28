@@ -1,0 +1,388 @@
+namespace evocollect
+
+
+pub fn run_cursor_usage(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, sys.SysHost, CollectHost } {
+    let paths = config.load_paths()
+    let sub = if args.len() > 0u64 { args[0u64] } else { "" }
+    let panel_cache = "${paths.cache_dir}/cursor/panel.json"
+    let state_path = "${paths.state_dir}/cursor/usage.json"
+
+    if sub == "open" {
+        proc.spawn_detached("brave", ["--new-window", "https://grok.com/dashboard/billing"])
+        return 0u8
+    }
+    if sub == "cache" {
+        if read_text_opt(panel_cache) is .Some(raw) {
+            println_out(raw.trim_view().to_owned())
+            return 0u8
+        }
+        return 1u8
+    }
+
+    let force = sub == "--force"
+    let rec_s = cursor_collect_record(force)
+    let _ = atomic_write_text(state_path, "${rec_s}\n", 384u32)
+
+    let rd_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(rec_s)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(rdoc) = rd_opt else {
+        println_out("{\"text\":\"…\",\"class\":\"error\",\"message\":\"Grok usage collector failed\",\"chips\":[],\"cursorPercent\":0,\"otherPercent\":0,\"cycleDaysUsed\":0,\"cycleDaysTotal\":0,\"cycleProgress\":0,\"detail\":null}")
+        return 0u8
+    }
+    let rr = rdoc.root()
+    let inc_pct: i64 = 0
+    let api_pct: i64 = 0
+    let has_limits = false
+    let resets_at = ""
+    if rr.get("limits") is .Some(larr) {
+        if larr.is_array() {
+            let it = larr.elems()
+            while it.next(larr) is .Some(lm) {
+                has_limits = true
+                let lb = j_str(lm, "label")
+                let pf = j_f64(lm, "percent") * 100.0 + 0.5
+                let pi = pf.to_i64()
+                let cl = if pi < 0 { 0 } else if pi > 100 { 100 } else { pi }
+                if lb == "Included" {
+                    inc_pct = cl
+                    resets_at = j_str(lm, "resetsAt")
+                } else if lb == "API" {
+                    api_pct = cl
+                }
+            }
+        }
+    }
+    if !has_limits {
+        let st_txt = j_str(rr, "usageStatusText")
+        let help = j_str(rr, "authHelpText")
+        let msg = if st_txt.len() > 0u64 && help.len() > 0u64 { "${st_txt} — ${help}" } else if st_txt.len() > 0u64 { st_txt.clone() } else { "Grok usage unavailable" }
+        let txt = if st_txt == "Not signed in" { "auth" } else { "…" }
+        println_out("{\"text\":${j_esc(txt)},\"class\":\"error\",\"message\":${j_esc(msg)},\"chips\":[],\"cursorPercent\":0,\"otherPercent\":0,\"cycleDaysUsed\":0,\"cycleDaysTotal\":0,\"cycleProgress\":0,\"detail\":null}")
+        return 0u8
+    }
+
+    let cycle_start = j_str(rr, "billingCycleStart")
+    let cycle_end_raw = j_str(rr, "billingCycleEnd")
+    let cycle_end = if cycle_end_raw.len() > 0u64 { cycle_end_raw } else { resets_at }
+    let usage_p_start = j_str(rr, "usagePeriodStart")
+    let usage_p_end = j_str(rr, "usagePeriodEnd")
+
+    let now_s = now_epoch_sec()
+    let lt = sys.localtime(now_s)
+    let today_epoch = sys.mktime_local(lt.year, lt.month, lt.day, 0, 0, 0)
+    let noon_today = sys.mktime_local(lt.year, lt.month, lt.day, 12, 0, 0)
+    let today_date = local_ymd_str(noon_today)
+    let start_epoch = parse_iso_ymd_epoch(cycle_start)
+    let end_epoch = parse_iso_ymd_epoch(cycle_end)
+    let cyc_total: i64 = 0
+    let cyc_used: i64 = 0
+    let cyc_prog: f64 = 0.0
+    if start_epoch > 0 && end_epoch > start_epoch && today_epoch > 0 {
+        cyc_total = (end_epoch - start_epoch) / 86400
+        cyc_used = (today_epoch - start_epoch) / 86400
+        if cyc_used < 0 { cyc_used = 0 }
+        if cyc_used > cyc_total { cyc_used = cyc_total }
+        if cyc_total > 0 {
+            cyc_prog = cyc_used.to_f64() / cyc_total.to_f64()
+            if cyc_prog > 1.0 { cyc_prog = 1.0 }
+        }
+    }
+
+    // Native Blood scan of local Grok sessions & Antigravity transcripts (zero Python!)
+    let start_day_sec = today_epoch - 29 * 86400
+    let cycle_ts_opt = parse_iso_utc_sec(if cycle_start.len() > 0u64 { cycle_start.clone() } else { usage_p_start.clone() })
+    let period_ts_opt = parse_iso_utc_sec(usage_p_start)
+    let today_cursor = j_i64(rr, "todayTotalTokens")
+    let want_p_grok = period_ts_opt.is_some() && today_cursor <= 0
+
+    let local_today_tok: i64 = 0
+    let local_today_req: i64 = 0
+    let fam_grok: i64 = 0
+    let fam_gem: i64 = 0
+    let fam_claude: i64 = 0
+    let gem_day_tok = Map.new<str, i64>()
+    let gem_day_req = Map.new<str, i64>()
+    let claude_day_tok = Map.new<str, i64>()
+
+    // 1. Scan ~/.grok/agent-host/sessions/*/usage.json
+    let grok_root = "${paths.home}/.grok/agent-host/sessions"
+    let grok_cut = match period_ts_opt {
+        .Some(ps) => if want_p_grok && ps < today_epoch { ps - 60 } else { today_epoch - 60 },
+        .None => today_epoch - 60,
+    }
+    let g_dirs: Vec<std.sys.DirEntry> = std.sys.Fs.list(grok_root) catch { std.sys.IoError { .. } => [] }
+    for gi in 0u64..g_dirs.len() {
+        let up = "${grok_root}/${g_dirs[gi].name}/usage.json"
+        let st = sys.stat_meta(up, false)
+        if !sys.is_regular_file(st) || st.mtime < grok_cut { continue }
+        if read_text_opt(up) is .Some(txt) {
+            let gd: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(txt)?) } catch { std.json.Bad { .. } => .None }
+            if gd is .Some(doc) {
+                if doc.root().get("turns") is .Some(tarr) {
+                    let tit = tarr.elems()
+                    while tit.next(tarr) is .Some(turn) {
+                        if parse_iso_utc_sec(j_str(turn, "endedAt")) is .Some(ets) {
+                            let amt = j_i64(turn, "inputTokens") + j_i64(turn, "outputTokens") + j_i64(turn, "cachedReadTokens") + j_i64(turn, "cacheCreationTokens")
+                            if local_ymd_str(ets) == today_date {
+                                local_today_tok += amt
+                                local_today_req += j_i64(turn, "modelCalls")
+                            }
+                            if want_p_grok {
+                                if period_ts_opt is .Some(ps) {
+                                    if ets >= ps { fam_grok += amt }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Scan ~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl
+    let brain_root = "${paths.home}/.gemini/antigravity-cli/brain"
+    let tr_cut = match cycle_ts_opt {
+        .Some(cs) => (if cs < start_day_sec { cs } else { start_day_sec }) - 60,
+        .None => start_day_sec - 60,
+    }
+    let b_dirs: Vec<std.sys.DirEntry> = std.sys.Fs.list(brain_root) catch { std.sys.IoError { .. } => [] }
+    for bi in 0u64..b_dirs.len() {
+        let tp = "${brain_root}/${b_dirs[bi].name}/.system_generated/logs/transcript.jsonl"
+        let st = sys.stat_meta(tp, false)
+        if !sys.is_regular_file(st) || st.mtime < tr_cut { continue }
+        if read_text_opt(tp) is .Some(txt) {
+            for line in txt.lines() {
+                if !line.contains("input_tokens") { continue }
+                let low = ascii_lower(line)
+                if !low.contains("gemini") && !low.contains("claude") { continue }
+                let ld: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(line)?) } catch { std.json.Bad { .. } => .None }
+                let .Some(ldoc) = ld else { continue }
+                let lr = ldoc.root()
+                let mdl = ascii_lower(j_str(lr, "model"))
+                let is_gem = mdl.starts_with("gemini")
+                let is_cl = mdl.starts_with("claude")
+                if !is_gem && !is_cl { continue }
+                let .Some(cts) = parse_iso_utc_sec(j_str(lr, "created_at")) else { continue }
+                let amt = j_i64(lr, "input_tokens") + j_i64(lr, "output_tokens") + j_i64(lr, "cache_read_tokens") + j_i64(lr, "cache_write_tokens")
+                if cycle_ts_opt is .Some(cs) {
+                    if cts >= cs {
+                        if is_gem { fam_gem += amt } else { fam_claude += amt }
+                    }
+                }
+                if cts >= start_day_sec - 86400 {
+                    let dk = local_ymd_str(cts)
+                    if is_gem {
+                        let pt = gem_day_tok.lookup(dk.clone()) ?? 0
+                        let pr = gem_day_req.lookup(dk.clone()) ?? 0
+                        gem_day_tok.insert(dk.clone(), pt + amt)
+                        gem_day_req.insert(dk, pr + 1)
+                    } else {
+                        let pt = claude_day_tok.lookup(dk.clone()) ?? 0
+                        claude_day_tok.insert(dk, pt + amt)
+                    }
+                }
+            }
+        }
+    }
+
+    // Model totals & top 6
+    let models: Vec<ModelRow> = []
+    let tokens_total: i64 = 0
+    if rr.get("modelUsage") is .Some(mu) {
+        if mu.is_object() {
+            let it = mu.fields()
+            while it.next(mu) is .Some(f) {
+                let t = j_i64(f.value, "inputTokens") + j_i64(f.value, "outputTokens") + j_i64(f.value, "cacheReadInputTokens") + j_i64(f.value, "cacheCreationInputTokens")
+                tokens_total += t
+                models.push(ModelRow { model: f.key_str(), tokens: t })
+            }
+        }
+    }
+    for i in 1u64..models.len() {
+        let j = i
+        while j > 0u64 && models[j - 1u64].tokens < models[j].tokens {
+            let a = models[j - 1u64].clone()
+            let b = models[j].clone()
+            models[j - 1u64] = b
+            models[j] = a
+            j -= 1u64
+        }
+    }
+    let top_n = if models.len() > 6u64 { 6u64 } else { models.len() }
+    let top_total: i64 = 0
+    for i in 0u64..top_n { top_total += models[i].tokens }
+
+    let today_top_m = ""
+    let today_top_t: i64 = 0
+    let fast_tok: i64 = 0
+    if rr.get("todayTokensByModel") is .Some(tmu) {
+        if tmu.is_object() {
+            let it = tmu.fields()
+            while it.next(tmu) is .Some(f) {
+                let mname = f.key_str()
+                let t = j_i64(f.value, "inputTokens") + j_i64(f.value, "outputTokens") + j_i64(f.value, "cacheReadInputTokens") + j_i64(f.value, "cacheCreationInputTokens")
+                if t > today_top_t { today_top_t = t; today_top_m = mname.clone() }
+                if ascii_lower(mname).contains("fast") { fast_tok += t }
+            }
+        }
+    }
+
+    let prior_tok = if cyc_used > 0 { tokens_total - today_cursor } else { 0 }
+    let today_mult = if cyc_used > 0 && prior_tok > 0 && today_cursor > 0 {
+        today_cursor.to_f64() / (prior_tok.to_f64() / cyc_used.to_f64())
+    } else { 0.0 }
+    let pool_days_left = if inc_pct > 0 && cyc_used > 0 {
+        (100 - inc_pct).to_f64() / (inc_pct.to_f64() / cyc_used.to_f64())
+    } else { -1.0 }
+
+    let daily_patched: Vec<DailyEntry> = []
+    if rr.get("recentDays") is .Some(darr) {
+        if darr.is_array() {
+            let it = darr.elems()
+            while it.next(darr) is .Some(de) && daily_patched.len() < 40u64 {
+                let dt = j_str(de, "date")
+                if dt.len() == 0u64 { continue }
+                let tk = j_i64(de, "tokens")
+                let rq = j_i64(de, "requests")
+                let is_t = j_bool(de, "today")
+                if dt == today_date && tk == 0 && local_today_tok > 0 {
+                    tk = local_today_tok
+                    rq = local_today_req
+                }
+                daily_patched.push(DailyEntry { date: dt, tokens: tk, requests: rq, is_today: is_t })
+            }
+        }
+    }
+
+    let gemini_q = agy_gemini_quotas(paths.home, panel_cache)
+    let tier_l = j_str(rr, "tierLabel")
+    let membership = if tier_l.len() > 0u64 { tier_l } else { "unknown" }
+    let colors: Vec<str> = ["#45475a", "#89b4fa", "#74c7ec", "#89dceb", "#cba6f7"]
+
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    out.push_str("{\"text\":\"")
+    out.push_i64(inc_pct)
+    out.push_str("%\",\"class\":\"cursor-usage\",\"chips\":[{\"label\":\"Included\",\"percent\":")
+    out.push_i64(inc_pct)
+    out.push_str(",\"color\":\"#74c7ec\",\"group\":\"cursor\"}],\"cursorPercent\":")
+    out.push_i64(inc_pct)
+    out.push_str(",\"otherPercent\":")
+    out.push_i64(api_pct)
+    out.push_str(",\"cycleDaysUsed\":")
+    out.push_i64(cyc_used)
+    out.push_str(",\"cycleDaysTotal\":")
+    out.push_i64(cyc_total)
+    out.push_str(",\"cycleProgress\":")
+    out.push_str(fmt_f64_fixed(cyc_prog, 4u8))
+    out.push_str(",\"detail\":{\"membership\":")
+    out.push_str(j_esc(membership))
+    out.push_str(",\"billingCycleStart\":")
+    out.push_str(j_esc(cycle_start))
+    out.push_str(",\"billingCycleEnd\":")
+    out.push_str(j_esc(cycle_end))
+    out.push_str(",\"usagePeriodStart\":")
+    out.push_str(j_esc(usage_p_start))
+    out.push_str(",\"usagePeriodEnd\":")
+    out.push_str(j_esc(usage_p_end))
+    out.push_str(",\"autoMessage\":")
+    out.push_str(j_esc(j_str(rr, "autoMessage")))
+    out.push_str(",\"apiMessage\":")
+    out.push_str(j_esc(j_str(rr, "apiMessage")))
+    out.push_str(",\"onDemand\":")
+    out.push_str(if j_bool(rr, "onDemandEnabled") { "true" } else { "false" })
+    out.push_str(",\"onDemandUsed\":")
+    out.push_str(fmt_f64_fixed(j_f64(rr, "onDemandUsed"), 2u8))
+    out.push_str(",\"cursorPercent\":")
+    out.push_i64(inc_pct)
+    out.push_str(",\"otherPercent\":")
+    out.push_i64(api_pct)
+    out.push_str(",\"tokensTotal\":")
+    out.push_i64(tokens_total)
+    out.push_str(",\"tokensCombined\":")
+    out.push_i64(tokens_total + fam_grok + fam_gem + fam_claude)
+    out.push_str(",\"tokensToday\":")
+    out.push_i64(today_cursor)
+    out.push_str(",\"todayTopModel\":")
+    out.push_str(j_esc(today_top_m))
+    out.push_str(",\"todayTopTokens\":")
+    out.push_i64(today_top_t)
+    out.push_str(",\"todayMultiple\":")
+    out.push_str(fmt_f64_fixed(today_mult, 4u8))
+    out.push_str(",\"poolDaysLeft\":")
+    out.push_str(fmt_f64_fixed(pool_days_left, 2u8))
+    out.push_str(",\"fastToday\":")
+    out.push_str(if fast_tok > 0 { "true" } else { "false" })
+    out.push_str(",\"daily\":[")
+    for i in 0u64..daily_patched.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"date\":")
+        out.push_str(j_esc(daily_patched[i].date))
+        out.push_str(",\"tokens\":")
+        out.push_i64(daily_patched[i].tokens)
+        out.push_str(",\"requests\":")
+        out.push_i64(daily_patched[i].requests)
+        out.push_str(",\"today\":")
+        out.push_str(if daily_patched[i].is_today { "true" } else { "false" })
+        out.push_byte(125u8)
+    }
+    out.push_str("],\"combinedDaily\":[")
+    for i in 0u64..daily_patched.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let d = daily_patched[i]
+        let extra = (gem_day_tok.lookup(d.date.clone()) ?? 0) + (claude_day_tok.lookup(d.date.clone()) ?? 0)
+        out.push_str("{\"date\":")
+        out.push_str(j_esc(d.date))
+        out.push_str(",\"tokens\":")
+        out.push_i64(d.tokens + extra)
+        out.push_str(",\"requests\":")
+        out.push_i64(d.requests)
+        out.push_str(",\"today\":")
+        out.push_str(if d.is_today { "true" } else { "false" })
+        out.push_byte(125u8)
+    }
+    out.push_str("],\"modelSplit\":[")
+    for i in 0u64..top_n {
+        if i > 0u64 { out.push_byte(44u8) }
+        let pct = if top_total > 0 { (models[i].tokens.to_f64() / top_total.to_f64()) * 100.0 } else { 0.0 }
+        out.push_str("{\"model\":")
+        out.push_str(j_esc(models[i].model))
+        out.push_str(",\"tokens\":")
+        out.push_i64(models[i].tokens)
+        out.push_str(",\"percent\":")
+        out.push_str(fmt_f64_fixed(pct, 2u8))
+        out.push_str(",\"color\":")
+        out.push_str(j_esc(colors[i % colors.len()]))
+        out.push_byte(125u8)
+    }
+    out.push_str("],\"cycleDaysUsed\":")
+    out.push_i64(cyc_used)
+    out.push_str(",\"cycleDaysTotal\":")
+    out.push_i64(cyc_total)
+    out.push_str(",\"cycleProgress\":")
+    out.push_str(fmt_f64_fixed(cyc_prog, 4u8))
+    out.push_str(",\"cursorColor\":\"#74c7ec\",\"otherColor\":\"#cba6f7\",\"stale\":")
+    out.push_str(if j_bool(rr, "limitsStale") { "true" } else { "false" })
+    out.push_str(",\"gemini\":")
+    out.push_str(gemini_q)
+    out.push_str(",\"geminiDaily\":[")
+    for idx in 0..30 {
+        if idx > 0 { out.push_byte(44u8) }
+        let back: i64 = 29 - idx.to_i64()
+        let dk = local_ymd_str(noon_today - back * 86400)
+        let gt = gem_day_tok.lookup(dk.clone()) ?? 0
+        let gr = gem_day_req.lookup(dk.clone()) ?? 0
+        out.push_str("{\"date\":")
+        out.push_str(j_esc(dk))
+        out.push_str(",\"tokens\":")
+        out.push_i64(gt)
+        out.push_str(",\"requests\":")
+        out.push_i64(gr)
+        out.push_str(",\"today\":")
+        out.push_str(if dk == today_date { "true" } else { "false" })
+        out.push_byte(125u8)
+    }
+    out.push_str("]}}")
+    let payload = try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+    let _ = atomic_write_text(panel_cache, "${payload}\n", 384u32)
+    println_out(payload)
+    0u8
+}

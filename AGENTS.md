@@ -102,3 +102,5 @@ The reason appears on the next matching prompt within a minute. Run one `pkexec`
 ## Companion Repos
 
 - **Evoplayer** (`~/Projects/evoplayer`): Headless Blood music daemon (`evoplayer serve`), CLI (`~/.local/bin/evoplayer`), DSP/EQ, library DB, and MPRIS bridge (TUI now lives in `evoshell/evoplayer/`).
+- **Evosnap** (`~/Projects/evosnap`): Hyprland screenshot overlay and CLI (`~/.local/bin/evosnap`). PRINT and Super+Shift+S launch it.
+- **Evotorrent** (`~/Projects/evotorrent`): Transmission JSON-RPC CLI (`~/.local/bin/evotorrent`). Talks to the live localhost RPC; do not start a second daemon on 9091.

@@ -1,0 +1,756 @@
+namespace evodash
+
+@derive(std.Json)
+priv struct UsageQuotaWire {
+    group: Option<str> = .None,
+    label: Option<str> = .None,
+    remaining: Option<f64> = .None,
+    resetAt: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct UsageDailyWire {
+    date: Option<str> = .None,
+    value: Option<f64> = .None,
+    tokens: Option<f64> = .None,
+}
+
+@derive(std.Json)
+priv struct UsageDetailWire {
+    usagePeriodEnd: Option<str> = .None,
+    tokensCombined: Option<f64> = .None,
+    tokensTotal: Option<f64> = .None,
+    gemini: Option<Vec<UsageQuotaWire>> = .None,
+    combinedDaily: Option<Vec<UsageDailyWire>> = .None,
+    daily: Option<Vec<UsageDailyWire>> = .None,
+}
+
+@derive(std.Json)
+priv struct UsageWire {
+    class: Option<str> = .None,
+    cursorPercent: Option<f64> = .None,
+    cycleDaysUsed: Option<f64> = .None,
+    cycleDaysTotal: Option<f64> = .None,
+    tokensCombined: Option<f64> = .None,
+    tokensTotal: Option<f64> = .None,
+    combinedDaily: Option<Vec<UsageDailyWire>> = .None,
+    daily: Option<Vec<UsageDailyWire>> = .None,
+    detail: Option<UsageDetailWire> = .None,
+}
+
+// ---- JSON Parsers ----
+
+priv fn round_f64_i64(f: f64) -> i64 {
+    if !std.f64.is_finite(f) { return 0 }
+    (f + (if f >= 0.0 { 0.5 } else { -0.5 })).to_i64()
+}
+
+priv fn opt_f64_to_i64(v: Option<f64>) -> Option<i64> {
+    let .Some(f) = v else { return .None }
+    if !std.f64.is_finite(f) { return .None }
+    .Some(round_f64_i64(f))
+}
+
+priv fn opt_i64_to_f64(v: Option<i64>) -> Option<f64> {
+    let .Some(x) = v else { return .None }
+    .Some(x.to_f64())
+}
+
+priv fn opt_empty_rows_len(v: Option<Vec<EmptyRow>>) -> i64 {
+    let .Some(arr) = v else { return 0 }
+    arr.len().to_i64()
+}
+
+priv fn effective_monitor_url(monitor_url: str) -> str {
+    let clean = config.sanitize_https_url(monitor_url)
+    if clean.len() > 0u64 { clean } else { config.DEFAULT_MONITOR_URL }
+}
+
+priv fn parse_store_payload(key: str, title: str, p: ShopifyPayloadWire, monitor_url: str) -> StoreData {
+    let sym = config.plain_text(p.symbol ?? "", 4u64)
+    let symbol = if sym.len() > 0u64 { sym } else { "£" }
+
+    let bars: Vec<ChartPoint> = []
+    if p.bars is .Some(barr) {
+        let n = barr.len()
+        let limit = if n > 400u64 { 400u64 } else { n }
+        for i in 0u64..limit {
+            let d = config.plain_text(barr[i].date ?? "", 16u64)
+            let raw_val = barr[i].value ?? 0.0
+            let val = if !std.f64.is_finite(raw_val) || raw_val < 0.0 { 0.0 } else { raw_val }
+            bars.push(ChartPoint { date: d, value: val })
+        }
+    }
+
+    let rev_opt: Option<f64> = p.revenue
+    let ord_opt: Option<f64> = p.orders
+    let sess_opt: Option<f64> = p.sessions
+    let spend: Option<f64> = p.spend
+    let cvr_opt: Option<f64> = p.cvr
+    let aov_opt: Option<f64> = p.aov
+    let gm_opt: Option<f64> = p.grossMargin
+    let ref_opt: Option<f64> = p.refunds
+    let prev_rev: Option<f64> = .None
+    let prev_cos: Option<f64> = .None
+    let prev_sess: Option<f64> = .None
+    let prev_spend: Option<f64> = .None
+    let prev_cvr: Option<f64> = .None
+    let prev_aov: Option<f64> = .None
+    let prev_orders: Option<f64> = .None
+    let prev_refunds: Option<f64> = .None
+    let prev_margin: Option<f64> = .None
+
+    let cos_raw = match p.todayDetail {
+        .Some(td) => config.plain_text(td.cos ?? (p.cos ?? ""), 16u64),
+        .None => config.plain_text(p.cos ?? "", 16u64),
+    }
+    let has_date = match p.todayDetail {
+        .Some(td) => match td.date {
+            .Some(s) => s.len() > 0u64,
+            .None => match p.date { .Some(s) => s.len() > 0u64, .None => false },
+        },
+        .None => match p.date { .Some(s) => s.len() > 0u64, .None => false },
+    }
+
+    if p.todayDetail is .Some(td) {
+        if td.revenue is .Some(v) { rev_opt = .Some(v) }
+        if td.orders is .Some(v) { ord_opt = .Some(v) }
+        if td.sessions is .Some(v) { sess_opt = .Some(v) }
+        if td.spend is .Some(v) { spend = .Some(v) }
+        if td.cvr is .Some(v) { cvr_opt = .Some(v) }
+        if td.aov is .Some(v) { aov_opt = .Some(v) }
+        if td.grossMargin is .Some(v) { gm_opt = .Some(v) }
+        if td.refunds is .Some(v) { ref_opt = .Some(v) }
+        if td.prev is .Some(pv) {
+            prev_rev = pv.revenue
+            prev_cos = pv.cos
+            prev_sess = pv.sessions
+            prev_spend = pv.spend
+            prev_cvr = pv.cvr
+            prev_aov = pv.aov
+            prev_orders = pv.orders
+            prev_refunds = pv.refunds
+            prev_margin = pv.grossMargin
+        } else if p.prev is .Some(pv) {
+            prev_rev = pv.revenue
+            prev_cos = pv.cos
+            prev_sess = pv.sessions
+            prev_spend = pv.spend
+            prev_cvr = pv.cvr
+            prev_aov = pv.aov
+            prev_orders = pv.orders
+            prev_refunds = pv.refunds
+            prev_margin = pv.grossMargin
+        }
+    } else if p.prev is .Some(pv) {
+        prev_rev = pv.revenue
+        prev_cos = pv.cos
+        prev_sess = pv.sessions
+        prev_spend = pv.spend
+        prev_cvr = pv.cvr
+        prev_aov = pv.aov
+        prev_orders = pv.orders
+        prev_refunds = pv.refunds
+        prev_margin = pv.grossMargin
+    }
+
+    let rev_raw = rev_opt ?? 0.0
+    let rev = if std.f64.is_finite(rev_raw) { rev_raw } else { 0.0 }
+    let orders = opt_f64_to_i64(ord_opt) ?? 0
+    let sessions = opt_f64_to_i64(sess_opt) ?? 0
+    let cos = if cos_raw.len() > 0u64 { cos_raw } else { "—" }
+    let ok = has_date || bars.len() > 0u64 || rev > 0.0 || orders > 0
+    let err = if ok { "" } else {
+        let t = config.plain_text(p.text ?? "", 120u64)
+        if t.len() > 0u64 { t } else { "No data" }
+    }
+
+    let base_url = effective_monitor_url(monitor_url)
+    let store_url = if base_url.len() > 0u64 && key.len() > 0u64 {
+        "${base_url}/${std.text.lower(key)}/dashboard/"
+    } else {
+        ""
+    }
+    let rev_d = compute_delta(rev, prev_rev, false)
+    let rev_cmp = if prev_rev is .Some(v) { "vs ${format_revenue(v, symbol)}" } else { "" }
+
+    let cos_d = if spend is .Some(sp) && std.f64.is_finite(sp) && sp > 0.0 && rev > 0.0 {
+        compute_delta(sp / rev, prev_cos, true)
+    } else {
+        ("", 0i8)
+    }
+    let cos_cmp = if prev_cos is .Some(v) { "vs ${format_pct(v)}" } else { "" }
+
+    let sess_d = compute_delta(sessions.to_f64(), prev_sess, false)
+    let sess_cmp = if prev_sess is .Some(v) { "vs ${format_commas(round_f64_i64(v))}" } else { "" }
+
+    let spend_d = if spend is .Some(sp) && std.f64.is_finite(sp) && sp > 0.0 {
+        compute_delta(sp, prev_spend, true)
+    } else {
+        ("", 0i8)
+    }
+    let spend_cmp = if prev_spend is .Some(v) { "vs ${format_revenue(v, symbol)}" } else { "" }
+
+    let cards: Vec<KpiCard> = [
+        KpiCard { id: "revenue", label: "Revenue", value: format_revenue(rev, symbol), delta: rev_d.0, compare: rev_cmp, tone: rev_d.1, url: store_url.clone() },
+        KpiCard { id: "cos", label: "Cost of sales", value: cos, delta: cos_d.0, compare: cos_cmp, tone: cos_d.1, url: store_url.clone() },
+        KpiCard { id: "sessions", label: "Sessions", value: format_commas(sessions), delta: sess_d.0, compare: sess_cmp, tone: sess_d.1, url: store_url.clone() },
+        KpiCard { id: "spend", label: "Ad spend", value: format_money_or_dash(spend, symbol), delta: spend_d.0, compare: spend_cmp, tone: spend_d.1, url: store_url.clone() },
+    ]
+
+    let cvr_val = match cvr_opt {
+        .Some(v) => if std.f64.is_finite(v) { v } else { 0.0 },
+        .None => if sessions > 0 && orders > 0 { orders.to_f64() / sessions.to_f64() } else { 0.0 },
+    }
+    let cvr_d = compute_delta(cvr_val, prev_cvr, false)
+    let cvr_cmp = if prev_cvr is .Some(v) { "vs ${format_pct(v)}" } else { "" }
+
+    let aov_val = match aov_opt {
+        .Some(v) => if std.f64.is_finite(v) { v } else { 0.0 },
+        .None => if orders > 0 && rev > 0.0 { rev / orders.to_f64() } else { 0.0 },
+    }
+    let aov_d = compute_delta(aov_val, prev_aov, false)
+    let aov_cmp = if prev_aov is .Some(v) { "vs ${format_revenue(v, symbol)}" } else { "" }
+
+    let ord_d = compute_delta(orders.to_f64(), prev_orders, false)
+    let ord_cmp = if prev_orders is .Some(v) { "vs ${format_commas(round_f64_i64(v))}" } else { "" }
+
+    let fourth_card = match gm_opt {
+        .Some(gm) => {
+            let gm_d = compute_delta(gm, prev_margin, false)
+            let gm_cmp = if prev_margin is .Some(v) { "vs ${format_pct(v)}" } else { "" }
+            KpiCard { id: "margin", label: "Gross margin", value: format_pct(gm), delta: gm_d.0, compare: gm_cmp, tone: gm_d.1, url: store_url.clone() }
+        },
+        .None => {
+            let ref_val = match ref_opt {
+                .Some(v) => if std.f64.is_finite(v) { v } else { 0.0 },
+                .None => 0.0,
+            }
+            let ref_d = compute_delta(ref_val, prev_refunds, true)
+            let ref_cmp = if prev_refunds is .Some(v) { "vs ${format_revenue(v, symbol)}" } else { "" }
+            KpiCard { id: "refunds", label: "Refunds", value: format_revenue(ref_val, symbol), delta: ref_d.0, compare: ref_cmp, tone: ref_d.1, url: store_url.clone() }
+        },
+    }
+
+    let extra_cards: Vec<KpiCard> = [
+        KpiCard { id: "cvr", label: "CvR", value: format_pct(cvr_val), delta: cvr_d.0, compare: cvr_cmp, tone: cvr_d.1, url: store_url.clone() },
+        KpiCard { id: "aov", label: "AoV", value: format_revenue(aov_val, symbol), delta: aov_d.0, compare: aov_cmp, tone: aov_d.1, url: store_url.clone() },
+        KpiCard { id: "orders", label: "Orders", value: format_commas(orders), delta: ord_d.0, compare: ord_cmp, tone: ord_d.1, url: store_url.clone() },
+        fourth_card,
+    ]
+
+    let ch_paid: f64 = 0.0
+    let ch_organic: f64 = 0.0
+    let ch_direct: f64 = 0.0
+    let ch_email: f64 = 0.0
+    if p.channels is .Some(ch) {
+        let pv = ch.paid ?? 0.0
+        let ov = ch.organic ?? 0.0
+        let dv = ch.direct ?? 0.0
+        let ev = ch.email ?? 0.0
+        if std.f64.is_finite(pv) && pv > 0.0 { ch_paid = pv }
+        if std.f64.is_finite(ov) && ov > 0.0 { ch_organic = ov }
+        if std.f64.is_finite(dv) && dv > 0.0 { ch_direct = dv }
+        if std.f64.is_finite(ev) && ev > 0.0 { ch_email = ev }
+    }
+    let ch_sum = ch_paid + ch_organic + ch_direct + ch_email
+    let ch_denom = if ch_sum > 0.0 { ch_sum } else if rev > 0.0 { rev } else { 0.0 }
+    let paid_pct = if ch_denom > 0.0 && ch_paid > 0.0 { "${round_f64_i64((ch_paid / ch_denom) * 100.0)}%" } else { "" }
+    let org_pct = if ch_denom > 0.0 && ch_organic > 0.0 { "${round_f64_i64((ch_organic / ch_denom) * 100.0)}%" } else { "" }
+    let dir_pct = if ch_denom > 0.0 && ch_direct > 0.0 { "${round_f64_i64((ch_direct / ch_denom) * 100.0)}%" } else { "" }
+    let eml_pct = if ch_denom > 0.0 && ch_email > 0.0 { "${round_f64_i64((ch_email / ch_denom) * 100.0)}%" } else { "" }
+    let channel_cards: Vec<KpiCard> = [
+        KpiCard { id: "paid", label: "Paid", value: format_revenue(ch_paid, symbol), delta: paid_pct, compare: "", tone: 0i8, url: store_url.clone() },
+        KpiCard { id: "organic", label: "Organic", value: format_revenue(ch_organic, symbol), delta: org_pct, compare: "", tone: 0i8, url: store_url.clone() },
+        KpiCard { id: "direct", label: "Direct", value: format_revenue(ch_direct, symbol), delta: dir_pct, compare: "", tone: 0i8, url: store_url.clone() },
+        KpiCard { id: "email", label: "Email", value: format_revenue(ch_email, symbol), delta: eml_pct, compare: "", tone: 0i8, url: store_url.clone() },
+    ]
+
+    StoreData {
+        key: key.clone(),
+        title: title.clone(),
+        ok,
+        error: err,
+        symbol,
+        orders_today: if orders < 0 { 0 } else { orders },
+        url: store_url,
+        cards,
+        extra_cards,
+        channel_cards,
+        bars,
+    }
+}
+
+pub fn parse_shopify_snapshot_with_url(raw: str, monitor_url: str) -> ShopifySnapshot {
+    let empty = ShopifySnapshot { stores: [], error: "" }
+    let trimmed = std.text.trim_view(raw)
+    if trimmed.len() == 0u64 {
+        return empty
+    }
+    let wire = try {
+        std.json.decode<ShopifyWire>(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return ShopifySnapshot { stores: [], error: "Invalid Shopify JSON" },
+    }
+    let top_err = config.plain_text(wire.error ?? "", 180u64)
+    let stores_out: Vec<StoreData> = []
+    let .Some(arr) = wire.stores else {
+        return ShopifySnapshot { stores: [], error: top_err }
+    }
+    let n = arr.len()
+    let limit = if n > 16u64 { 16u64 } else { n }
+    for i in 0u64..limit {
+        let key = config.plain_text(arr[i].key ?? "", 64u64)
+        if config.store_key_ok(key) {
+            let t = config.plain_text(arr[i].title ?? "", 80u64)
+            let title = if t.len() > 0u64 { t } else { key.clone() }
+            let found = false
+            if wire.payloads is .Some(pm) {
+                if pm.get_view_str(key) is .Some(pv) {
+                    stores_out.push(parse_store_payload(key, title, pv, monitor_url))
+                    found = true
+                }
+            }
+            if !found {
+                stores_out.push(StoreData {
+                    key,
+                    title,
+                    ok: false,
+                    error: "No data",
+                    symbol: "£",
+                    orders_today: 0,
+                    url: "",
+                    cards: [],
+                    extra_cards: [],
+                    bars: [],
+                })
+            }
+        }
+    }
+    ShopifySnapshot { stores: stores_out, error: top_err }
+}
+
+pub fn parse_monitor_snapshot_with_url(raw: str, monitor_url: str) -> MonitorSnapshot {
+    let empty = MonitorSnapshot {
+        ok: false,
+        error: "Monitor unavailable",
+        apps_pill: "",
+        scraping_pill: "",
+        apps: [],
+        scraping: [],
+    }
+    let trimmed = std.text.trim_view(raw)
+    if trimmed.len() == 0u64 {
+        return empty
+    }
+    let wire = try {
+        std.json.decode<MonitorWire>(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return empty,
+    }
+    if !(wire.ok ?? false) {
+        let e = config.plain_text(wire.error ?? "", 180u64)
+        return MonitorSnapshot {
+            ok: false,
+            error: if e.len() > 0u64 { e } else { "Monitor unavailable" },
+            apps_pill: "",
+            scraping_pill: "",
+            apps: [],
+            scraping: [],
+        }
+    }
+    let .Some(apps_w) = wire.apps else { return empty }
+    let .Some(scrap_w) = wire.scraping else { return empty }
+    let base_url = effective_monitor_url(monitor_url)
+
+    let shops = opt_f64_to_i64(apps_w.shops) ?? 0
+    let shops_then = opt_f64_to_i64(apps_w.shopsThen)
+    let installs = opt_f64_to_i64(apps_w.installs) ?? 0
+    let monitored = opt_f64_to_i64(apps_w.monitored) ?? 0
+    let uninstalls = opt_f64_to_i64(apps_w.uninstalls) ?? 0
+    let uninstalls_prev = opt_f64_to_i64(apps_w.uninstallsPrev)
+    let errors = opt_f64_to_i64(apps_w.errors) ?? 0
+    let errors_prev = opt_f64_to_i64(apps_w.errorsPrev)
+
+    let shop_d = compute_delta(shops.to_f64(), opt_i64_to_f64(shops_then), false)
+    let uninst_d = compute_delta(uninstalls.to_f64(), opt_i64_to_f64(uninstalls_prev), true)
+    let err_d = compute_delta(errors.to_f64(), opt_i64_to_f64(errors_prev), true)
+
+    let apps_cards: Vec<KpiCard> = [
+        KpiCard {
+            id: "liveShops", label: "Active shops", value: format_commas(shops),
+            delta: shop_d.0,
+            compare: if shops_then is .Some(x) { "vs ${format_commas(x)}" } else { "" },
+            tone: shop_d.1, url: if base_url.len() > 0u64 { "${base_url}/apps#liveShops" } else { "" },
+        },
+        KpiCard {
+            id: "apps", label: "Apps", value: format_commas(monitored),
+            delta: "", compare: "Monitored", tone: 0i8,
+            url: if base_url.len() > 0u64 { "${base_url}/apps#apps" } else { "" },
+        },
+        KpiCard {
+            id: "uninstalls", label: "Uninstalls", value: format_commas(uninstalls),
+            delta: uninst_d.0,
+            compare: if uninstalls_prev is .Some(x) { "vs ${format_commas(x)}" } else { "" },
+            tone: uninst_d.1, url: if base_url.len() > 0u64 { "${base_url}/apps#uninstalls" } else { "" },
+        },
+        KpiCard {
+            id: "errors", label: "Errors", value: format_commas(errors),
+            delta: err_d.0,
+            compare: if errors_prev is .Some(x) { "vs ${format_commas(x)}" } else { "" },
+            tone: err_d.1, url: if base_url.len() > 0u64 { "${base_url}/apps#errors" } else { "" },
+        },
+    ]
+
+    let scraped = opt_f64_to_i64(scrap_w.scraped)
+    let failures = opt_f64_to_i64(scrap_w.failures) ?? 0
+    let failures_prev = opt_f64_to_i64(scrap_w.failuresPrev)
+    let ebay_used = opt_f64_to_i64(scrap_w.ebayUsed)
+    let ebay_limit = opt_f64_to_i64(scrap_w.ebayLimit)
+    let bee_used = opt_f64_to_i64(scrap_w.beeUsed)
+    let bee_limit = opt_f64_to_i64(scrap_w.beeLimit)
+
+    let fail_d = compute_delta(failures.to_f64(), opt_i64_to_f64(failures_prev), true)
+
+    let scrap_cards: Vec<KpiCard> = [
+        KpiCard {
+            id: "failures", label: "Failures", value: format_commas(failures),
+            delta: fail_d.0,
+            compare: if failures_prev is .Some(x) { "vs ${format_commas(x)}" } else { "" },
+            tone: fail_d.1, url: if base_url.len() > 0u64 { "${base_url}/scraping#open-failures" } else { "" },
+        },
+        KpiCard {
+            id: "ebay", label: "eBay API",
+            value: if ebay_used is .Some(x) { format_commas(x) } else { "—" },
+            delta: "",
+            compare: if ebay_limit is .Some(l) { "of ${format_commas(l)} today" } else { "" },
+            tone: 0i8, url: if base_url.len() > 0u64 { "${base_url}/scraping#open-ebay" } else { "" },
+        },
+        KpiCard {
+            id: "bee", label: "ScrapingBee",
+            value: if bee_used is .Some(x) { format_commas(x) } else { "—" },
+            delta: "",
+            compare: if bee_limit is .Some(l) { "of ${format_commas(l)}" } else { "" },
+            tone: 0i8, url: if base_url.len() > 0u64 { "${base_url}/scraping#open-bee" } else { "" },
+        },
+    ]
+
+    MonitorSnapshot {
+        ok: true,
+        error: "",
+        apps_pill: count_label(installs, "install", "installs"),
+        scraping_pill: if scraped is .Some(x) { count_label(x, "URL", "URLs") } else { "" },
+        apps: apps_cards,
+        scraping: scrap_cards,
+    }
+}
+
+pub fn is_valid_cf_account_id(s: str) -> bool {
+    if s.len() != 32u64 {
+        return false
+    }
+    for i in 0u64..32u64 {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 70u8)
+            || (b >= 97u8 && b <= 102u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn make_neurons_card(ok: bool, account_id: str, ai_neurons: i64, ai_free_neurons: i64) -> KpiCard {
+    KpiCard {
+        id: "neurons",
+        label: "Neurons",
+        value: if ok { format_compact_count(ai_neurons) } else { "—" },
+        delta: "",
+        compare: if ok { "of ${format_compact_count(ai_free_neurons)} free" } else { "" },
+        tone: if ok && ai_free_neurons > 0 && ai_neurons >= ai_free_neurons { -1i8 } else { 0i8 },
+        url: cf_dash_url(account_id, "ai/workers-ai"),
+    }
+}
+
+pub fn parse_cloudflare_snapshot(raw: str) -> CloudflareSnapshot {
+    let empty = CloudflareSnapshot {
+        ok: false, account_id: "", zones: 0, zone_requests: 0, worker_requests: 0, worker_errors: 0,
+        r2_bytes: 0, r2_objects: 0, d1_reads: 0, kv_ops: 0, ai_neurons: 0, ai_free_neurons: 10000,
+        spend_usd: 0.0, workers: 0, pages: 0, buckets: 0,
+        databases: 0, namespaces: 0, queues: 0,
+        daily_bars: [], daily_dates: [], worker_hours: [], page_hours: [], r2_op_hours: [], d1_read_hours: [], kv_hours: [],
+        neurons_card: make_neurons_card(false, "", 0, 10000),
+    }
+    let trimmed = std.text.trim_view(raw)
+    if trimmed.len() == 0u64 {
+        return empty
+    }
+    let wire = try {
+        std.json.decode<CloudflareWire>(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return empty,
+    }
+    if !(wire.ok ?? false) {
+        return empty
+    }
+    let z_reqs: i64 = 0
+    let z_cnt: i64 = 0
+    let zone_rows: Vec<CfZoneRow> = []
+    if wire.zones is .Some(zs) {
+        z_cnt = zs.len().to_i64()
+        for z in zs {
+            let zr = opt_f64_to_i64(z.requests) ?? 0
+            z_reqs = std.i64.saturating_add(z_reqs, zr)
+            let zn = config.plain_text(z.name ?? "", 64u64)
+            if zn.len() > 0u64 {
+                let st = config.plain_text(z.status ?? "", 16u64)
+                zone_rows.push(CfZoneRow {
+                    name: zn,
+                    active: st == "active" || st.len() == 0u64,
+                    requests: if zr < 0 { 0 } else { zr },
+                    bytes: opt_f64_to_i64(z.bytes) ?? 0,
+                    threats: opt_f64_to_i64(z.threats) ?? 0,
+                })
+            }
+        }
+    }
+    let .Some(acc) = wire.account else { return empty }
+    if !(acc.loaded ?? false) {
+        return empty
+    }
+    let raw_neurons = opt_f64_to_i64(acc.aiNeurons) ?? 0
+    let raw_free = opt_f64_to_i64(acc.aiFreeNeurons) ?? 10000
+    let clean_neurons = if raw_neurons < 0 { 0 } else { raw_neurons }
+    let clean_free = if raw_free < 0 { 0 } else { raw_free }
+    let raw_spend = acc.spendUsd ?? 0.0
+    let daily_bars: Vec<f64> = []
+    let daily_dates: Vec<str> = []
+    if acc.dailyRequests is .Some(days) {
+        for dw in days {
+            let dt = config.plain_text(dw.date ?? "", 16u64)
+            let rv = dw.requests ?? 0.0
+            let clean_v = if std.f64.is_finite(rv) && rv >= 0.0 { rv } else { 0.0 }
+            if dt.len() > 0u64 {
+                daily_dates.push(dt)
+                daily_bars.push(clean_v)
+            }
+        }
+    }
+    let worker_hours: Vec<f64> = []
+    if acc.hours is .Some(hrs) {
+        for v in hrs {
+            worker_hours.push(if std.f64.is_finite(v) && v >= 0.0 { v } else { 0.0 })
+        }
+    }
+    let page_hours: Vec<f64> = []
+    if acc.pageHours is .Some(hrs) {
+        for v in hrs {
+            page_hours.push(if std.f64.is_finite(v) && v >= 0.0 { v } else { 0.0 })
+        }
+    }
+    let r2_op_hours: Vec<f64> = []
+    if acc.r2OpHours is .Some(hrs) {
+        for v in hrs {
+            r2_op_hours.push(if std.f64.is_finite(v) && v >= 0.0 { v } else { 0.0 })
+        }
+    }
+    let d1_read_hours: Vec<f64> = []
+    if acc.d1ReadHours is .Some(hrs) {
+        for v in hrs {
+            d1_read_hours.push(if std.f64.is_finite(v) && v >= 0.0 { v } else { 0.0 })
+        }
+    }
+    let kv_hours: Vec<f64> = []
+    let kv_sum: f64 = 0.0
+    if acc.kvHours is .Some(hrs) {
+        for v in hrs {
+            let cv = if std.f64.is_finite(v) && v >= 0.0 { v } else { 0.0 }
+            kv_hours.push(cv)
+            kv_sum += cv
+        }
+    }
+    let worker_cnt: i64 = 0
+    let top_workers: Vec<CfWorkerRow> = []
+    if acc.workerRows is .Some(wrs) {
+        worker_cnt = wrs.len().to_i64()
+        for w in wrs {
+            let wn = config.plain_text(w.name ?? "", 64u64)
+            let wreq = opt_f64_to_i64(w.requests) ?? 0
+            let werr = opt_f64_to_i64(w.errors) ?? 0
+            if wn.len() > 0u64 && (wreq > 0 || werr > 0) && top_workers.len() < 8u64 {
+                top_workers.push(CfWorkerRow {
+                    name: wn,
+                    requests: if wreq < 0 { 0 } else { wreq },
+                    errors: if werr < 0 { 0 } else { werr },
+                })
+            }
+        }
+    }
+    let raw_acct = config.plain_text(acc.id ?? "", 64u64)
+    let account_id = if is_valid_cf_account_id(raw_acct) { raw_acct } else { "" }
+    let neurons_card = make_neurons_card(true, account_id, clean_neurons, clean_free)
+    CloudflareSnapshot {
+        ok: true,
+        account_id,
+        zones: z_cnt,
+        zone_requests: z_reqs,
+        worker_requests: opt_f64_to_i64(acc.requests) ?? 0,
+        worker_errors: opt_f64_to_i64(acc.errors) ?? 0,
+        r2_bytes: opt_f64_to_i64(acc.r2Bytes) ?? 0,
+        r2_objects: opt_f64_to_i64(acc.r2Objects) ?? 0,
+        d1_reads: opt_f64_to_i64(acc.d1Reads) ?? 0,
+        kv_ops: kv_sum.to_i64(),
+        ai_neurons: clean_neurons,
+        ai_free_neurons: clean_free,
+        spend_usd: if std.f64.is_finite(raw_spend) { raw_spend } else { 0.0 },
+        workers: worker_cnt,
+        pages: opt_empty_rows_len(acc.pageRows),
+        buckets: opt_empty_rows_len(acc.bucketRows),
+        databases: opt_empty_rows_len(acc.databaseRows),
+        namespaces: opt_empty_rows_len(acc.namespaceRows),
+        queues: opt_empty_rows_len(acc.queueRows),
+        daily_bars,
+        daily_dates,
+        worker_hours,
+        page_hours,
+        r2_op_hours,
+        d1_read_hours,
+        kv_hours,
+        zone_rows,
+        top_workers,
+        neurons_card,
+    }
+}
+
+pub fn parse_usage_snapshot(raw: str) -> UsageSnapshot {
+    let empty = UsageSnapshot {
+        ok: false,
+        tokens_total: 0,
+        cursor_left_pct: -1,
+        grok_days_left: -1,
+        usage_period_end: "",
+        gemini_week_pct: -1,
+        gemini_week_reset: "",
+        gemini_5h_pct: -1,
+        gemini_5h_reset: "",
+        claude_week_pct: -1,
+        claude_week_reset: "",
+        claude_5h_pct: -1,
+        claude_5h_reset: "",
+        daily_bars: [],
+        daily_dates: [],
+    }
+    let trimmed = std.text.trim_view(raw)
+    if trimmed.len() == 0u64 {
+        return empty
+    }
+    let wire = try {
+        std.json.decode<UsageWire>(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return empty,
+    }
+    if wire.class is .Some(cls) && cls == "error" {
+        return empty
+    }
+    let has_cursor = wire.cursorPercent is .Some(p) && std.f64.is_finite(p)
+    let has_detail = wire.detail is .Some(_)
+    if !has_cursor && !has_detail {
+        return empty
+    }
+    let clamped_left: i64 = if wire.cursorPercent is .Some(pct_used) && std.f64.is_finite(pct_used) {
+        let left = (100.0 - pct_used + 0.5).to_i64()
+        if left < 0 { 0 } else if left > 100 { 100 } else { left }
+    } else {
+        -1
+    }
+    let days_used = opt_f64_to_i64(wire.cycleDaysUsed) ?? -1
+    let days_total = opt_f64_to_i64(wire.cycleDaysTotal) ?? -1
+    let grok_days = if days_used >= 0 && days_total > 0 {
+        let rem = days_total - days_used
+        if rem < 0 { 0 } else { rem }
+    } else {
+        -1
+    }
+    let period_end = ""
+    let combined: i64 = 0
+    let gem_w: i64 = -1
+    let gem_w_reset = ""
+    let gem_5h: i64 = -1
+    let gem_5h_reset = ""
+    let cla_w: i64 = -1
+    let cla_w_reset = ""
+    let cla_5h: i64 = -1
+    let cla_5h_reset = ""
+    let bars: Vec<f64> = []
+    let dates: Vec<str> = []
+
+    if wire.detail is .Some(d) {
+        period_end = config.plain_text(d.usagePeriodEnd ?? "", 40u64)
+        combined = opt_f64_to_i64(d.tokensCombined) ?? (opt_f64_to_i64(d.tokensTotal) ?? 0)
+        if d.gemini is .Some(arr) {
+            for row in arr {
+                let grp = row.group ?? ""
+                let lbl = row.label ?? ""
+                let rem = opt_f64_to_i64(row.remaining) ?? -1
+                let rst = config.plain_text(row.resetAt ?? "", 40u64)
+                if grp == "Gemini" && lbl == "week" { gem_w = rem; gem_w_reset = rst }
+                else if grp == "Gemini" && lbl == "5h" { gem_5h = rem; gem_5h_reset = rst }
+                else if grp == "Claude" && lbl == "week" { cla_w = rem; cla_w_reset = rst }
+                else if grp == "Claude" && lbl == "5h" { cla_5h = rem; cla_5h_reset = rst }
+            }
+        }
+        let daily_opt: Option<Vec<UsageDailyWire>> = if d.combinedDaily is .Some(a) {
+            .Some(a)
+        } else {
+            d.daily
+        }
+        if daily_opt is .Some(arr) {
+            let n = arr.len()
+            let start = if n > 7u64 { n - 7u64 } else { 0u64 }
+            for i in start..n {
+                let raw_val = arr[i].value ?? (arr[i].tokens ?? 0.0)
+                let val = if !std.f64.is_finite(raw_val) || raw_val < 0.0 { 0.0 } else { raw_val }
+                bars.push(val)
+                dates.push(config.plain_text(arr[i].date ?? "", 16u64))
+            }
+        }
+    } else {
+        combined = opt_f64_to_i64(wire.tokensCombined) ?? (opt_f64_to_i64(wire.tokensTotal) ?? 0)
+        let daily_opt: Option<Vec<UsageDailyWire>> = if wire.combinedDaily is .Some(a) {
+            .Some(a)
+        } else {
+            wire.daily
+        }
+        if daily_opt is .Some(arr) {
+            let n = arr.len()
+            let start = if n > 7u64 { n - 7u64 } else { 0u64 }
+            for i in start..n {
+                let raw_val = arr[i].value ?? (arr[i].tokens ?? 0.0)
+                let val = if !std.f64.is_finite(raw_val) || raw_val < 0.0 { 0.0 } else { raw_val }
+                bars.push(val)
+                dates.push(config.plain_text(arr[i].date ?? "", 16u64))
+            }
+        }
+    }
+
+    UsageSnapshot {
+        ok: true,
+        tokens_total: if combined < 0 { 0 } else { combined },
+        cursor_left_pct: clamped_left,
+        grok_days_left: grok_days,
+        usage_period_end: period_end,
+        gemini_week_pct: gem_w,
+        gemini_week_reset: gem_w_reset,
+        gemini_5h_pct: gem_5h,
+        gemini_5h_reset: gem_5h_reset,
+        claude_week_pct: cla_w,
+        claude_week_reset: cla_w_reset,
+        claude_5h_pct: cla_5h,
+        claude_5h_reset: cla_5h_reset,
+        daily_bars: bars,
+        daily_dates: dates,
+    }
+}
+
+// ---- Live Loaders, Refresh Scripts, and Navigation Helpers ----

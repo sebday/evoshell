@@ -1,0 +1,172 @@
+namespace evopanel
+
+// ---- Evotorrent queue inside Network (`PANEL_NETWORK`) ----
+
+@derive(std.Json)
+priv struct TorrentWire {
+    id: Option<i64> = .None,
+    name: Option<str> = .None,
+    status: Option<str> = .None,
+    progress: Option<f64> = .None,
+    sizeBytes: Option<i64> = .None,
+    downBps: Option<i64> = .None,
+    upBps: Option<i64> = .None,
+    eta: Option<str> = .None,
+    error: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct TorrentSnapshotWire {
+    ok: Option<bool> = .None,
+    daemonUp: Option<bool> = .None,
+    error: Option<str> = .None,
+    activeCount: Option<i64> = .None,
+    queuedCount: Option<i64> = .None,
+    downRate: Option<str> = .None,
+    upRate: Option<str> = .None,
+    downloadQueueSize: Option<i64> = .None,
+    torrents: Option<Vec<TorrentWire>> = .None,
+}
+
+priv fn torrent_status_label(status: str) -> str {
+    if status == "downloading" { return "Down" }
+    if status == "seeding" { return "Seed" }
+    if status == "queued" || status == "check_wait" || status == "seed_wait" { return "Queue" }
+    if status == "checking" { return "Check" }
+    if status == "stopped" { return "Paused" }
+    if status.len() > 0u64 { return status.clone() }
+    "Idle"
+}
+
+priv fn torrent_is_stopped(status: str) -> bool {
+    status == "stopped"
+}
+
+priv fn read_torrent_snapshot(s: PanelState) -> str needs { std.sys.Fs, std.sys.Process } {
+    let cached = read_optional("${s.paths.cache_dir}/evotorrent/status.json")
+    if cached.trim_view().len() > 0u64 { return cached }
+    capture("${s.paths.home}/.local/bin/evotorrent", ["status", "--json"], 65536u64, 2000u64)
+}
+
+priv fn append_offline_queue(mut s: PanelState) {
+    let rows: Vec<RowItem> = []
+    s.sections.push(make_section("Queue", "Offline", TONE_ORANGE, move rows))
+}
+
+priv fn append_network_torrents(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
+    let raw = read_torrent_snapshot(s)
+    let trimmed = raw.trim_view()
+    let wire_opt: Option<TorrentSnapshotWire> = if trimmed.len() > 0u64 {
+        try {
+            .Some(std.json.decode<TorrentSnapshotWire>(trimmed)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+    } else {
+        .None
+    }
+
+    if wire_opt is .None {
+        append_offline_queue(mut s)
+        return
+    }
+
+    let wire = match wire_opt {
+        .Some(w) => w,
+        .None => return,
+    }
+    let daemon_up = wire.daemonUp ?? false
+    if !daemon_up || !(wire.ok ?? false) {
+        append_offline_queue(mut s)
+        return
+    }
+
+    let active = wire.activeCount ?? 0
+    let queued = wire.queuedCount ?? 0
+    let down = wire.downRate ?? "0 B/s"
+
+    let rows: Vec<RowItem> = []
+    match wire.torrents {
+        .Some(arr) => {
+            for i in 0u64..arr.len() {
+                let t = arr[i]
+                let id = t.id ?? 0
+                if id <= 0 { continue }
+                let name = config.plain_text(t.name ?? "Torrent", 64u64)
+                let status = t.status ?? ""
+                let pct = (((t.progress ?? 0.0) * 100.0) + 0.5).to_i64()
+                let rate = if (t.downBps ?? 0) > 0 {
+                    "↓ ${rate_label((t.downBps ?? 0).to_u64())}/s"
+                } else if (t.upBps ?? 0) > 0 {
+                    "↑ ${rate_label((t.upBps ?? 0).to_u64())}/s"
+                } else {
+                    t.eta ?? ""
+                }
+                let meta = if rate.len() > 0u64 { "${pct}% · ${rate}" } else { "${pct}%" }
+                let err = t.error ?? ""
+                let badge = if err.len() > 0u64 { "Error" } else { torrent_status_label(status) }
+                let tone = if err.len() > 0u64 {
+                    TONE_URGENT
+                } else if status == "downloading" {
+                    TONE_GREEN
+                } else if status == "seeding" {
+                    TONE_CYAN
+                } else if torrent_is_stopped(status) {
+                    TONE_MUTED
+                } else {
+                    TONE_YELLOW
+                }
+                rows.push(make_row(
+                    "${id}",
+                    if torrent_is_stopped(status) { "▶" } else { "↓" },
+                    name,
+                    tone,
+                    meta,
+                    badge,
+                    "torrent-toggle",
+                    RowFlags { active: status == "downloading" || status == "seeding", dim: torrent_is_stopped(status) },
+                ))
+            }
+        },
+        .None => {},
+    }
+    let n = rows.len()
+    let qsub = if active > 0 {
+        "${active} active · ↓ ${down}"
+    } else if queued > 0 {
+        "${queued} queued"
+    } else {
+        "${n}"
+    }
+    s.sections.push(make_section("Queue", qsub, TONE_ORANGE, move rows))
+}
+
+priv fn torrent_selected_id(s: PanelState) -> str {
+    match row_at_flat(s, s.selected) {
+        .Some(it) => {
+            if it.action == "torrent-toggle" { it.key.clone() } else { "" }
+        },
+        .None => "",
+    }
+}
+
+priv fn torrent_selected_stopped(s: PanelState) -> bool {
+    match row_at_flat(s, s.selected) {
+        .Some(it) => it.action == "torrent-toggle" && it.dim,
+        .None => false,
+    }
+}
+
+priv fn run_torrent_toggle(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
+    let id = torrent_selected_id(s)
+    if id.len() == 0u64 { return }
+    let stopped = torrent_selected_stopped(s)
+    let verb = if stopped { "resume" } else { "pause" }
+    let (ok, _, _) = capture_status("${s.paths.home}/.local/bin/evotorrent", [verb.clone(), id.clone()], 4096u64, 2000u64)
+    load_network(mut s)
+    s.status = if ok {
+        if stopped { "Resumed #${id}" } else { "Paused #${id}" }
+    } else {
+        "Could not ${verb} #${id}"
+    }
+}
