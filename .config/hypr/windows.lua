@@ -170,7 +170,7 @@ local EVOPANEL_POPOUT_SPECS = {
 	{ slug = "evosync", title = "EvoSync", size = { TUI_POPOUT_W_40, 192 } },
 	{ slug = "watch", title = "Watch", size = { TUI_POPOUT_W_40, 352 } },
 	{ slug = "secmon", title = "Security", size = { TUI_POPOUT_W, 620 } },
-	{ slug = "network", title = "Network", size = { TUI_POPOUT_W, 332 } },
+	{ slug = "network", title = "Network", size = { TUI_POPOUT_W, 212 } },
 	{ slug = "wifi", title = "Wi-Fi", size = { TUI_POPOUT_W, 480 } },
 	{ slug = "bluetooth", title = "Bluetooth", size = { TUI_POPOUT_W_40, 112 } },
 	{ slug = "display", title = "Displays", size = { TUI_POPOUT_W_40, 272 } },
