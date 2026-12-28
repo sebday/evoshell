@@ -166,7 +166,6 @@ hl.window_rule({
 })
 
 local EVOPANEL_POPOUT_SPECS = {
-	{ slug = "steam", title = "Steam", size = { TUI_POPOUT_W_40, 332 } },
 	{ slug = "evosync", title = "EvoSync", size = { TUI_POPOUT_W_40, 192 } },
 	{ slug = "watch", title = "Watch", size = { TUI_POPOUT_W_40, 352 } },
 	{ slug = "secmon", title = "Security", size = { TUI_POPOUT_W, 620 } },
@@ -379,7 +378,6 @@ end
 
 local TUI_POPOUT_TITLES = {
 	GitHub = "github",
-	Steam = "steam",
 	EvoSync = "evosync",
 	Watch = "watch",
 	Security = "secmon",
