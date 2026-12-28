@@ -181,3 +181,41 @@ test "info panels BTC, SPCX, Weather, Calendar, Security audit cleanly at standa
     let (e_sec_n, _) = render_info_frame(sec, 42u16, 16u16)
     assert e_sec_n == 0u64
 }
+
+test "load_secmon excludes :change: baseline diffs from Warn and Fleet WARN and toggles low/info" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evopanel-secmon-warn")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cache = dir.path()
+        std.sys.Fs.make_dir_all("${cache}/secmon")?
+        let payload = "{\"generatedAt\":\"2026-12-28T16:00:00Z\",\"attacks24h\":4,\"counts\":{\"critical\":0,\"high\":0,\"medium\":3,\"low\":1,\"info\":0},\"targets\":[{\"name\":\"shed\",\"ok\":true,\"worst\":\"medium\",\"open\":2,\"changed\":1},{\"name\":\"laptop\",\"ok\":true,\"worst\":\"medium\",\"open\":1,\"changed\":1}],\"findings\":[{\"fingerprint\":\"laptop:change:services:foo\",\"target\":\"laptop\",\"severity\":\"medium\",\"kind\":\"change\",\"title\":\"Service drift\",\"detail\":\"\",\"firstSeen\":\"2026-12-28T10:00:00Z\"},{\"fingerprint\":\"shed:change:autostart:bar\",\"target\":\"shed\",\"severity\":\"medium\",\"kind\":\"change\",\"title\":\"Autostart drift\",\"detail\":\"\",\"firstSeen\":\"2026-12-28T10:00:00Z\"},{\"fingerprint\":\"shed:reboot\",\"target\":\"shed\",\"severity\":\"medium\",\"kind\":\"posture\",\"title\":\"Reboot needed\",\"detail\":\"\",\"firstSeen\":\"2026-12-28T10:00:00Z\"},{\"fingerprint\":\"shed:restart-needed\",\"target\":\"shed\",\"severity\":\"low\",\"kind\":\"posture\",\"title\":\"Stale build\",\"detail\":\"\",\"firstSeen\":\"2026-12-28T10:00:00Z\"}]}"
+        std.sys.Fs.write("${cache}/secmon/status.json", std.bytes.of_str(payload))?
+
+        let paths = info_test_paths()
+        paths.cache_dir = cache
+        let s = empty_state(PanelKind.Secmon, paths, evotui.default_palette())
+        load_secmon(mut s)
+
+        // Only the 1 non-change medium (shed:reboot) counts in Warn; laptop has only :change: so stays OK
+        let saw_warn_1 = false
+        for k in s.kpis {
+            if k.label == "Warn" && k.value == "1" { saw_warn_1 = true }
+        }
+        assert saw_warn_1
+        // Default Open hides Low/Info (shows 1 non-change medium); toggling extra_bool_a shows Low too (2)
+        assert s.sections.len() == 3u64
+        assert s.sections[1u64].rows.len() == 2u64
+        let laptop_ok = false
+        let shed_warn = false
+        for r in s.sections[1u64].rows {
+            if r.label == "laptop" && r.badge == "OK" { laptop_ok = true }
+            if r.label == "shed" && r.badge == "WARN" { shed_warn = true }
+        }
+        assert laptop_ok && shed_warn
+        assert s.sections[2u64].rows.len() == 1u64
+
+        s.extra_bool_a = true
+        load_secmon(mut s)
+        assert s.sections[2u64].rows.len() == 2u64
+    }
+}

@@ -604,3 +604,125 @@ priv fn apply_pasted_text(mut s: Model, pasted: str) -> bool {
     }
     false
 }
+
+pub enum DroppedArt {
+    File { path: str }
+    Url { url: str }
+}
+
+priv fn hex_val(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 {
+        (b - 48u8).to_i32()
+    } else if b >= 65u8 && b <= 70u8 {
+        (b - 55u8).to_i32()
+    } else if b >= 97u8 && b <= 102u8 {
+        (b - 87u8).to_i32()
+    } else {
+        -1i32
+    }
+}
+
+priv fn pct_decode_uri_path(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == 37u8 && i + 2u64 < n {
+            let hi = hex_val(raw.byte(i + 1u64))
+            let lo = hex_val(raw.byte(i + 2u64))
+            if hi >= 0i32 && lo >= 0i32 {
+                out.push_byte(((hi << 4i32) | lo).to_u8())
+                i += 3u64
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => raw.clone() }
+}
+
+priv fn unescape_shell_path(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == 92u8 && i + 1u64 < n {
+            i += 1u64
+            out.push_byte(raw.byte(i))
+            i += 1u64
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => raw.clone() }
+}
+
+priv fn has_image_ext(path_or_url: str) -> bool {
+    let end = path_or_url.len()
+    for i in 0u64..path_or_url.len() {
+        let b = path_or_url.byte(i)
+        if b == 63u8 || b == 35u8 {
+            end = i
+            break
+        }
+    }
+    let low = std.text.lower(path_or_url[0u64..end].clone())
+    low.ends_with(".jpg")
+        || low.ends_with(".jpeg")
+        || low.ends_with(".png")
+        || low.ends_with(".webp")
+        || low.ends_with(".gif")
+        || low.ends_with(".bmp")
+        || low.ends_with(".avif")
+}
+
+/// Parses a dropped or pasted image file path, `file://` URI, or image URL.
+pub fn parse_dropped_art(home: str, raw: str) -> Option<DroppedArt> {
+    let line = ""
+    for part in raw.split("\n") {
+        let t = part.trim()
+        if t.len() > 0u64 {
+            line = t
+            break
+        }
+    }
+    if line.len() == 0u64 {
+        return .None
+    }
+    let quoted = false
+    if line.len() >= 2u64 {
+        let first = line.byte(0u64)
+        let last = line.byte(line.len() - 1u64)
+        if (first == 39u8 && last == 39u8) || (first == 34u8 && last == 34u8) {
+            line = line[1u64..(line.len() - 1u64)].clone()
+            quoted = true
+        }
+    }
+    if line.starts_with("https://") || line.starts_with("http://") {
+        if has_image_ext(line) {
+            return .Some(DroppedArt.Url { url: line })
+        }
+        return .None
+    }
+    let path = if line.starts_with("file://localhost/") {
+        pct_decode_uri_path(line[16u64..line.len()].clone())
+    } else if line.starts_with("file://") {
+        pct_decode_uri_path(line[7u64..line.len()].clone())
+    } else if quoted {
+        line
+    } else {
+        unescape_shell_path(line)
+    }
+    if path.starts_with("~/") && home.len() > 0u64 {
+        let rest = path[1u64..path.len()].clone()
+        path = "${home}${rest}"
+    }
+    if path.starts_with("/") && has_image_ext(path) {
+        return .Some(DroppedArt.File { path })
+    }
+    .None
+}

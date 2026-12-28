@@ -435,6 +435,9 @@ priv fn handle_msg(mut s: Model, move msg: Msg) -> tui.Action needs { std.sys.Un
 
 priv fn warm_visible_art(mut s: Model) needs { std.sys.Fs } {
     ensure_art(mut s, s.art.clone(), COVER_ART_PX)
+    if s.tag_open && s.tag_art.len() > 0u64 {
+        ensure_art(mut s, s.tag_art.clone(), COVER_ART_PX)
+    }
     let vis = visible_rows(s)
     let is_idx = showing_index(s)
     loop (i: i64 = 0) {
@@ -450,6 +453,75 @@ priv fn warm_visible_art(mut s: Model) needs { std.sys.Fs } {
             ensure_art(mut s, s.tracks[idx.to_u64()].thumb.clone(), ROW_ART_PX)
         }
         continue(i + 1)
+    }
+}
+
+pub fn apply_dropped_tag_art(mut s: Model, move drop: DroppedArt) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !s.tag_open || s.tag_path.len() == 0u64 {
+        return false
+    }
+    let params = std.json.object()
+    params.push("path", std.json.Value.Str(s.tag_path.clone()))
+    match move drop {
+        .File { path } => { params.push("image", std.json.Value.Str(path)) },
+        .Url { url } => { params.push("url", std.json.Value.Str(url)) },
+    }
+    let resp = call_daemon(s.socket, "library.track.art.set", params.finish())
+    if !resp.ok {
+        s.tag_error = if resp.error.len() > 0u64 { resp.error.clone() } else { "Failed to update art" }
+        return true
+    }
+    let new_art = json_str(resp.data, "art")
+    if new_art.len() == 0u64 {
+        s.tag_error = "Failed to update art"
+        return true
+    }
+    let old_tag_art = s.tag_art.clone()
+    invalidate_art_path(mut s, old_tag_art)
+    invalidate_art_path(mut s, new_art)
+    s.tag_art = new_art.clone()
+    for i in 0u64..s.tracks.len() {
+        if s.tracks[i].path == s.tag_path {
+            invalidate_art_path(mut s, s.tracks[i].thumb.clone())
+            invalidate_art_path(mut s, s.tracks[i].art.clone())
+            s.tracks[i].art = new_art.clone()
+            s.tracks[i].thumb = new_art.clone()
+        }
+    }
+    if s.path.len() > 0u64 && s.path == s.tag_path {
+        invalidate_art_path(mut s, s.art.clone())
+        s.art = new_art.clone()
+    }
+    s.tag_error = ""
+    s.status_msg = "✓ Art updated"
+    s.art_dirty = true
+    true
+}
+
+pub fn areas_overlap(a: ui.tokens.Area, b: ui.tokens.Area) -> bool {
+    let ax1 = a.x.to_u64() + a.w.to_u64()
+    let ay1 = a.y.to_u64() + a.h.to_u64()
+    let bx1 = b.x.to_u64() + b.w.to_u64()
+    let by1 = b.y.to_u64() + b.h.to_u64()
+    a.x.to_u64() < bx1 && b.x.to_u64() < ax1 && a.y.to_u64() < by1 && b.y.to_u64() < ay1
+}
+
+priv fn active_modal_rect(s: Model, rt: tui.Runtime<Msg>) -> Option<ui.tokens.Area> {
+    if s.tag_open {
+        keyed_node_rect(rt.view.decl, rt.laid, "tag_modal")
+    } else if s.search_focus {
+        keyed_node_rect(rt.view.decl, rt.laid, "search_modal")
+    } else if s.help_open {
+        keyed_node_rect(rt.view.decl, rt.laid, "help_modal")
+    } else {
+        .None
+    }
+}
+
+priv fn blocked_by_modal(area: ui.tokens.Area, modal: Option<ui.tokens.Area>) -> bool {
+    match modal {
+        .Some(m) => areas_overlap(area, m),
+        .None => false,
     }
 }
 
@@ -484,18 +556,10 @@ priv fn place_visible_art(mut s: Model, rt: tui.Runtime<Msg>, mut h: terminal.Ho
     if !s.kitty {
         return
     }
-    if s.help_open || s.tag_open || s.search_focus {
-        if s.art_placed {
-            let clear_seq = "\u{1b}[?2026h\u{1b}7${kitty_clear()}\u{1b}8\u{1b}[?2026l"
-            let _ = h.write(std.bytes.of_str(clear_seq).view_of())
-            s.art_placed = false
-            s.art_dirty = true
-        }
-        return
-    }
     if !s.art_dirty {
         return
     }
+    let modal_rect = active_modal_rect(s, rt)
     let out = "\u{1b}[?2026h\u{1b}7"
     loop (i: u64 = 0u64) {
         if i >= s.evicted_ids.len() {
@@ -512,11 +576,21 @@ priv fn place_visible_art(mut s: Model, rt: tui.Runtime<Msg>, mut h: terminal.Ho
     let placed_now = false
     match cover_node_rect(rt.view.decl, rt.laid) {
         .Some(area) => {
-            if push_kitty_art(mut s, mut out, s.art.clone(), area, 1u32) {
+            if !blocked_by_modal(area, modal_rect) && push_kitty_art(mut s, mut out, s.art.clone(), area, 1u32) {
                 placed_now = true
             }
         },
         .None => {},
+    }
+    if s.tag_open && s.tag_art.len() > 0u64 {
+        match keyed_node_rect(rt.view.decl, rt.laid, "tag_art") {
+            .Some(area) => {
+                if area.h >= 1u16 && area.w >= 2u16 && push_kitty_art(mut s, mut out, s.tag_art.clone(), area, 2u32) {
+                    placed_now = true
+                }
+            },
+            .None => {},
+        }
     }
     if s.view == ViewTab.Settings && !is_search_active(s) {
         out.push("\u{1b}8\u{1b}[?2026l")
@@ -549,7 +623,7 @@ priv fn place_visible_art(mut s: Model, rt: tui.Runtime<Msg>, mut h: terminal.Ho
         if thumb.len() > 0u64 || is_cur {
             match keyed_node_rect(rt.view.decl, rt.laid, art_key) {
                 .Some(area) => {
-                    if area.h >= 1u16 && area.w >= 2u16 {
+                    if area.h >= 1u16 && area.w >= 2u16 && !blocked_by_modal(area, modal_rect) {
                         let pid = (10u64 + i.to_u64()).to_u32()
                         if thumb.len() > 0u64 && push_kitty_art(mut s, mut out, thumb, area, pid) {
                             placed_now = true
