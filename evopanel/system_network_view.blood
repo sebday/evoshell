@@ -59,6 +59,13 @@ priv fn network_header_rows(s: PanelState, cols: u16) -> u64 {
     hdr_rows
 }
 
+pub fn network_row_height(item: RowItem) -> u64 {
+    let h: u64 = 1u64
+    if item.progress >= 0 { h += 1u64 }
+    if item.sub.len() > 0u64 { h += 1u64 }
+    h
+}
+
 priv fn network_body_line_count(s: PanelState) -> u64 {
     let lines: u64 = 0u64
     for si in 0u64..s.sections.len() {
@@ -68,7 +75,7 @@ priv fn network_body_line_count(s: PanelState) -> u64 {
             if sec.title.len() > 0u64 { lines += 1u64 }
         }
         for ri in 0u64..sec.rows.len() {
-            lines += if sec.rows[ri].sub.len() > 0u64 { 2u64 } else { 1u64 }
+            lines += network_row_height(sec.rows[ri])
         }
     }
     lines
@@ -80,6 +87,121 @@ pub fn network_desired_rows(s: PanelState, cols: u16) -> u16 {
     let body_rows: u64 = if lines > 0u64 { 2u64 + lines } else { 3u64 }
     let total = hdr_rows + body_rows
     if total < 8u64 { 8u16 } else if total > 26u64 { 26u16 } else { total.to_u16() }
+}
+
+priv fn draw_network_torrent_row(
+    mut v: tui.View<Msg>,
+    flat: u64,
+    item: RowItem,
+    s: PanelState,
+    row_inner_w: u16,
+) {
+    let pal = s.pal
+    let muted = evotui.muted_text(pal)
+    let hue = tone_color(pal, s.accent_hint)
+    let is_sel = flat == s.selected
+    let row_bg = if is_sel { pal.selection_bg } else { pal.bg }
+    let hbg = if is_sel { row_bg } else { evotui.hover_bg(pal) }
+    let cell_bg = tui.Color.default()
+    let iw = row_inner_w.to_u64()
+    let badge_col = tone_color(pal, item.badge_tone)
+    let label_col = if item.dim {
+        muted
+    } else if item.active {
+        tone_color(pal, if item.badge_tone != TONE_MUTED { item.badge_tone } else { s.accent_hint })
+    } else {
+        pal.fg
+    }
+    let ic_col = if item.active { hue } else if item.dim { muted } else { pal.cyan }
+
+    // Line 1: Full-width torrent title
+    let icon_w: u64 = if item.icon.len() > 0u64 { std.text.str_width(item.icon) + 1u64 } else { 0u64 }
+    let title_cap: u64 = if iw > 2u64 + icon_w + 4u64 { iw - 2u64 - icon_w } else { 8u64 }
+    let title_s = evotui.truncate_width(item.label, title_cap)
+    v.row_keyed("row_${flat}", tui.Box {
+        background: row_bg,
+        hover_background: hbg,
+        width: .Fill,
+        height: .Fixed { cells: 1u16 },
+    }) { mut v =>
+        v.on_hover(Msg.Hover { idx: flat })
+        v.on_click(Msg.Select { idx: flat })
+        v.rich(tui.TextOptions { background: cell_bg, width: .Fill, height: .Fixed { cells: 1u16 } }) { mut v =>
+            v.span(if is_sel { "▸ " } else { "  " }, tui.Style { foreground: hue, background: cell_bg, bold: true })
+            if item.icon.len() > 0u64 {
+                v.span("${item.icon} ", tui.Style { foreground: ic_col, background: cell_bg, bold: item.active })
+            }
+            v.span(title_s, tui.Style { foreground: label_col, background: cell_bg, bold: is_sel || item.active })
+        }
+    }
+
+    // Line 2: Progress bar + percentage + status badge
+    let pct = if item.progress < 0 { 0 } else if item.progress > 100 { 100 } else { item.progress }
+    let pct_txt = "${pct}%"
+    let pct_w = std.text.str_width(pct_txt)
+    let badge_txt = if item.badge.len() > 0u64 { " ${item.badge} " } else { "" }
+    let badge_w = std.text.str_width(badge_txt)
+    let right_w = pct_w + (if badge_w > 0u64 { 1u64 + badge_w } else { 0u64 })
+    let bar_w: u64 = if iw > 4u64 + right_w + 2u64 { iw - 4u64 - right_w - 2u64 } else { 6u64 }
+    let filled_w = (bar_w * pct.to_u64() + 50u64) / 100u64
+    let fill_s = ""
+    let empty_s = ""
+    for bi in 0u64..bar_w {
+        if bi < filled_w {
+            fill_s.push("█")
+        } else {
+            empty_s.push("░")
+        }
+    }
+    v.row_keyed("row_prog_${flat}", tui.Box {
+        background: row_bg,
+        hover_background: hbg,
+        width: .Fill,
+        height: .Fixed { cells: 1u16 },
+        justify: .SpaceBetween,
+        gap: 1u8,
+    }) { mut v =>
+        v.on_hover(Msg.Hover { idx: flat })
+        v.on_click(Msg.Select { idx: flat })
+        v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+            v.span("    ", tui.Style { foreground: muted, background: cell_bg })
+            if fill_s.len() > 0u64 {
+                v.span(fill_s, tui.Style { foreground: badge_col, background: cell_bg })
+            }
+            if empty_s.len() > 0u64 {
+                v.span(empty_s, tui.Style { foreground: pal.faint, background: cell_bg })
+            }
+        }
+        v.row(tui.Box { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 }, gap: 1u8 }) { mut v =>
+            v.text(pct_txt, tui.TextOptions { foreground: muted, background: cell_bg })
+            if badge_w > 0u64 {
+                let bbg = chip_bg(pal, badge_col)
+                v.box_keyed("bdg_${flat}", tui.Box {
+                    background: bbg,
+                    width: .Fixed { cells: badge_w.to_u16() },
+                    height: .Fixed { cells: 1u16 },
+                }) { mut v =>
+                    v.text(badge_txt, tui.TextOptions { foreground: badge_col, background: tui.Color.default(), width: .Fixed { cells: badge_w.to_u16() }, bold: true })
+                }
+            }
+        }
+    }
+
+    // Line 3: Stats line (seeders/leechers/peers/size/rate/ETA)
+    if item.sub.len() > 0u64 {
+        let sub_cap: u64 = if iw > 4u64 { iw - 4u64 } else { 8u64 }
+        let sub_s = evotui.truncate_width(item.sub, sub_cap)
+        v.row_keyed("row_sub_${flat}", tui.Box {
+            background: row_bg,
+            hover_background: hbg,
+            width: .Fill,
+            height: .Fixed { cells: 1u16 },
+        }) { mut v =>
+            v.on_hover(Msg.Hover { idx: flat })
+            v.on_click(Msg.Select { idx: flat })
+            v.text("    ${sub_s}", tui.TextOptions { foreground: muted, background: cell_bg, width: .Fill })
+        }
+    }
 }
 
 priv fn draw_network_panel(s: PanelState, mut v: tui.View<Msg>) {
@@ -182,22 +304,26 @@ priv fn draw_network_panel(s: PanelState, mut v: tui.View<Msg>) {
                         }
                         for ri in 0u64..sec.rows.len() {
                             let item = sec.rows[ri]
-                            draw_item_row(mut v, flat, item, s, row_inner_w)
-                            if item.sub.len() > 0u64 {
-                                let is_sel = flat == s.selected
-                                let sub_bg = if is_sel { pal.selection_bg } else { pal.bg }
-                                let sub_hbg = if is_sel { sub_bg } else { evotui.hover_bg(pal) }
-                                let sub_cap: u64 = if row_inner_w.to_u64() > 4u64 { row_inner_w.to_u64() - 4u64 } else { 8u64 }
-                                let sub_s = evotui.truncate_width(item.sub, sub_cap)
-                                v.row_keyed("row_sub_${flat}", tui.Box {
-                                    background: sub_bg,
-                                    hover_background: sub_hbg,
-                                    width: .Fill,
-                                    height: .Fixed { cells: 1u16 },
-                                }) { mut v =>
-                                    v.on_hover(Msg.Hover { idx: flat })
-                                    v.on_click(Msg.Select { idx: flat })
-                                    v.text("    ${sub_s}", tui.TextOptions { foreground: muted, background: tui.Color.default(), width: .Fill })
+                            if item.progress >= 0 {
+                                draw_network_torrent_row(mut v, flat, item, s, row_inner_w)
+                            } else {
+                                draw_item_row(mut v, flat, item, s, row_inner_w)
+                                if item.sub.len() > 0u64 {
+                                    let is_sel = flat == s.selected
+                                    let sub_bg = if is_sel { pal.selection_bg } else { pal.bg }
+                                    let sub_hbg = if is_sel { sub_bg } else { evotui.hover_bg(pal) }
+                                    let sub_cap: u64 = if row_inner_w.to_u64() > 4u64 { row_inner_w.to_u64() - 4u64 } else { 8u64 }
+                                    let sub_s = evotui.truncate_width(item.sub, sub_cap)
+                                    v.row_keyed("row_sub_${flat}", tui.Box {
+                                        background: sub_bg,
+                                        hover_background: sub_hbg,
+                                        width: .Fill,
+                                        height: .Fixed { cells: 1u16 },
+                                    }) { mut v =>
+                                        v.on_hover(Msg.Hover { idx: flat })
+                                        v.on_click(Msg.Select { idx: flat })
+                                        v.text("    ${sub_s}", tui.TextOptions { foreground: muted, background: tui.Color.default(), width: .Fill })
+                                    }
                                 }
                             }
                             flat += 1u64
