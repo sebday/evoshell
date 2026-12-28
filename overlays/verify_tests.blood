@@ -53,7 +53,7 @@ impl verify.Model<OverlayController, OvAction> for OvModel {
         } else {
             out.push(OvAction.Unlock)
         }
-        if s.active != OV_NONE {
+        if s.active != OverlayKind.None {
             out.push(OvAction.Dismiss)
         }
         if s.osd_visible {
@@ -64,11 +64,11 @@ impl verify.Model<OverlayController, OvAction> for OvModel {
     fn step(m: Self, s: OverlayController, a: OvAction) -> Option<OverlayController> {
         let next = s
         match a {
-            OvAction.TogglePower => { if !next.toggle(OV_POWER) { return .None } },
-            OvAction.ToggleRunner => { if !next.toggle(OV_RUNNER) { return .None } },
-            OvAction.ToggleClipboard => { if !next.toggle(OV_CLIPBOARD) { return .None } },
-            OvAction.ToggleMenu => { if !next.toggle(OV_MENU) { return .None } },
-            OvAction.Dismiss => { if !next.dismiss(OV_NONE) { return .None } },
+            OvAction.TogglePower => { if !next.toggle(OverlayKind.Power) { return .None } },
+            OvAction.ToggleRunner => { if !next.toggle(OverlayKind.Runner) { return .None } },
+            OvAction.ToggleClipboard => { if !next.toggle(OverlayKind.Clipboard) { return .None } },
+            OvAction.ToggleMenu => { if !next.toggle(OverlayKind.Menu) { return .None } },
+            OvAction.Dismiss => { if !next.dismiss(OverlayKind.None) { return .None } },
             OvAction.ShowOsd => { if !next.show_osd() { return .None } },
             OvAction.HideOsd => { if !next.hide_osd() { return .None } },
             OvAction.Lock => {
@@ -78,7 +78,7 @@ impl verify.Model<OverlayController, OvAction> for OvModel {
                     next.rev = (next.rev + 1u8) % 8u8
                 } else if m.keep_osd_on_lock_bug {
                     next.locked = true
-                    next.active = OV_NONE
+                    next.active = OverlayKind.None
                     next.rev = (next.rev + 1u8) % 8u8
                 } else {
                     if !next.engage_lock() { return .None }
@@ -90,10 +90,7 @@ impl verify.Model<OverlayController, OvAction> for OvModel {
     }
 
     fn check(_m: Self, s: OverlayController, mut broken: Vec<verify.FailureId>) {
-        if s.active > OV_MAX {
-            broken.push(verify.FailureId.invariant("ov_oob", verify.FailureKind.Custom("ov-oob")))
-        }
-        if s.locked && s.active != OV_NONE {
+        if s.locked && s.active != OverlayKind.None {
             broken.push(verify.FailureId.invariant("lock_clears_ov", verify.FailureKind.Custom("ov-while-locked")))
         }
         if s.locked && s.osd_visible {
@@ -421,4 +418,163 @@ test "overlay view files stay free of host calls and raw colors" {
         assert lines <= 800u64
     }
     }
+}
+
+priv fn make_test_overlay_state() -> OverlayUiState {
+    let pal = theme.default_palette()
+    let apps: Vec<DesktopApp> = [
+        DesktopApp { id: "brave-browser", name: "Brave", exec_cmd: "brave", icon: "brave-desktop", icon_png_path: "", terminal: false, keywords: "web;browser" },
+        DesktopApp { id: "com.mitchellh.ghostty", name: "Ghostty", exec_cmd: "ghostty", icon: "ghostty", icon_png_path: "", terminal: false, keywords: "terminal" },
+        DesktopApp { id: "evotop", name: "Evotop", exec_cmd: "evotop", icon: "utilities-system-monitor", icon_png_path: "", terminal: true, keywords: "monitor;top" },
+    ]
+    let themes: Vec<ThemeItem> = [
+        ThemeItem { name: "evoshell", preview_path: "", bg: pal.bg, fg: pal.fg, accent: pal.accent, green: pal.green, blue: pal.blue, yellow: pal.yellow, active: true },
+        ThemeItem { name: "tokyo-night", preview_path: "", bg: pal.mantle, fg: pal.fg, accent: pal.blue, green: pal.green, blue: pal.blue, yellow: pal.yellow, active: false },
+    ]
+    let wps: Vec<WallpaperItem> = [
+        WallpaperItem { path: "/tmp/wp1.png", filename: "wp1.png", theme_name: "evoshell", active: true },
+        WallpaperItem { path: "/tmp/wp2.png", filename: "wp2.png", theme_name: "tokyo-night", active: false },
+    ]
+    let clips: Vec<ClipItem> = [
+        ClipItem { id: "101", preview: "hello clipboard world", raw_text: "hello clipboard world", is_image: false, image_ext: "" },
+        ClipItem { id: "102", preview: "Image 292×218", raw_text: "", is_image: true, image_ext: "png" },
+    ]
+    let emojis: Vec<EmojiItem> = [
+        EmojiItem { glyph: "😀", name: "grinning face", keywords: "smile happy" },
+        EmojiItem { glyph: "🔥", name: "fire", keywords: "hot lit" },
+    ]
+    let nq = NotifQueue.new()
+    let _ = nq.push(NotifToast {
+        id: 1, app: "evoshell", summary: "Theme applied", body: "Switched to Catppuccin Mocha",
+        glyph: "󰏘", urgency: 1, deadline_ns: 999999u64,
+    })
+    let _ = nq.push(NotifToast {
+        id: 2, app: "evosec", summary: "Security alert", body: "High severity finding detected",
+        glyph: "", urgency: 2, deadline_ns: 999999u64,
+    })
+    let rr = build_runner_results("", apps, themes, "/home/user", "", ["evotop"])
+    OverlayUiState {
+        pal: pal,
+        ctrl: OverlayController.new(),
+        ui_rev: 1u64,
+        osd_rev: 1u64,
+        quit: false,
+        power_sel: 1u64,
+        pinned_ids: ["evotop"],
+        dock_apps: apps.clone(),
+        dock_imgs: [],
+        dock_img_paths: [],
+        clip_tab: 0u8,
+        clip_query: "",
+        clip_sel: 0u64,
+        clip_items: clips,
+        clip_thumb_map: Map.new<str, ClipThumbEntry>(),
+        emoji_items: emojis,
+        emoji_loaded: true,
+        emoji_img_map: Map.new<str, CachedImg>(),
+        emoji_sync_query: "",
+        emoji_sync_sel: 0u64,
+        emoji_sync_pending: false,
+        runner_tab: 0u8,
+        all_apps: apps,
+        apps_loaded: true,
+        apps_dirty: false,
+        dock_icon_index: Map.new<str, str>(),
+        icon_path_cache: Map.new<str, str>(),
+        runner_query: "",
+        runner_sel: 0u64,
+        runner_results: rr,
+        runner_runs_json: "",
+        runner_icon_map: Map.new<str, CachedImg>(),
+        menu_sel: 0u64,
+        menu_themes: themes,
+        menu_wallpapers: wps,
+        menu_thumb_map: Map.new<str, CachedImg>(),
+        menu_sync_pending: false,
+        looks: LooksState.default(),
+        bar_panels: default_bar_panels(),
+        bar_widgets: default_bar_widgets(),
+        bar_drag_id: "",
+        bar_drag_origin: 0u64,
+        osd: parse_osd_payload("{\"icon\":\"\",\"value\":72,\"max\":100,\"progressText\":\"72%\"}", 1000u64),
+        notifs: nq,
+        notif_output: "",
+        notif_pos: "top",
+        notif_align: "right",
+        wallpaper_path: "",
+        wallpaper_rev: 1u64,
+        polkit: PolkitPromptState.empty(),
+        mon_name: "DP-1",
+        mon_w: 2560,
+        mon_h: 1440,
+        pending_msgs: [],
+    }
+}
+
+priv fn audit_overlay_view(s: OverlayUiState, w: f32, h: f32, draw_fn: (OverlayUiState, mut ui.View<Msg>) -> ()) {
+    let sc = ui.Scene.open<Msg>(2048u64, w, h)
+    let sh = ui.FakeShell {}
+    let _ = sc.step_with(s, mut sh, ui.OutlineText {}, draw_fn)
+    assert sh.quads > 0u64 && sh.runs > 0u64
+    let findings = ui.lint_layout_frame(sc, ui.engine.FrameBuffers.new(), ui.LayoutLintConfig {
+        viewport: ui.Rect.new(0.0, 0.0, w, h),
+        check_viewport_read: false,
+        check_text_below_6pt: true,
+    })
+    for f in findings {
+        match f.rule {
+            .CanvasOverflow | .DuplicateSiblingKey | .TextBelow6pt | .ZeroSizeInteractive => { assert false },
+            _ => {},
+        }
+    }
+}
+
+test "GPU layout audit: Power, Clipboard, Runner, Look Menu, OSD, and Notifications pass ui.lint_layout_frame" {
+    let s = make_test_overlay_state()
+
+    // 1. Power overlay
+    let (pw, ph) = power_window_size()
+    audit_overlay_view(s, pw, ph, draw_power)
+
+    // 2. Clipboard (tab 0 = history, tab 1 = emoji)
+    let (cw, ch) = clipboard_window_size()
+    s.clip_tab = 0u8
+    audit_overlay_view(s, cw, ch, draw_clipboard)
+    s.clip_tab = 1u8
+    audit_overlay_view(s, cw, ch, draw_clipboard)
+
+    // 3. Runner (standard launcher, Windows start menu, Themes grid, Wallpapers grid)
+    s.runner_tab = 0u8
+    s.looks.window_mode = false
+    s.runner_query = ""
+    let (rw, rh) = runner_window_size(s)
+    audit_overlay_view(s, rw, rh, draw_runner)
+
+    s.looks.window_mode = true
+    let (sw, sh2) = runner_window_size(s)
+    audit_overlay_view(s, sw, sh2, draw_runner)
+
+    s.looks.window_mode = false
+    s.runner_query = "theme "
+    let (tw, th) = runner_window_size(s)
+    audit_overlay_view(s, tw, th, draw_runner)
+
+    s.runner_query = "wall "
+    let (ww, wh) = runner_window_size(s)
+    audit_overlay_view(s, ww, wh, draw_runner)
+
+    // 4. Look Menu overlay
+    let (mw, mh) = menu_window_size()
+    audit_overlay_view(s, mw, mh, draw_menu)
+
+    // 5. OSD (progress bar + text-only)
+    let (ow, oh) = osd_window_size(s)
+    audit_overlay_view(s, ow, oh, draw_osd)
+    s.osd = parse_osd_payload("{\"icon\":\"volume-muted\",\"message\":\"Muted\"}", 1000u64)
+    let (ow2, oh2) = osd_window_size(s)
+    audit_overlay_view(s, ow2, oh2, draw_osd)
+
+    // 6. Notifications stack
+    let (nw, nh) = notif_window_size(s.notifs)
+    audit_overlay_view(s, nw, nh, draw_notifications)
 }

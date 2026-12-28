@@ -319,48 +319,6 @@ pub fn pick_color(raw: str, fallback: tui.Color) -> tui.Color {
     }
 }
 
-priv fn sub_str(s: str, lo: u64, hi: u64) -> str {
-    let n = s.len()
-    let a = std.text.floor_char_boundary(s, if lo > n { n } else { lo })
-    let b = std.text.floor_char_boundary(s, if hi > n { n } else { hi })
-    if b <= a {
-        ""
-    } else {
-        let v: view str = s[a..b]
-        v.to_owned()
-    }
-}
-
-/// Strips inline `#` comments outside single/double quotes from a TOML line.
-pub fn strip_toml_comment(line: str) -> str {
-    let in_str = false
-    let quote: u8 = 0u8
-    for i in 0u64..line.len() {
-        let b = line.byte(i)
-        if !in_str && (b == 34u8 || b == 39u8) {
-            in_str = true
-            quote = b
-        } else if in_str && b == quote {
-            in_str = false
-        } else if !in_str && b == 35u8 {
-            return sub_str(line, 0u64, i).trim()
-        }
-    }
-    line.trim()
-}
-
-priv fn unquote_toml_val(raw: str) -> str {
-    let s = raw.trim()
-    if s.len() >= 2u64 {
-        let first = s.byte(0u64)
-        let last = s.byte(s.len() - 1u64)
-        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
-            return sub_str(s, 1u64, s.len() - 1u64)
-        }
-    }
-    s
-}
-
 pub fn finalize_derived(mut p: TuiPalette, has_surface: bool) {
     let dl = color_luma(p.surface) - color_luma(p.bg)
     if !has_surface || dl * dl < 0.000001 {
@@ -378,7 +336,7 @@ pub fn finalize_derived(mut p: TuiPalette, has_surface: bool) {
     p.muted = lift_muted_contrast(p.muted, p.fg, p.bg, p.mantle, 3.5)
 }
 
-/// Parses `colors.toml` preferring base ANSI `color2..color6` over bright `color10..color14`.
+/// Parses `colors.toml` via `pkg/toml`, preferring base ANSI `color2..color6` over bright `color10..color14`.
 pub fn parse_colors_toml(text: str, move base: TuiPalette) -> TuiPalette {
     let p = move base
     let has_surface = false
@@ -387,63 +345,60 @@ pub fn parse_colors_toml(text: str, move base: TuiPalette) -> TuiPalette {
     let has_blue = false
     let has_magenta = false
     let has_cyan = false
-    for line_v in text.lines() {
-        let line = strip_toml_comment(line_v)
-        if line.len() == 0u64 {
-            continue
+    let root = try { toml.parse(text)? } catch { toml.Error { .. } => {
+        finalize_derived(mut p, false)
+        return p
+    } }
+    if root is toml.Value.Table { entries } {
+        for e in entries {
+            let toml.Value.Str { v: val } = e.value else { continue }
+            let key = e.key
+            if key == "background" { p.bg = pick_color(val, p.bg) }
+            else if key == "mantle" { p.mantle = pick_color(val, p.mantle) }
+            else if key == "color0" {
+                p.surface = pick_color(val, p.surface)
+                has_surface = true
+            }
+            else if key == "foreground" { p.fg = pick_color(val, p.fg) }
+            else if key == "accent" { p.accent = pick_color(val, p.accent) }
+            else if key == "color1" { p.urgent = pick_color(val, p.urgent) }
+            else if key == "color2" {
+                p.green = pick_color(val, p.green)
+                has_green = true
+            }
+            else if key == "color10" {
+                if !has_green { p.green = pick_color(val, p.green) }
+            }
+            else if key == "color3" {
+                p.yellow = pick_color(val, p.yellow)
+                has_yellow = true
+            }
+            else if key == "color11" {
+                if !has_yellow { p.yellow = pick_color(val, p.yellow) }
+            }
+            else if key == "color4" {
+                p.blue = pick_color(val, p.blue)
+                has_blue = true
+            }
+            else if key == "color12" {
+                if !has_blue { p.blue = pick_color(val, p.blue) }
+            }
+            else if key == "color5" {
+                p.magenta = pick_color(val, p.magenta)
+                has_magenta = true
+            }
+            else if key == "color13" {
+                if !has_magenta { p.magenta = pick_color(val, p.magenta) }
+            }
+            else if key == "color6" {
+                p.cyan = pick_color(val, p.cyan)
+                has_cyan = true
+            }
+            else if key == "color14" {
+                if !has_cyan { p.cyan = pick_color(val, p.cyan) }
+            }
+            else if key == "color8" { p.muted = pick_color(val, p.muted) }
         }
-        let eq_pos = try {
-            line.find("=")?
-        } catch {
-            std.NotFound { .. } => continue,
-        }
-        let key = sub_str(line, 0u64, eq_pos).trim()
-        let val = unquote_toml_val(sub_str(line, eq_pos + 1u64, line.len()))
-        if key == "background" { p.bg = pick_color(val, p.bg) }
-        else if key == "mantle" { p.mantle = pick_color(val, p.mantle) }
-        else if key == "color0" {
-            p.surface = pick_color(val, p.surface)
-            has_surface = true
-        }
-        else if key == "foreground" { p.fg = pick_color(val, p.fg) }
-        else if key == "accent" { p.accent = pick_color(val, p.accent) }
-        else if key == "color1" { p.urgent = pick_color(val, p.urgent) }
-        else if key == "color2" {
-            p.green = pick_color(val, p.green)
-            has_green = true
-        }
-        else if key == "color10" {
-            if !has_green { p.green = pick_color(val, p.green) }
-        }
-        else if key == "color3" {
-            p.yellow = pick_color(val, p.yellow)
-            has_yellow = true
-        }
-        else if key == "color11" {
-            if !has_yellow { p.yellow = pick_color(val, p.yellow) }
-        }
-        else if key == "color4" {
-            p.blue = pick_color(val, p.blue)
-            has_blue = true
-        }
-        else if key == "color12" {
-            if !has_blue { p.blue = pick_color(val, p.blue) }
-        }
-        else if key == "color5" {
-            p.magenta = pick_color(val, p.magenta)
-            has_magenta = true
-        }
-        else if key == "color13" {
-            if !has_magenta { p.magenta = pick_color(val, p.magenta) }
-        }
-        else if key == "color6" {
-            p.cyan = pick_color(val, p.cyan)
-            has_cyan = true
-        }
-        else if key == "color14" {
-            if !has_cyan { p.cyan = pick_color(val, p.cyan) }
-        }
-        else if key == "color8" { p.muted = pick_color(val, p.muted) }
     }
     finalize_derived(mut p, has_surface)
     p

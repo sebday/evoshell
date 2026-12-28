@@ -19,8 +19,9 @@ Paths (`EVOSHELL_{ROOT,LIB,BIN,CONFIG,STATE,CACHE}`) resolve in [evoshell/bin/ev
 unset BLOOD_CC
 blood check --all-errors
 blood test
-blood lint --no-color
+blood lint --no-color          # `--fix` applies safe mechanical fixes
 blood lint --dead --no-color
+scripts/verify-all             # Run all four gates across all 6 Blood repos
 
 # Atomic release builds (never overwrite running binaries in place):
 # Targets: bar.main->evobar, overlays.main->evodesk, evoctl.main->evoctl,
@@ -50,7 +51,7 @@ evo system restart
 ## Operational Gotchas
 
 - **`unset BLOOD_CC` before `--lto thin`**: Blood `0.0.25` rejects `--lto thin` if `BLOOD_CC` doesn't match `clang*`. Never leave `.blood/` directories in repos.
-- **Purity, size & test gates**: `config/purity_tests.blood` enforces `<= 800` lines/file, pure views, and domain-named files (no numbered `*_2.blood` / `*_2_tests.blood` chops). Split files by feature/responsibility; test files end with `_tests.blood` (e.g. `layout_tests.blood`). Keep `blood lint` (`lexicon: true`) and `blood lint --dead` at `0` findings.
+- **Purity, size & test gates**: `config/purity_tests.blood` enforces `<= 800` lines/file, auto-discovered pure views, and domain-named files (no numbered `*_2.blood` / `*_2_tests.blood` chops). Split files by feature/responsibility; test files end with `_tests.blood` (e.g. `layout_tests.blood`). Use `std.r#test.TempDir` instead of hardcoded `/tmp/...` paths in tests. Keep `blood lint` (`lexicon: true`) and `blood lint --dead` at `0` findings.
 - **Screenshots (zero `grim`)**: GPU windows via `evo ipc shell screenshot /tmp/shot.png [bar|overlay|osd|notify]`; full monitor via `evosnap -f -s -o /tmp/screen.png` (`-m <monitor>`).
 - **Native notify & clip**: Always use `evo notify send` and `evo clip` (never `notify-send`, `wl-copy`, `wl-paste --watch`, or `cliphist`).
 - **Systemd symlinked units**: Never run `systemctl --user reenable` on symlinked units (it deletes the symlink). Remove stale `wants/` links manually, then `daemon-reload` + `enable`. Graphical units belong in `WantedBy=graphical-session.target`.

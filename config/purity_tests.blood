@@ -67,49 +67,66 @@ priv fn check_tree_purity(dir: str, max_lines: u64, pkg: str) needs { std.sys.Fs
     }
 }
 
-priv fn view_is_pure(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let raw = std.sys.Fs.read_text(path)?
+priv fn view_is_pure(raw: str) -> bool {
     if raw.contains("proc.") || raw.contains("std.sys.Process") || raw.contains("std.sys.Net") {
         return false
     }
-    if raw.contains("extern fn") || raw.contains("extern \"") {
+    if raw.contains("extern fn") || raw.contains("extern \"") || raw.contains("extern service") {
         return false
     }
     true
 }
 
-test "workspace purity: <= 800 lines, pure core packages, and all TUI + GPU views free of host/net/extern calls" {
+priv fn is_ui_package_path(path: str) -> bool {
+    path.starts_with("bar/")
+        || path.starts_with("overlays/")
+        || path.starts_with("evodash/")
+        || path.starts_with("evogit/")
+        || path.starts_with("evopanel/")
+        || path.starts_with("evoplayer/")
+        || path.starts_with("evotop/tui/")
+}
+
+priv fn is_discovered_view_file(path: str, name: str, raw: str) -> bool {
+    if !is_ui_package_path(path) { return false }
+    if name.ends_with("_tests.blood") || name == "package.blood" || name == "main.blood" {
+        return false
+    }
+    if raw.contains("ui.View<") || raw.contains("tui.View<") {
+        return true
+    }
+    name.starts_with("views")
+        || name.ends_with("_view.blood")
+        || name.ends_with("_views.blood")
+        || name.ends_with("draw.blood")
+        || name == "panels.blood"
+}
+
+priv fn discover_and_check_views(dir: str, mut checked: u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let entries = std.sys.Fs.list(dir)?
+    for e in entries {
+        let name = e.name
+        if name == ".git" || name == ".build" || name == ".blood" || name == "vendor" || name == "target" || name == "node_modules" {
+            continue
+        }
+        let path = if dir == "." { name.clone() } else { "${dir}/${name}" }
+        if e.kind is std.sys.FileKind.Dir {
+            discover_and_check_views(path, mut checked)?
+        } else if name.ends_with(".blood") {
+            let raw = std.sys.Fs.read_text(path)?
+            if is_discovered_view_file(path, name, raw) {
+                assert view_is_pure(raw)
+                checked += 1u64
+            }
+        }
+    }
+}
+
+test "workspace purity: <= 800 lines, pure core packages, and all auto-discovered TUI + GPU views free of host/net/extern calls" {
     provide { std.sys.Host } {
         check_tree_purity(".", 800u64, "")?
-        let views = [
-            "bar/draw.blood",
-            "bar/taskbar_draw.blood",
-            "overlays/views.blood",
-            "overlays/power.blood",
-            "overlays/runner.blood",
-            "overlays/clipboard.blood",
-            "overlays/menu.blood",
-            "overlays/osd.blood",
-            "evodash/views.blood",
-            "evodash/views_stores.blood",
-            "evodash/views_services.blood",
-            "evogit/views.blood",
-            "evopanel/info_views.blood",
-            "evopanel/info_weather_view.blood",
-            "evopanel/media_views.blood",
-            "evopanel/media_audio_view.blood",
-            "evopanel/polkit_view.blood",
-            "evopanel/system_network_view.blood",
-            "evopanel/system_views.blood",
-            "evopanel/views.blood",
-            "evopanel/views_dispatch.blood",
-            "evoplayer/views.blood",
-            "evoplayer/views_panels.blood",
-            "evotop/tui/views.blood",
-            "evotop/tui/panels.blood",
-        ]
-        for path in views {
-            assert view_is_pure(path)?
-        }
+        let checked = 0u64
+        discover_and_check_views(".", mut checked)?
+        assert checked >= 28u64
     }
 }

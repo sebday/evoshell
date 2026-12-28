@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Parallel suite-wide mechanical verification gate across all 6 Blood repositories.
+# Runs `blood check --all-errors`, then runs `blood test`, `blood lint`, and `blood lint --dead`
+# concurrently (using `--read-only-store` for the lint passes), across repos in parallel.
+#
+# Usage:
+#   scripts/verify-all [-j JOBS] [repo ...]
+
+export PATH="$HOME/.blood/bin:$HOME/.local/bin:$PATH"
+unset BLOOD_CC
+
+JOBS="${VERIFY_JOBS:-$(nproc 2>/dev/null || echo 4)}"
+if [[ "${1:-}" == "-j" && -n "${2:-}" ]]; then
+    JOBS="$2"
+    shift 2
+fi
+
+PROJECTS_ROOT="${EVOSHELL_PROJECTS_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+
+if [[ $# -gt 0 ]]; then
+    REPOS=("$@")
+else
+    REPOS=(evoshell evoplayer evosnap evosync evotorrent evosec)
+fi
+
+TMPDIR_LOGS="$(mktemp -d "${TMPDIR:-/tmp}/evo-verify-all.XXXXXX")"
+trap 'rm -rf "$TMPDIR_LOGS"' EXIT
+
+verify_repo() {
+    local repo="$1"
+    local dir="$PROJECTS_ROOT/$repo"
+    local log="$TMPDIR_LOGS/$repo.log"
+    local rc_file="$TMPDIR_LOGS/$repo.rc"
+    local t0 t1 elapsed
+    t0=$(date +%s)
+
+    if [[ ! -d "$dir" ]]; then
+        echo "SKIP $repo (missing directory: $dir)" >"$log"
+        echo "0" >"$rc_file"
+        return 0
+    fi
+
+    local status=0
+    (
+        cd "$dir"
+        if ! blood check --all-errors; then
+            echo "check failed"
+            exit 1
+        fi
+
+        # Run test, lint, and dead-code lint concurrently after check warms the store.
+        local p_test p_lint p_dead rc=0
+        local l_test="$TMPDIR_LOGS/$repo.test.log"
+        local l_lint="$TMPDIR_LOGS/$repo.lint.log"
+        local l_dead="$TMPDIR_LOGS/$repo.dead.log"
+
+        # Collect `pub fn main` + `pub fn bench_*` entrypoints when bench.blood files exist
+        # so `blood lint --dead` treats benchmark harnesses as live entrypoints without hiding real dead code.
+        local dead_args=(--dead --no-color --read-only-store)
+        local bench_files=()
+        while IFS= read -r bf; do
+            [[ -n "$bf" ]] && bench_files+=("$bf")
+        done < <(find . -maxdepth 3 -name 'bench.blood' -not -path './.git/*' -not -path './.blood/*' 2>/dev/null)
+        if [[ ${#bench_files[@]} -gt 0 ]]; then
+            while IFS= read -r f; do
+                local ns
+                ns=$(sed -n 's/^namespace[[:space:]]\+\([A-Za-z0-9_.]*\).*/\1/p' "$f" | head -n 1)
+                [[ -z "$ns" ]] && continue
+                while IFS= read -r fn; do
+                    [[ -n "$fn" ]] && dead_args+=("--entry=${ns}.${fn}")
+                done < <(sed -n 's/^pub fn \(main\|bench_[A-Za-z0-9_]*\)(.*/\1/p' "$f")
+            done < <(find . -maxdepth 3 -name '*.blood' -not -name '*_tests.blood' -not -path './.git/*' -not -path './.blood/*' 2>/dev/null)
+        fi
+
+        blood test >"$l_test" 2>&1 & p_test=$!
+        blood lint --no-color --read-only-store >"$l_lint" 2>&1 & p_lint=$!
+        blood lint "${dead_args[@]}" >"$l_dead" 2>&1 & p_dead=$!
+
+        wait "$p_test" || rc=1
+        wait "$p_lint" || rc=1
+        wait "$p_dead" || rc=1
+
+        cat "$l_test"
+        [[ -s "$l_lint" ]] && cat "$l_lint"
+        [[ -s "$l_dead" ]] && cat "$l_dead"
+        exit "$rc"
+    ) >"$log" 2>&1 || status=$?
+
+    t1=$(date +%s)
+    elapsed=$((t1 - t0))
+    echo "$status $elapsed" >"$rc_file"
+    return 0
+}
+
+T_START=$(date +%s)
+pids=()
+active=0
+for repo in "${REPOS[@]}"; do
+    verify_repo "$repo" &
+    pids+=("$!")
+    active=$((active + 1))
+    if (( active >= JOBS )); then
+        wait -n 2>/dev/null || wait "${pids[0]}"
+        active=$((active - 1))
+    fi
+done
+
+for pid in "${pids[@]}"; do
+    wait "$pid" || true
+done
+
+failed=()
+for repo in "${REPOS[@]}"; do
+    read -r status elapsed <"$TMPDIR_LOGS/$repo.rc"
+    if [[ "$status" -eq 0 ]]; then
+        echo "PASS $repo (${elapsed}s)"
+    else
+        echo "FAIL $repo (${elapsed}s)" >&2
+        echo "--- $repo output ---" >&2
+        cat "$TMPDIR_LOGS/$repo.log" >&2
+        echo "--------------------" >&2
+        failed+=("$repo")
+    fi
+done
+
+T_END=$(date +%s)
+TOTAL=$((T_END - T_START))
+
+if [[ ${#failed[@]} -gt 0 ]]; then
+    echo "Suite verification FAILED in ${TOTAL}s for: ${failed[*]}" >&2
+    exit 1
+fi
+
+echo "All ${#REPOS[@]} Blood repositories passed in ${TOTAL}s (jobs=$JOBS)."
