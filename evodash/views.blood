@@ -10,721 +10,353 @@ pub fn hover_row_bg(pal: evotui.TuiPalette) -> tui.Color {
     evotui.hover_bg(pal)
 }
 
-priv fn compact_days_left(days: i64) -> str {
-    if days < 0 {
-        return ""
+
+priv const HELP_KEYS: [str; 8] = [
+    "1-7 / Tab",
+    "Enter / o",
+    "Click",
+    "n / p",
+    "r",
+    "j / k / ↑ ↓",
+    "? / Esc",
+    "q / Ctrl+C",
+]
+
+priv const HELP_DESCS: [str; 8] = [
+    "Focus section (stores, apps, scraping, AI, CF, sec)",
+    "Open focused section in Brave (--app)",
+    "Open clicked metric or section link",
+    "Step visible Shopify stores",
+    "Force refresh all live data sources",
+    "Scroll vertically (PgUp / PgDn / Home)",
+    "Toggle help / Close modal or exit solo",
+    "Quit evodash",
+]
+
+pub fn draw_help_modal(mut v: tui.View<Msg>, s: DashTuiState, cols: u16) {
+    let rows: Vec<evotui.HelpRow> = []
+    for i in 0u64..8u64 {
+        rows.push(evotui.HelpRow { key: HELP_KEYS[i], desc: HELP_DESCS[i] })
     }
-    "${days}d left"
+    evotui.draw_help_modal(
+        mut v,
+        "evodash TUI — Keyboard & Mouse Shortcuts",
+        rows,
+        cols,
+        s.pal,
+        Msg.CloseHelp,
+        Msg.CloseHelp,
+    )
 }
 
-// ---- Shopify Store Panel ----
-
-priv fn draw_kpi_label(mut v: tui.View<Msg>, label: str, muted: tui.Color, bg: tui.Color, fill: bool) {
-    v.text(label, tui.TextOptions { foreground: muted, background: bg, width: if fill { .Fill } else { .Hug } })
-}
-
-priv fn kpi_short_label(id: str) -> Option<str> {
-    if id == "revenue" || id == "rev" {
-        return .Some("Rev")
-    }
-    if id == "cos" {
-        return .Some("CoS")
-    }
-    if id == "sessions" || id == "ses" {
-        return .Some("Sess")
-    }
-    if id == "spend" || id == "ads" {
-        return .Some("Spend")
-    }
-    if id == "margin" {
-        return .Some("Margin")
-    }
-    if id == "cvr" {
-        return .Some("CvR")
-    }
-    if id == "aov" {
-        return .Some("AoV")
-    }
-    if id == "orders" {
-        return .Some("Orders")
-    }
-    if id == "refunds" {
-        return .Some("Refunds")
-    }
-    .None
-}
-
-/// Exact row height of `draw_store_kpi_strip` (4-across 2-row cards when inner_w >= 48,
-/// 2x2 compact rows when inner_w >= 34, else 1-col stack).
-priv fn kpi_strip_height(cards: [KpiCard], inner_w: u16) -> u16 {
-    let cn = cards.len()
-    if inner_w >= 34u16 && cn >= 4u64 {
-        2u16
-    } else {
-        cn.to_u16()
-    }
-}
-
-priv fn store_has_chart_summary(st: StoreData, inner_w: u16) -> bool {
-    st.bars.len() > 0u64 && inner_w >= 28u16
-}
-
-priv fn store_has_channel_bar(st: StoreData, solo: bool, inner_w: u16) -> bool {
-    solo && st.channel_cards.len() >= 4u64 && inner_w >= 48u16
-}
-
-priv fn store_panel_height(st: StoreData, solo: bool, est_w: u16, chart_h: u16) -> u16 {
-    if !st.ok {
-        return 3u16
-    }
-    let inner_w: u16 = if est_w > 4u16 { est_w - 4u16 } else { 24u16 }
-    let h: u16 = 2u16 + kpi_strip_height(st.cards.view_of(), inner_w) + 1u16 + chart_h
-    if store_has_chart_summary(st, inner_w) {
-        h += 1u16
-    }
-    if solo && st.extra_cards.len() >= 4u64 {
-        h += 1u16 + kpi_strip_height(st.extra_cards.view_of(), inner_w)
-    }
-    if solo && st.channel_cards.len() >= 4u64 {
-        h += 1u16 + kpi_strip_height(st.channel_cards.view_of(), inner_w)
-        if store_has_channel_bar(st, solo, inner_w) {
-            h += 1u16
-        }
-    }
-    h
-}
-
-/// 2-row KPI card inside the 4-across store header strip:
-/// Row 1: muted label (with optional semantic dot)
-/// Row 2: bold value + inline colored % delta (no awkward dead whitespace or trailing gaps).
-priv fn draw_store_kpi_tile(
-    mut v: tui.View<Msg>,
-    key: str,
-    card: KpiCard,
-    val_col: tui.Color,
-    dot_col: Option<tui.Color>,
-    pal: evotui.TuiPalette,
-) {
-    let muted = muted_text_color(pal)
-    let delta_col = if card.tone != 0i8 { tone_color(card.tone, pal) } else { muted }
-    let hover = if card.url.len() > 0u64 { hover_row_bg(pal) } else { pal.bg }
-    let cell_bg = tui.Color.default()
-    let lbl = match kpi_short_label(card.id) {
-        .Some(s) => s,
-        .None => card.label.clone(),
-    }
-    let eff_val_col = if card.value == "—" { muted } else { val_col }
-
-    v.col_keyed(key, tui.Box {
-        background: pal.bg,
-        hover_background: hover,
-        width: .FillWeight { weight: 1u8 },
-        height: .Fixed { cells: 2u16 },
-    }) { mut v =>
-        if card.url.len() > 0u64 {
-            v.on_click(Msg.OpenUrl { url: card.url.clone() })
-        }
-        v.rich(tui.TextOptions { background: cell_bg, width: .Fill, height: .Fixed { cells: 1u16 } }) { mut v =>
-            if dot_col is .Some(dc) {
-                v.span("● ", tui.Style { foreground: dc, background: cell_bg })
-            }
-            v.span(lbl, tui.Style { foreground: muted, background: cell_bg })
-        }
-        v.rich(tui.TextOptions { background: cell_bg, width: .Fill, height: .Fixed { cells: 1u16 } }) { mut v =>
-            v.span(card.value, tui.Style { foreground: eff_val_col, background: cell_bg, bold: card.value != "—" })
-            if card.delta.len() > 0u64 {
-                v.span(" ${card.delta}", tui.Style { foreground: delta_col, background: cell_bg, bold: card.tone != 0i8 })
-            }
-        }
-    }
-}
-
-/// Compact 1-line KPI cell for medium-narrow widths (`34 <= inner_w < 48`).
-priv fn draw_store_kpi_cell(
-    mut v: tui.View<Msg>,
-    key: str,
-    card: KpiCard,
-    val_col: tui.Color,
-    pal: evotui.TuiPalette,
-) {
-    let muted = muted_text_color(pal)
-    let delta_col = if card.tone != 0i8 { tone_color(card.tone, pal) } else { muted }
-    let hover = if card.url.len() > 0u64 { hover_row_bg(pal) } else { pal.bg }
-    let cell_bg = tui.Color.default()
-    let lbl = match kpi_short_label(card.id) {
-        .Some(s) => s,
-        .None => card.label.clone(),
-    }
-    let eff_val_col = if card.value == "—" { muted } else { val_col }
-
-    v.row_keyed(key, tui.Box {
-        background: pal.bg,
-        hover_background: hover,
-        width: .FillWeight { weight: 1u8 },
-        height: .Fixed { cells: 1u16 },
-        justify: .SpaceBetween,
-        gap: 1u8,
-    }) { mut v =>
-        if card.url.len() > 0u64 {
-            v.on_click(Msg.OpenUrl { url: card.url.clone() })
-        }
-        draw_kpi_label(mut v, lbl, muted, cell_bg, false)
-        v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
-            v.span(card.value, tui.Style { foreground: eff_val_col, background: cell_bg, bold: card.value != "—" })
-            if card.delta.len() > 0u64 {
-                v.span(" ${card.delta}", tui.Style { foreground: delta_col, background: cell_bg, bold: card.tone != 0i8 })
-            }
-        }
-    }
-}
-
-/// Ultra-compact single-row KPI line (for tiny terminals < 38 cols).
-priv fn draw_store_kpi_tiny_row(mut v: tui.View<Msg>, key: str, card: KpiCard, val_col: tui.Color, pal: evotui.TuiPalette) {
-    let muted = muted_text_color(pal)
-    let delta_col = if card.tone != 0i8 { tone_color(card.tone, pal) } else { muted }
-    let hover = if card.url.len() > 0u64 { hover_row_bg(pal) } else { pal.bg }
-    let cell_bg = tui.Color.default()
-    let lbl = match kpi_short_label(card.id) {
-        .Some(s) => s,
-        .None => card.label.clone(),
-    }
-    let eff_val_col = if card.value == "—" { muted } else { val_col }
-
-    v.row_keyed(key, tui.Box {
-        background: pal.bg,
-        hover_background: hover,
-        width: .Fill,
-        height: .Fixed { cells: 1u16 },
-        justify: .SpaceBetween,
-    }) { mut v =>
-        if card.url.len() > 0u64 {
-            v.on_click(Msg.OpenUrl { url: card.url.clone() })
-        }
-        draw_kpi_label(mut v, lbl, muted, cell_bg, false)
-        v.rich(tui.TextOptions { background: cell_bg }) { mut v =>
-            v.span(card.value, tui.Style { foreground: eff_val_col, background: cell_bg, bold: card.value != "—" })
-            if card.delta.len() > 0u64 {
-                v.span(" ${card.delta}", tui.Style { foreground: delta_col, background: cell_bg, bold: true })
-            }
-        }
-    }
-}
-
-priv fn channel_accent(idx: u64, pal: evotui.TuiPalette) -> tui.Color {
-    if idx == 0u64 { return pal.magenta }
-    if idx == 1u64 { return pal.green }
-    if idx == 2u64 { return pal.cyan }
-    pal.yellow
-}
-
-priv fn parse_share_pct(delta: str) -> u64 {
-    let trimmed = std.text.trim_view(delta)
-    if trimmed.len() < 2u64 || trimmed.byte(trimmed.len() - 1u64) != 37u8 {
-        return 0u64
-    }
-    let acc: u64 = 0u64
-    for i in 0u64..(trimmed.len() - 1u64) {
-        let b = trimmed.byte(i)
-        if b < 48u8 || b > 57u8 {
-            return 0u64
-        }
-        acc = acc * 10u64 + (b - 48u8).to_u64()
-    }
-    if acc > 100u64 { 100u64 } else { acc }
-}
-
-priv fn repeat_glyph(glyph: str, count: u64) -> str {
-    if count == 0u64 {
-        return ""
-    }
-    let b = std.text.Builder.with_capacity(count * glyph.len())
-    for _ in 0u64..count {
-        b.push_str(glyph)
-    }
-    b.finish()
-}
-
-priv fn draw_channel_mix_bar(
-    mut v: tui.View<Msg>,
-    key: str,
-    cards: [KpiCard],
-    pal: evotui.TuiPalette,
-    inner_w: u16,
-) {
-    let w = inner_w.to_u64()
-    if w < 8u64 || cards.len() < 4u64 {
-        return
-    }
-    let p0 = parse_share_pct(cards[0].delta)
-    let p1 = parse_share_pct(cards[1].delta)
-    let p2 = parse_share_pct(cards[2].delta)
-    let p3 = parse_share_pct(cards[3].delta)
-    let total_p = p0 + p1 + p2 + p3
-    let trk = track_color(pal)
-
-    v.rich(tui.TextOptions { background: pal.bg, width: .Fill, height: .Fixed { cells: 1u16 } }) { mut v =>
-        let _ = key
-        if total_p == 0u64 {
-            v.span(repeat_glyph("▫", w), tui.Style { foreground: trk, background: pal.bg })
-            return
-        }
-        let c0 = (p0 * w + total_p / 2u64) / total_p
-        let c1 = (p1 * w + total_p / 2u64) / total_p
-        let c2 = (p2 * w + total_p / 2u64) / total_p
-        let used0 = if c0 > w { w } else { c0 }
-        let rem1 = w - used0
-        let used1 = if c1 > rem1 { rem1 } else { c1 }
-        let rem2 = rem1 - used1
-        let used2 = if c2 > rem2 { rem2 } else { c2 }
-        let rem3 = rem2 - used2
-        let used3 = if p3 > 0u64 { rem3 } else { 0u64 }
-        let tail = rem3 - used3
-        if used0 > 0u64 {
-            v.span(repeat_glyph("▪", used0), tui.Style { foreground: channel_accent(0u64, pal), background: pal.bg })
-        }
-        if used1 > 0u64 {
-            v.span(repeat_glyph("▪", used1), tui.Style { foreground: channel_accent(1u64, pal), background: pal.bg })
-        }
-        if used2 > 0u64 {
-            v.span(repeat_glyph("▪", used2), tui.Style { foreground: channel_accent(2u64, pal), background: pal.bg })
-        }
-        if used3 > 0u64 {
-            v.span(repeat_glyph("▪", used3), tui.Style { foreground: channel_accent(3u64, pal), background: pal.bg })
-        }
-        if tail > 0u64 {
-            v.span(repeat_glyph("▫", tail), tui.Style { foreground: trk, background: pal.bg })
-        }
-    }
-}
-
-priv fn draw_store_chart_summary(
-    mut v: tui.View<Msg>,
-    key: str,
-    st: StoreData,
-    store_hue: tui.Color,
-    pal: evotui.TuiPalette,
-    inner_w: u16,
-) {
-    let n = st.bars.len()
-    if n == 0u64 {
-        return
-    }
-    let sum_v: f64 = 0.0
-    let peak_v: f64 = 0.0
-    for i in 0u64..n {
-        let bv = st.bars[i].value
-        if std.f64.is_finite(bv) && bv > 0.0 {
-            sum_v += bv
-            if bv > peak_v { peak_v = bv }
-        }
-    }
-    let avg_v = sum_v / n.to_f64()
-    let sym = if st.symbol.len() > 0u64 { st.symbol } else { "£" }
-    let sum_s = axis_label_currency(sum_v, sym)
-    let avg_s = axis_label_currency(avg_v, sym)
-    let peak_s = axis_label_currency(peak_v, sym)
-    let muted = muted_text_color(pal)
-
-    v.row_keyed(key, tui.Box {
-        background: pal.bg,
-        width: .Fill,
-        height: .Fixed { cells: 1u16 },
-        justify: .SpaceBetween,
-        gap: 1u8,
-    }) { mut v =>
-        v.rich(tui.TextOptions { background: pal.bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
-            v.span("Total ", tui.Style { foreground: muted, background: pal.bg })
-            v.span(sum_s, tui.Style { foreground: store_hue, background: pal.bg, bold: true })
-        }
-        if inner_w >= 38u16 {
-            v.rich(tui.TextOptions { background: pal.bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
-                v.span("Avg ", tui.Style { foreground: muted, background: pal.bg })
-                v.span(avg_s, tui.Style { foreground: pal.fg, background: pal.bg, bold: true })
-                v.span("  Peak ", tui.Style { foreground: muted, background: pal.bg })
-                v.span(peak_s, tui.Style { foreground: pal.fg, background: pal.bg, bold: true })
-            }
-        } else {
-            v.rich(tui.TextOptions { background: pal.bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
-                v.span("Peak ", tui.Style { foreground: muted, background: pal.bg })
-                v.span(peak_s, tui.Style { foreground: pal.fg, background: pal.bg, bold: true })
-            }
-        }
-    }
-}
-
-priv fn draw_store_kpi_strip(
-    mut v: tui.View<Msg>,
-    prefix: str,
-    cards: [KpiCard],
-    hero_col: tui.Color,
-    is_channels: bool,
-    pal: evotui.TuiPalette,
-    inner_w: u16,
-) {
-    let cn = cards.len()
-    if inner_w >= 48u16 && cn >= 4u64 {
-        v.row(tui.Box { background: pal.bg, width: .Fill, height: .Fixed { cells: 2u16 }, gap: 1u8 }) { mut v =>
-            for ci in 0u64..4u64 {
-                let vc = if ci == 0u64 && !is_channels { hero_col } else { pal.fg }
-                let dc: Option<tui.Color> = if is_channels { .Some(channel_accent(ci, pal)) } else { .None }
-                draw_store_kpi_tile(mut v, "${prefix}_${ci}", cards[ci], vc, dc, pal)
-            }
-        }
-    } else if inner_w >= 34u16 && cn >= 4u64 {
-        v.col(tui.Box { background: pal.bg, width: .Fill, height: .Hug, gap: 0u8 }) { mut v =>
-            v.row(tui.Box { background: pal.bg, width: .Fill, height: .Fixed { cells: 1u16 }, gap: 2u8 }) { mut v =>
-                draw_store_kpi_cell(mut v, "${prefix}_0", cards[0], if !is_channels { hero_col } else { pal.fg }, pal)
-                draw_store_kpi_cell(mut v, "${prefix}_1", cards[1], pal.fg, pal)
-            }
-            v.row(tui.Box { background: pal.bg, width: .Fill, height: .Fixed { cells: 1u16 }, gap: 2u8 }) { mut v =>
-                draw_store_kpi_cell(mut v, "${prefix}_2", cards[2], pal.fg, pal)
-                draw_store_kpi_cell(mut v, "${prefix}_3", cards[3], pal.fg, pal)
-            }
-        }
-    } else {
-        for ci in 0u64..cn {
-            let vc = if ci == 0u64 && !is_channels { hero_col } else { pal.fg }
-            draw_store_kpi_tiny_row(mut v, "${prefix}_${ci}", cards[ci], vc, pal)
-        }
-    }
-}
-
-priv fn draw_store_panel(
-    mut v: tui.View<Msg>,
-    slot_idx: u8,
-    store_idx: u64,
-    st: StoreData,
-    pal: evotui.TuiPalette,
-    focused: bool,
+priv fn stores_column_height(
+    s: DashTuiState,
+    s0_opt: Option<u64>,
+    s1_opt: Option<u64>,
     solo: bool,
-    est_w: u16,
-    chart_h: u16,
-) {
-    let canvas_tag = if slot_idx == 0u8 { CANVAS_STORE_0 } else { CANVAS_STORE_1 }
-    let inner_w: u16 = if est_w > 4u16 { est_w - 4u16 } else { 24u16 }
-    let store_hue = evotui.store_accent(pal, store_idx)
+    col_w: u16,
+    ch0: u16,
+    ch1: u16,
+) -> u16 {
+    match s0_opt {
+        .None => 5u16,
+        .Some(ix0) => {
+            let h = store_panel_height(s.shopify.stores[ix0], solo, col_w, ch0)
+            if s1_opt is .Some(ix1) {
+                h += store_panel_height(s.shopify.stores[ix1], false, col_w, ch1)
+            }
+            h
+        },
+    }
+}
 
-    v.col_keyed("store_slot_${slot_idx}", tui.Box {
+// ---- Root Responsive Dashboard View ----
+
+/// Responsive Blood TUI view for `evodash` (pure `pal.bg` canvas, evotop-tui visual language):
+/// - Wide (`cols >= 152`): balanced 2-column layout (Left: TGS + IN with 4-across KPIs; Right: Apps|Scraping, AI, Cloudflare).
+/// - Medium (`100 <= cols < 152`, e.g. `122x32`): 2-column layout (Left: TGS + IN; Right: Apps|Scraping, AI, Cloudflare).
+/// - Compact (`cols < 100`, e.g. `80x24`, `40x15`): clean scrollable vertical stack.
+pub fn draw_dash(s: DashTuiState, mut v: tui.View<Msg>) {
+    let cols = v.width()
+    let rows = v.height()
+    let pal = s.pal
+    let avail_h: u16 = rows
+
+    let (s0_opt, s1_opt) = visible_store_indices(s)
+    let solo = s.solo_store != UNFOCUSED_STORE
+
+    v.col_keyed("dash_root", tui.Box {
         background: pal.bg,
-        border: .Rounded,
-        border_color: evotui.border_color(pal, store_hue, focused),
-        padding: tui.Insets.x(1u8),
-        width: .FillWeight { weight: 1u8 },
-        height: .Hug,
+        width: .Fill,
+        height: .Fill,
     }) { mut v =>
-        if !st.ok {
-            let err_s = if st.error.len() > 0u64 { st.error } else { "Store data unavailable" }
-            v.text(err_s, tui.TextOptions { foreground: pal.urgent, background: pal.bg, width: .Fill })
-        } else {
-            draw_store_kpi_strip(mut v, "kpi_${slot_idx}", st.cards.view_of(), store_hue, false, pal, inner_w)
-            if solo && st.extra_cards.len() >= 4u64 {
-                v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: pal.bg })
-                draw_store_kpi_strip(mut v, "kpi_x_${slot_idx}", st.extra_cards.view_of(), pal.fg, false, pal, inner_w)
+        if cols >= 152u16 {
+            // ---- WIDE LAYOUT (cols >= 152, e.g. 180x48) ----
+            let left_w: u16 = cols / 2u16
+            let right_w: u16 = if cols > left_w + 1u16 { cols - left_w - 1u16 } else { left_w }
+            let mon_each_w: u16 = (right_w - 1u16) / 2u16
+            let right_fixed: u16 = 25u16
+            let left_overhead = stores_column_height(s, s0_opt, s1_opt, solo, left_w, 0u16, 0u16)
+            let store_cnt: u16 = if !solo && s1_opt.is_some() { 2u16 } else { 1u16 }
+
+            let store_ch: u16 = if avail_h > left_overhead + store_cnt * 8u16 {
+                let per = (avail_h - left_overhead) / store_cnt
+                if per > 22u16 { 22u16 } else { per }
+            } else {
+                9u16
             }
-            if solo && st.channel_cards.len() >= 4u64 {
-                v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: pal.bg })
-                draw_store_kpi_strip(mut v, "kpi_c_${slot_idx}", st.channel_cards.view_of(), pal.fg, true, pal, inner_w)
-                if store_has_channel_bar(st, solo, inner_w) {
-                    draw_channel_mix_bar(mut v, "kpi_cbar_${slot_idx}", st.channel_cards.view_of(), pal, inner_w)
-                }
+            let cf_ch: u16 = if avail_h > right_fixed + 5u16 {
+                let c = avail_h - right_fixed
+                if c > 16u16 { 16u16 } else { c }
+            } else {
+                6u16
             }
-            if chart_h > 0u16 {
-                v.divider(tui.DividerOptions { foreground: evotui.subtle_divider(pal), background: pal.bg })
-                if store_has_chart_summary(st, inner_w) {
-                    draw_store_chart_summary(mut v, "store_sum_${slot_idx}", st, store_hue, pal, inner_w)
-                }
-                v.canvas("store_plot_${slot_idx}", tui.CanvasOptions {
+            let left_h = stores_column_height(s, s0_opt, s1_opt, solo, left_w, store_ch, store_ch)
+            let right_h: u16 = right_fixed + cf_ch
+            let need_h: u16 = if left_h > right_h { left_h } else { right_h }
+
+            if avail_h < need_h {
+                let eff_cols: u16 = if cols > 2u16 { cols - 1u16 } else { cols }
+                let s_left_w: u16 = (eff_cols - 1u16) / 2u16
+                let s_right_w: u16 = if eff_cols > s_left_w + 1u16 { eff_cols - s_left_w - 1u16 } else { s_left_w }
+                let s_mon_w: u16 = (s_right_w - 1u16) / 2u16
+
+                v.scroll("wide_scroll", tui.Scroll {
                     background: pal.bg,
-                    tag: canvas_tag,
+                    offset_y: s.scroll_y,
                     width: .Fill,
-                    height: .Fixed { cells: chart_h },
-                })
+                    height: .Fill,
+                    scrollbar: true,
+                }) { mut v =>
+                    v.row_keyed("wide_body", tui.Box {
+                        background: pal.bg,
+                        width: .Fill,
+                        height: .Hug,
+                        gap: 1u8,
+                    }) { mut v =>
+                        v.col_keyed("left_col", tui.Box {
+                            background: pal.bg,
+                            width: .FillWeight { weight: 1u8 },
+                            height: .Hug,
+                            gap: 0u8,
+                        }) { mut v =>
+                            match s0_opt {
+                                .None => draw_empty_stores_panel(mut v, s),
+                                .Some(ix0) => {
+                                    draw_store_panel(mut v, 0u8, ix0, s.shopify.stores[ix0], pal, s.focused_section == SECTION_STORE_0, solo, s_left_w, store_ch)
+                                    if s1_opt is .Some(ix1) {
+                                        draw_store_panel(mut v, 1u8, ix1, s.shopify.stores[ix1], pal, s.focused_section == SECTION_STORE_1, false, s_left_w, store_ch)
+                                    }
+                                },
+                            }
+                        }
+                        v.col_keyed("right_col", tui.Box {
+                            background: pal.bg,
+                            width: .FillWeight { weight: 1u8 },
+                            height: .Hug,
+                            gap: 0u8,
+                        }) { mut v =>
+                            v.row_keyed("mon_row", tui.Box { background: pal.bg, width: .Fill, height: .Hug, gap: 1u8 }) { mut v =>
+                                draw_apps_panel(mut v, s, s.focused_section == SECTION_APPS, s_mon_w)
+                                draw_scraping_panel(mut v, s, s.focused_section == SECTION_SCRAPING, s_mon_w)
+                            }
+                            draw_ai_panel(mut v, s, s.focused_section == SECTION_AI, s_right_w)
+                            draw_cloudflare_panel(mut v, s, s.focused_section == SECTION_CLOUDFLARE, s_right_w, cf_ch)
+                            draw_security_panel(mut v, s, s.focused_section == SECTION_SECURITY, s_right_w)
+                        }
+                    }
+                }
+            } else {
+                v.row_keyed("wide_body", tui.Box {
+                    background: pal.bg,
+                    width: .Fill,
+                    height: .Fill,
+                    gap: 1u8,
+                }) { mut v =>
+                    v.col_keyed("left_col", tui.Box {
+                        background: pal.bg,
+                        width: .FillWeight { weight: 1u8 },
+                        height: .Hug,
+                        gap: 0u8,
+                    }) { mut v =>
+                        match s0_opt {
+                            .None => draw_empty_stores_panel(mut v, s),
+                            .Some(ix0) => {
+                                draw_store_panel(mut v, 0u8, ix0, s.shopify.stores[ix0], pal, s.focused_section == SECTION_STORE_0, solo, left_w, store_ch)
+                                if s1_opt is .Some(ix1) {
+                                    draw_store_panel(mut v, 1u8, ix1, s.shopify.stores[ix1], pal, s.focused_section == SECTION_STORE_1, false, left_w, store_ch)
+                                }
+                            },
+                        }
+                    }
+                    v.col_keyed("right_col", tui.Box {
+                        background: pal.bg,
+                        width: .FillWeight { weight: 1u8 },
+                        height: .Hug,
+                        gap: 0u8,
+                    }) { mut v =>
+                        v.row_keyed("mon_row", tui.Box { background: pal.bg, width: .Fill, height: .Hug, gap: 1u8 }) { mut v =>
+                            draw_apps_panel(mut v, s, s.focused_section == SECTION_APPS, mon_each_w)
+                            draw_scraping_panel(mut v, s, s.focused_section == SECTION_SCRAPING, mon_each_w)
+                        }
+                        draw_ai_panel(mut v, s, s.focused_section == SECTION_AI, right_w)
+                        draw_cloudflare_panel(mut v, s, s.focused_section == SECTION_CLOUDFLARE, right_w, cf_ch)
+                        draw_security_panel(mut v, s, s.focused_section == SECTION_SECURITY, right_w)
+                    }
+                }
             }
-        }
-    }
-}
-
-priv fn draw_empty_stores_panel(mut v: tui.View<Msg>, s: DashTuiState) {
-    let pal = s.pal
-    let muted = muted_text_color(pal)
-    v.col_keyed("stores_empty", tui.Box {
-        background: pal.bg,
-        border: .Rounded,
-        border_color: evotui.border_color(pal, evotui.store_accent(pal, 0u64), s.focused_section == SECTION_STORE_0),
-        padding: tui.Insets.xy(1u8, 1u8),
-        width: .Fill,
-        height: .Hug,
-        justify: .Center,
-        align: .Center,
-    }) { mut v =>
-        let msg = if s.refreshing {
-            "Loading Shopify stores…"
-        } else if s.shopify.error.len() > 0u64 {
-            s.shopify.error
-        } else {
-            "No Shopify stores cached — press r to refresh"
-        }
-        let col = if s.refreshing {
-            muted
-        } else if s.shopify.error.len() > 0u64 {
-            pal.urgent
-        } else {
-            muted
-        }
-        v.text(msg, tui.TextOptions { foreground: col, background: pal.bg, width: .Fill, align: .Center })
-    }
-}
-
-// ---- Monitor Panels (Apps & Scraping — crisp evotop-style tabular metric rows) ----
-
-priv fn max_card_delta_w(cards: [KpiCard]) -> u64 {
-    let best: u64 = 0u64
-    for i in 0u64..cards.len() {
-        let w = std.text.str_width(cards[i].delta)
-        if w > best {
-            best = w
-        }
-    }
-    best
-}
-
-priv fn draw_metric_row(
-    mut v: tui.View<Msg>,
-    key: str,
-    card: KpiCard,
-    pal: evotui.TuiPalette,
-    inner_w: u16,
-    show_compare: bool,
-    delta_w: u64,
-) {
-    let muted = muted_text_color(pal)
-    let delta_col = if card.tone != 0i8 { tone_color(card.tone, pal) } else { muted }
-    let hover = if card.url.len() > 0u64 { hover_row_bg(pal) } else { pal.bg }
-    let cell_bg = tui.Color.default()
-
-    if inner_w < 30u16 {
-        v.row_keyed(key, tui.Box {
-            background: pal.bg,
-            hover_background: hover,
-            width: .Fill,
-            height: .Fixed { cells: 1u16 },
-            justify: .SpaceBetween,
-        }) { mut v =>
-            if card.url.len() > 0u64 {
-                v.on_click(Msg.OpenUrl { url: card.url.clone() })
+        } else if cols >= 100u16 {
+            // ---- MEDIUM / HALF-SCREEN LAYOUT (100 <= cols < 152, e.g. 122x32) ----
+            let half_w: u16 = (cols - 1u16) / 2u16
+            let mon_each_w: u16 = if half_w > 1u16 { (half_w - 1u16) / 2u16 } else { half_w }
+            let right_fixed: u16 = 25u16
+            let left_overhead = stores_column_height(s, s0_opt, s1_opt, solo, half_w, 0u16, 0u16)
+            let store_cnt: u16 = if !solo && s1_opt.is_some() { 2u16 } else { 1u16 }
+            let store_ch: u16 = if avail_h > left_overhead + store_cnt * 8u16 {
+                let per = (avail_h - left_overhead) / store_cnt
+                if per > 22u16 { 22u16 } else { per }
+            } else {
+                10u16
             }
-            v.text(card.label, tui.TextOptions { foreground: muted, background: cell_bg })
-            v.row(tui.Box { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 }, gap: 1u8 }) { mut v =>
-                v.text(card.value, tui.TextOptions { foreground: pal.fg, background: cell_bg, bold: true })
-                if delta_w > 0u64 {
-                    let has_d = card.delta.len() > 0u64
-                    v.text(if has_d { card.delta } else { "" }, tui.TextOptions {
-                        foreground: if has_d { delta_col } else { muted },
-                        background: cell_bg,
-                        width: .Fixed { cells: delta_w.to_u16() },
-                        align: .End,
-                        bold: has_d,
-                    })
+            let cf_ch: u16 = if avail_h > right_fixed + 5u16 {
+                let c = avail_h - right_fixed
+                if c > 16u16 { 16u16 } else { c }
+            } else {
+                6u16
+            }
+            let left_h = stores_column_height(s, s0_opt, s1_opt, solo, half_w, store_ch, store_ch)
+            let right_h: u16 = right_fixed + cf_ch
+            let need_h: u16 = if left_h > right_h { left_h } else { right_h }
+
+            if avail_h < need_h {
+                let eff_cols: u16 = if cols > 2u16 { cols - 1u16 } else { cols }
+                let s_half_w: u16 = (eff_cols - 1u16) / 2u16
+                let s_mon_w: u16 = if s_half_w > 1u16 { (s_half_w - 1u16) / 2u16 } else { s_half_w }
+
+                v.scroll("med_scroll", tui.Scroll {
+                    background: pal.bg,
+                    offset_y: s.scroll_y,
+                    width: .Fill,
+                    height: .Fill,
+                    scrollbar: true,
+                }) { mut v =>
+                    v.row_keyed("med_body", tui.Box {
+                        background: pal.bg,
+                        width: .Fill,
+                        height: .Hug,
+                        gap: 1u8,
+                    }) { mut v =>
+                        v.col_keyed("med_left", tui.Box {
+                            background: pal.bg,
+                            width: .FillWeight { weight: 1u8 },
+                            height: .Hug,
+                            gap: 0u8,
+                        }) { mut v =>
+                            match s0_opt {
+                                .None => draw_empty_stores_panel(mut v, s),
+                                .Some(ix0) => {
+                                    draw_store_panel(mut v, 0u8, ix0, s.shopify.stores[ix0], pal, s.focused_section == SECTION_STORE_0, solo, s_half_w, store_ch)
+                                    if s1_opt is .Some(ix1) {
+                                        draw_store_panel(mut v, 1u8, ix1, s.shopify.stores[ix1], pal, s.focused_section == SECTION_STORE_1, false, s_half_w, store_ch)
+                                    }
+                                },
+                            }
+                        }
+                        v.col_keyed("med_right", tui.Box {
+                            background: pal.bg,
+                            width: .FillWeight { weight: 1u8 },
+                            height: .Hug,
+                            gap: 0u8,
+                        }) { mut v =>
+                            v.row_keyed("mon_row", tui.Box { background: pal.bg, width: .Fill, height: .Hug, gap: 1u8 }) { mut v =>
+                                draw_apps_panel(mut v, s, s.focused_section == SECTION_APPS, s_mon_w)
+                                draw_scraping_panel(mut v, s, s.focused_section == SECTION_SCRAPING, s_mon_w)
+                            }
+                            draw_ai_panel(mut v, s, s.focused_section == SECTION_AI, s_half_w)
+                            draw_cloudflare_panel(mut v, s, s.focused_section == SECTION_CLOUDFLARE, s_half_w, cf_ch)
+                            draw_security_panel(mut v, s, s.focused_section == SECTION_SECURITY, s_half_w)
+                        }
+                    }
+                }
+            } else {
+                v.row_keyed("med_body", tui.Box {
+                    background: pal.bg,
+                    width: .Fill,
+                    height: .Fill,
+                    gap: 1u8,
+                }) { mut v =>
+                    v.col_keyed("med_left", tui.Box {
+                        background: pal.bg,
+                        width: .FillWeight { weight: 1u8 },
+                        height: .Fill,
+                        gap: 0u8,
+                    }) { mut v =>
+                        match s0_opt {
+                            .None => draw_empty_stores_panel(mut v, s),
+                            .Some(ix0) => {
+                                draw_store_panel(mut v, 0u8, ix0, s.shopify.stores[ix0], pal, s.focused_section == SECTION_STORE_0, solo, half_w, store_ch)
+                                if s1_opt is .Some(ix1) {
+                                    draw_store_panel(mut v, 1u8, ix1, s.shopify.stores[ix1], pal, s.focused_section == SECTION_STORE_1, false, half_w, store_ch)
+                                }
+                            },
+                        }
+                    }
+                    v.col_keyed("med_right", tui.Box {
+                        background: pal.bg,
+                        width: .FillWeight { weight: 1u8 },
+                        height: .Fill,
+                        gap: 0u8,
+                    }) { mut v =>
+                        v.row_keyed("mon_row", tui.Box { background: pal.bg, width: .Fill, height: .Hug, gap: 1u8 }) { mut v =>
+                            draw_apps_panel(mut v, s, s.focused_section == SECTION_APPS, mon_each_w)
+                            draw_scraping_panel(mut v, s, s.focused_section == SECTION_SCRAPING, mon_each_w)
+                        }
+                        draw_ai_panel(mut v, s, s.focused_section == SECTION_AI, half_w)
+                        draw_cloudflare_panel(mut v, s, s.focused_section == SECTION_CLOUDFLARE, half_w, cf_ch)
+                        draw_security_panel(mut v, s, s.focused_section == SECTION_SECURITY, half_w)
+                    }
+                }
+            }
+        } else {
+            // ---- COMPACT LAYOUT (cols < 100, e.g. 80x24, 40x15) ----
+            let store_ch: u16 = if cols >= 54u16 { 8u16 } else { 6u16 }
+            let cf_ch: u16 = if cols >= 54u16 { 7u16 } else { 5u16 }
+            let eff_w: u16 = if cols > 2u16 { cols - 1u16 } else { cols }
+
+            v.scroll("compact_scroll", tui.Scroll {
+                background: pal.bg,
+                offset_y: s.scroll_y,
+                width: .Fill,
+                height: .Fill,
+                scrollbar: true,
+            }) { mut v =>
+                v.col_keyed("compact_stack", tui.Box {
+                    background: pal.bg,
+                    width: .Fill,
+                    height: .Hug,
+                    gap: 0u8,
+                }) { mut v =>
+                    match s0_opt {
+                        .None => draw_empty_stores_panel(mut v, s),
+                        .Some(ix0) => {
+                            draw_store_panel(mut v, 0u8, ix0, s.shopify.stores[ix0], pal, s.focused_section == SECTION_STORE_0, solo, eff_w, store_ch)
+                            if s1_opt is .Some(ix1) {
+                                draw_store_panel(mut v, 1u8, ix1, s.shopify.stores[ix1], pal, s.focused_section == SECTION_STORE_1, false, eff_w, store_ch)
+                            }
+                        },
+                    }
+                    draw_apps_panel(mut v, s, s.focused_section == SECTION_APPS, eff_w)
+                    draw_scraping_panel(mut v, s, s.focused_section == SECTION_SCRAPING, eff_w)
+                    draw_ai_panel(mut v, s, s.focused_section == SECTION_AI, eff_w)
+                    draw_cloudflare_panel(mut v, s, s.focused_section == SECTION_CLOUDFLARE, eff_w, cf_ch)
+                    draw_security_panel(mut v, s, s.focused_section == SECTION_SECURITY, eff_w)
                 }
             }
         }
-        return
-    }
 
-    let lbl_w: u16 = if inner_w >= 42u16 { 14u16 } else { 12u16 }
-    let val_w: u16 = if inner_w >= 42u16 { 8u16 } else { 7u16 }
-
-    v.row_keyed(key, tui.Box {
-        background: pal.bg,
-        hover_background: hover,
-        width: .Fill,
-        height: .Fixed { cells: 1u16 },
-        gap: 1u8,
-    }) { mut v =>
-        if card.url.len() > 0u64 {
-            v.on_click(Msg.OpenUrl { url: card.url.clone() })
-        }
-        v.text(card.label, tui.TextOptions {
-            foreground: muted,
-            background: cell_bg,
-            width: .Fixed { cells: lbl_w },
-        })
-        v.text(card.value, tui.TextOptions {
-            foreground: pal.fg,
-            background: cell_bg,
-            width: .Fixed { cells: val_w },
-            align: .End,
-            bold: true,
-        })
-        v.rich(tui.TextOptions {
-            background: cell_bg,
-            width: .Fill,
-            height: .Fixed { cells: 1u16 },
-            align: .End,
-        }) { mut v =>
-            if card.delta.len() > 0u64 {
-                v.span(card.delta, tui.Style { foreground: delta_col, background: cell_bg, bold: true })
-            }
-            if show_compare && card.delta.len() > 0u64 && card.compare.len() > 0u64 {
-                v.span(" ", tui.Style { foreground: muted, background: cell_bg })
-            }
-            if show_compare && card.compare.len() > 0u64 {
-                v.span(card.compare, tui.Style { foreground: muted, background: cell_bg })
-            }
-        }
-    }
-}
-
-priv fn pill_count_value(pill: str) -> str {
-    let trimmed = std.text.trim_view(pill)
-    if trimmed.len() == 0u64 {
-        return "—"
-    }
-    let end: u64 = 0u64
-    while end < trimmed.len() && trimmed.byte(end) != 32u8 {
-        end += 1u64
-    }
-    let tok: view str = trimmed[0u64..end]
-    tok.to_owned()
-}
-
-priv fn draw_apps_panel(mut v: tui.View<Msg>, s: DashTuiState, focused: bool, est_w: u16) {
-    let pal = s.pal
-    let muted = muted_text_color(pal)
-    let mon_base = monitor_base_url(s)
-    let inner_w: u16 = if est_w > 4u16 { est_w - 4u16 } else { 24u16 }
-    let apps_hue = apps_border_hue(pal)
-
-    v.col_keyed("apps_panel", tui.Box {
-        background: pal.bg,
-        border: .Rounded,
-        border_color: evotui.border_color(pal, apps_hue, focused),
-        padding: tui.Insets.x(1u8),
-        width: .FillWeight { weight: 1u8 },
-        height: .Hug,
-    }) { mut v =>
-        if s.monitor.ok && s.monitor.apps.len() >= 4u64 {
-            let apps_dw = max_card_delta_w(s.monitor.apps.view_of())
-            let installs_card = KpiCard {
-                id: "installs",
-                label: "Installs",
-                value: pill_count_value(s.monitor.apps_pill),
-                delta: "",
-                compare: "",
-                tone: 0i8,
-                url: if mon_base.len() > 0u64 { "${mon_base}/apps" } else { "" },
-            }
-            draw_metric_row(mut v, "app_inst", installs_card, pal, inner_w, false, apps_dw)
-            draw_metric_row(mut v, "app_0", s.monitor.apps[0], pal, inner_w, false, apps_dw)
-            draw_metric_row(mut v, "app_1", s.monitor.apps[1], pal, inner_w, false, apps_dw)
-            draw_metric_row(mut v, "app_2", s.monitor.apps[2], pal, inner_w, false, apps_dw)
-            draw_metric_row(mut v, "app_3", s.monitor.apps[3], pal, inner_w, false, apps_dw)
-        } else {
-            let err = if s.monitor.error.len() > 0u64 { s.monitor.error } else { "Monitor cache unavailable" }
-            v.text(err, tui.TextOptions { foreground: muted, background: pal.bg, width: .Fill })
-        }
-    }
-}
-
-priv fn draw_scraping_panel(mut v: tui.View<Msg>, s: DashTuiState, focused: bool, est_w: u16) {
-    let pal = s.pal
-    let mon_base = monitor_base_url(s)
-    let inner_w: u16 = if est_w > 4u16 { est_w - 4u16 } else { 24u16 }
-    let scrap_hue = scraping_border_hue(pal)
-
-    v.col_keyed("scraping_panel", tui.Box {
-        background: pal.bg,
-        border: .Rounded,
-        border_color: evotui.border_color(pal, scrap_hue, focused),
-        padding: tui.Insets.x(1u8),
-        width: .FillWeight { weight: 1u8 },
-        height: .Hug,
-    }) { mut v =>
-        if s.monitor.ok && s.monitor.scraping.len() >= 3u64 {
-            let scr_dw = max_card_delta_w(s.monitor.scraping.view_of())
-            let urls_card = KpiCard {
-                id: "urls",
-                label: "URLs",
-                value: pill_count_value(s.monitor.scraping_pill),
-                delta: "",
-                compare: "",
-                tone: 0i8,
-                url: if mon_base.len() > 0u64 { "${mon_base}/scraping" } else { "" },
-            }
-            draw_metric_row(mut v, "scr_urls", urls_card, pal, inner_w, true, scr_dw)
-            draw_metric_row(mut v, "scr_0", s.monitor.scraping[0], pal, inner_w, true, scr_dw)
-            draw_metric_row(mut v, "scr_n", s.cloudflare.neurons_card, pal, inner_w, true, scr_dw)
-            draw_metric_row(mut v, "scr_1", s.monitor.scraping[1], pal, inner_w, true, scr_dw)
-            draw_metric_row(mut v, "scr_2", s.monitor.scraping[2], pal, inner_w, true, scr_dw)
-        } else {
-            draw_metric_row(mut v, "scr_n_only", s.cloudflare.neurons_card, pal, inner_w, true, 0u64)
-        }
-    }
-}
-
-// ---- AI Section (Grok / Gemini / Claude segmented meters) ----
-
-priv fn draw_ai_provider_row(
-    mut v: tui.View<Msg>,
-    key: str,
-    name: str,
-    used_pct: i64,
-    countdown: str,
-    urgent_cd: bool,
-    healthy_col: tui.Color,
-    url: str,
-    bar_w: u64,
-    show_cd: bool,
-    pal: evotui.TuiPalette,
-) {
-    let muted = muted_text_color(pal)
-    let clamped_used = if used_pct < 0 { -1 } else if used_pct > 100 { 100 } else { used_pct }
-    let bar_col = quota_bar_color(clamped_used, healthy_col, pal)
-    let trk_col = track_color(pal)
-    let hover = if url.len() > 0u64 { hover_row_bg(pal) } else { pal.bg }
-    let pct_s = if clamped_used >= 0 { "${clamped_used}%" } else { "—" }
-    let cell_bg = tui.Color.default()
-
-    v.row_keyed(key, tui.Box {
-        background: pal.bg,
-        hover_background: hover,
-        width: .Fill,
-        height: .Fixed { cells: 1u16 },
-        justify: .SpaceBetween,
-        gap: 1u8,
-    }) { mut v =>
-        if url.len() > 0u64 {
-            v.on_click(Msg.OpenUrl { url: url.clone() })
-        }
-        v.row(tui.Box { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 }, gap: 1u8 }) { mut v =>
-            v.text(name, tui.TextOptions {
-                foreground: pal.fg,
-                background: cell_bg,
-                width: .Fixed { cells: 6u16 },
-                bold: true,
-            })
-            if bar_w > 0u64 {
-                draw_quota_bar_seg<Msg>(mut v, if clamped_used >= 0 { clamped_used } else { 0 }, bar_w, bar_col, trk_col, cell_bg)
-            }
-        }
-        v.row(tui.Box { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 }, gap: 1u8 }) { mut v =>
-            v.text(pct_s, tui.TextOptions {
-                foreground: bar_col,
-                background: cell_bg,
-                width: .Fixed { cells: 4u16 },
-                align: .End,
-                bold: true,
-            })
-            if show_cd {
-                let cd_col = if urgent_cd { pal.urgent } else { muted }
-                v.text(countdown, tui.TextOptions {
-                    foreground: cd_col,
-                    background: cell_bg,
-                    width: .Fixed { cells: 8u16 },
-                    align: .End,
-                    bold: urgent_cd,
-                })
-            }
+        // Centered ? help modal overlay
+        if s.help_open {
+            draw_help_modal(mut v, s, cols)
         }
     }
 }

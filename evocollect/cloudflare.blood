@@ -1,5 +1,124 @@
 namespace evocollect
 
+priv fn cf_is_hex32(s: str) -> bool {
+    if s.len() != 32u64 { return false }
+    for i in 0u64..32u64 {
+        let c = s.byte(i)
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn cf_api_get(token: str, url: str) -> sys.HttpResponse needs { sys.Host } {
+    sys.http_request(false, url, ["Authorization: Bearer ${token}", "Accept: application/json"], "", 20000u64, 0u32, 1048576u64)
+}
+
+priv fn cf_api_post(token: str, url: str, body: str) -> sys.HttpResponse needs { sys.Host } {
+    sys.http_request(true, url, ["Authorization: Bearer ${token}", "Accept: application/json", "Content-Type: application/json"], body, 15000u64, 0u32, 1048576u64)
+}
+
+priv fn push_docnode_json_cf(mut out: std.bytes.Bytes, node: std.json.DocNode) {
+    if node.is_null() {
+        out.push_str("null")
+    } else if node.as_bool() is .Some(b) {
+        out.push_str(if b { "true" } else { "false" })
+    } else if node.as_i64() is .Some(n) {
+        out.push_i64(n)
+    } else if node.as_f64() is .Some(f) {
+        out.push_str("${f}")
+    } else if node.as_str() is .Some(s) {
+        out.push_str(j_esc(s))
+    } else if node.is_array() {
+        out.push_byte(91u8)
+        let first = true
+        let it = node.elems()
+        while it.next(node) is .Some(el) {
+            if !first { out.push_byte(44u8) }
+            first = false
+            push_docnode_json_cf(mut out, el)
+        }
+        out.push_byte(93u8)
+    } else if node.is_object() {
+        out.push_byte(123u8)
+        let first = true
+        let it = node.fields()
+        while it.next(node) is .Some(f) {
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_str(j_esc(f.key_str()))
+            out.push_byte(58u8)
+            push_docnode_json_cf(mut out, f.value)
+        }
+        out.push_byte(125u8)
+    } else {
+        out.push_str("null")
+    }
+}
+
+pub fn merge_cf_account_json(base_body: str, extra: Map<str, str>) -> str {
+    let d_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(base_body.clone())?) } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = d_opt else { return base_body.clone() }
+    let root = doc.root()
+    if !root.is_object() { return base_body.clone() }
+
+    let out = std.bytes.Bytes.with_capacity(base_body.len() + 2048u64)
+    out.push_byte(123u8)
+    let first_top = true
+    let saw_acc = false
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        let k = f.key_str()
+        if !first_top { out.push_byte(44u8) }
+        first_top = false
+        out.push_str(j_esc(k))
+        out.push_byte(58u8)
+        if k == "account" && f.value.is_object() {
+            saw_acc = true
+            out.push_byte(123u8)
+            let first_a = true
+            let ait = f.value.fields()
+            while ait.next(f.value) is .Some(af) {
+                let ak = af.key_str()
+                if extra.contains(ak.clone()) { continue }
+                if !first_a { out.push_byte(44u8) }
+                first_a = false
+                out.push_str(j_esc(ak))
+                out.push_byte(58u8)
+                push_docnode_json_cf(mut out, af.value)
+            }
+            let eks = extra.keys_view()
+            for ei in 0u64..eks.len() {
+                let ek = eks[ei]
+                let ev = extra.lookup(ek) ?? "null"
+                if !first_a { out.push_byte(44u8) }
+                first_a = false
+                out.push_str(j_esc(ek))
+                out.push_byte(58u8)
+                out.push_str(ev)
+            }
+            out.push_byte(125u8)
+        } else {
+            push_docnode_json_cf(mut out, f.value)
+        }
+    }
+    if !saw_acc {
+        if !first_top { out.push_byte(44u8) }
+        out.push_str("\"account\":{")
+        let eks = extra.keys_view()
+        for ei in 0u64..eks.len() {
+            if ei > 0u64 { out.push_byte(44u8) }
+            let ek = eks[ei]
+            let ev = extra.lookup(ek) ?? "null"
+            out.push_str(j_esc(ek))
+            out.push_byte(58u8)
+            out.push_str(ev)
+        }
+        out.push_byte(125u8)
+    }
+    out.push_byte(125u8)
+    try { out.to_str()? } catch { std.Malformed { .. } => base_body.clone() }
+}
 
 pub fn run_cloudflare(mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, sys.Host } {
     let paths = config.load_paths()

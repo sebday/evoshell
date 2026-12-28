@@ -1,0 +1,198 @@
+namespace evoplayer
+
+pub fn apply_eq_json(mut s: Model, data: std.json.Value) {
+    if data.get_view("enabled") is .Some(v) {
+        s.eq_enabled = v.as_bool() ?? false
+    }
+    if data.get_view("preamp") is .Some(v) {
+        let pf = v.as_f64() ?? (v.as_i64() ?? 0).to_f64()
+        let pr = if pf >= 0.0 { (pf + 0.5).to_i64() } else { (pf - 0.5).to_i64() }
+        s.eq_preamp = clamp_eq_db(pr)
+    }
+    let gains: Vec<i64> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    match data.get_view("bands") {
+        .Some(arr) => {
+            if arr.is_array() {
+                for i in 0u64..10u64 {
+                    if i >= arr.len() { break }
+                    if arr.at_view(i) is .Some(item) {
+                        let gf = match item.get_view("gain") {
+                            .Some(g) => g.as_f64() ?? (g.as_i64() ?? 0).to_f64(),
+                            .None => item.as_f64() ?? (item.as_i64() ?? 0).to_f64(),
+                        }
+                        let gr = if gf >= 0.0 { (gf + 0.5).to_i64() } else { (gf - 0.5).to_i64() }
+                        gains[i] = clamp_eq_db(gr)
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    s.eq_gains = gains
+
+    let presets: Vec<bool> = [false, false, false]
+    match data.get_view("presets") {
+        .Some(arr) => {
+            if arr.is_array() {
+                for i in 0u64..3u64 {
+                    if i >= arr.len() { break }
+                    if arr.at_view(i) is .Some(item) {
+                        presets[i] = !(item is std.json.Value.Null)
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    s.eq_presets_set = presets
+}
+
+pub fn apply_job_json(mut s: Model, data: std.json.Value) -> bool {
+    let st = json_str(data, "status")
+    let next_status = if st.len() > 0u64 { st } else { "idle" }
+    let next_name = json_str(data, "name")
+    let next_err = json_str(data, "error")
+    let next_log = json_str(data, "log")
+    let next_done: i64 = 0
+    let next_total: i64 = 0
+    let next_phase = ""
+    match data.get_view("progress") {
+        .Some(p) => {
+            let po = p.to_owned()
+            next_done = json_i64(po, "done")
+            next_total = json_i64(po, "total")
+            next_phase = json_str(po, "phase")
+        },
+        .None => {},
+    }
+    let changed = next_status != s.job_status
+        || next_name != s.job_name
+        || next_err != s.job_error
+        || next_log != s.job_log
+        || next_done != s.job_done
+        || next_total != s.job_total
+        || next_phase != s.job_phase
+    s.job_status = next_status
+    s.job_name = next_name
+    s.job_error = next_err
+    s.job_log = next_log
+    s.job_done = next_done
+    s.job_total = next_total
+    s.job_phase = next_phase
+    changed
+}
+
+pub fn apply_incoming_json(mut s: Model, data: std.json.Value) {
+    let files_out: Vec<IncomingRow> = []
+    match data.get_view("files") {
+        .Some(arr) => {
+            if arr.is_array() {
+                for i in 0u64..arr.len() {
+                    if arr.at_view(i) is .Some(item) {
+                        let o = item.to_owned()
+                        let p = json_str(o, "path")
+                        if p.len() > 0u64 {
+                            files_out.push(IncomingRow {
+                                path: p,
+                                title: json_str(o, "title"),
+                                artist: json_str(o, "artist"),
+                                folder: json_str(o, "folder"),
+                                genre: json_str(o, "genre"),
+                                needs_genre: json_bool(o, "needs_genre"),
+                            })
+                        }
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    s.incoming = files_out
+
+    let folders_out: Vec<str> = []
+    match data.get_view("folders") {
+        .Some(arr) => {
+            if arr.is_array() {
+                for i in 0u64..arr.len() {
+                    if arr.at_view(i) is .Some(item) {
+                        if item.as_str() is .Some(f) {
+                            if f.len() > 0u64 {
+                                folders_out.push(f.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    s.incoming_folders = folders_out
+}
+
+pub fn load_settings_data(mut s: Model) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let eq_resp = call_daemon(s.socket, "eq.get", std.json.Value.Null)
+    if eq_resp.ok {
+        apply_eq_json(mut s, eq_resp.data)
+    }
+    let job_resp = call_daemon(s.socket, "job.status", std.json.Value.Null)
+    if job_resp.ok {
+        let _ = apply_job_json(mut s, job_resp.data)
+    }
+    let inc_resp = call_daemon(s.socket, "library.incoming.list", std.json.Value.Null)
+    if inc_resp.ok {
+        apply_incoming_json(mut s, inc_resp.data)
+    }
+    let flt_resp = call_daemon(s.socket, "library.playlist.filter", std.json.Value.Null)
+    if flt_resp.ok {
+        s.liked_only = json_bool(flt_resp.data, "liked_only")
+    }
+}
+
+pub fn push_eq_state(mut s: Model) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let items: Vec<std.json.Value> = []
+    for i in 0u64..10u64 {
+        let g = if i < s.eq_gains.len() { clamp_eq_db(s.eq_gains[i]) } else { 0 }
+        items.push(std.json.Value.from_f64(g.to_f64()))
+    }
+    let params = std.json.object()
+    params.push("enabled", std.json.Value.Bool(s.eq_enabled))
+    params.push("preamp", std.json.Value.from_f64(clamp_eq_db(s.eq_preamp).to_f64()))
+    params.push("bands", std.json.Value.List { items: items.items })
+    let resp = call_daemon(s.socket, "eq.set", params.finish())
+    if resp.ok {
+        apply_eq_json(mut s, resp.data)
+        s.error = ""
+    } else {
+        s.error = resp.error.clone()
+    }
+}
+
+pub fn poll_settings_job(mut s: Model) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let prev = s.job_status.clone()
+    let resp = call_daemon(s.socket, "job.status", std.json.Value.Null)
+    if !resp.ok {
+        return false
+    }
+    let changed = apply_job_json(mut s, resp.data)
+    if prev == "running" && s.job_status != "running" {
+        let inc_resp = call_daemon(s.socket, "library.incoming.list", std.json.Value.Null)
+        if inc_resp.ok {
+            apply_incoming_json(mut s, inc_resp.data)
+        }
+        refresh_counts(mut s)
+        if s.job_status == "done" {
+            if s.job_name == "download-url" || s.job_name == "download" {
+                s.status_msg = "✓ Downloaded & imported"
+                if !s.search_focus && s.view != ViewTab.Settings {
+                    load_view(mut s)
+                }
+            } else {
+                s.status_msg = "✓ Job complete"
+            }
+        } else if s.job_status == "error" && s.job_error.len() > 0u64 {
+            s.error = s.job_error.clone()
+        }
+        return true
+    }
+    changed
+}

@@ -1,0 +1,189 @@
+namespace evopanel
+
+priv struct BtDevEntry {
+    pub mac: str,
+    pub name: str,
+    pub connected: bool,
+    pub paired: bool,
+    pub battery: i64,
+    pub icon: str,
+}
+
+priv fn bt_icon_from_hint(icon_name: str) -> str {
+    if icon_name.contains("headset") || icon_name.contains("headphone") || icon_name.contains("audio") {
+        return "󰋋"
+    }
+    if icon_name.contains("keyboard") { return "󰌌" }
+    if icon_name.contains("mouse") { return "󰍽" }
+    if icon_name.contains("gaming") || icon_name.contains("joy") { return "󰊴" }
+    if icon_name.contains("phone") { return "󰏲" }
+    if icon_name.contains("computer") { return "󰌢" }
+    "󰂯"
+}
+
+priv fn query_bt_device_details(mac: str) -> (i64, str) needs { std.sys.Process } {
+    let info = capture("bluetoothctl", ["info", mac.clone()], 4096u64, 700u64)
+    let bat: i64 = -1
+    let ico = "󰂯"
+    for line_v in info.lines() {
+        let line = line_v.trim_view()
+        if line.starts_with("Battery Percentage:") {
+            let lp = try { line.find("(")? } catch { std.NotFound { .. } => 0u64 }
+            let rp = try { line.find(")")? } catch { std.NotFound { .. } => 0u64 }
+            if lp > 0u64 && rp > lp + 1u64 {
+                let inner = slice_str(line, lp + 1u64, rp)
+                let parsed = parse_sysfs_i64(inner) ?? -1
+                if parsed >= 0 && parsed <= 100 { bat = parsed }
+            }
+        } else if line.starts_with("Icon:") {
+            let rest = slice_str(line, 5u64, line.len()).trim()
+            ico = bt_icon_from_hint(rest)
+        }
+    }
+    (bat, ico)
+}
+
+priv fn bt_sysfs_battery_fallback(mac: str) -> i64 needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list("/sys/class/power_supply")? } catch { std.sys.IoError { .. } => return -1 }
+    let mac_low = mac.lower()
+    for i in 0u64..entries.len() {
+        let nm = entries[i].name
+        let nm_low = nm.lower()
+        if nm_low.contains(mac_low) {
+            let cap = parse_sysfs_i64(read_optional("/sys/class/power_supply/${nm}/capacity")) ?? -1
+            if cap >= 0 && cap <= 100 { return cap }
+        }
+    }
+    -1
+}
+
+priv fn parse_bt_mac_set(raw: str) -> Set<str> {
+    let out: Set<str> = Set.new<str>()
+    for line_v in raw.lines() {
+        let line = line_v.trim_view()
+        if !line.starts_with("Device ") || line.len() < 24u64 { continue }
+        let mac = slice_str(line, 7u64, 24u64)
+        if mac.len() == 17u64 {
+            let _ = out.insert(mac)
+        }
+    }
+    out
+}
+
+priv fn load_bluetooth(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
+    let show = capture("bluetoothctl", ["show"], 8192u64, 1500u64)
+    let powered = show.contains("Powered: yes")
+    let discovering = show.contains("Discovering: yes")
+
+    let ctrl_name = ""
+    for line_v in show.lines() {
+        let line = line_v.trim_view()
+        if line.starts_with("Alias:") {
+            ctrl_name = config.plain_text(slice_str(line, 6u64, line.len()).trim(), 24u64)
+            break
+        }
+    }
+
+    let all_raw = if powered { capture("bluetoothctl", ["devices"], 16384u64, 1500u64) } else { "" }
+    let paired_raw = if powered { capture("bluetoothctl", ["devices", "Paired"], 16384u64, 1500u64) } else { "" }
+    let conn_raw = if powered { capture("bluetoothctl", ["devices", "Connected"], 16384u64, 1500u64) } else { "" }
+
+    let paired_set = parse_bt_mac_set(paired_raw)
+    let conn_set = parse_bt_mac_set(conn_raw)
+
+    let devs: Vec<BtDevEntry> = []
+    let conn_count: u64 = 0u64
+    let paired_count: u64 = 0u64
+
+    if powered {
+        for line_v in all_raw.lines() {
+            let line = line_v.trim_view()
+            if !line.starts_with("Device ") || line.len() < 25u64 { continue }
+            let mac = slice_str(line, 7u64, 24u64)
+            let name = config.plain_text(slice_str(line, 25u64, line.len()), 40u64)
+            if mac.len() != 17u64 { continue }
+            let connected = conn_set.contains_str(mac)
+            let paired = connected || paired_set.contains_str(mac)
+            if connected { conn_count += 1u64 }
+            if paired { paired_count += 1u64 }
+
+            let bat: i64 = -1
+            let ico = "󰂯"
+            if connected && conn_count <= 6u64 {
+                let (b, ic) = query_bt_device_details(mac)
+                bat = b
+                ico = ic
+                if bat < 0 {
+                    bat = bt_sysfs_battery_fallback(mac)
+                }
+            }
+            devs.push(BtDevEntry {
+                mac,
+                name: if name.len() > 0u64 { name } else { "Unknown Device" },
+                connected,
+                paired,
+                battery: bat,
+                icon: ico,
+            })
+        }
+    }
+
+    devs.sort_by { a, b =>
+        if a.connected && !b.connected {
+            .Less
+        } else if !a.connected && b.connected {
+            .Greater
+        } else if a.paired && !b.paired {
+            .Less
+        } else if !a.paired && b.paired {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    clear_panel_slots(mut s)
+    s.meter_show = false
+    s.extra_bool_a = powered
+    s.extra_bool_b = discovering
+    s.extra_str_a = ctrl_name.clone()
+
+    s.kpis.push(new_kpi("Radio", if powered { "On" } else { "Off" }, if powered { TONE_GREEN } else { TONE_URGENT }))
+    s.kpis.push(new_kpi("Scan", if discovering { "Active" } else { "Idle" }, if discovering { TONE_CYAN } else { TONE_MUTED }))
+    s.kpis.push(new_kpi("Connected", "${conn_count}", if conn_count > 0u64 { TONE_GREEN } else { TONE_MUTED }))
+    s.kpis.push(new_kpi("Paired", "${paired_count}", if paired_count > 0u64 { TONE_BLUE } else { TONE_MUTED }))
+
+    let rows: Vec<RowItem> = []
+    for i in 0u64..devs.len() {
+        let d = devs[i]
+        let st_ch = if d.connected { "C" } else if d.paired { "P" } else { "D" }
+        let meta = if d.battery >= 0 {
+            "󰁹 ${d.battery}% · ${d.mac}"
+        } else {
+            d.mac.clone()
+        }
+        let (badge, btone) = if d.connected {
+            ("Connected", TONE_GREEN)
+        } else if d.paired {
+            ("Paired", TONE_BLUE)
+        } else {
+            ("Found", TONE_YELLOW)
+        }
+        rows.push(new_row(
+            "${st_ch}|${d.mac}",
+            d.icon,
+            d.name,
+            btone,
+            meta,
+            badge,
+            "bt-device",
+            RowFlags { active: d.connected, dim: false },
+        ))
+    }
+
+    s.sections.push(new_section("Devices", "", TONE_BLUE, move rows))
+    s.subtitle = ""
+    s.status = "p power · s scan · Enter connect · r sync"
+}
+
+// ---- 4. Displays Panel (`PANEL_DISPLAY`) ----

@@ -1,0 +1,283 @@
+namespace evopanel
+
+priv struct BatteryData {
+    pub present: bool,
+    pub device: str,
+    pub capacity: i64,
+    pub status: str,
+    pub ac_online: bool,
+    pub watts_tenths: i64,
+    pub minutes_remaining: i64,
+    pub health_pct: i64,
+    pub cycle_count: i64,
+}
+
+priv fn battery_absent() -> BatteryData {
+    BatteryData {
+        present: false,
+        device: "",
+        capacity: 0,
+        status: "",
+        ac_online: true,
+        watts_tenths: 0,
+        minutes_remaining: 0,
+        health_pct: 0,
+        cycle_count: 0,
+    }
+}
+
+priv fn format_watts_tenths(tenths: i64) -> str {
+    if tenths <= 0 { return "—" }
+    let rem = tenths % 10
+    if rem == 0 { "${tenths / 10} W" } else { "${tenths / 10}.${rem} W" }
+}
+
+priv fn format_duration_mins(mins: i64) -> str {
+    if mins <= 0 { return "—" }
+    let h = mins / 60
+    let m = mins % 60
+    if h <= 0 { return "${m}m" }
+    if m == 0 { return "${h}h" }
+    "${h}h ${m}m"
+}
+
+priv fn query_battery_sysfs() -> BatteryData needs { std.sys.Fs } {
+    let root = "/sys/class/power_supply"
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => return battery_absent() }
+    let bat_name = ""
+    let ac_online = false
+    for i in 0u64..entries.len() {
+        let nm = entries[i].name.clone()
+        if bat_name.len() == 0u64 && nm.starts_with("BAT") {
+            bat_name = nm
+        } else if nm.starts_with("AC") || nm.starts_with("ADP") || nm.starts_with("ACAD") {
+            if read_optional("${root}/${nm}/online").trim_view() == "1" { ac_online = true }
+        } else if read_optional("${root}/${nm}/type").trim_view() == "Mains" {
+            if read_optional("${root}/${nm}/online").trim_view() == "1" { ac_online = true }
+        }
+    }
+    if bat_name.len() == 0u64 {
+        return battery_absent()
+    }
+    let bp = "${root}/${bat_name}"
+    if read_sysfs(bp, "present").trim_view() == "0" {
+        return battery_absent()
+    }
+
+    let max_cv: i64 = 1000000000
+    let max_ep: i64 = 10000000000000
+    let volt_uv = clamp_sysfs(parse_sysfs_i64(read_sysfs(bp, "voltage_now")) ?? 0, max_cv)
+    let e_now = clamp_sysfs(parse_sysfs_i64(read_sysfs(bp, "energy_now")) ?? 0, max_ep)
+    let e_full = clamp_sysfs(parse_sysfs_i64(read_sysfs(bp, "energy_full")) ?? 0, max_ep)
+    let e_des = clamp_sysfs(parse_sysfs_i64(read_sysfs(bp, "energy_full_design")) ?? 0, max_ep)
+    if e_now <= 0 && volt_uv > 0 {
+        let c_now = clamp_sysfs(parse_sysfs_i64(read_sysfs(bp, "charge_now")) ?? 0, max_cv)
+        if c_now > 0 { e_now = (c_now / 1000) * (volt_uv / 1000) }
+    }
+    if e_full <= 0 && volt_uv > 0 {
+        let c_full = clamp_sysfs(parse_sysfs_i64(read_sysfs(bp, "charge_full")) ?? 0, max_cv)
+        if c_full > 0 { e_full = (c_full / 1000) * (volt_uv / 1000) }
+    }
+    if e_des <= 0 && volt_uv > 0 {
+        let c_des = clamp_sysfs(parse_sysfs_i64(read_sysfs(bp, "charge_full_design")) ?? 0, max_cv)
+        if c_des > 0 { e_des = (c_des / 1000) * (volt_uv / 1000) }
+    }
+
+    let p_uw = clamp_sysfs(parse_sysfs_i64(read_sysfs(bp, "power_now")) ?? 0, max_ep)
+    if p_uw <= 0 && volt_uv > 0 {
+        let cur_ua = clamp_sysfs(parse_sysfs_i64(read_sysfs(bp, "current_now")) ?? 0, max_cv)
+        if cur_ua > 0 { p_uw = (cur_ua / 1000) * (volt_uv / 1000) }
+    }
+    let watts_tenths = if p_uw >= 50000 { (p_uw + 50000) / 100000 } else { 0 }
+
+    let cap_raw = match parse_sysfs_i64(read_sysfs(bp, "capacity")) {
+        .Some(c) => c,
+        .None => if e_full > 0 { (e_now * 100 + e_full / 2) / e_full } else { 0 },
+    }
+    let capacity = if cap_raw < 0 { 0 } else if cap_raw > 100 { 100 } else { cap_raw }
+
+    let st_clean = config.plain_text(read_sysfs(bp, "status"), 24u64)
+    let status = if st_clean.len() > 0u64 { st_clean } else { "Unknown" }
+
+    let mins: i64 = 0
+    if p_uw >= 100000 {
+        if status == "Discharging" && e_now > 0 {
+            let m = (e_now * 60 + p_uw / 2) / p_uw
+            mins = if m > 6000 { 6000 } else { m }
+        } else if status == "Charging" && e_full > e_now {
+            let m = ((e_full - e_now) * 60 + p_uw / 2) / p_uw
+            mins = if m > 6000 { 6000 } else { m }
+        }
+    }
+
+    let health: i64 = if e_full > 0 && e_des > 0 {
+        let h = (e_full * 100 + e_des / 2) / e_des
+        if h < 1 { 1 } else if h > 100 { 100 } else { h }
+    } else {
+        0
+    }
+    let cyc_raw = parse_sysfs_i64(read_sysfs(bp, "cycle_count")) ?? 0
+    let cycles = if cyc_raw > 0 { cyc_raw } else { 0 }
+
+    BatteryData {
+        present: true,
+        device: config.plain_text(bat_name, 32u64),
+        capacity,
+        status,
+        ac_online,
+        watts_tenths,
+        minutes_remaining: mins,
+        health_pct: health,
+        cycle_count: cycles,
+    }
+}
+
+priv fn query_power_profiles() -> (bool, str, Vec<str>) needs { std.sys.Process } {
+    let (ok_get, get_out, _) = capture_status("powerprofilesctl", ["get"], 128u64, 1000u64)
+    let active = if ok_get { config.plain_text(get_out, 24u64) } else { "" }
+    let (ok_list, list_out, _) = capture_status("powerprofilesctl", ["list"], 4096u64, 1000u64)
+    let avail: Vec<str> = []
+    if ok_list {
+        for line_v in list_out.lines() {
+            let line = line_v.trim_view()
+            let clean = if line.starts_with("*") {
+                slice_str(line, 1u64, line.len()).trim()
+            } else {
+                line.to_owned()
+            }
+            if clean == "performance:" {
+                avail.push("performance")
+            } else if clean == "balanced:" {
+                avail.push("balanced")
+            } else if clean == "power-saver:" {
+                avail.push("power-saver")
+            }
+        }
+    }
+    let ppd_ok = ok_get || ok_list
+    if avail.len() == 0u64 {
+        avail.push("performance")
+        avail.push("balanced")
+        avail.push("power-saver")
+    }
+    (ppd_ok, active, avail)
+}
+
+priv fn profile_display_meta(slug: str) -> (str, str, u8) {
+    if slug == "performance" { return ("Performance", "Max CPU clock & boost", TONE_ORANGE) }
+    if slug == "balanced" { return ("Balanced", "Adaptive performance & power", TONE_CYAN) }
+    ("Power Saver", "Lower clocks & extended runtime", TONE_GREEN)
+}
+
+priv fn load_battery(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
+    let bat = query_battery_sysfs()
+    let (ppd_ok, active_prof, profiles) = query_power_profiles()
+    let gov = config.plain_text(read_optional("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"), 24u64)
+
+    clear_panel_slots(mut s)
+    s.extra_bool_a = bat.present
+    s.extra_bool_b = ppd_ok
+    s.extra_str_b = active_prof.clone()
+
+    if bat.present {
+        let charging = bat.status == "Charging" || (bat.status == "Full" && bat.ac_online)
+        let tone = if bat.capacity <= 15 && !charging {
+            TONE_URGENT
+        } else if bat.capacity <= 40 && !charging {
+            TONE_YELLOW
+        } else if charging {
+            TONE_CYAN
+        } else {
+            TONE_GREEN
+        }
+        s.meter_show = true
+        s.meter_pct = bat.capacity.to_f64()
+        s.meter_max = 100.0
+        s.meter_label = "${bat.capacity}%"
+        s.meter_tone = tone
+        s.accent_hint = tone
+
+        let st_txt = if bat.ac_online && bat.status != "Charging" {
+            "${bat.status} · AC"
+        } else {
+            bat.status.clone()
+        }
+        let st_tone = if charging { TONE_GREEN } else if bat.capacity <= 15 { TONE_URGENT } else { TONE_YELLOW }
+        let est_txt = if bat.minutes_remaining > 0 {
+            format_duration_mins(bat.minutes_remaining)
+        } else if bat.ac_online {
+            "Plugged"
+        } else {
+            "—"
+        }
+
+        s.kpis.push(new_kpi("Charge", "${bat.capacity}%", tone))
+        s.kpis.push(new_kpi("Status", st_txt, st_tone))
+        s.kpis.push(new_kpi("Draw", format_watts_tenths(bat.watts_tenths), TONE_CYAN))
+        s.kpis.push(new_kpi("Est", est_txt, TONE_FG))
+
+        let detail = ""
+        if bat.health_pct > 0 { detail.push("Health ${bat.health_pct}%") }
+        if bat.cycle_count > 0 {
+            if detail.len() > 0u64 { detail.push(" · ") }
+            detail.push("${bat.cycle_count} cycles")
+        }
+        s.extra_str_a = detail.clone()
+        s.subtitle = if detail.len() > 0u64 { "${bat.device} · ${detail}" } else { bat.device }
+    } else {
+        s.meter_show = false
+        s.accent_hint = TONE_GREEN
+        s.extra_str_a = ""
+        s.kpis.push(new_kpi("Charge", "AC Mains", TONE_GREEN))
+        s.kpis.push(new_kpi("Status", "Desktop", TONE_CYAN))
+        if gov.len() > 0u64 {
+            s.kpis.push(new_kpi("Governor", gov, TONE_FG))
+        }
+        if active_prof.len() > 0u64 {
+            s.kpis.push(new_kpi("Profile", active_prof, TONE_GREEN))
+        }
+        s.subtitle = "AC Desktop"
+    }
+
+    let rows: Vec<RowItem> = []
+    for i in 0u64..profiles.len() {
+        let slug = profiles[i]
+        let (lbl, desc, ptone) = profile_display_meta(slug)
+        let is_act = ppd_ok && slug == active_prof
+        let meta = if ppd_ok { desc } else { "powerprofilesctl unavailable" }
+        let badge = if is_act { "● active" } else if !ppd_ok { "N/A" } else { "" }
+        rows.push(new_row(
+            slug,
+            if is_act { "●" } else { "○" },
+            lbl,
+            if is_act { ptone } else { TONE_MUTED },
+            meta,
+            badge,
+            "power-profile",
+            RowFlags { active: is_act, dim: !ppd_ok },
+        ))
+    }
+
+    let sec_sub = if !ppd_ok {
+        "Daemon off"
+    } else if active_prof.len() > 0u64 {
+        active_prof
+    } else {
+        "${rows.len()}"
+    }
+    s.sections.push(new_section("Power Profile", sec_sub, TONE_GREEN, move rows))
+    s.status = if ppd_ok { "Enter switch profile · r sync" } else { "r sync" }
+}
+
+priv fn apply_power_profile(mut s: PanelState, profile: str) needs { std.sys.Fs, std.sys.Process } {
+    if profile != "performance" && profile != "balanced" && profile != "power-saver" { return }
+    let (ok, _, _) = capture_status("powerprofilesctl", ["set", profile.clone()], 128u64, 1500u64)
+    load_battery(mut s)
+    s.status = if ok {
+        "Power profile → ${profile}"
+    } else {
+        "powerprofilesctl unavailable"
+    }
+}
+
+// ---- System Domain Entrypoints ----

@@ -1,0 +1,606 @@
+namespace evoplayer
+
+priv const THEME_POLL_NS: u64 = 2_000_000_000u64
+priv const RECONNECT_INTERVAL_NS: u64 = 1_000_000_000u64
+priv const ACTIVE_POLL_NS: u64 = 60_000_000u64
+priv const IDLE_POLL_NS: u64 = 250_000_000u64
+priv const STATUS_TOAST_NS: u64 = 3_000_000_000u64
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+/// Maps a terminal keyboard or mouse-scroll event into an optional `Msg`.
+pub fn map_terminal_event(s: Model, ev: terminal.Event) -> Option<Msg> {
+    match ev {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE {
+                return .None
+            }
+            let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+            let has_alt = (mods & terminal.MOD_ALT) != 0u8
+            let has_shift = (mods & terminal.MOD_SHIFT) != 0u8
+
+            // Ctrl+C copies active tag selection when editing tags; otherwise quits cleanly
+            if code == 3u32 || (has_ctrl && (code == 99u32 || code == 67u32)) {
+                if s.tag_open && tag_has_selection(s) {
+                    return .Some(Msg.TagCopy)
+                }
+                return .Some(Msg.Quit)
+            }
+
+            // Track tag editor modal traps all keys
+            if s.tag_open {
+                if has_ctrl && !has_alt {
+                    if code == 97u32 || code == 65u32 { return .Some(Msg.TagSelectAll) }
+                    if code == 120u32 || code == 88u32 { return .Some(Msg.TagCut) }
+                    if code == 101u32 || code == 69u32 { return .Some(Msg.TagEnd) }
+                    if code == 117u32 || code == 85u32 { return .Some(Msg.TagClear) }
+                    return .None
+                }
+                if has_alt {
+                    return .None
+                }
+                if code == terminal.KEY_ESCAPE {
+                    return .Some(Msg.TagCancel)
+                }
+                if code == terminal.KEY_ENTER {
+                    return .Some(Msg.TagSave)
+                }
+                if code == terminal.KEY_TAB {
+                    return .Some(if has_shift { Msg.TagPrevField } else { Msg.TagNextField })
+                }
+                if code == terminal.KEY_DOWN {
+                    return .Some(Msg.TagNextField)
+                }
+                if code == terminal.KEY_UP {
+                    return .Some(Msg.TagPrevField)
+                }
+                if code == terminal.KEY_LEFT {
+                    return .Some(if has_shift { Msg.TagSelectLeft } else { Msg.TagLeft })
+                }
+                if code == terminal.KEY_RIGHT {
+                    return .Some(if has_shift { Msg.TagSelectRight } else { Msg.TagRight })
+                }
+                if code == terminal.KEY_HOME {
+                    return .Some(if has_shift { Msg.TagSelectHome } else { Msg.TagHome })
+                }
+                if code == terminal.KEY_END {
+                    return .Some(if has_shift { Msg.TagSelectEnd } else { Msg.TagEnd })
+                }
+                if code == terminal.KEY_BACKSPACE {
+                    return .Some(Msg.TagBackspace)
+                }
+                if code == terminal.KEY_DELETE {
+                    return .Some(Msg.TagDelete)
+                }
+                if is_text_input_code(code) {
+                    if std.text.Char.check(code).is_some() {
+                        return .Some(Msg.TagChar { ch: code })
+                    }
+                }
+                return .None
+            }
+
+            // Help modal traps keys
+            if s.help_open {
+                if has_ctrl || has_alt {
+                    return .None
+                }
+                if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER || code == 104u32 || evotui.is_help_key(code, has_shift) {
+                    return .Some(Msg.CloseHelp)
+                }
+                if code == 113u32 || code == 81u32 {
+                    return .Some(Msg.Quit)
+                }
+                return .None
+            }
+
+            // Search input mode (centered search & URL import modal)
+            if s.search_focus {
+                if code == terminal.KEY_ESCAPE {
+                    return .Some(Msg.CloseSearch)
+                }
+                if code == terminal.KEY_ENTER {
+                    return .Some(Msg.SearchConfirm)
+                }
+                if code == terminal.KEY_BACKSPACE {
+                    return .Some(Msg.SearchBackspace)
+                }
+                if has_ctrl && !has_alt && (code == 117u32 || code == 85u32) {
+                    return .Some(Msg.SearchClear)
+                }
+                if code == terminal.KEY_UP {
+                    return .Some(Msg.StepSel { delta: -1 })
+                }
+                if code == terminal.KEY_DOWN {
+                    return .Some(Msg.StepSel { delta: 1 })
+                }
+                if !has_ctrl && !has_alt && is_text_input_code(code) {
+                    if std.text.Char.check(code).is_some() {
+                        return .Some(Msg.SearchChar { ch: code })
+                    }
+                }
+                return .None
+            }
+
+            // Half-page Ctrl+d / Ctrl+u
+            if has_ctrl && !has_alt {
+                let vis = visible_rows(s)
+                let base_half = if vis > 2 { vis / 2 } else { 1 }
+                let half = if showing_index(s) {
+                    let gc = index_grid_cols(s.cols)
+                    if base_half > gc { (base_half / gc) * gc } else { gc }
+                } else {
+                    base_half
+                }
+                if code == 100u32 {
+                    return .Some(Msg.StepSel { delta: half })
+                }
+                if code == 117u32 {
+                    return .Some(Msg.StepSel { delta: -half })
+                }
+                return .None
+            }
+
+            // Normal mode bindings guard !has_ctrl && !has_alt
+            if has_ctrl || has_alt {
+                return .None
+            }
+
+            if code == 113u32 || code == 81u32 { return .Some(Msg.Quit) }
+            if code == 104u32 || evotui.is_help_key(code, has_shift) { return .Some(Msg.ToggleHelp) }
+            if code == 115u32 && !has_shift { return .Some(Msg.ToggleSettings) }
+            if code == terminal.KEY_ESCAPE { return .Some(Msg.Back) }
+            if code == 47u32 { return .Some(Msg.OpenSearch) }
+            if code == 32u32 { return .Some(Msg.Toggle) }
+
+            // Settings page EQ fader navigation (←/→ select fader, ↑/↓/j/k adjust)
+            if s.view == ViewTab.Settings && !is_search_active(s) {
+                if code == terminal.KEY_LEFT { return .Some(Msg.EqSelectFader { index: if s.eq_sel > 0 { s.eq_sel - 1 } else { 0 } }) }
+                if code == terminal.KEY_RIGHT { return .Some(Msg.EqSelectFader { index: if s.eq_sel < 11 { s.eq_sel + 1 } else { 11 } }) }
+                if code == terminal.KEY_UP || code == 107u32 { return .Some(Msg.EqStepFader { delta: 1 }) }
+                if code == terminal.KEY_DOWN || code == 106u32 { return .Some(Msg.EqStepFader { delta: -1 }) }
+            }
+
+            if code == terminal.KEY_ENTER { return .Some(Msg.Activate) }
+
+            // List / Grid navigation
+            let v_step = if showing_index(s) { index_grid_cols(s.cols) } else { 1 }
+            if code == 106u32 || code == terminal.KEY_DOWN { return .Some(Msg.StepSel { delta: v_step }) }
+            if code == 107u32 || code == terminal.KEY_UP { return .Some(Msg.StepSel { delta: -v_step }) }
+            if showing_index(s) && code == terminal.KEY_LEFT {
+                return .Some(Msg.StepSel { delta: -1 })
+            }
+            if showing_index(s) && code == terminal.KEY_RIGHT {
+                return .Some(Msg.StepSel { delta: 1 })
+            }
+            if code == terminal.KEY_PAGE_DOWN {
+                let vis = visible_rows(s)
+                let pg = if vis > 1 { vis } else { 1 }
+                return .Some(Msg.StepSel { delta: pg })
+            }
+            if code == terminal.KEY_PAGE_UP {
+                let vis = visible_rows(s)
+                let pg = if vis > 1 { vis } else { 1 }
+                return .Some(Msg.StepSel { delta: -pg })
+            }
+            if code == terminal.KEY_HOME || (code == 103u32 && !has_shift) { return .Some(Msg.SelectFirst) }
+            if code == terminal.KEY_END || code == 71u32 || (code == 103u32 && has_shift) { return .Some(Msg.SelectLast) }
+
+            // View tabs: 1-4, 5 (Search), Tab / Shift+Tab
+            if code == 49u32 { return .Some(Msg.ShowQueue) }
+            if code == 50u32 { return .Some(Msg.ShowPlaylists) }
+            if code == 51u32 { return .Some(Msg.ShowGenres) }
+            if code == 52u32 { return .Some(Msg.ShowMixes) }
+            if code == 53u32 { return .Some(Msg.OpenSearch) }
+            if code == terminal.KEY_TAB {
+                return .Some(if has_shift { Msg.PrevTab } else { Msg.NextTab })
+            }
+
+            // Edit selected track tags
+            if code == 101u32 {
+                if !showing_index(s) && s.sel >= 0 && s.sel.to_u64() < s.tracks.len() {
+                    return .Some(Msg.OpenTagEditor { index: s.sel })
+                }
+                return .None
+            }
+
+            // Playback & mode controls
+            if code == 118u32 { return .Some(Msg.ToggleRowDensity) }
+            if code == 110u32 { return .Some(Msg.Next) }
+            if code == 112u32 { return .Some(Msg.Prev) }
+            if code == 108u32 { return .Some(Msg.Like) }
+            if code == 122u32 || code == 83u32 || (code == 115u32 && has_shift) { return .Some(Msg.Shuffle) }
+            if code == 114u32 { return .Some(Msg.Repeat) }
+            if code == 45u32 { return .Some(Msg.VolDown) }
+            if code == 61u32 || code == 43u32 { return .Some(Msg.VolUp) }
+
+            .None
+        },
+        .Mouse { kind, .. } => {
+            if s.help_open || s.tag_open {
+                return .None
+            }
+            if s.view == ViewTab.Settings && !is_search_active(s) {
+                return .None
+            }
+            if kind == terminal.MOUSE_SCROLL_UP {
+                return .Some(Msg.ScrollWheel { dir: -1 })
+            }
+            if kind == terminal.MOUSE_SCROLL_DOWN {
+                return .Some(Msg.ScrollWheel { dir: 1 })
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Applies pure local UI state transitions (no daemon RPCs).
+/// Returns `.Some(action)` if handled purely locally, or `.None` if RPC handling is required.
+pub fn apply_ui_msg(mut s: Model, move msg: Msg) -> Option<tui.Action> {
+    match msg {
+        .ToggleHelp => {
+            s.help_open = !s.help_open
+            s.art_dirty = true
+            .Some(tui.Action.Redraw)
+        },
+        .ToggleRowDensity => {
+            s.compact_rows = !s.compact_rows
+            s.art_dirty = true
+            ensure_visible(mut s)
+            .Some(tui.Action.Redraw)
+        },
+        .CloseHelp => {
+            if s.help_open {
+                s.help_open = false
+                s.art_dirty = true
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .TagFocus { field } => {
+            if s.tag_open && s.tag_field != field {
+                s.tag_field = field
+                s.tag_cursor = tag_field_value(s, s.tag_field).len()
+                s.tag_sel_anchor = s.tag_cursor
+                s.tag_dragging = false
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .TagNextField => {
+            if s.tag_open {
+                s.tag_field = tag_field_next(s.tag_field)
+                s.tag_cursor = tag_field_value(s, s.tag_field).len()
+                s.tag_sel_anchor = s.tag_cursor
+                s.tag_dragging = false
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .TagPrevField => {
+            if s.tag_open {
+                s.tag_field = tag_field_prev(s.tag_field)
+                s.tag_cursor = tag_field_value(s, s.tag_field).len()
+                s.tag_sel_anchor = s.tag_cursor
+                s.tag_dragging = false
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .TagBackspace => {
+            if s.tag_open && tag_backspace(mut s) {
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .TagDelete => {
+            if s.tag_open && tag_delete(mut s) {
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .TagLeft => {
+            if s.tag_open && tag_cursor_left(mut s) {
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .TagRight => {
+            if s.tag_open && tag_cursor_right(mut s) {
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .TagHome => {
+            if s.tag_open && tag_cursor_home(mut s) {
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .TagEnd => {
+            if s.tag_open && tag_cursor_end(mut s) {
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .TagSelectLeft => {
+            if s.tag_open && tag_cursor_left_ext(mut s, true) {
+                let sel = tag_selected_text(s)
+                if sel.len() > 0u64 { s.pending_clip = sel }
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .TagSelectRight => {
+            if s.tag_open && tag_cursor_right_ext(mut s, true) {
+                let sel = tag_selected_text(s)
+                if sel.len() > 0u64 { s.pending_clip = sel }
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .TagSelectHome => {
+            if s.tag_open && tag_cursor_home_ext(mut s, true) {
+                let sel = tag_selected_text(s)
+                if sel.len() > 0u64 { s.pending_clip = sel }
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .TagSelectEnd => {
+            if s.tag_open && tag_cursor_end_ext(mut s, true) {
+                let sel = tag_selected_text(s)
+                if sel.len() > 0u64 { s.pending_clip = sel }
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .TagSelectAll => {
+            if s.tag_open && tag_select_all(mut s) {
+                let sel = tag_selected_text(s)
+                if sel.len() > 0u64 { s.pending_clip = sel }
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .TagCopy => {
+            if s.tag_open {
+                let sel = tag_selected_text(s)
+                if sel.len() > 0u64 {
+                    s.pending_clip = sel
+                    s.status_msg = "✓ Copied"
+                    return .Some(tui.Action.Redraw)
+                }
+            }
+            .Some(tui.Action.None)
+        },
+        .TagCut => {
+            if s.tag_open {
+                let sel = tag_selected_text(s)
+                if sel.len() > 0u64 {
+                    s.pending_clip = sel
+                    let _ = tag_backspace(mut s)
+                    s.status_msg = "✓ Cut"
+                    return .Some(tui.Action.Redraw)
+                }
+            }
+            .Some(tui.Action.None)
+        },
+        .TagClear => {
+            if s.tag_open && tag_clear_field(mut s) {
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .TagChar { ch } => {
+            if s.tag_open && tag_push_char(mut s, ch) {
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .TagCancel => {
+            if s.tag_open {
+                s.tag_open = false
+                s.tag_dragging = false
+                s.tag_error = ""
+                s.art_dirty = true
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .OpenSearch => {
+            s.help_open = false
+            s.tag_open = false
+            s.search_focus = true
+            s.art_dirty = true
+            .Some(tui.Action.Redraw)
+        },
+        .SearchClear => {
+            if search_clear(mut s) {
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .SearchBackspace => {
+            if search_backspace(mut s) {
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .SearchChar { ch } => {
+            if search_push_char(mut s, ch) {
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .StepSel { delta } => {
+            s.wheel_rem = 0
+            let prev = s.sel
+            s.sel += delta
+            ensure_visible(mut s)
+            if s.sel != prev {
+                s.art_dirty = true
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .ScrollWheel { dir } => {
+            if dir == 0 {
+                return .Some(tui.Action.None)
+            }
+            let sign: i64 = if dir > 0 { 1 } else { -1 }
+            let delta: i64 = if showing_index(s) {
+                // Ghostty emits 3 wheel events per physical notch -> step 1 grid row per notch
+                if (sign > 0 && s.wheel_rem < 0) || (sign < 0 && s.wheel_rem > 0) {
+                    s.wheel_rem = 0
+                }
+                s.wheel_rem += sign
+                let abs_rem = if s.wheel_rem > 0 { s.wheel_rem } else { -s.wheel_rem }
+                if abs_rem >= 3 {
+                    s.wheel_rem = 0
+                    sign * index_grid_cols(s.cols)
+                } else {
+                    0
+                }
+            } else {
+                // Bresenham 5/3 rows per wheel event -> exactly 5 rows per Ghostty 3-event notch (1+2+2)
+                if (sign > 0 && s.wheel_rem < 0) || (sign < 0 && s.wheel_rem > 0) {
+                    s.wheel_rem = 0
+                }
+                let abs_acc = (if s.wheel_rem > 0 { s.wheel_rem } else { -s.wheel_rem }) + 5
+                let step = abs_acc / 3
+                s.wheel_rem = sign * (abs_acc % 3)
+                sign * step
+            }
+            if delta == 0 {
+                return .Some(tui.Action.None)
+            }
+            let prev = s.sel
+            s.sel += delta
+            ensure_visible(mut s)
+            if s.sel != prev {
+                s.art_dirty = true
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .SelectFirst => {
+            let prev = s.sel
+            s.sel = 0
+            ensure_visible(mut s)
+            if s.sel != prev {
+                s.art_dirty = true
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .SelectLast => {
+            let prev = s.sel
+            let n = list_len(s)
+            s.sel = if n > 0 { n - 1 } else { 0 }
+            ensure_visible(mut s)
+            if s.sel != prev {
+                s.art_dirty = true
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .EqArmSave => {
+            s.eq_save_armed = !s.eq_save_armed
+            .Some(tui.Action.Redraw)
+        },
+        .EqSelectFader { index } => {
+            let clamped = if index < 0 { 0 } else if index > 11 { 11 } else { index }
+            if clamped != s.eq_sel {
+                s.eq_sel = clamped
+                .Some(tui.Action.Redraw)
+            } else {
+                .Some(tui.Action.None)
+            }
+        },
+        .Quit => .Some(tui.Action.Quit),
+        _ => .None,
+    }
+}
+
+priv fn switch_view_tab(mut s: Model, tab: ViewTab) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    s.view = tab
+    s.open_name = ""
+    s.open_kind = OpenKind.None
+    s.query = ""
+    s.search_focus = false
+    s.sel = 0
+    s.scroll = 0
+    s.last_click_idx = -1
+    s.last_click_ns = 0u64
+    load_view(mut s)
+}
+
+priv fn sync_liked_rows(mut s: Model, path: str, liked: bool) {
+    if path.len() == 0u64 {
+        return
+    }
+    if s.path == path {
+        s.liked = liked
+    }
+    for i in 0u64..s.tracks.len() {
+        if s.tracks[i].path == path {
+            s.tracks[i].liked = liked
+        }
+    }
+}
+
+priv fn apply_pasted_text(mut s: Model, pasted: str) -> bool {
+    if pasted.len() == 0u64 {
+        return false
+    }
+    if s.tag_open {
+        return tag_push_paste(mut s, pasted)
+    }
+    if s.search_focus {
+        let cleaned = sanitize_inline(pasted).trim()
+        if detect_media_url_kind(cleaned).len() > 0u64 {
+            s.query = cleaned
+            return true
+        }
+        return search_push_paste(mut s, pasted)
+    }
+    if !s.help_open {
+        let cleaned = sanitize_inline(pasted).trim()
+        if detect_media_url_kind(cleaned).len() > 0u64 {
+            s.search_focus = true
+            s.query = cleaned
+            s.art_dirty = true
+            return true
+        }
+    }
+    false
+}

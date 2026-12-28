@@ -1,0 +1,353 @@
+namespace evopanel
+
+priv fn trigger_watch_cache_refresh(_evoshell_root: str, home: str) needs { std.sys.Process } {
+    let cache_dir = "${home}/.cache/evo-watch"
+    let bin = "${home}/.local/bin/evocollect"
+    proc.spawn_detached("/usr/bin/bash", [
+        "-c",
+        "mkdir -p \"$1\" && \"$2\" watch list > \"$1/library.json.tmp\" && mv -f \"$1/library.json.tmp\" \"$1/library.json\"",
+        "_",
+        cache_dir,
+        bin,
+    ])
+}
+
+priv fn count_show_episodes(show_node: std.json.DocNode) -> (i64, i64) {
+    let seasons_n: i64 = 0
+    let eps_n: i64 = 0
+    let direct_eps: i64 = 0
+    match show_node.get("entries") {
+        .Some(earr) => {
+            if earr.is_array() {
+                let eit = earr.elems()
+                while eit.next(earr) is .Some(ent) {
+                    let kind = j_str(ent, "kind")
+                    if kind == "file" {
+                        direct_eps += 1
+                        eps_n += 1
+                    } else {
+                        seasons_n += 1
+                        match ent.get("entries") {
+                            .Some(eparr) => {
+                                if eparr.is_array() {
+                                    let epit = eparr.elems()
+                                    while epit.next(eparr) is .Some(_) { eps_n += 1 }
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    if direct_eps > 0 { seasons_n += 1 }
+    (seasons_n, eps_n)
+}
+
+priv fn load_watch(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
+    let cache_path = "${s.paths.home}/.cache/evo-watch/library.json"
+    let raw = read_optional(cache_path)
+    if raw.trim_view().len() == 0u64 {
+        raw = capture("${s.paths.home}/.local/bin/evocollect", ["watch", "list"], 524288u64, 4000u64)
+    }
+
+    clear_panel_slots(mut s)
+    s.meter_show = false
+    s.chart_primary = []
+    s.chart_secondary = []
+
+    let is_films = s.extra_str_a == "films"
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 {
+        s.subtitle = "Offline"
+        s.kpis.push(new_kpi("Library", "Unavailable", TONE_URGENT))
+        s.actions.push(new_action("watch-refresh", "Refresh", "r", false, TONE_ORANGE, "refresh"))
+        s.status = "Videos library not mounted · r refresh"
+        return
+    }
+
+    let d_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    let d = match d_opt {
+        .Some(doc_ok) => doc_ok,
+        .None => {
+            s.subtitle = "Error"
+            s.error = "Invalid Watch library cache"
+            s.actions.push(new_action("watch-refresh", "Refresh", "r", false, TONE_ORANGE, "refresh"))
+            return
+        },
+    }
+    let doc = d.root()
+    if !j_bool(doc, "ok") {
+        s.subtitle = "Unmounted"
+        let err = j_str(doc, "error")
+        s.error = if err.len() > 0u64 { err } else { "Videos folder not mounted" }
+        s.actions.push(new_action("watch-refresh", "Refresh", "r", false, TONE_ORANGE, "refresh"))
+        return
+    }
+
+    let tv_count: i64 = 0
+    let total_eps: i64 = 0
+    match doc.get("tv") {
+        .Some(tarr) => {
+            if tarr.is_array() {
+                let tit = tarr.elems()
+                while tit.next(tarr) is .Some(sh) {
+                    tv_count += 1
+                    let (_, ec) = count_show_episodes(sh)
+                    total_eps += ec
+                }
+            }
+        },
+        .None => {},
+    }
+    let films_arr_opt: Option<std.json.DocNode> = match doc.get("films") {
+        .Some(a) => .Some(a),
+        .None => doc.get("movies"),
+    }
+    let film_count: i64 = match films_arr_opt {
+        .Some(farr) => {
+            if farr.is_array() {
+                let fc: i64 = 0
+                let fit = farr.elems()
+                while fit.next(farr) is .Some(_) { fc += 1 }
+                fc
+            } else { 0 }
+        },
+        .None => 0,
+    }
+
+    s.extra_i64_a = tv_count
+    s.extra_i64_b = film_count
+
+    s.kpis.push(new_kpi("Shows", "${tv_count}", TONE_ORANGE))
+    s.kpis.push(new_kpi("Episodes", format_commas(total_eps), TONE_CYAN))
+    s.kpis.push(new_kpi("Films", "${film_count}", TONE_BLUE))
+
+    if !is_films && s.extra_str_b.len() > 0u64 {
+        // Drilled into a TV show (and optionally a season)
+        let target_show = s.extra_str_b.clone()
+        let target_season = s.extra_str_c.clone()
+        let show_path = ""
+        let rows: Vec<RowItem> = []
+        let matched_show = false
+
+        match doc.get("tv") {
+            .Some(tarr) => {
+                if tarr.is_array() {
+                    let tit = tarr.elems()
+                    while tit.next(tarr) is .Some(sh) {
+                        let sname = config.plain_text(j_str(sh, "name"), 48u64)
+                        if sname != target_show { continue }
+                        matched_show = true
+                        show_path = j_str(sh, "path")
+                        if target_season.len() > 0u64 {
+                            // Level 2: episodes inside selected season
+                            s.subview_depth = 2u8
+                            match sh.get("entries") {
+                                .Some(earr) => {
+                                    if earr.is_array() {
+                                        let eit = earr.elems()
+                                        while eit.next(earr) is .Some(ent) {
+                                            let kind = j_str(ent, "kind")
+                                            if kind == "file" && target_season == "Episodes" {
+                                                let en = config.plain_text(j_str(ent, "name"), 54u64)
+                                                let ep = j_str(ent, "path")
+                                                let esz = j_i64(ent, "size")
+                                                if s.filter.len() == 0u64 || contains_icase(en, s.filter) {
+                                                    rows.push(new_row(ep, "▶", en, TONE_ORANGE, if esz > 0 { format_bytes_human(esz) } else { "" }, "", "watch-play-file", RowFlags { active: false, dim: false }))
+                                                }
+                                            } else if kind != "file" {
+                                                let sename = config.plain_text(j_str(ent, "name"), 44u64)
+                                                if sename != target_season { continue }
+                                                match ent.get("entries") {
+                                                    .Some(eparr) => {
+                                                        if eparr.is_array() {
+                                                            let epit = eparr.elems()
+                                                            while epit.next(eparr) is .Some(ep) {
+                                                                let en = config.plain_text(j_str(ep, "name"), 54u64)
+                                                                let epath = j_str(ep, "path")
+                                                                let esz = j_i64(ep, "size")
+                                                                if s.filter.len() == 0u64 || contains_icase(en, s.filter) {
+                                                                    rows.push(new_row(epath, "▶", en, TONE_ORANGE, if esz > 0 { format_bytes_human(esz) } else { "" }, "", "watch-play-file", RowFlags { active: false, dim: false }))
+                                                                }
+                                                            }
+                                                        }
+                                                    },
+                                                    .None => {},
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                .None => {},
+                            }
+                        } else {
+                            // Level 1: seasons of selected show (or direct files when there are no subdirs)
+                            s.subview_depth = 1u8
+                            let direct_rows: Vec<RowItem> = []
+                            match sh.get("entries") {
+                                .Some(earr) => {
+                                    if earr.is_array() {
+                                        let eit = earr.elems()
+                                        while eit.next(earr) is .Some(ent) {
+                                            let kind = j_str(ent, "kind")
+                                            if kind == "file" {
+                                                let en = config.plain_text(j_str(ent, "name"), 54u64)
+                                                let ep = j_str(ent, "path")
+                                                let esz = j_i64(ent, "size")
+                                                if en.len() > 0u64 && (s.filter.len() == 0u64 || contains_icase(en, s.filter)) {
+                                                    direct_rows.push(new_row(ep, "▶", en, TONE_ORANGE, if esz > 0 { format_bytes_human(esz) } else { "" }, "", "watch-play-file", RowFlags { active: false, dim: false }))
+                                                }
+                                            } else {
+                                                let sename = config.plain_text(j_str(ent, "name"), 44u64)
+                                                let ep_c: i64 = 0
+                                                match ent.get("entries") {
+                                                    .Some(eparr) => {
+                                                        if eparr.is_array() {
+                                                            let epit = eparr.elems()
+                                                            while epit.next(eparr) is .Some(_) { ep_c += 1 }
+                                                        }
+                                                    },
+                                                    .None => {},
+                                                }
+                                                if sename.len() > 0u64 {
+                                                    let ep_lbl = if ep_c == 1 { "1 ep" } else { "${ep_c} eps" }
+                                                    rows.push(new_row(sename, "", sename, TONE_CYAN, ep_lbl, "", "watch-open-season", RowFlags { active: false, dim: false }))
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                .None => {},
+                            }
+                            if rows.len() == 0u64 {
+                                // Flat show (no season subdirs): show its episodes directly.
+                                for dr in direct_rows {
+                                    rows.push(dr.clone())
+                                }
+                            } else if direct_rows.len() > 0u64 {
+                                let dcnt = direct_rows.len().to_i64()
+                                let ep_lbl = if dcnt == 1 { "1 ep" } else { "${dcnt} eps" }
+                                rows.push(new_row("Episodes", "", "Episodes", TONE_CYAN, ep_lbl, "", "watch-open-season", RowFlags { active: false, dim: false }))
+                            }
+                        }
+                        break
+                    }
+                }
+            },
+            .None => {},
+        }
+
+        if matched_show {
+            let _ = show_path
+            s.subtitle = ""
+
+            let sec_t = if target_season.len() > 0u64 {
+                "${evotui.truncate_width(target_show, 18u64)} · ${target_season}"
+            } else {
+                target_show
+            }
+            s.sections.push(new_section(sec_t, "${rows.len()}", TONE_ORANGE, move rows))
+            s.status = if target_season.len() > 0u64 {
+                "Enter play episode · p play all · Esc back"
+            } else {
+                "Enter open season · p play show · Esc back"
+            }
+            return
+        }
+        s.extra_str_b = ""
+        s.extra_str_c = ""
+    }
+
+    s.subview_depth = if s.filter.len() > 0u64 { 1u8 } else { 0u8 }
+    s.subtitle = ""
+
+    let rows: Vec<RowItem> = []
+    if is_films {
+        match films_arr_opt {
+            .Some(farr) => {
+                if farr.is_array() {
+                    let fit = farr.elems()
+                    while fit.next(farr) is .Some(f) {
+                        let fname = config.plain_text(j_str(f, "name"), 54u64)
+                        let fpath = j_str(f, "path")
+                        let fsz = j_i64(f, "size")
+                        if fname.len() == 0u64 { continue }
+                        if s.filter.len() > 0u64 && !contains_icase(fname, s.filter) { continue }
+                        rows.push(new_row(
+                            fpath,
+                            "▶",
+                            fname,
+                            TONE_BLUE,
+                            if fsz > 0 { format_bytes_human(fsz) } else { "" },
+                            "",
+                            "watch-play-file",
+                            RowFlags { active: false, dim: false },
+                        ))
+                    }
+                }
+            },
+            .None => {},
+        }
+        let fsub = if s.filter.len() > 0u64 {
+            "${rows.len()} match"
+        } else {
+            "${rows.len()} films"
+        }
+        s.sections.push(new_section("Films", fsub, TONE_BLUE, move rows))
+        s.status = "Enter/o play · t TV · / filter · r refresh"
+    } else {
+        match doc.get("tv") {
+            .Some(tarr) => {
+                if tarr.is_array() {
+                    let tit = tarr.elems()
+                    while tit.next(tarr) is .Some(sh) {
+                        let sname = config.plain_text(j_str(sh, "name"), 48u64)
+                        if sname.len() == 0u64 { continue }
+                        if s.filter.len() > 0u64 && !contains_icase(sname, s.filter) { continue }
+                        let (_, ecnt) = count_show_episodes(sh)
+                        rows.push(new_row(
+                            sname,
+                            "󰿎",
+                            sname,
+                            TONE_ORANGE,
+                            "${ecnt} eps",
+                            "",
+                            "watch-open-show",
+                            RowFlags { active: false, dim: false },
+                        ))
+                    }
+                }
+            },
+            .None => {},
+        }
+        let tsub = if s.filter.len() > 0u64 {
+            "${rows.len()} match"
+        } else {
+            "${rows.len()} shows"
+        }
+        s.sections.push(new_section("TV Shows", tsub, TONE_ORANGE, move rows))
+        s.status = "Enter open show · m Films · / filter · r refresh"
+    }
+}
+
+/// Resolves the `watch-status` subcommand & target path for right-clicking (or pressing `o` on) a Watch row.
+pub fn watch_right_click_cmd(s: PanelState, it: RowItem) -> (str, str) {
+    if it.action == "watch-open-show" && it.key.len() > 0u64 {
+        return ("play-folder", "Videos/TV/${it.key}")
+    }
+    if it.action == "watch-open-season" && s.extra_str_b.len() > 0u64 {
+        let folder = if it.key == "Episodes" || it.key.len() == 0u64 {
+            "Videos/TV/${s.extra_str_b}"
+        } else {
+            "Videos/TV/${s.extra_str_b}/${it.key}"
+        }
+        return ("play-folder", folder)
+    }
+    if it.action == "watch-play-file" && it.key.len() > 0u64 {
+        return ("play", it.key.clone())
+    }
+    ("", "")
+}

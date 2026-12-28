@@ -1,0 +1,410 @@
+namespace evopanel
+
+priv fn weather_condition_name(wmo: i64) -> str {
+    if wmo == 0 { return "Clear" }
+    if wmo == 1 { return "Mainly clear" }
+    if wmo == 2 { return "Partly cloudy" }
+    if wmo == 3 { return "Overcast" }
+    if wmo == 45 || wmo == 48 { return "Fog" }
+    if wmo >= 51 && wmo <= 55 { return "Drizzle" }
+    if wmo == 56 || wmo == 57 { return "Freezing drizzle" }
+    if wmo == 61 { return "Light rain" }
+    if wmo == 63 { return "Rain" }
+    if wmo == 65 { return "Heavy rain" }
+    if wmo == 66 || wmo == 67 { return "Freezing rain" }
+    if wmo >= 71 && wmo <= 77 { return "Snow" }
+    if wmo >= 80 && wmo <= 82 { return "Showers" }
+    if wmo == 85 || wmo == 86 { return "Snow showers" }
+    if wmo == 95 || wmo == 96 || wmo == 99 { return "Thunderstorm" }
+    "Cloudy"
+}
+
+priv fn weather_glyph(wmo: i64, is_day: bool) -> str {
+    if wmo == 0 { return if is_day { "" } else { "" } }
+    if wmo == 1 || wmo == 2 { return if is_day { "" } else { "" } }
+    if wmo == 3 { return "" }
+    if wmo == 45 || wmo == 48 { return if is_day { "" } else { "" } }
+    if (wmo >= 51 && wmo <= 67) || (wmo >= 80 && wmo <= 82) { return "" }
+    if (wmo >= 71 && wmo <= 77) || wmo == 85 || wmo == 86 { return "" }
+    if wmo == 95 || wmo == 96 || wmo == 99 { return "" }
+    ""
+}
+
+priv fn spawn_weather_hourly_refresh(cache_dir: str, lat: f64, lon: f64) needs { std.sys.Process } {
+    let url = "https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&hourly=temperature_2m,precipitation_probability,uv_index&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,uv_index_max,sunrise,sunset&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code,is_day&forecast_days=7&timezone=auto"
+    let dest = "${cache_dir}/weather/hourly.json"
+    proc.spawn_detached("/usr/bin/bash", [
+        "-c",
+        "mkdir -p \"$(dirname \"$2\")\" && curl -fsSL --max-time 6 \"$1\" -o \"$2.tmp\" && mv -f \"$2.tmp\" \"$2\"",
+        "_",
+        url,
+        dest,
+    ])
+}
+
+priv fn spawn_weather_radar_refresh(home: str, lat: f64, lon: f64, force: bool) needs { std.sys.Process } {
+    if home.len() == 0u64 { return }
+    let args: Vec<str> = ["weather-radar", "${lat}", "${lon}"]
+    if force { args.push("--force") }
+    proc.spawn_detached("${home}/.local/bin/evocollect", args)
+}
+
+pub fn parse_radar_json(raw: str, fallback_lat: f64, fallback_lon: f64) -> RadarData {
+    let empty = RadarData {
+        ok: false,
+        time: 0,
+        grid: 64,
+        zoom: 7,
+        lat: fallback_lat,
+        lon: fallback_lon,
+        cells: [],
+    }
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return empty }
+    let d = try { std.json.Doc.parse(trimmed)? } catch { std.json.Bad { .. } => return empty }
+    let doc = d.root()
+    if !j_bool(doc, "ok") { return empty }
+    let grid = j_i64(doc, "grid")
+    if grid < 16 || grid > 64 { return empty }
+    let zoom = j_i64(doc, "zoom")
+    let z = if zoom >= 3 && zoom <= 8 { zoom } else { 7 }
+    let lat = match doc.get("lat") { .Some(v) => v.as_f64() ?? fallback_lat, .None => fallback_lat }
+    let lon = match doc.get("lon") { .Some(v) => v.as_f64() ?? fallback_lon, .None => fallback_lon }
+    let time = j_i64(doc, "time")
+    let expected = (grid * grid).to_u64()
+    let out: Vec<u32> = Vec.with_capacity<u32>(expected)
+    match doc.get("cells") {
+        .Some(arr) => {
+            if !arr.is_array() || arr.len() != expected { return empty }
+            let it = arr.elems()
+            while it.next(arr) is .Some(c) {
+                let packed: u32 = 0u32
+                if c.is_array() && c.len() >= 4u64 {
+                    let cit = c.elems()
+                    let r = match cit.next(c) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+                    let g = match cit.next(c) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+                    let b = match cit.next(c) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+                    let a = match cit.next(c) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+                    if a > 0 && r >= 0 && r <= 255 && g >= 0 && g <= 255 && b >= 0 && b <= 255 && a <= 255 {
+                        packed = (r.to_u32() << 24u32) | (g.to_u32() << 16u32) | (b.to_u32() << 8u32) | a.to_u32()
+                    }
+                }
+                out.push(packed)
+            }
+        },
+        .None => return empty,
+    }
+    RadarData { ok: true, time, grid, zoom: z, lat, lon, cells: out }
+}
+
+// ---- 1. Security (`PANEL_SECMON`) ----
+
+priv fn load_weather(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
+    clear_panel_slots(mut s)
+    s.chart_primary = []
+    s.chart_secondary = []
+    s.chart_split = false
+    s.chart_min = 0.0
+    s.chart_max = 0.0
+    s.extra_str_a = ""
+    s.extra_str_b = ""
+
+    let loc_name = "Derby"
+    let lat: f64 = 52.92277
+    let lon: f64 = -1.47663
+    let loc_raw = read_optional("${s.paths.state_dir}/weather/location.json")
+    let lt = loc_raw.trim_view()
+    if lt.len() > 0u64 {
+        let ld: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(lt)?) } catch { std.json.Bad { .. } => .None }
+        match ld {
+            .Some(d) => {
+                let root = d.root()
+                let name = config.plain_text(j_str(root, "name"), 32u64)
+                if name.len() > 0u64 { loc_name = name }
+                let la = j_f64(root, "latitude")
+                let lo = j_f64(root, "longitude")
+                if la != 0.0 || lo != 0.0 {
+                    lat = la
+                    lon = lo
+                }
+            },
+            .None => {},
+        }
+    }
+    s.extra_str_c = loc_name.clone()
+
+    // Load cached RainViewer precipitation radar grid + high-res PNG and refresh asynchronously
+    // on open, when missing, or every 36 polls (~3 min while open, matching RainViewer cache TTL).
+    let radar_raw = read_optional("${s.paths.cache_dir}/weather/weather-radar.json")
+    s.radar = parse_radar_json(radar_raw, lat, lon)
+    s.radar_png = std.sys.Fs.read("${s.paths.cache_dir}/weather/weather-radar.png") ?? []
+    let wx_tick = s.extra_u64_a
+    if !s.loaded || s.radar_png.len() == 0u64 || (wx_tick > 0u64 && wx_tick % 36u64 == 0u64) {
+        spawn_weather_radar_refresh(s.paths.home, lat, lon, false)
+    }
+
+    let cur_raw = read_optional("${s.paths.cache_dir}/weather/current.json")
+    let hr_raw = read_optional("${s.paths.cache_dir}/weather/hourly.json")
+
+    let hr_t = hr_raw.trim_view()
+    let cur_t = cur_raw.trim_view()
+    // Refresh hourly Open-Meteo forecast on open, when missing, or every 60 polls (~5 min while open).
+    if !s.loaded || hr_t.len() == 0u64 || (wx_tick > 0u64 && wx_tick % 60u64 == 0u64) {
+        spawn_weather_hourly_refresh(s.paths.cache_dir, lat, lon)
+    }
+    s.extra_u64_a = wx_tick.wrapping_add(1u64)
+    let d_opt: Option<std.json.Doc> = if hr_t.len() > 0u64 {
+        let parsed_hr: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(hr_t)?) } catch { std.json.Bad { .. } => .None }
+        match move parsed_hr {
+            .Some(dh) => .Some(move dh),
+            .None => if cur_t.len() > 0u64 {
+                try { Option.Some(std.json.Doc.parse(cur_t)?) } catch { std.json.Bad { .. } => .None }
+            } else { .None },
+        }
+    } else if cur_t.len() > 0u64 {
+        try { Option.Some(std.json.Doc.parse(cur_t)?) } catch { std.json.Bad { .. } => .None }
+    } else {
+        .None
+    }
+
+    if hr_t.len() == 0u64 && cur_t.len() == 0u64 {
+        s.subtitle = loc_name.clone()
+        s.kpis.push(new_kpi("Temp", "—", TONE_YELLOW))
+        s.kpis.push(new_kpi("Feels", "—", TONE_ORANGE))
+        s.kpis.push(new_kpi("Wind", "—", TONE_CYAN))
+        s.kpis.push(new_kpi("Hum", "—", TONE_BLUE))
+        s.status = "r refresh"
+        if !s.loaded {
+            spawn_weather_hourly_refresh(s.paths.cache_dir, lat, lon)
+        }
+        return
+    }
+
+    let d = match move d_opt {
+        .Some(doc) => move doc,
+        .None => {
+            s.subtitle = loc_name.clone()
+            s.error = "Bad weather cache"
+            return
+        },
+    }
+    let doc = d.root()
+
+    let temp_c: i64 = 0
+    let feels_c: i64 = 0
+    let wind_kmh: i64 = 0
+    let humidity: i64 = 0
+    let wmo_code: i64 = 3
+    let is_day = true
+    let cur_time = ""
+    let has_cur = false
+    match doc.get("current") {
+        .Some(c) => {
+            temp_c = info_round_i64(j_f64(c, "temperature_2m"))
+            feels_c = info_round_i64(j_f64(c, "apparent_temperature"))
+            wind_kmh = info_round_i64(j_f64(c, "wind_speed_10m"))
+            humidity = j_i64(c, "relative_humidity_2m")
+            wmo_code = j_i64(c, "weather_code")
+            is_day = j_i64(c, "is_day") != 0
+            cur_time = j_str(c, "time")
+            has_cur = true
+        },
+        .None => {},
+    }
+
+    let cond = weather_condition_name(wmo_code)
+    let glyph = weather_glyph(wmo_code, is_day)
+    let temp_tone = if temp_c >= 24 { TONE_ORANGE } else if temp_c <= 5 { TONE_CYAN } else { TONE_YELLOW }
+
+    s.subtitle = "${loc_name} · ${cond}"
+    if has_cur {
+        s.kpis.push(new_kpi("Temp", "${temp_c}°C", temp_tone))
+        s.kpis.push(new_kpi("Feels", "${feels_c}°C", TONE_ORANGE))
+        s.kpis.push(new_kpi("Wind", "${wind_kmh} km/h", TONE_CYAN))
+        s.kpis.push(new_kpi("Hum", "${humidity}%", TONE_BLUE))
+    }
+
+    // Parse daily forecast & sun times
+    let sunrise = ""
+    let sunset = ""
+    let today_precip: i64 = -1
+    let today_uv: i64 = -1
+    let today_lo: f64 = temp_c.to_f64() - 3.0
+    let today_hi: f64 = temp_c.to_f64() + 3.0
+    let rows: Vec<RowItem> = []
+
+    match doc.get("daily") {
+        .Some(daily) => {
+            match daily.get("sunrise") {
+                .Some(arr) => match arr.at(0u64) {
+                    .Some(v) => { sunrise = short_time(v.as_str() ?? "") },
+                    .None => {},
+                },
+                .None => {},
+            }
+            match daily.get("sunset") {
+                .Some(arr) => match arr.at(0u64) {
+                    .Some(v) => { sunset = short_time(v.as_str() ?? "") },
+                    .None => {},
+                },
+                .None => {},
+            }
+            let times = daily.get("time")
+            let highs = daily.get("temperature_2m_max")
+            let lows = daily.get("temperature_2m_min")
+            let codes = daily.get("weather_code")
+            let precips = daily.get("precipitation_probability_max")
+            let uvs = daily.get("uv_index_max")
+
+            match (times, highs, lows) {
+                (.Some(tarr), .Some(harr), .Some(larr)) => {
+                    if tarr.is_array() {
+                        let n = tarr.len()
+                        let i: u64 = 0u64
+                        while i < n && i < 3u64 {
+                            let d_raw = match tarr.at(i) { .Some(v) => v.as_str() ?? "", .None => "" }
+                            let hi_f = match harr.at(i) { .Some(v) => v.as_f64() ?? (j_num_node(v).to_f64()), .None => 0.0 }
+                            let lo_f = match larr.at(i) { .Some(v) => v.as_f64() ?? (j_num_node(v).to_f64()), .None => 0.0 }
+                            let hi = info_round_i64(hi_f)
+                            let lo = info_round_i64(lo_f)
+                            let wc: i64 = match codes {
+                                .Some(carr) => match carr.at(i) { .Some(v) => j_num_node(v), .None => 3 },
+                                .None => 3,
+                            }
+                            let pp: i64 = match precips {
+                                .Some(parr) => match parr.at(i) { .Some(v) => j_num_node(v), .None => -1 },
+                                .None => -1,
+                            }
+                            if i == 0u64 {
+                                today_lo = lo_f
+                                today_hi = hi_f
+                                today_precip = pp
+                                today_uv = match uvs {
+                                    .Some(uarr) => match uarr.at(0u64) { .Some(v) => j_num_node(v), .None => -1 },
+                                    .None => -1,
+                                }
+                            }
+                            let day_lbl = if i == 0u64 {
+                                "Today"
+                            } else {
+                                format_iso_weekday(d_raw)
+                            }
+                            let d_cond = weather_condition_name(wc)
+                            let b_tone = if hi >= 24 { TONE_ORANGE } else if hi >= 12 { TONE_YELLOW } else { TONE_CYAN }
+                            rows.push(new_row(
+                                d_raw,
+                                weather_glyph(wc, true),
+                                day_lbl,
+                                b_tone,
+                                d_cond,
+                                "${lo}° / ${hi}°",
+                                "none",
+                                RowFlags { active: i == 0u64, dim: false },
+                            ))
+                            i += 1u64
+                        }
+                    }
+                },
+                _ => {},
+            }
+        },
+        .None => {},
+    }
+
+    // Extract 24h hourly temperature series into `s.chart_primary`
+    let has_real_hourly = false
+    match doc.get("hourly") {
+        .Some(hr) => match hr.get("temperature_2m") {
+            .Some(tarr) => {
+                if tarr.is_array() && tarr.len() > 1u64 {
+                    let start_idx: u64 = 0u64
+                    if cur_time.len() >= 13u64 {
+                        let cur_hr: view str = cur_time[0u64..13u64]
+                        match hr.get("time") {
+                            .Some(htarr) => {
+                                if htarr.is_array() {
+                                    for hi in 0u64..htarr.len() {
+                                        let ts = match htarr.at(hi) { .Some(v) => v.as_str() ?? "", .None => "" }
+                                        if ts.starts_with(cur_hr) {
+                                            start_idx = hi
+                                            break
+                                        }
+                                    }
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                    let count: u64 = 0u64
+                    let idx = start_idx
+                    while idx < tarr.len() && count < 24u64 {
+                        let v = match tarr.at(idx) {
+                            .Some(n) => n.as_f64() ?? (j_num_node(n).to_f64()),
+                            .None => temp_c.to_f64(),
+                        }
+                        s.chart_primary.push(v)
+                        idx += 1u64
+                        count += 1u64
+                    }
+                    has_real_hourly = s.chart_primary.len() > 2u64
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+
+    // Instant diurnal curve fallback when hourly cache has not populated yet
+    if !has_real_hourly && has_cur {
+        let cur_h = if cur_time.len() >= 13u64 { parse_2d_at(cur_time, 11u64) } else { 12 }
+        let mid = (today_lo + today_hi) * 0.5
+        let amp = if today_hi > today_lo { (today_hi - today_lo) * 0.5 } else { 2.0 }
+        for step in 0u64..24u64 {
+            let h = (cur_h + step.to_i64()) % 24
+            // Peak around 15:00, trough around 03:00
+            let phase = ((h - 15).to_f64() / 24.0) * 6.28318530718
+            let est = mid + amp * std.f64.cos(phase)
+            s.chart_primary.push(if step == 0u64 { temp_c.to_f64() } else { est })
+        }
+    }
+
+    // Compute padded temperature chart bounds & labels
+    if s.chart_primary.len() > 1u64 {
+        let lo_c = s.chart_primary[0u64]
+        let hi_c = s.chart_primary[0u64]
+        for i in 1u64..s.chart_primary.len() {
+            let v = s.chart_primary[i]
+            if v < lo_c { lo_c = v }
+            if v > hi_c { hi_c = v }
+        }
+        s.chart_min = lo_c - 1.0
+        s.chart_max = hi_c + 1.0
+        s.chart_tone = if hi_c >= 24.0 { TONE_ORANGE } else if hi_c <= 6.0 { TONE_CYAN } else { TONE_YELLOW }
+        s.chart_label_l = ""
+        s.chart_label_r = ""
+    }
+
+    // Condition + sun + precip/UV summary line
+    let info_line = "${glyph} ${cond}"
+    if sunrise.len() > 0u64 && sunset.len() > 0u64 {
+        info_line.push("  ·  󰖙 ${sunrise}  󰖔 ${sunset}")
+    }
+    if today_precip >= 0 {
+        info_line.push("  ·  ☂ ${today_precip}%")
+    }
+    if today_uv >= 0 {
+        info_line.push("  ·  UV ${today_uv}")
+    }
+    s.extra_str_a = info_line
+    s.extra_str_b = if sunrise.len() > 0u64 { "󰖙 ${sunrise} · 󰖔 ${sunset}" } else { "" }
+
+    s.sections.push(new_section("Forecast", "${rows.len()}d", TONE_CYAN, move rows))
+    s.status = "r refresh"
+
+    // Fetch enriched hourly/7-day Open-Meteo cache once on open if missing
+    if !has_real_hourly && !s.loaded {
+        spawn_weather_hourly_refresh(s.paths.cache_dir, lat, lon)
+    }
+}
+
+// ---- 5. Calendar (`PANEL_CALENDAR`) ----

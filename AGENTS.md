@@ -50,7 +50,7 @@ evo system restart
 ## Operational Gotchas
 
 - **`unset BLOOD_CC` before `--lto thin`**: Blood `0.0.25` rejects `--lto thin` if `BLOOD_CC` doesn't match `clang*`. Never leave `.blood/` directories in repos.
-- **Purity, size & test gates**: `config/purity_tests.blood` enforces `<= 800` lines/file and pure views. Split test files must end with `_tests.blood` (e.g. `verify_2_tests.blood`, never `verify_tests_2.blood`). Keep `blood lint` (`lexicon: true`) and `blood lint --dead` at `0` findings.
+- **Purity, size & test gates**: `config/purity_tests.blood` enforces `<= 800` lines/file, pure views, and domain-named files (no numbered `*_2.blood` / `*_2_tests.blood` chops). Split files by feature/responsibility; test files end with `_tests.blood` (e.g. `layout_tests.blood`). Keep `blood lint` (`lexicon: true`) and `blood lint --dead` at `0` findings.
 - **Screenshots (zero `grim`)**: GPU windows via `evo ipc shell screenshot /tmp/shot.png [bar|popout|overlay|osd|notify]`; full monitor via `evosnap -f -s -o /tmp/screen.png` (`-m <monitor>`).
 - **Native notify & clip**: Always use `evo notify send` and `evo clip` (never `notify-send`, `wl-copy`, `wl-paste --watch`, or `cliphist`).
 - **Systemd symlinked units**: Never run `systemctl --user reenable` on symlinked units (it deletes the symlink). Remove stale `wants/` links manually, then `daemon-reload` + `enable`. Graphical units belong in `WantedBy=graphical-session.target`.
