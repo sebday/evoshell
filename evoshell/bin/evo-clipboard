@@ -1,142 +1,36 @@
 #!/usr/bin/env bash
-# Clipboard history via cliphist + wl-clipboard.
-
+# Thin compatibility wrapper; native Wayland clipboard lives in `evo-clip-bridge` + `evo clip`.
 set -euo pipefail
 
-LIMIT_DEFAULT=30
-_bin_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=/dev/null
-source "${_bin_dir}/evo-paths-lib"
-
-PREVIEW_DIR="${EVOSHELL_STATE}/clipboard-previews"
-PID_FILE="${EVOSHELL_STATE}/clipboard-watch.pid"
-STORE_SCRIPT="${EVOSHELL_STATE}/clipboard-store.sh"
-
-stop_watch() {
-    if [[ -f "$PID_FILE" ]]; then
-        local pid
-        pid=$(<"$PID_FILE")
-        if [[ -n "$pid" && "$pid" != "$$" ]]; then
-            kill "$pid" 2>/dev/null || true
-        fi
-        rm -f "$PID_FILE"
-    fi
-    pkill -f "wl-paste --watch ${STORE_SCRIPT}" 2>/dev/null || true
-}
-
-watch() {
-    mkdir -p "$EVOSHELL_STATE"
-
-    cat >"$STORE_SCRIPT" <<'EOF'
-#!/usr/bin/env bash
-cliphist store
-EOF
-    chmod +x "$STORE_SCRIPT"
-
-    stop_watch
-    pkill -f 'wl-paste --watch cliphist store' 2>/dev/null || true
-    pkill -f 'wl-paste --watch bash -c cliphist store' 2>/dev/null || true
-
-    printf '%s\n' "$$" >"$PID_FILE"
-    exec wl-paste --watch "$STORE_SCRIPT"
-}
-
-list_entries() {
-    local limit="${1:-$LIMIT_DEFAULT}"
-    (cliphist list 2>/dev/null || true) | awk -v lim="$limit" 'NR <= lim { print }'
-}
-
-copy_id() {
-    local id="${1:-}"
-    [[ "$id" =~ ^[0-9]+$ ]] || return 1
-    cliphist decode "$id" | wl-copy
-}
-
-image_format_from_text() {
-    local text="$1"
-    if [[ "$text" =~ binary[[:space:]]data.*[[:space:]](png|jpe?g)[[:space:]]([0-9]+)x([0-9]+) ]]; then
-        printf '%s\n' "${BASH_REMATCH[1]}"
-        return 0
-    fi
-    return 1
-}
-
-preview_extension() {
-    local format="$1"
-    case "$format" in
-    jpg | jpeg) printf 'jpg' ;;
-    png) printf 'png' ;;
-    *) return 1 ;;
-    esac
-}
-
-write_preview() {
-    local id="$1" format="$2"
-    local ext
-    ext=$(preview_extension "$format") || return 1
-    mkdir -p "$PREVIEW_DIR"
-    local out="${PREVIEW_DIR}/${id}.${ext}"
-    if [[ -s "$out" ]]; then
-        printf '%s\n' "$out"
-        return 0
-    fi
-    local tmp
-    tmp=$(mktemp "${out}.XXXXXX") || return 1
-    if ! cliphist decode "$id" >"$tmp" 2>/dev/null; then
-        rm -f "$tmp"
-        return 1
-    fi
-    if [[ ! -s "$tmp" ]]; then
-        rm -f "$tmp"
-        return 1
-    fi
-    mv -f "$tmp" "$out"
-    printf '%s\n' "$out"
-}
-
-preview_file() {
-    local id="${1:-}"
-    [[ "$id" =~ ^[0-9]+$ ]] || return 1
-    local line text format
-    line=$( (cliphist list 2>/dev/null || true) | awk -F '\t' -v id="$id" '$1 == id && !seen { print; seen = 1 }')
-    [[ -n "$line" ]] || return 1
-    text="${line#*$'\t'}"
-    format=$(image_format_from_text "$text") || return 1
-    write_preview "$id" "$format"
-}
-
-cache_previews() {
-    local limit="${1:-$LIMIT_DEFAULT}"
-    mkdir -p "$PREVIEW_DIR"
-    while IFS=$'\t' read -r id text; do
-        [[ "$id" =~ ^[0-9]+$ ]] || continue
-        format=$(image_format_from_text "$text") || continue
-        write_preview "$id" "$format" >/dev/null || true
-    done < <(list_entries "$limit")
-}
-
-clear_history() {
-    cliphist wipe 2>/dev/null || true
-    rm -rf "$PREVIEW_DIR"
-    mkdir -p "$PREVIEW_DIR"
-}
-
-delete_entry() {
-    local entry_id="${1:-}"
-    [[ "$entry_id" =~ ^[0-9]+$ ]] || return 1
-    printf '%s\n' "$entry_id" | cliphist delete 2>/dev/null || return 1
-    rm -f "${PREVIEW_DIR}/${entry_id}.png" "${PREVIEW_DIR}/${entry_id}.jpg" 2>/dev/null || true
-}
+EVO="${HOME}/.local/bin/evo"
+BRIDGE="${HOME}/.local/bin/evo-clip-bridge"
 
 case "${1:-}" in
-watch) watch ;;
-stop-watch) stop_watch ;;
-list) list_entries "${2:-$LIMIT_DEFAULT}" ;;
-copy) copy_id "${2:-}" ;;
-preview) preview_file "${2:-}" ;;
-cache-previews) cache_previews "${2:-$LIMIT_DEFAULT}" ;;
-delete) delete_entry "${2:-}" ;;
-clear) clear_history ;;
+watch)
+    exec "$BRIDGE"
+    ;;
+stop-watch)
+    pkill -x evo-clip-bridge 2>/dev/null || true
+    ;;
+list)
+    exec "$EVO" clip list "${2:-30}"
+    ;;
+copy)
+    exec "$EVO" clip select "${2:-}"
+    ;;
+preview)
+    exec "$EVO" clip preview "${2:-}"
+    ;;
+cache-previews)
+    # Previews are stored directly on disk by evo-clip-bridge.
+    exit 0
+    ;;
+delete)
+    exec "$EVO" clip delete "${2:-}"
+    ;;
+clear)
+    exec "$EVO" clip clear
+    ;;
 *)
     echo "usage: evo-clipboard watch|stop-watch|list [n]|copy <id>|delete <id>|preview <id>|cache-previews [n]|clear" >&2
     exit 1

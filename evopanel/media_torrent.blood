@@ -32,16 +32,6 @@ priv struct TorrentSnapshotWire {
     torrents: Option<Vec<TorrentWire>> = .None,
 }
 
-priv fn torrent_status_label(status: str) -> str {
-    if status == "downloading" { return "Down" }
-    if status == "seeding" { return "Seed" }
-    if status == "queued" || status == "check_wait" || status == "seed_wait" { return "Queue" }
-    if status == "checking" { return "Check" }
-    if status == "stopped" { return "Paused" }
-    if status.len() > 0u64 { return status.clone() }
-    "Idle"
-}
-
 priv fn torrent_is_stopped(status: str) -> bool {
     status == "stopped"
 }
@@ -58,6 +48,9 @@ priv fn append_offline_queue(mut s: PanelState) {
 }
 
 priv fn format_torrent_sub(t: TorrentWire, err: str) -> str {
+    if err.len() > 0u64 {
+        return config.plain_text(err, 72u64)
+    }
     let parts: Vec<str> = []
     let seeders = t.seeders ?? 0
     let leechers = t.leechers ?? 0
@@ -92,9 +85,6 @@ priv fn format_torrent_sub(t: TorrentWire, err: str) -> str {
     let eta = t.eta ?? ""
     if down > 0 && eta.len() > 0u64 && eta != "—" {
         parts.push("ETA ${eta}")
-    }
-    if err.len() > 0u64 {
-        parts.push(config.plain_text(err, 36u64))
     }
     let out = ""
     for i in 0u64..parts.len() {
@@ -148,7 +138,6 @@ priv fn append_network_torrents(mut s: PanelState) needs { std.sys.Fs, std.sys.P
                 let pct_raw = (((t.progress ?? 0.0) * 100.0) + 0.5).to_i64()
                 let pct = if pct_raw < 0 { 0 } else if pct_raw > 100 { 100 } else { pct_raw }
                 let err = t.error ?? ""
-                let badge = if err.len() > 0u64 { "Error" } else { torrent_status_label(status) }
                 let tone = if err.len() > 0u64 {
                     TONE_URGENT
                 } else if status == "downloading" {
@@ -166,7 +155,7 @@ priv fn append_network_torrents(mut s: PanelState) needs { std.sys.Fs, std.sys.P
                     name,
                     tone,
                     "${pct}%",
-                    badge,
+                    "",
                     "torrent-toggle",
                     RowFlags { active: status == "downloading" || status == "seeding", dim: torrent_is_stopped(status) },
                 )
@@ -186,6 +175,112 @@ priv fn append_network_torrents(mut s: PanelState) needs { std.sys.Fs, std.sys.P
         "${n}"
     }
     s.sections.push(new_section("Queue", qsub, TONE_ORANGE, move rows))
+    apply_torrent_pending(mut s, true)
+}
+
+priv fn pending_verb(pending: str) -> str {
+    match try pending.find(":") {
+        .Ok(i) => slice_str(pending, 0u64, i),
+        .Err(std.NotFound { .. }) => "",
+    }
+}
+
+priv fn pending_id(pending: str) -> str {
+    match try pending.find(":") {
+        .Ok(i) => slice_str(pending, i + 1u64, pending.len()),
+        .Err(std.NotFound { .. }) => "",
+    }
+}
+
+priv fn sub_without_transfer(sub: str) -> str {
+    let out = ""
+    let cur = ""
+    let i = 0u64
+    while i < sub.len() {
+        if i + 3u64 <= sub.len() && slice_str(sub, i, i + 3u64) == " · " {
+            if cur.len() > 0u64 && !cur.starts_with("↓") && !cur.starts_with("↑") && !cur.starts_with("ETA ") {
+                if out.len() > 0u64 { out.push(" · ") }
+                out.push(cur)
+            }
+            cur = ""
+            i += 3u64
+        } else {
+            cur.push_byte(sub.byte(i))
+            i += 1u64
+        }
+    }
+    if cur.len() > 0u64 && !cur.starts_with("↓") && !cur.starts_with("↑") && !cur.starts_with("ETA ") {
+        if out.len() > 0u64 { out.push(" · ") }
+        out.push(cur)
+    }
+    out
+}
+
+priv fn apply_torrent_pending(mut s: PanelState, from_refresh: bool) {
+    if s.torrent_pending.len() == 0u64 { return }
+    let verb = pending_verb(s.torrent_pending)
+    let id = pending_id(s.torrent_pending)
+    if verb.len() == 0u64 || id.len() == 0u64 {
+        s.torrent_pending = ""
+        s.torrent_pending_left = 0
+        return
+    }
+    if from_refresh {
+        if s.torrent_pending_left <= 0 {
+            s.torrent_pending = ""
+            return
+        }
+        s.torrent_pending_left -= 1
+    }
+    let matched = false
+    let caught_up = false
+    for si in 0u64..s.sections.len() {
+        let sec = s.sections[si]
+        if sec.title != "Queue" { continue }
+        let kept: Vec<RowItem> = []
+        for ri in 0u64..sec.rows.len() {
+            let row = sec.rows[ri]
+            if row.action != "torrent-toggle" || row.key != id {
+                kept.push(row)
+                continue
+            }
+            matched = true
+            if verb == "rm" {
+                continue
+            }
+            if verb == "pause" {
+                if row.dim { caught_up = true }
+                row.dim = true
+                row.active = false
+                row.icon = "▶"
+                row.badge_tone = TONE_MUTED
+                row.sub = sub_without_transfer(row.sub)
+            } else if verb == "resume" {
+                if !row.dim { caught_up = true }
+                row.dim = false
+                row.active = true
+                row.icon = "↓"
+                row.badge_tone = TONE_GREEN
+            }
+            kept.push(row)
+        }
+        if verb == "rm" && !matched { caught_up = true }
+        sec.rows = kept
+        let active_n: i64 = 0
+        for rj in 0u64..sec.rows.len() {
+            if sec.rows[rj].action == "torrent-toggle" && !sec.rows[rj].dim { active_n += 1 }
+        }
+        if active_n > 0 {
+            sec.subtitle = "${active_n} active"
+        } else {
+            sec.subtitle = "${sec.rows.len()}"
+        }
+        s.sections[si] = sec
+    }
+    if from_refresh && caught_up {
+        s.torrent_pending = ""
+        s.torrent_pending_left = 0
+    }
 }
 
 priv fn torrent_selected_id(s: PanelState) -> str {
@@ -204,16 +299,19 @@ priv fn torrent_selected_stopped(s: PanelState) -> bool {
     }
 }
 
+priv fn run_torrent_verb(mut s: PanelState, id: str, verb: str) needs { std.sys.Process } {
+    if id.len() == 0u64 { return }
+    s.torrent_pending = "${verb}:${id}"
+    s.torrent_pending_left = 8
+    apply_torrent_pending(mut s, false)
+    proc.spawn_detached("${s.paths.home}/.local/bin/evotorrent", [verb.clone(), id.clone()])
+    s.status = if verb == "resume" { "Resumed #${id}" } else if verb == "pause" { "Paused #${id}" } else { "Cancelled #${id}" }
+}
+
 priv fn run_torrent_toggle(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
     let id = torrent_selected_id(s)
     if id.len() == 0u64 { return }
     let stopped = torrent_selected_stopped(s)
     let verb = if stopped { "resume" } else { "pause" }
-    let (ok, _, _) = capture_status("${s.paths.home}/.local/bin/evotorrent", [verb.clone(), id.clone()], 4096u64, 2000u64)
-    load_network(mut s)
-    s.status = if ok {
-        if stopped { "Resumed #${id}" } else { "Paused #${id}" }
-    } else {
-        "Could not ${verb} #${id}"
-    }
+    run_torrent_verb(mut s, id, verb)
 }

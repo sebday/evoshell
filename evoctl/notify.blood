@@ -1,0 +1,268 @@
+namespace evoctl
+
+priv struct NotifySpec {
+    app: str,
+    urgency: i64,
+    timeout_ms: i64,
+    glyph: str,
+    image: str,
+    exec_cmd: str,
+    headline: str,
+    body: str,
+    silent: bool,
+    probe: bool,
+    help: bool,
+    error: str,
+}
+
+priv fn notify_usage_text() -> str {
+    "usage: evo notify send [options] HEADLINE [BODY]\n\noptions:\n  -a, --app-name NAME   application name (default: evoshell)\n  -u, --urgency LEVEL   low|normal|critical (default: normal)\n  -t, --timeout MS      dismiss after milliseconds (default: from shell.json or 5000)\n  -g, --glyph GLYPH     nerd-font / unicode icon hint\n  -i, --image PATH      image path hint\n  --exec CMD            shell command to run on click\n  --silent              no-op success\n  --probe               check daemon reachability\n  -h, --help            show this help\n"
+}
+
+priv fn parse_urgency_level(raw: str) -> i64 {
+    let low = std.text.lower(raw.trim_view())
+    if low == "low" || low == "0" { return 0 }
+    if low == "critical" || low == "high" || low == "2" { return 2 }
+    1
+}
+
+priv fn parse_notify_args(args: Vec<str>) -> NotifySpec {
+    let spec = NotifySpec {
+        app: "evoshell",
+        urgency: 1,
+        timeout_ms: -1,
+        glyph: "",
+        image: "",
+        exec_cmd: "",
+        headline: "",
+        body: "",
+        silent: false,
+        probe: false,
+        help: false,
+        error: "",
+    }
+    let pos: Vec<str> = []
+    let end_opts = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if !end_opts {
+            if a == "--" {
+                end_opts = true
+                i += 1u64
+                continue
+            }
+            if a == "-h" || a == "--help" || (a == "help" && pos.len() == 0u64 && i == 0u64) {
+                spec.help = true
+                return spec
+            }
+            if a == "--probe" {
+                spec.probe = true
+                i += 1u64
+                continue
+            }
+            if a == "--silent" {
+                spec.silent = true
+                i += 1u64
+                continue
+            }
+            if a == "-e" || a == "--transient" {
+                i += 1u64
+                continue
+            }
+            if a == "-a" || a == "--app-name" {
+                if i + 1u64 >= args.len() {
+                    spec.error = "missing value for ${a}"
+                    return spec
+                }
+                spec.app = args[i + 1u64].clone()
+                i += 2u64
+                continue
+            }
+            if a == "-u" || a == "--urgency" {
+                if i + 1u64 >= args.len() {
+                    spec.error = "missing value for ${a}"
+                    return spec
+                }
+                spec.urgency = parse_urgency_level(args[i + 1u64])
+                i += 2u64
+                continue
+            }
+            if a == "-t" || a == "--timeout" {
+                if i + 1u64 >= args.len() {
+                    spec.error = "missing value for ${a}"
+                    return spec
+                }
+                spec.timeout_ms = try {
+                    std.num.parse_i64(args[i + 1u64].trim_view())?
+                } catch {
+                    std.Malformed { .. } => -1,
+                    std.Overflow { .. } => -1,
+                }
+                i += 2u64
+                continue
+            }
+            if a == "-g" || a == "--glyph" {
+                if i + 1u64 >= args.len() {
+                    spec.error = "missing value for ${a}"
+                    return spec
+                }
+                spec.glyph = args[i + 1u64].clone()
+                i += 2u64
+                continue
+            }
+            if a == "-i" || a == "--image" || a == "--icon" {
+                if i + 1u64 >= args.len() {
+                    spec.error = "missing value for ${a}"
+                    return spec
+                }
+                spec.image = args[i + 1u64].clone()
+                i += 2u64
+                continue
+            }
+            if a == "--exec" {
+                if i + 1u64 >= args.len() {
+                    spec.error = "missing value for ${a}"
+                    return spec
+                }
+                spec.exec_cmd = args[i + 1u64].clone()
+                i += 2u64
+                continue
+            }
+            if a == "-h" || a == "--hint" || a == "-c" || a == "--category" || a == "-r" || a == "--replace-id" {
+                i += if i + 1u64 < args.len() { 2u64 } else { 1u64 }
+                continue
+            }
+        }
+        pos.push(a.clone())
+        i += 1u64
+    }
+    if pos.len() > 0u64 {
+        spec.headline = pos[0u64].clone()
+    }
+    if pos.len() > 1u64 {
+        spec.body = pos[1u64].clone()
+    }
+    spec
+}
+
+priv fn read_default_notify_timeout(p: EvoPaths) -> i64 needs { std.sys.Fs } {
+    let paths = [
+        "${p.evoshell_config}/shell.json",
+        "${p.evoshell_root}/shell.json",
+    ]
+    for i in 0u64..paths.len() {
+        let raw_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(paths[i])?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if raw_opt is .Some(raw) {
+            let doc_opt: Option<std.json.Doc> = try {
+                .Some(std.json.Doc.parse(raw.trim_view())?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if doc_opt is .Some(doc) {
+                if doc.root().get("notifications") is .Some(notifs) {
+                    if notifs.get("durationMs") is .Some(dur) {
+                        let ms = dur.as_i64() ?? 0
+                        if ms > 0 { return ms }
+                    }
+                }
+            }
+        }
+    }
+    5000
+}
+
+priv fn encode_exec_argv(cmd: str) -> str {
+    let argv: Vec<str> = ["bash", "-c", cmd.clone()]
+    std.json.encode(argv)
+}
+
+priv fn build_notify_request(spec: NotifySpec, id: i64, default_timeout: i64) -> str {
+    let eff_timeout = if spec.timeout_ms > 0 { spec.timeout_ms } else { default_timeout }
+    let w = std.json.Writer.with_capacity(256u64 + spec.headline.len() + spec.body.len())
+    w.begin_object()
+    w.field_str("cmd", "notify")
+    w.field_i64("id", id)
+    w.field_str("app", spec.app)
+    w.field_str("summary", spec.headline)
+    w.field_str("body", spec.body)
+    if spec.glyph.len() > 0u64 {
+        w.field_str("glyph", spec.glyph)
+    }
+    if spec.image.len() > 0u64 {
+        w.field_str("image", spec.image)
+    }
+    w.field_i64("urgency", spec.urgency)
+    w.field_i64("timeout", eff_timeout)
+    if spec.exec_cmd.len() > 0u64 {
+        w.field_str("exec_argv", encode_exec_argv(spec.exec_cmd))
+    }
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+fn run_evo_notify(tail: Vec<str>, p: EvoPaths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if tail.len() == 0u64 || tail[0u64] == "-h" || tail[0u64] == "--help" || tail[0u64] == "help" {
+        write_out(notify_usage_text())
+        return 0u8
+    }
+    let sub = tail[0u64]
+    if sub != "send" {
+        write_err("evo notify: unknown command: ${sub}")
+        return 1u8
+    }
+    let ntail: Vec<str> = []
+    for i in 1u64..tail.len() {
+        ntail.push(tail[i].clone())
+    }
+    let spec = parse_notify_args(ntail)
+    if spec.help {
+        write_out(notify_usage_text())
+        return 0u8
+    }
+    if spec.error.len() > 0u64 {
+        write_err("evo notify send: ${spec.error}")
+        return 1u8
+    }
+    if spec.probe {
+        let (ok, _) = send_ipc_request(build_request("ping", "", ""), "evo notify")
+        return if ok { 0u8 } else { 1u8 }
+    }
+    if spec.silent {
+        return 0u8
+    }
+    if spec.headline.len() == 0u64 {
+        write_err(notify_usage_text())
+        return 1u8
+    }
+    let id = std.sys.Clock.wall().ns / 1_000_000
+    let default_ms = read_default_notify_timeout(p)
+    let req = build_notify_request(spec, id, default_ms)
+    let (ok, _) = send_ipc_request(req, "evo notify")
+    if ok { 0u8 } else { 1u8 }
+}
+
+test "parse_notify_args and build_notify_request" {
+    let s = parse_notify_args(["-a", "evosnap", "-u", "critical", "-t", "4000", "-g", "󰄀", "--exec", "echo hi", "Captured", "Saved PNG"])
+    assert s.app == "evosnap"
+    assert s.urgency == 2
+    assert s.timeout_ms == 4000
+    assert s.glyph == "󰄀"
+    assert s.exec_cmd == "echo hi"
+    assert s.headline == "Captured"
+    assert s.body == "Saved PNG"
+    let req = build_notify_request(s, 42, 5000)
+    assert req.contains("\"cmd\":\"notify\"")
+    assert req.contains("\"app\":\"evosnap\"")
+    assert req.contains("\"summary\":\"Captured\"")
+    assert req.contains("\"body\":\"Saved PNG\"")
+    assert req.contains("\"urgency\":2")
+    assert req.contains("\"timeout\":4000")
+    assert req.contains("exec_argv")
+}

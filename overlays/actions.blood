@@ -24,9 +24,9 @@ priv fn launch_desktop_app(app: DesktopApp) needs { std.sys.Process } {
     }
 }
 
-priv fn copy_to_clipboard(text: str) needs { std.sys.Process } {
+priv fn copy_to_clipboard(text: str, home: str) needs { std.sys.Process } {
     if text.len() == 0u64 { return }
-    proc.spawn_detached("wl-copy", ["-n", "--", text.clone()])
+    proc.spawn_detached("${home}/.local/bin/evo", ["clip", "copy", "-n", "--", text.clone()])
 }
 
 priv fn runtime_evoshell_dir(home: str) -> str needs { std.sys.Env } {
@@ -98,6 +98,7 @@ priv fn run_builtin_cmd(cmd_id: str, home: str) needs { std.sys.Process } {
 priv fn apply_msg(mut s: OverlayUiState, msg: Msg, dirs: OverlayDirs, now_ns: u64) needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Process } {
     let home = dirs.home
     let evoshell_root = dirs.evoshell_root
+    let state_dir = dirs.state_dir
     let config_dir = dirs.config_dir
     match msg {
         Msg.Dismiss => {
@@ -127,7 +128,7 @@ priv fn apply_msg(mut s: OverlayUiState, msg: Msg, dirs: OverlayDirs, now_ns: u6
                 s.clip_query = ""
                 s.clip_sel = 0u64
                 if tab == 0u8 {
-                    s.clip_items = load_clip_items_live(evoshell_root)
+                    s.clip_items = load_clip_items_live(state_dir)
                 } else {
                     if !s.emoji_loaded {
                         let raw = ((try { Option.Some(std.sys.Fs.read_text("${evoshell_root}/modules/clipboard-menu/emoji.json")?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")
@@ -142,14 +143,14 @@ priv fn apply_msg(mut s: OverlayUiState, msg: Msg, dirs: OverlayDirs, now_ns: u6
         Msg.ClipCopy { id } => {
             let _ = s.ctrl.dismiss(OV_NONE)
             s.ui_rev = s.ui_rev.wrapping_add(1u64)
-            proc.spawn_detached("${evoshell_root}/bin/evo-clipboard", ["copy", id.clone()])
+            proc.spawn_detached("${home}/.local/bin/evo", ["clip", "select", id.clone()])
             s.osd = osd_for_brief("copy", "Copied from clipboard", now_ns)
             let _ = s.ctrl.show_osd()
             s.osd_rev = s.osd_rev.wrapping_add(1u64)
         },
         Msg.ClipDelete { id } => {
-            let _ = capture_quick("${evoshell_root}/bin/evo-clipboard", ["delete", id.clone()], 512u64, 2000u64)
-            s.clip_items = load_clip_items_live(evoshell_root)
+            let _ = capture_quick("${home}/.local/bin/evo", ["clip", "delete", id.clone()], 512u64, 2000u64)
+            s.clip_items = load_clip_items_live(state_dir)
             let rem_n = filter_clip_indices(s.clip_items, s.clip_query).len()
             if rem_n == 0u64 {
                 s.clip_sel = 0u64
@@ -159,13 +160,13 @@ priv fn apply_msg(mut s: OverlayUiState, msg: Msg, dirs: OverlayDirs, now_ns: u6
             s.ui_rev = s.ui_rev.wrapping_add(1u64)
         },
         Msg.ClipClear => {
-            let _ = capture_quick("${evoshell_root}/bin/evo-clipboard", ["clear"], 512u64, 2000u64)
-            s.clip_items = load_clip_items_live(evoshell_root)
+            let _ = capture_quick("${home}/.local/bin/evo", ["clip", "clear"], 512u64, 2000u64)
+            s.clip_items = load_clip_items_live(state_dir)
             s.clip_sel = 0u64
             s.ui_rev = s.ui_rev.wrapping_add(1u64)
         },
         Msg.EmojiCopy { glyph } => {
-            copy_to_clipboard(glyph)
+            copy_to_clipboard(glyph, home)
             let _ = s.ctrl.dismiss(OV_NONE)
             s.osd = osd_for_brief("copy", "Copied ${glyph}", now_ns)
             let _ = s.ctrl.show_osd()
@@ -224,7 +225,7 @@ priv fn apply_msg(mut s: OverlayUiState, msg: Msg, dirs: OverlayDirs, now_ns: u6
                 s.runner_query = ""
                 s.ui_rev = s.ui_rev.wrapping_add(1u64)
                 if it.kind == "math" {
-                    copy_to_clipboard(it.exec_cmd)
+                    copy_to_clipboard(it.exec_cmd, home)
                     s.osd = osd_for_brief("calculator", "Copied ${it.exec_cmd}", now_ns)
                     let _ = s.ctrl.show_osd()
                     s.osd_rev = s.osd_rev.wrapping_add(1u64)
