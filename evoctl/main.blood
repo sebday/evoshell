@@ -358,6 +358,40 @@ priv fn evo_usage_text() -> str {
     "usage: evo <group> <command> [args...]\n\ngroups:\n  player    music library and playback\n  system    shell supervisor, lock, restart, power\n  ipc       evoshell IPC wrapper\n  notify    desktop notifications (send)\n  clip      Wayland clipboard & history (copy, paste, list, select, delete, clear)\n  looks     Hyprland looks toggles & opacity (get, toggle, set, reset, apply-saved)\n  media     media key routing (play-pause, next, prev)\n  record    focused window screen recorder (toggle, stop, keep)\n  clean     reclaim temp files, caches, clipboard, scrollback & idle chats [-f]\n"
 }
 
+priv fn request_bar_screenshot_direct(path: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    if !config.screenshot_path_ok(path) {
+        return (false, "{\"ok\":false,\"error\":\"bad_screenshot_path\"}\n")
+    }
+    let req_path = config.bar_shot_request_path()
+    let res_path = config.bar_shot_result_path()
+    if req_path.len() == 0u64 || res_path.len() == 0u64 {
+        return (false, "{\"ok\":false,\"error\":\"runtime_dir_missing\"}\n")
+    }
+    let _ = try { std.sys.Fs.remove(res_path)?; true } catch { std.sys.IoError { .. } => false }
+    let body = "bar\n${path}\n"
+    let bytes: [u8] = body
+    let wrote = try { std.sys.Fs.write_atomic(req_path, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        return (false, "{\"ok\":false,\"error\":\"bar_shot_request_failed\"}\n")
+    }
+    let deadline = std.sys.Clock.now() + 2_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        let raw = (try { Option.Some(std.sys.Fs.read_text(res_path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? ""
+        let line = raw.trim()
+        if line.len() > 0u64 {
+            let _ = try { std.sys.Fs.remove(res_path)?; true } catch { std.sys.IoError { .. } => false }
+            let _ = try { std.sys.Fs.remove(req_path)?; true } catch { std.sys.IoError { .. } => false }
+            if line == "ok" {
+                return (true, "{\"ok\":true,\"path\":\"${path}\",\"target\":\"bar\"}\n")
+            }
+            return (false, "{\"ok\":false,\"error\":\"${line}\"}\n")
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
+    }
+    let _ = try { std.sys.Fs.remove(req_path)?; true } catch { std.sys.IoError { .. } => false }
+    (false, "{\"ok\":false,\"error\":\"bar_shot_timeout\"}\n")
+}
+
 priv fn run_evo_ipc(args: Vec<str>, p: EvoPaths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio } {
     let target = if args.len() > 1u64 { args[1].clone() } else { "shell" }
     let method = if args.len() > 2u64 { args[2].clone() } else { "ping" }
@@ -443,6 +477,11 @@ priv fn run_evo_ipc(args: Vec<str>, p: EvoPaths) -> u8 needs { std.sys.Env, std.
                 return 1u8
             }
             let shot_target = if arg2.len() > 0u64 { arg2.clone() } else { "bar" }
+            if shot_target == "bar" {
+                let (ok, txt) = request_bar_screenshot_direct(arg1)
+                if txt.len() > 0u64 { write_out(txt) }
+                return if ok { 0u8 } else { 1u8 }
+            }
             let (ok, txt) = send_ipc_request(build_request("screenshot", arg1, shot_target), "evo ipc")
             if txt.len() > 0u64 { write_out(txt) }
             return if ok { 0u8 } else { 1u8 }

@@ -152,6 +152,7 @@ local EVOPANEL_POPOUT_SPECS = {
 	{ slug = "bluetooth", title = "Bluetooth", size = { TUI_POPOUT_W_40, 112 } },
 	{ slug = "display", title = "Displays", size = { TUI_POPOUT_W_40, 272 } },
 	{ slug = "audio", title = "Volume", size = { TUI_POPOUT_W_40, 172 } },
+	{ slug = "nowplaying", title = "Now Playing", size = { TUI_POPOUT_W_40, 480 } },
 	{ slug = "battery", title = "Battery", size = { TUI_POPOUT_W_40, 380 } },
 	{ slug = "btc", title = "BTC", size = { TUI_POPOUT_W_40, 440 } },
 	{ slug = "spcx", title = "SPCX", size = { TUI_POPOUT_W_40, 440 } },

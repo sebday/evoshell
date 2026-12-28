@@ -196,7 +196,6 @@ static DBusHandlerResult handle_message(DBusConnection *conn, DBusMessage *msg, 
         int urgency = 1;
         char glyph[64] = "";
         char image_path[512] = "";
-        char exec_argv[1024] = "";
 
         if (dbus_message_iter_init(msg, &it)) {
             if (dbus_message_iter_get_arg_type(&it) == DBUS_TYPE_STRING)
@@ -248,11 +247,8 @@ static DBusHandlerResult handle_message(DBusConnection *conn, DBusMessage *msg, 
                             const char *ip = "";
                             dbus_message_iter_get_basic(&var, &ip);
                             snprintf(image_path, sizeof(image_path), "%s", ip ? ip : "");
-                        } else if (strcmp(hk, "evoshell-exec-argv") == 0 && vt == DBUS_TYPE_STRING) {
-                            const char *ea = "";
-                            dbus_message_iter_get_basic(&var, &ea);
-                            snprintf(exec_argv, sizeof(exec_argv), "%s", ea ? ea : "");
                         }
+                        /* Security: never forward evoshell-exec-argv from untrusted session D-Bus clients. */
                     }
                     dbus_message_iter_next(&hints);
                 }
@@ -288,8 +284,6 @@ static DBusHandlerResult handle_message(DBusConnection *conn, DBusMessage *msg, 
         json_append_escaped(json, tail_cap, &pos, app_icon);
         json_append_str(json, sizeof(json), &pos, "\",\"image_path\":\"");
         json_append_escaped(json, tail_cap, &pos, image_path);
-        json_append_str(json, sizeof(json), &pos, "\",\"exec_argv\":\"");
-        json_append_escaped(json, tail_cap, &pos, exec_argv);
         json_append_str(json, sizeof(json), &pos, "\"}\n");
 
         send_ipc_line(json);

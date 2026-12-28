@@ -127,7 +127,7 @@ Use a 3-line vertical rhythm:
 ## 8. Verification Checklist (Required Before Finishing UI Changes)
 
 1. `blood check --all-errors && blood test && blood lint --no-color && blood lint --dead --no-color` — `0` findings, `0` dead, all purity, HIG, WCAG, and TUI layout audits green.
-2. **GPU windows**: capture live with `evo ipc shell screenshot /tmp/shot.png [bar|overlay|osd|notify]` and inspect the PNG.
+2. **GPU windows**: capture live with `evo ipc shell screenshot /tmp/shot.png [bar|osd|notify]` and inspect the PNG.
 3. **Full desktop / monitor**: capture with `evosnap -f -s -o /tmp/screen.png` (never `grim`).
 
 ---

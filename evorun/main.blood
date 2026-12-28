@@ -177,21 +177,79 @@ priv fn queue_live_theme_swap(
     }
 }
 
+priv fn spawn_evotheme_child(home: str, theme_name: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = std.sys.command("${home}/.local/bin/evotheme")
+    std.sys.arg(mut cmd, theme_name)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    try {
+        .Some(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn poll_theme_child(move child_opt: Option<std.sys.IoChild>) -> (bool, Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move child_opt {
+        .None => (true, .None),
+        .Some(child) => {
+            let done = try {
+                std.sys.IoChild.try_wait(mut child)?.is_some()
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            if done {
+                let _ = try { std.sys.IoChild.close(move child)?; true } catch { std.sys.IoError { .. } => false }
+                (true, .None)
+            } else {
+                (false, .Some(move child))
+            }
+        },
+    }
+}
+
+priv fn wait_theme_child(move child_opt: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move child_opt {
+        .None => {},
+        .Some(child) => {
+            let _ = try {
+                let _ = std.sys.IoChild.wait(move child)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+    }
+}
+
 priv fn flush_live_theme_swap(
     s: RunnerState,
     mut last_applied: str,
     mut pending_theme: str,
     mut pending_due: u64,
+    move theme_child: Option<std.sys.IoChild>,
     now_ns: u64,
-) -> bool needs { std.sys.Process } {
-    if pending_theme.len() == 0u64 || now_ns < pending_due { return false }
+) -> (bool, Option<std.sys.IoChild>) needs { std.sys.Process } {
+    let (idle, next_child) = poll_theme_child(move theme_child)
+    if !idle {
+        if pending_theme.len() > 0u64 && pending_due <= now_ns {
+            pending_due = now_ns + 25_000_000u64
+        }
+        return (false, move next_child)
+    }
+    if pending_theme.len() == 0u64 || now_ns < pending_due { return (false, move next_child) }
     let target = pending_theme.clone()
     pending_theme = ""
     pending_due = 0u64
-    if target == last_applied { return false }
+    if target == last_applied { return (false, move next_child) }
     last_applied = target.clone()
-    proc.spawn_detached("${s.paths.home}/.local/bin/evotheme", [target])
-    true
+    wait_theme_child(move next_child)
+    (true, spawn_evotheme_child(s.paths.home, target))
 }
 
 priv fn revert_preview_theme(
@@ -200,10 +258,12 @@ priv fn revert_preview_theme(
     mut last_applied: str,
     mut pending_theme: str,
     mut pending_due: u64,
+    move theme_child: Option<std.sys.IoChild>,
     committed: bool,
 ) needs { std.sys.Process } {
     pending_theme = ""
     pending_due = 0u64
+    wait_theme_child(move theme_child)
     if !committed && orig_theme.len() > 0u64 && last_applied.len() > 0u64 && last_applied != orig_theme {
         last_applied = orig_theme.clone()
         proc.spawn_detached("${s.paths.home}/.local/bin/evotheme", [orig_theme.clone()])
@@ -270,10 +330,13 @@ priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
     let theme_committed = false
     let pending_theme = ""
     let pending_theme_due: u64 = 0u64
+    let theme_child: Option<std.sys.IoChild> = .None
 
     while running {
         let frame_now = host.now()
-        if flush_live_theme_swap(state, mut last_applied_theme, mut pending_theme, mut pending_theme_due, frame_now) {
+        let (flushed_f, next_tc_f) = flush_live_theme_swap(state, mut last_applied_theme, mut pending_theme, mut pending_theme_due, move theme_child, frame_now)
+        theme_child = move next_tc_f
+        if flushed_f {
             rt.mark_dirty()
         }
         if rt.is_dirty() || !painted_once {
@@ -326,7 +389,9 @@ priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
         if ready == -std.os.EINTR { continue }
         if ready < 0 { break }
         let wake_now = host.now()
-        if flush_live_theme_swap(state, mut last_applied_theme, mut pending_theme, mut pending_theme_due, wake_now) {
+        let (flushed_w, next_tc_w) = flush_live_theme_swap(state, mut last_applied_theme, mut pending_theme, mut pending_theme_due, move theme_child, wake_now)
+        theme_child = move next_tc_w
+        if flushed_w {
             rt.mark_dirty()
         }
 
@@ -385,8 +450,19 @@ priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
                         if kind == terminal.KEY_RELEASE { continue }
                         let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
                         let has_alt = (mods & terminal.MOD_ALT) != 0u8
-                        if code == terminal.KEY_ESCAPE || (has_ctrl && (code == 99u32 || code == 67u32)) {
+                        if has_ctrl && (code == 99u32 || code == 67u32) {
                             running = false
+                        } else if code == terminal.KEY_ESCAPE {
+                            if state.query.len() > 0u64 {
+                                state.query = ""
+                                state.sel = 0u64
+                                state.scroll = 0u64
+                                recompute_state(mut state)
+                                queue_live_theme_swap(state, last_applied_theme, mut pending_theme, mut pending_theme_due, wake_now)
+                                rt.mark_dirty()
+                            } else {
+                                running = false
+                            }
                         } else if code == terminal.KEY_ENTER {
                             let (eeff, _) = effective_mode_and_filter(state)
                             if eeff == RunnerMode.Themes && state.sel < state.theme_idxs.len() {
@@ -395,6 +471,8 @@ priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
                                 orig_theme = chosen.clone()
                                 pending_theme = ""
                                 pending_theme_due = 0u64
+                                wait_theme_child(move theme_child)
+                                theme_child = .None
                                 if chosen != last_applied_theme {
                                     last_applied_theme = chosen.clone()
                                     let _ = activate_selected(mut state)
@@ -409,7 +487,8 @@ priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
                                 }
                             }
                         } else if code == terminal.KEY_TAB && !has_ctrl && !has_alt {
-                            revert_preview_theme(state, orig_theme, mut last_applied_theme, mut pending_theme, mut pending_theme_due, theme_committed)
+                            revert_preview_theme(state, orig_theme, mut last_applied_theme, mut pending_theme, mut pending_theme_due, move theme_child, theme_committed)
+                            theme_child = .None
                             let _ = apply_ui_msg(mut state, Msg.CycleMode, rt.rows)
                             ensure_mode_data(mut state)
                             if state.mode == RunnerMode.Themes {
@@ -512,6 +591,8 @@ priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
                                             orig_theme = chosen.clone()
                                             pending_theme = ""
                                             pending_theme_due = 0u64
+                                            wait_theme_child(move theme_child)
+                                            theme_child = .None
                                             if chosen != last_applied_theme {
                                                 last_applied_theme = chosen.clone()
                                                 let _ = activate_selected(mut state)
@@ -547,7 +628,7 @@ priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
         }
     }
 
-    revert_preview_theme(state, orig_theme, mut last_applied_theme, mut pending_theme, mut pending_theme_due, theme_committed)
+    revert_preview_theme(state, orig_theme, mut last_applied_theme, mut pending_theme, mut pending_theme_due, move theme_child, theme_committed)
     if state.kitty_ok {
         write_raw_host(mut host, kitty_clear_all())
     }

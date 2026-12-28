@@ -81,9 +81,103 @@ pub fn open_url(url: str) needs { std.sys.Process } {
     }
 }
 
-pub fn unix_line_rpc(sock_path: str, payload: str) -> str needs { std.sys.Process } {
-    let script = "import socket,sys\ns=socket.socket(socket.AF_UNIX)\ns.settimeout(1.5)\ntry:\n s.connect(sys.argv[1])\n s.sendall(sys.argv[2].encode())\n data=b''\n while not data.endswith(b'\\n') and len(data)<16384:\n  chunk=s.recv(4096)\n  if not chunk: break\n  data+=chunk\n sys.stdout.write(data.decode())\nexcept Exception:\n pass\n"
-    capture("/usr/bin/python3", ["-c", script, sock_path.clone(), payload.clone()], 16384u64, 2000u64)
+priv fn unix_send_all(fd: std.os.Fd, payload: str, timeout_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let tx = std.bytes.Bytes.with_capacity(payload.len())
+    tx.push_str(payload)
+    let sent: u64 = 0u64
+    let poller_opt: Option<std.sys.Poller> = try { Option.Some(std.sys.Poll.open()?) } catch { std.sys.IoError { .. } => .None }
+    let poller = match move poller_opt { .Some(p) => move p, .None => return false }
+    defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
+    let reg_ok = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg_ok { return false }
+    let pevs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let deadline = std.sys.Clock.now().wrapping_add(timeout_ns)
+    while sent < tx.len() {
+        let step: i64 = try {
+            std.sys.Net.send_from(fd, tx, sent)?.to_i64()
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .WouldBlock => -1,
+                .Other { code } => if code == std.os.EINTR { -1 } else { -2 },
+                _ => -2,
+            },
+        }
+        if step == -2 { return false }
+        if step > 0 {
+            sent += step.to_u64()
+            continue
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return false }
+        pevs.clear()
+        let got = try { std.sys.Poll.wait(mut poller, mut pevs, .Some(deadline - now))? } catch { std.sys.IoError { .. } => return false }
+        if got == 0u64 { return false }
+    }
+    true
+}
+
+priv fn unix_read_line_bounded(fd: std.os.Fd, max_bytes: u64, timeout_ns: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let poller_opt: Option<std.sys.Poller> = try { Option.Some(std.sys.Poll.open()?) } catch { std.sys.IoError { .. } => .None }
+    let poller = match move poller_opt { .Some(p) => move p, .None => return "" }
+    defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
+    let reg_ok = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg_ok { return "" }
+    let init_cap = if max_bytes < 4096u64 { max_bytes } else { 4096u64 }
+    let out = std.bytes.Bytes.with_capacity(init_cap)
+    let pevs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let deadline = std.sys.Clock.now().wrapping_add(timeout_ns)
+    while out.len() < max_bytes {
+        let prev_len = out.len()
+        let rem = max_bytes - prev_len
+        let step: i64 = try {
+            std.sys.Net.recv_upto(fd, mut out, rem)?.to_i64()
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .WouldBlock => -1,
+                .Other { code } => if code == std.os.EINTR { -1 } else { -2 },
+                _ => -2,
+            },
+        }
+        if step == 0 || step == -2 { break }
+        if step > 0 {
+            let cur_len = out.len()
+            let nl = std.bytes.find_byte(out.view_of(), prev_len, cur_len, 10u8)
+            if nl < cur_len {
+                out.truncate(nl + 1u64)
+                break
+            }
+            continue
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        pevs.clear()
+        let got = try { std.sys.Poll.wait(mut poller, mut pevs, .Some(deadline - now))? } catch { std.sys.IoError { .. } => break }
+        if got == 0u64 { break }
+    }
+    let safe_len = std.bytes.utf8_safe_prefix_len(out.view_of(), out.len())
+    out.truncate(safe_len)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn unix_line_rpc(sock_path: str, payload: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if sock_path.len() == 0u64 { return "" }
+    let fd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Unix.connect(sock_path)?) } catch { std.sys.IoError { .. } => .None }
+    let fd = match move fd_opt { .Some(f) => move f, .None => return "" }
+    defer std.sys.Net.close_quiet(move fd)
+    let nb_ok = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+    if !nb_ok { return "" }
+    if !unix_send_all(fd, payload, 1_500_000_000u64) { return "" }
+    unix_read_line_bounded(fd, 16384u64, 1_500_000_000u64)
 }
 
 // ---- Shared Numeric & Formatting Helpers ----
@@ -344,7 +438,7 @@ pub fn reload_theme(mut s: PanelState) -> bool needs { std.sys.Fs } {
 
 // ---- Master Domain Data Dispatchers ----
 
-pub fn refresh_panel(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+pub fn refresh_panel(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
     s.refreshing = true
     if is_system_panel(s.panel) {
         refresh_system_panel(mut s)
@@ -359,7 +453,7 @@ pub fn refresh_panel(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, std.sys
     s.refreshing = false
 }
 
-pub fn activate_selected(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+pub fn activate_selected(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
     if is_system_panel(s.panel) {
         activate_system_row(mut s)
     } else if is_media_panel(s.panel) {
@@ -370,7 +464,7 @@ pub fn activate_selected(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, std
     clamp_selected(mut s)
 }
 
-pub fn run_panel_action(mut s: PanelState, id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+pub fn run_panel_action(mut s: PanelState, id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
     if is_system_panel(s.panel) {
         run_system_action(mut s, id)
     } else if is_media_panel(s.panel) {
@@ -381,7 +475,7 @@ pub fn run_panel_action(mut s: PanelState, id: str) needs { std.sys.Fs, std.sys.
     clamp_selected(mut s)
 }
 
-pub fn handle_panel_hotkey(mut s: PanelState, code: u32) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+pub fn handle_panel_hotkey(mut s: PanelState, code: u32) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
     // Check declared ActionChip hotkeys first
     for i in 0u64..s.actions.len() {
         let chip = s.actions[i]
@@ -422,7 +516,7 @@ pub fn handle_panel_back(mut s: PanelState) -> bool needs { std.sys.Fs, std.sys.
     handled
 }
 
-pub fn handle_panel_adjust(mut s: PanelState, delta: i64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+pub fn handle_panel_adjust(mut s: PanelState, delta: i64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
     if is_system_panel(s.panel) {
         system_adjust(mut s, delta)
     } else if is_media_panel(s.panel) {
@@ -432,7 +526,7 @@ pub fn handle_panel_adjust(mut s: PanelState, delta: i64) needs { std.sys.Fs, st
     }
 }
 
-pub fn handle_panel_set_meter(mut s: PanelState, pct: i64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+pub fn handle_panel_set_meter(mut s: PanelState, pct: i64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
     if is_system_panel(s.panel) {
         system_set_meter(mut s, pct)
     } else if is_media_panel(s.panel) {
@@ -442,7 +536,7 @@ pub fn handle_panel_set_meter(mut s: PanelState, pct: i64) needs { std.sys.Fs, s
     }
 }
 
-pub fn handle_panel_toggle_mute(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+pub fn handle_panel_toggle_mute(mut s: PanelState) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
     if is_system_panel(s.panel) {
         system_toggle_mute(mut s)
     } else if is_media_panel(s.panel) {
