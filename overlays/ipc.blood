@@ -1,7 +1,8 @@
 namespace overlays
 
+// IPC server, screenshot routing, polkit prompt file dispatch, and theme/config reload for evodesk.
 
-priv fn screenshot_overlay_headless(path: str, s: OverlayUiState, w: f32, h: f32, target: str) -> bool needs { ui.WindowHost, std.sys.Env, std.sys.Fs } {
+priv fn screenshot_surface_headless(path: str, s: OverlayUiState, w: f32, h: f32, target: str) -> bool needs { ui.WindowHost, std.sys.Env, std.sys.Fs } {
     if w < 1.0 || h < 1.0 { return false }
     let win = ui.Window.open(w, h, "evo-shot", .Dark, ui.SurfaceMode.Headless {})
     if !win.is_open() { return false }
@@ -9,16 +10,8 @@ priv fn screenshot_overlay_headless(path: str, s: OverlayUiState, w: f32, h: f32
     let sc = ui.Scene.open<Msg>(4096u64, w, h)
     let kind = if target == "osd" {
         sc.step_host_with(s, mut win, draw_osd)
-    } else if target == "notify" {
-        sc.step_host_with(s, mut win, draw_notifications)
-    } else if s.ctrl.active == OverlayKind.Power {
-        sc.step_host_with(s, mut win, draw_power)
-    } else if s.ctrl.active == OverlayKind.Clipboard {
-        sc.step_host_with(s, mut win, draw_clipboard)
-    } else if s.ctrl.active == OverlayKind.Runner {
-        sc.step_host_with(s, mut win, draw_runner)
     } else {
-        sc.step_host_with(s, mut win, draw_menu)
+        sc.step_host_with(s, mut win, draw_notifications)
     }
     let _ = ui.Window.present(mut win, mut sc, kind, false)
     let ok = ui.Window.screenshot(win, path)
@@ -30,7 +23,7 @@ priv fn screenshot_window(win: ui.Window, path: str, target: str, s: OverlayUiSt
     if !win.is_open() {
         return "{\"ok\":false,\"error\":\"${target}_closed\"}\n"
     }
-    if ui.Window.screenshot(win, path) || screenshot_overlay_headless(path, s, w, h, target) {
+    if ui.Window.screenshot(win, path) || screenshot_surface_headless(path, s, w, h, target) {
         return "{\"ok\":true,\"path\":\"${path}\",\"target\":\"${target}\"}\n"
     }
     "{\"ok\":false,\"error\":\"screenshot_failed\"}\n"
@@ -70,12 +63,9 @@ priv fn request_bar_screenshot(path: str, target: str) -> str needs { std.sys.Fs
 priv fn handle_screenshot(
     path: str,
     target_in: str,
-    ov_win: ui.Window,
     osd_win: ui.Window,
     notif_win: ui.Window,
     s: OverlayUiState,
-    ov_w: f32,
-    ov_h: f32,
     osd_w: f32,
     osd_h: f32,
     notif_w: f32,
@@ -85,9 +75,6 @@ priv fn handle_screenshot(
         return "{\"ok\":false,\"error\":\"bad_screenshot_path\"}\n"
     }
     let target = if target_in.len() == 0u64 { "bar" } else { target_in.clone() }
-    if target == "overlay" || target == "ov" {
-        return screenshot_window(ov_win, path, "overlay", s, ov_w, ov_h)
-    }
     if target == "osd" {
         return screenshot_window(osd_win, path, "osd", s, osd_w, osd_h)
     }
@@ -132,16 +119,58 @@ priv fn remove_polkit_prompt_file() needs { std.sys.Env, std.sys.Fs } {
     let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
 }
 
+priv fn apply_notif_msg(mut s: OverlayUiState, msg: Msg) needs { std.sys.Process } {
+    match msg {
+        Msg.NotifClick { id } => {
+            let run_prog = ""
+            let run_args: Vec<str> = []
+            for ni in 0u64..s.notifs.items.len() {
+                if s.notifs.items[ni].id == id && s.notifs.items[ni].exec_argv.len() > 0u64 {
+                    run_prog = s.notifs.items[ni].exec_argv[0].clone()
+                    for ai in 1u64..s.notifs.items[ni].exec_argv.len() {
+                        run_args.push(s.notifs.items[ni].exec_argv[ai].clone())
+                    }
+                    break
+                }
+            }
+            let _ = s.notifs.dismiss(id)
+            if run_prog.len() > 0u64 {
+                proc.spawn_detached(run_prog, run_args)
+            }
+        },
+        Msg.NotifRightClick { id } => {
+            let run_prog = ""
+            let run_args: Vec<str> = []
+            for ni in 0u64..s.notifs.items.len() {
+                if s.notifs.items[ni].id == id {
+                    let it = s.notifs.items[ni]
+                    if it.right_exec_argv.len() > 0u64 {
+                        run_prog = it.right_exec_argv[0].clone()
+                        for ai in 1u64..it.right_exec_argv.len() {
+                            run_args.push(it.right_exec_argv[ai].clone())
+                        }
+                    } else if it.image.len() > 0u64 {
+                        run_prog = "/usr/bin/photocraft"
+                        run_args.push(it.image.clone())
+                    }
+                    break
+                }
+            }
+            let _ = s.notifs.dismiss(id)
+            if run_prog.len() > 0u64 {
+                proc.spawn_detached(run_prog, run_args)
+            }
+        },
+    }
+}
+
 priv fn handle_ipc_clients(
     listen_fd: i32,
     mut s: OverlayUiState,
     dirs: OverlayDirs,
     now_ns: u64,
-    ov_win: ui.Window,
     osd_win: ui.Window,
     notif_win: ui.Window,
-    ov_w: f32,
-    ov_h: f32,
     osd_w: f32,
     osd_h: f32,
     notif_w: f32,
@@ -174,42 +203,8 @@ priv fn handle_ipc_clients(
         let reply = match parse_ipc_cmd(line) {
             IpcRequest.Ping => "{\"ok\":true,\"pong\":true}\n",
             IpcRequest.Status => {
-                let ov = overlay_name(s.ctrl.active)
                 let osd_s = if s.ctrl.osd_visible { "true" } else { "false" }
-                "{\"ok\":true,\"overlay\":\"${ov}\",\"osd\":${osd_s}}\n"
-            },
-            IpcRequest.Toggle { panel, payload } => {
-                let id = overlay_id_from_name(panel)
-                if is_supported_overlay(id) {
-                    let (mn, mw, mh) = focused_monitor_info()
-                    s.mon_name = mn
-                    s.mon_w = mw
-                    s.mon_h = mh
-                    let eff_payload = resolve_panel_payload(panel, payload)
-                    if id == OverlayKind.Runner && s.ctrl.active == OverlayKind.Runner {
-                        let want_tab = requested_runner_tab(panel, payload)
-                        if want_tab != s.runner_tab {
-                            s.runner_query = if want_tab == 1u8 { "theme " } else if want_tab == 2u8 { "wall " } else { "" }
-                            sync_runner_query_state(mut s, dirs)
-                            "{\"ok\":true,\"overlay\":\"${overlay_name(s.ctrl.active)}\"}\n"
-                        } else {
-                            if s.ctrl.toggle(id) {
-                                s.ui_rev = s.ui_rev.wrapping_add(1u64)
-                            }
-                            "{\"ok\":true,\"overlay\":\"${overlay_name(s.ctrl.active)}\"}\n"
-                        }
-                    } else {
-                        if s.ctrl.toggle(id) {
-                            if s.ctrl.active != OverlayKind.None {
-                                prepare_overlay_open(mut s, s.ctrl.active, eff_payload, dirs)
-                            }
-                            s.ui_rev = s.ui_rev.wrapping_add(1u64)
-                        }
-                        "{\"ok\":true,\"overlay\":\"${overlay_name(s.ctrl.active)}\"}\n"
-                    }
-                } else {
-                    "{\"ok\":false,\"error\":\"unsupported_panel\"}\n"
-                }
+                "{\"ok\":true,\"overlay\":\"none\",\"osd\":${osd_s}}\n"
             },
             IpcRequest.Summon { panel, payload } => {
                 if panel == "evo.osd" || panel == "osd" {
@@ -220,36 +215,16 @@ priv fn handle_ipc_clients(
                     s.osd_rev = s.osd_rev.wrapping_add(1u64)
                     "{\"ok\":true,\"osd\":true}\n"
                 } else {
-                    let id = overlay_id_from_name(panel)
-                    if is_supported_overlay(id) {
-                        let (mn, mw, mh) = focused_monitor_info()
-                        s.mon_name = mn; s.mon_w = mw; s.mon_h = mh
-                        if s.ctrl.summon(id) {
-                            let eff_payload = resolve_panel_payload(panel, payload)
-                            prepare_overlay_open(mut s, id, eff_payload, dirs)
-                            s.ui_rev = s.ui_rev.wrapping_add(1u64)
-                        }
-                        "{\"ok\":true,\"overlay\":\"${overlay_name(s.ctrl.active)}\"}\n"
-                    } else {
-                        "{\"ok\":false,\"error\":\"unsupported_panel\"}\n"
-                    }
+                    "{\"ok\":false,\"error\":\"unsupported_panel\"}\n"
                 }
             },
             IpcRequest.Hide { panel } => {
-                if panel == "evo.osd" || panel == "osd" {
+                if panel == "evo.osd" || panel == "osd" || panel.len() == 0u64 {
                     let _ = s.ctrl.hide_osd()
                     s.osd_rev = s.osd_rev.wrapping_add(1u64)
-                    "{\"ok\":true,\"overlay\":\"${overlay_name(s.ctrl.active)}\"}\n"
+                    "{\"ok\":true,\"osd\":false}\n"
                 } else {
-                    let id = if panel.len() == 0u64 { OverlayKind.None } else { overlay_id_from_name(panel) }
-                    if panel.len() > 0u64 && id == OverlayKind.None {
-                        "{\"ok\":false,\"error\":\"unsupported_panel\"}\n"
-                    } else {
-                        if s.ctrl.dismiss(id) {
-                            s.ui_rev = s.ui_rev.wrapping_add(1u64)
-                        }
-                        "{\"ok\":true,\"overlay\":\"${overlay_name(s.ctrl.active)}\"}\n"
-                    }
+                    "{\"ok\":false,\"error\":\"unsupported_panel\"}\n"
                 }
             },
             IpcRequest.Osd { payload } => {
@@ -356,18 +331,16 @@ priv fn handle_ipc_clients(
                 remove_polkit_prompt_file()
                 cancel_polkit_if_active(mut s, home)
                 let _ = s.ctrl.engage_lock()
-                s.ui_rev = s.ui_rev.wrapping_add(1u64)
                 s.osd_rev = s.osd_rev.wrapping_add(1u64)
                 s.notifs.rev = s.notifs.rev.wrapping_add(1u64)
                 "{\"ok\":true,\"locked\":true}\n"
             },
             IpcRequest.LockRelease => {
                 let _ = s.ctrl.release_lock()
-                s.ui_rev = s.ui_rev.wrapping_add(1u64)
                 s.notifs.rev = s.notifs.rev.wrapping_add(1u64)
                 "{\"ok\":true,\"locked\":false}\n"
             },
-            IpcRequest.Screenshot { path, target } => handle_screenshot(path, target, ov_win, osd_win, notif_win, s, ov_w, ov_h, osd_w, osd_h, notif_w, notif_h),
+            IpcRequest.Screenshot { path, target } => handle_screenshot(path, target, osd_win, notif_win, s, osd_w, osd_h, notif_w, notif_h),
             IpcRequest.Shutdown => {
                 remove_polkit_prompt_file()
                 cancel_polkit_if_active(mut s, home)
@@ -386,14 +359,13 @@ priv fn reload_on_inotify(
     mut cur_theme_wd: i32,
     mut s: OverlayUiState,
     dirs: OverlayDirs,
-) needs { sys.Host, std.sys.Fs, std.sys.Process } {
+) needs { sys.Host, std.sys.Fs } {
     let home = dirs.home
     let theme_dir = dirs.theme_dir
     let state_dir = dirs.state_dir
     let config_dir = dirs.config_dir
     let evoshell_root = dirs.evoshell_root
     let _ = theme_watcher.drain()
-    // Re-attach watch if ~/.themes/current symlink target changed (unwatching previous wd to avoid leaks)
     let new_target = ((try { Option.Some(std.sys.Fs.read_link(theme_dir)?) } catch { std.sys.IoError { .. } => .None }) ?? "")
     if new_target.len() > 0u64 && new_target != cur_theme_target {
         cur_theme_target = new_target
@@ -412,16 +384,13 @@ priv fn reload_on_inotify(
     s.notif_output = next_no
     s.notif_pos = next_np
     s.notif_align = next_na
-    refresh_dock_apps(mut s, home, config_dir, evoshell_root)
     let next_wp = resolve_wallpaper_path(home, state_dir)
     if next_wp != s.wallpaper_path {
         s.wallpaper_path = next_wp
         s.wallpaper_rev = s.wallpaper_rev.wrapping_add(1u64)
-        s.menu_wallpapers.clear()
     } else if s.pal.bg != prev_bg && s.wallpaper_path.len() == 0u64 {
         s.wallpaper_rev = s.wallpaper_rev.wrapping_add(1u64)
     }
-    s.ui_rev = s.ui_rev.wrapping_add(1u64)
     s.osd_rev = s.osd_rev.wrapping_add(1u64)
     s.notifs.rev = s.notifs.rev.wrapping_add(1u64)
 }
@@ -433,7 +402,6 @@ priv fn compute_idle_wait_ms(now_ns: u64, osd_open: bool, osd_deadline_ns: u64, 
         if rem_ms < min_ms { min_ms = rem_ms }
     }
     if notif_open {
-        // Keep notification click polling responsive while still respecting exact deadlines
         if 80u64 < min_ms { min_ms = 80u64 }
         for i in 0u64..notifs.items.len() {
             let dl = notifs.items[i].deadline_ns
@@ -445,4 +413,3 @@ priv fn compute_idle_wait_ms(now_ns: u64, osd_open: bool, osd_deadline_ns: u64, 
     }
     if min_ms < 16u64 { 16u64 } else { min_ms }
 }
-

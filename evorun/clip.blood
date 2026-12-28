@@ -1,0 +1,303 @@
+namespace evorun
+
+// Clipboard history & Emoji data loaders, parsers, filters, and preview line-wrapping for evorun.
+
+pub struct ClipItem {
+    pub id: str,
+    pub preview: str,
+    pub raw_text: str,
+    pub is_image: bool,
+    pub image_dims: str,
+    pub image_path: str,
+}
+
+pub struct EmojiItem {
+    pub glyph: str,
+    pub name: str,
+    pub keywords: str,
+}
+
+pub fn parse_clip_image_meta(text: str) -> (bool, str, str, str) {
+    // Matches evo-clip-bridge format: "[[ binary data 22 KiB png 292x218 ]]"
+    let lo = ascii_lower(text)
+    if !lo.contains("binary data") {
+        return (false, "", "", "")
+    }
+    let ext = if lo.contains(" png ") {
+        "png"
+    } else if lo.contains(" jpeg ") || lo.contains(" jpg ") {
+        "jpg"
+    } else {
+        return (false, "", "", "")
+    }
+    let dims = ""
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            let start = i
+            while i < text.len() && text.byte(i) >= 48u8 && text.byte(i) <= 57u8 { i += 1u64 }
+            if i < text.len() && (text.byte(i) == 120u8 || text.byte(i) == 88u8) {
+                let x_pos = i
+                i += 1u64
+                let h_start = i
+                while i < text.len() && text.byte(i) >= 48u8 && text.byte(i) <= 57u8 { i += 1u64 }
+                if i > h_start {
+                    let w_v: view str = text[start..x_pos]
+                    let h_v: view str = text[h_start..i]
+                    dims = "${w_v}×${h_v}"
+                }
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    let label = if dims.len() > 0u64 { "Image ${dims}" } else { "Image (${ext})" }
+    (true, ext, dims, label)
+}
+
+pub fn parse_clip_index(raw: str, items_dir: str) -> Vec<ClipItem> {
+    let out: Vec<ClipItem> = []
+    for line in raw.lines() {
+        if line.trim_view().len() == 0u64 { continue }
+        let t1 = try { line.find("\t")? } catch { std.NotFound { .. } => continue }
+        let id_v: view str = line[0u64..t1]
+        let id = id_v.trim()
+        if id.len() == 0u64 { continue }
+        let rest_v: view str = line[(t1 + 1u64)..line.len()]
+        let rest = rest_v.trim()
+        let (is_img, ext, dims, img_label) = parse_clip_image_meta(rest)
+        let img_path = if is_img && items_dir.len() > 0u64 {
+            "${items_dir}/${id}.${ext}"
+        } else {
+            ""
+        }
+        let preview = if is_img { img_label } else { config.plain_text(rest, 140u64) }
+        out.push(ClipItem {
+            id,
+            preview,
+            raw_text: rest,
+            is_image: is_img,
+            image_dims: dims,
+            image_path: img_path,
+        })
+    }
+    out
+}
+
+pub fn load_clip_items(state_dir: str) -> Vec<ClipItem> needs { std.sys.Fs } {
+    if state_dir.len() == 0u64 { return [] }
+    let clip_dir = "${state_dir}/clipboard"
+    let items_dir = "${clip_dir}/items"
+    let idx_raw = read_text_opt("${clip_dir}/index.tsv") ?? ""
+    if idx_raw.len() == 0u64 { return [] }
+    let items = parse_clip_index(idx_raw, items_dir)
+    for i in 0u64..items.len() {
+        if !items[i].is_image {
+            let txt_path = "${items_dir}/${items[i].id}.txt"
+            let full_opt: Option<str> = try { .Some(std.sys.Fs.read_text(txt_path)?) } catch {
+                std.sys.IoError { .. } => .None,
+                std.Malformed { .. } => .None,
+            }
+            if full_opt is .Some(full) && full.len() > 0u64 {
+                let cap: u64 = 2048u64
+                if full.len() > cap {
+                    let cut = std.text.floor_char_boundary(full, cap)
+                    let sv: view str = full[0u64..cut]
+                    items[i].raw_text = sv.to_owned()
+                } else {
+                    items[i].raw_text = full
+                }
+            }
+        }
+    }
+    items
+}
+
+pub fn filter_clip_indices(items: Vec<ClipItem>, query: str) -> Vec<u64> {
+    let q = ascii_lower(query.trim())
+    let out: Vec<u64> = []
+    for i in 0u64..items.len() {
+        if q.len() == 0u64
+            || ascii_lower(items[i].preview).contains(q)
+            || ascii_lower(items[i].raw_text).contains(q)
+        {
+            out.push(i)
+        }
+    }
+    out
+}
+
+pub fn parse_emoji_json(raw: str) -> Vec<EmojiItem> {
+    let out: Vec<EmojiItem> = []
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return out }
+    let doc = try { std.json.Doc.parse(trimmed)? } catch { std.json.Bad { .. } => return out }
+    let root = doc.root()
+    if !root.is_array() { return out }
+    let elems = root.elems()
+    while elems.next(root) is .Some(el) {
+        if !el.is_object() { continue }
+        let glyph = match el.get("c") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let name = match el.get("n") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if glyph.len() == 0u64 { continue }
+        let kw = ""
+        if el.get("k") is .Some(ka) && ka.is_array() {
+            let kit = ka.elems()
+            while kit.next(ka) is .Some(kv) {
+                if kv.as_str() is .Some(s) && s.len() > 0u64 {
+                    if kw.len() > 0u64 { kw.push(" ") }
+                    kw.push(s)
+                }
+            }
+        }
+        out.push(EmojiItem { glyph, name, keywords: kw })
+    }
+    out
+}
+
+pub fn load_emoji_items(evoshell_root: str, state_dir: str) -> Vec<EmojiItem> needs { std.sys.Fs } {
+    let raw = read_text_opt("${evoshell_root}/modules/clipboard-menu/emoji.json") ?? ""
+    let all = parse_emoji_json(raw)
+    if all.len() == 0u64 || state_dir.len() == 0u64 { return all }
+    let rec_raw = read_text_opt("${state_dir}/launcher-emoji-recents.json") ?? ""
+    let trimmed = rec_raw.trim_view()
+    if trimmed.len() == 0u64 { return all }
+    let recents: Vec<str> = try { std.json.decode<Vec<str>>(trimmed)? } catch { std.json.Bad { .. } => [] }
+    if recents.len() == 0u64 { return all }
+
+    let out: Vec<EmojiItem> = []
+    let seen = Set.new<str>()
+    for ri in 0u64..recents.len() {
+        let g = recents[ri]
+        for ai in 0u64..all.len() {
+            if all[ai].glyph == g && !seen.contains(g) {
+                let _ = seen.insert(g.clone())
+                out.push(all[ai].clone())
+                break
+            }
+        }
+    }
+    for ai in 0u64..all.len() {
+        if !seen.contains(all[ai].glyph) {
+            out.push(all[ai].clone())
+        }
+    }
+    out
+}
+
+pub fn save_emoji_recent(state_dir: str, glyph: str) needs { std.sys.Fs } {
+    if state_dir.len() == 0u64 || glyph.len() == 0u64 { return }
+    let path = "${state_dir}/launcher-emoji-recents.json"
+    let raw = read_text_opt(path) ?? ""
+    let prev: Vec<str> = try { std.json.decode<Vec<str>>(raw.trim_view())? } catch { std.json.Bad { .. } => [] }
+    let next: Vec<str> = [glyph.clone()]
+    for i in 0u64..prev.len() {
+        if prev[i] != glyph && next.len() < 32u64 {
+            next.push(prev[i].clone())
+        }
+    }
+    let _ = try { std.sys.Fs.make_dir_all(state_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let body = "${std.json.encode(next)}\n"
+    let bs: [u8] = body
+    let _ = try { std.sys.Fs.write_atomic(path, bs)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn filter_emoji_indices(items: Vec<EmojiItem>, query: str, limit: u64) -> Vec<u64> {
+    let q = ascii_lower(query.trim())
+    let out: Vec<u64> = []
+    if q.len() == 0u64 {
+        let cap = if items.len() < limit { items.len() } else { limit }
+        for i in 0u64..cap { out.push(i) }
+        return out
+    }
+    // Pass 1: exact glyph or prefix match on name
+    let seen = Set.new<u64>()
+    for i in 0u64..items.len() {
+        if out.len() >= limit { break }
+        let nm = ascii_lower(items[i].name)
+        if items[i].glyph == query.trim() || nm.starts_with(q) {
+            out.push(i)
+            let _ = seen.insert(i)
+        }
+    }
+    // Pass 2: substring match on name or keywords
+    for i in 0u64..items.len() {
+        if out.len() >= limit { break }
+        if seen.contains(i) { continue }
+        if ascii_lower(items[i].name).contains(q) || ascii_lower(items[i].keywords).contains(q) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+priv fn sanitize_preview_line(src: view str) -> str {
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        let c = src.byte(i)
+        if c == 9u8 {
+            b.push_byte(32u8)
+            b.push_byte(32u8)
+        } else if c == 13u8 {
+            continue
+        } else if c < 32u8 || c == 127u8 {
+            continue
+        } else {
+            b.push_byte(c)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+pub fn wrap_preview_lines(raw: str, max_cols: u64, max_lines: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if max_cols == 0u64 || max_lines == 0u64 { return out }
+    for line in raw.lines() {
+        if out.len() >= max_lines { break }
+        let clean = sanitize_preview_line(line)
+        if clean.len() == 0u64 {
+            if out.len() > 0u64 { out.push("") }
+            continue
+        }
+        let rest = clean
+        while rest.len() > 0u64 && out.len() < max_lines {
+            if std.text.str_width(rest) <= max_cols {
+                out.push(rest)
+                break
+            }
+            // Slice greedily on UTF-8 boundaries up to max_cols display columns.
+            let cut: u64 = 0u64
+            let w: u64 = 0u64
+            let last_sp: u64 = 0u64
+            let idx: u64 = 0u64
+            let n = rest.len()
+            while idx < n {
+                let next_idx = idx + 1u64
+                while next_idx < n && (rest.byte(next_idx) & 0xc0u8) == 0x80u8 {
+                    next_idx += 1u64
+                }
+                let ch_v: view str = rest[idx..next_idx]
+                let cw = std.text.str_width(ch_v)
+                if w + cw > max_cols { break }
+                w += cw
+                cut = next_idx
+                if rest.byte(idx) == 32u8 { last_sp = idx }
+                idx = next_idx
+            }
+            if cut == 0u64 {
+                cut = 1u64
+                while cut < n && (rest.byte(cut) & 0xc0u8) == 0x80u8 { cut += 1u64 }
+            } else if last_sp > 0u64 && cut < n && last_sp * 2u64 >= cut {
+                cut = last_sp
+            }
+            let head_v: view str = rest[0u64..cut]
+            out.push(head_v.to_owned())
+            let tail_start = cut
+            while tail_start < n && rest.byte(tail_start) == 32u8 { tail_start += 1u64 }
+            let tail_v: view str = rest[tail_start..n]
+            rest = tail_v.to_owned()
+        }
+    }
+    out
+}

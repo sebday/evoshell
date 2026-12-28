@@ -7,6 +7,9 @@ pub enum RunnerMode {
     Search,
     Themes,
     Wallpapers,
+    Clipboard,
+    Emoji,
+    Looks,
 }
 
 @derive(Copy, Eq)
@@ -17,6 +20,7 @@ pub enum Msg {
     CycleMode
     SetMode { mode: RunnerMode }
     ScrollBy { delta: i32 }
+    AdjustLooks { idx: u64, delta: i32 }
     TogglePin
     Submit
     Quit
@@ -68,6 +72,7 @@ pub struct RunnerState {
     pub mode: RunnerMode,
     pub query: str,
     pub apps: Vec<DesktopApp>,
+    pub apps_loaded: bool,
     pub pins: Vec<str>,
     pub runs_json: str,
     pub results: Vec<RunnerItem>,
@@ -75,6 +80,17 @@ pub struct RunnerState {
     pub wallpapers: Vec<WallpaperEntry>,
     pub theme_idxs: Vec<u64>,
     pub wall_idxs: Vec<u64>,
+    pub clip_items: Vec<ClipItem>,
+    pub clip_idxs: Vec<u64>,
+    pub clip_loaded: bool,
+    pub emoji_items: Vec<EmojiItem>,
+    pub emoji_idxs: Vec<u64>,
+    pub emoji_loaded: bool,
+    pub looks: LooksState,
+    pub bar_panels: Vec<BarPanelEntry>,
+    pub bar_widgets: Vec<BarPanelEntry>,
+    pub looks_rows: Vec<LooksRow>,
+    pub looks_loaded: bool,
     pub sel: u64,
     pub scroll: u64,
     pub preview_path: str,
@@ -602,7 +618,12 @@ priv fn match_prefix_word(lo: str, prefix: str) -> Option<str> {
 }
 
 pub fn effective_mode_and_filter(s: RunnerState) -> (RunnerMode, str) {
-    if s.mode == RunnerMode.Themes || s.mode == RunnerMode.Wallpapers {
+    if s.mode == RunnerMode.Themes
+        || s.mode == RunnerMode.Wallpapers
+        || s.mode == RunnerMode.Clipboard
+        || s.mode == RunnerMode.Emoji
+        || s.mode == RunnerMode.Looks
+    {
         return (s.mode, s.query.trim())
     }
     let lo = ascii_lower(s.query.trim())
@@ -612,6 +633,11 @@ pub fn effective_mode_and_filter(s: RunnerState) -> (RunnerMode, str) {
     if match_prefix_word(lo, "wallpaper") is .Some(r) { return (RunnerMode.Wallpapers, r) }
     if match_prefix_word(lo, "walls") is .Some(r) { return (RunnerMode.Wallpapers, r) }
     if match_prefix_word(lo, "wall") is .Some(r) { return (RunnerMode.Wallpapers, r) }
+    if match_prefix_word(lo, "clipboard") is .Some(r) { return (RunnerMode.Clipboard, r) }
+    if match_prefix_word(lo, "clip") is .Some(r) { return (RunnerMode.Clipboard, r) }
+    if match_prefix_word(lo, "emoji") is .Some(r) { return (RunnerMode.Emoji, r) }
+    if match_prefix_word(lo, "looks") is .Some(r) { return (RunnerMode.Looks, r) }
+    if match_prefix_word(lo, "look") is .Some(r) { return (RunnerMode.Looks, r) }
     (RunnerMode.Search, s.query.clone())
 }
 
@@ -621,6 +647,9 @@ pub fn active_list_len(s: RunnerState) -> u64 {
         .Search => s.results.len(),
         .Themes => s.theme_idxs.len(),
         .Wallpapers => s.wall_idxs.len(),
+        .Clipboard => s.clip_idxs.len(),
+        .Emoji => s.emoji_idxs.len(),
+        .Looks => s.looks_rows.len(),
     }
 }
 
@@ -653,6 +682,15 @@ pub fn recompute_state(mut s: RunnerState) {
             }
             s.wall_idxs = idxs
         },
+        .Clipboard => {
+            s.clip_idxs = filter_clip_indices(s.clip_items, flt)
+        },
+        .Emoji => {
+            s.emoji_idxs = filter_emoji_indices(s.emoji_items, flt, 160u64)
+        },
+        .Looks => {
+            s.looks_rows = build_looks_rows(s.looks, s.bar_panels, s.bar_widgets, flt)
+        },
     }
     let n = active_list_len(s)
     if n == 0u64 {
@@ -671,6 +709,16 @@ pub fn recompute_state(mut s: RunnerState) {
         .Wallpapers => {
             s.preview_path = s.wallpapers[s.wall_idxs[s.sel]].path.clone()
         },
+        .Clipboard => {
+            let it = s.clip_items[s.clip_idxs[s.sel]]
+            s.preview_path = if it.is_image { it.image_path.clone() } else { "" }
+        },
+        .Emoji => {
+            s.preview_path = ""
+        },
+        .Looks => {
+            s.preview_path = ""
+        },
     }
 }
 
@@ -688,6 +736,7 @@ pub fn empty_state(move pal: evotui.TuiPalette) -> RunnerState {
         mode: RunnerMode.Search,
         query: "",
         apps: [],
+        apps_loaded: false,
         pins: [],
         runs_json: "",
         results: [],
@@ -695,6 +744,17 @@ pub fn empty_state(move pal: evotui.TuiPalette) -> RunnerState {
         wallpapers: [],
         theme_idxs: [],
         wall_idxs: [],
+        clip_items: [],
+        clip_idxs: [],
+        clip_loaded: false,
+        emoji_items: [],
+        emoji_idxs: [],
+        emoji_loaded: false,
+        looks: LooksState.default(),
+        bar_panels: default_bar_panels(),
+        bar_widgets: default_bar_widgets(),
+        looks_rows: [],
+        looks_loaded: false,
         sel: 0u64,
         scroll: 0u64,
         preview_path: "",

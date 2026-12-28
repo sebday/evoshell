@@ -1,6 +1,6 @@
 namespace overlays
 
-// ---- System Helpers (Hyprland focus, wpctl audio, desktop scan, icons, IPC) ----
+// System & Wayland helpers for evodesk (wallpaper, monitor focus, wpctl audio, layer windows, IPC I/O, polkit reply).
 
 @derive(std.Json)
 priv struct HyprMonitor {
@@ -10,6 +10,11 @@ priv struct HyprMonitor {
     scale: Option<f64>,
     focused: Option<bool>,
     disabled: Option<bool>,
+}
+
+priv fn is_wallpaper_ext(name: str) -> bool {
+    let lo = ascii_lower(name)
+    lo.ends_with(".png") || lo.ends_with(".jpg") || lo.ends_with(".jpeg") || lo.ends_with(".webp")
 }
 
 priv fn resolve_wallpaper_path(home: str, state_dir: str) -> str needs { std.sys.Fs } {
@@ -158,7 +163,6 @@ priv fn resolve_username() -> str needs { std.sys.Env, std.sys.Process } {
 }
 
 priv fn parse_wpctl_volume(raw: str) -> (i64, bool) {
-    // e.g. "Volume: 0.65" or "Volume: 0.65 [MUTED]"
     let muted = raw.contains("[MUTED]")
     let trimmed = raw.trim_view()
     let sp = try { trimmed.find(" ")? } catch { std.NotFound { .. } => return (0, muted) }
@@ -183,6 +187,188 @@ priv fn handle_audio_action(action: str) -> (i64, bool) needs { std.sys.Process 
         let _ = capture_quick("wpctl", ["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], 128u64, 1000u64)
     }
     parse_wpctl_volume(capture_quick("wpctl", ["get-volume", "@DEFAULT_AUDIO_SINK@"], 256u64, 1000u64))
+}
+
+// ---- Wayland layer window opener & runtime paths ----
+
+priv fn open_placed_overlay(w: f32, h: f32, margin_v: i32, margin_h: i32, pos: str, align: str, title: str, ignores_mouse: bool, out_idx: Option<u32>) -> ui.Window needs { ui.WindowHost, ui.WaylandHost, std.sys.Env, std.sys.Fs } {
+    let opts = ui.WaylandOptions {
+        layer: .Some(.Overlay),
+        top: if pos == "top" { .Some(margin_v) } else { .None },
+        bottom: if pos == "top" { .None } else { .Some(margin_v) },
+        left: if align == "left" { .Some(margin_h) } else { .None },
+        right: if align == "right" { .Some(margin_h) } else { .None },
+        exclusive_zone: -1,
+        keyboard: .None,
+        output: out_idx,
+    }
+    let win = if ignores_mouse {
+        ui.Window.open_layer(w, h, title, .Dark, .OverlayHud { ignores_mouse: true }, opts)
+    } else {
+        ui.Window.open_layer(w, h, title, .Dark, .FloatingPanel {}, opts)
+    }
+    if win.is_open() { theme.register_window_fonts(mut win) }
+    win
+}
+
+priv fn runtime_evoshell_dir(home: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_RUNTIME_DIR") {
+        .Some(rt) => if rt.len() > 0u64 && rt.starts_with("/") { return "${rt}/evoshell" },
+        .None => {},
+    }
+    match std.sys.Env.var("XDG_STATE_HOME") {
+        .Some(st) => if st.len() > 0u64 && st.starts_with("/") { return "${st}/evoshell" },
+        .None => {},
+    }
+    if home.len() > 0u64 && home.starts_with("/") {
+        return "${home}/.local/state/evoshell"
+    }
+    ""
+}
+
+priv fn ipc_socket_path(home: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var("EVOSHELL_IPC_SOCK") {
+        .Some(v) => if v.len() > 0u64 { return v },
+        .None => {},
+    }
+    let dir = runtime_evoshell_dir(home)
+    if dir.len() == 0u64 { return "" }
+    "${dir}/ipc.sock"
+}
+
+priv fn send_polkit_reply(line: str, home: str) needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
+    let dir = runtime_evoshell_dir(home)
+    if dir.len() == 0u64 { return }
+    let sock = "${dir}/polkit-reply.sock"
+    let fd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Unix.connect(sock)?) } catch { std.sys.IoError { .. } => .None }
+    match move fd_opt {
+        .Some(fd) => {
+            let b: [u8] = line
+            let _ = try { std.sys.Net.send(fd, b)?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Net.close_quiet(move fd)
+        },
+        .None => {},
+    }
+}
+
+priv fn cancel_polkit_if_active(mut s: OverlayUiState, home: str) needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
+    if s.polkit.cookie.len() > 0u64 {
+        let ck = s.polkit.cookie.clone()
+        s.polkit.cookie = ""
+        s.polkit.error = ""
+        s.polkit.program = ""
+        s.polkit.command_line = ""
+        send_polkit_reply("CANCEL\t${ck}\n", home)
+    }
+}
+
+priv fn recv_line_bounded(conn_raw: i32, max_bytes: u64, timeout_ns: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let f0 = std.os.from_raw(conn_raw)
+    let _ = try { std.sys.Net.set_nonblocking(f0, true)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move f0)
+
+    let poll_opt: Option<std.sys.Poller> = try { Option.Some(std.sys.Poll.open()?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(poll) = move poll_opt else { return "" }
+    let reg_ok = try {
+        std.sys.Poll.register(mut poll, conn_raw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    defer {
+        if reg_ok { std.sys.Poll.deregister(mut poll, conn_raw) ?? () }
+        std.sys.Poll.close(mut poll) ?? ()
+    }
+
+    let req_buf = std.bytes.Bytes.with_capacity(512u64)
+    let chunk = std.bytes.Bytes.with_capacity(512u64)
+    let ready = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let deadline_ns = std.sys.Clock.now() + timeout_ns
+    let done = false
+    while !done && req_buf.len() < max_bytes {
+        chunk.clear()
+        let f = std.os.from_raw(conn_raw)
+        let res: i64 = try {
+            std.sys.Net.recv(f, mut chunk)?.to_i64()
+        } catch {
+            std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.WouldBlock { -1 } else { -2 },
+        }
+        let _ = std.os.into_raw(move f)
+        if res == -2 || res == 0 { break }
+        if res == -1 {
+            if !reg_ok { break }
+            let now = std.sys.Clock.now()
+            if now >= deadline_ns { break }
+            let rem = deadline_ns - now
+            ready.clear()
+            let wait_ok = try {
+                let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(rem))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !wait_ok || ready.len() == 0u64 { break }
+            continue
+        }
+        let avail = max_bytes - req_buf.len()
+        let take = if chunk.len() < avail { chunk.len() } else { avail }
+        let nl_pos = take
+        for i in 0u64..take {
+            if chunk.byte(i) == 10u8 {
+                nl_pos = i + 1u64
+                done = true
+                break
+            }
+        }
+        req_buf.push_bytes(chunk.view_of()[0u64..nl_pos])
+    }
+    ((try { Option.Some(req_buf.to_str()?) } catch { std.Malformed { .. } => .None }) ?? "")
+}
+
+priv fn send_all_nonblocking(conn_raw: i32, data: str, timeout_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if data.len() == 0u64 { return }
+    let tx = std.bytes.Bytes.with_capacity(data.len())
+    tx.push_str(data)
+    let sent: u64 = 0u64
+    let deadline_ns = std.sys.Clock.now() + timeout_ns
+    let p_opt: Option<std.sys.Poller> = try { Option.Some(std.sys.Poll.open()?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(poll) = move p_opt else { return }
+    let r_ok = try {
+        std.sys.Poll.register(mut poll, conn_raw, std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Writable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let ready = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    defer {
+        if r_ok { std.sys.Poll.deregister(mut poll, conn_raw) ?? () }
+        std.sys.Poll.close(mut poll) ?? ()
+    }
+    while sent < tx.len() {
+        let cf = std.os.from_raw(conn_raw)
+        let n_res: i64 = try {
+            std.sys.Net.send_from(cf, tx, sent)?.to_i64()
+        } catch {
+            std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.WouldBlock { -1 } else { -2 },
+        }
+        let _ = std.os.into_raw(move cf)
+        if n_res > 0 {
+            sent += n_res.to_u64()
+            continue
+        }
+        if n_res == -2 || n_res == 0 || !r_ok { break }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { break }
+        let rem = deadline_ns - now
+        ready.clear()
+        let w_ok = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(rem))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !w_ok || ready.len() == 0u64 { break }
+    }
 }
 
 // ---- Zero-VRAM Wayland wl_shm Wallpaper Host ----

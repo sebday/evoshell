@@ -22,8 +22,8 @@ Design system, interaction contracts, and automated enforcement rules for EvoShe
 | Surface | Opened By | Stack & Geometry |
 | --- | --- | --- |
 | **Top/bottom status bar** (`evobar`) | Always-on layer-shell (`evobar.service`) | `pkg/ui` + `theme/` (`BAR_HEIGHT` = 30px / 42px Windows mode) |
-| **System overlays** (`evodesk`) | `Super+V` Clipboard/Emoji, Look menu, OSD, Notifications, Wallpaper | `pkg/ui` layer-shell + `theme/` |
-| **App/Theme/Wallpaper runner** (`evorun`) | `Super+R`, `Super+Home` | Centered floating Ghostty TUI (`76×20`, `792×440px`) + Kitty graphics preview |
+| **System overlays** (`evodesk`) | OSD, Notifications, Wallpaper (non-interactive daemon + bridges) | `pkg/ui` layer-shell + `theme/` |
+| **Runner / Themes / Wallpapers / Clipboard / Emoji / Looks** (`evorun`) | `Super+R`, `Super+Home`, `Super+V` (`Tab` cycles all 6) | Centered floating Ghostty TUI (`76×20`, `792×440px`) + Kitty graphics preview |
 | **Bar popout panels** (`evopanel`) | Clicking bar tray pills (`EvoSync`, `Watch`, `Network`, `Wi-Fi`, `Bluetooth`, `Displays`, `Volume`, `Battery`, `BTC`, `SPCX`, `Weather`, `Calendar`, `GitHub`) | Floating Ghostty TUI — **40 cols** (`432px`), height fitted to content via native Hyprland IPC (`sys/hypr.blood`) |
 | **Security panel** (`evopanel secmon`) | Clicking Secmon pill | Floating Ghostty TUI — **50 cols** (`532px`) for multi-host finding lines |
 | **System dialogs** (`evopanel polkit`, `evopanel power`) | `pkexec` via `evo-polkit-bridge`, `Super+Escape` Power | Centered, pinned floating Ghostty TUI (`40×8` Polkit, `32×7` Power) |
@@ -115,8 +115,7 @@ Use a 3-line vertical rhythm:
   - `↑`/`↓` or `j`/`k` — move selection; mouse wheel scrolls lists.
   - `/` — open inline filter (when supported); `r` — refresh; `?` — toggle centered help modal (only in complex multi-pane apps).
 - **Dialog anatomy**:
-  - **Auth (`evopanel polkit`)**: centered, pinned 40×8 rounded fieldset (`¹Authenticate`, username in top-right notch), 1–2 line reason, masked `●` input (zeroized immediately on send/cancel), `[Cancel]` + `[Authorize]`.
-  - **System (`Power`, `Look`)**: centered GPU overlay card (`overlay_card_style`), keyboard + click selection, immediate `Esc` dismiss.
+  - **Auth & System dialogs (`evopanel polkit`, `evopanel power`)**: centered, pinned floating Ghostty TUI (`40×8` Polkit with masked `●` input + zeroize on send/cancel; `32×7` Power vertical runner list), immediate `Esc` dismiss.
   - **Edit modals (`evoplayer` tags)**: clean labeled fields + `[Cancel]` / `[Save]` right-aligned, no redundant shortcut footer.
 - **Loading, Empty & Error states**:
   - **Loading**: paint immediately on open with the 10-frame Braille spinner (`evotui.spinner_frame`) while data fetches asynchronously.
@@ -145,6 +144,6 @@ Every check below runs automatically on `blood test` and fails the build on regr
   - Toolkit API drift (`theme`/`evotui` `Tone` & `tone_color`, `fieldset_legend_meta`, `solid_bar`), `AGENTS.md` -> `docs/HIG.md` linkage, presence of both `tui.audit_frame(` and `tui.lint_layout(` across all 5 TUI test suites (including the 14-panel `evopanel` sweep), and presence of `ui.lint_layout_frame(` across GPU test suites (`bar`, `overlays`, `theme`).
 - **[config/purity_tests.blood](../config/purity_tests.blood)** — Enforces `<= 800` lines/file workspace-wide, domain-named files (zero numbered `*_2.blood` / `*_2_tests.blood`), pure core packages, and auto-discovers every GPU/TUI view file (`ui.View<` / `tui.View<` or view filename) to keep all views free of `proc.`, `std.sys.Process`, `std.sys.Net`, and `extern`.
 - **[theme/verify_tests.blood](../theme/verify_tests.blood)** — Verifies strict monotonicity of `TYPE_*`, `SPACE_*`, `RADIUS_*`, `BORDER_*`, `ICON_*`, and `ICON_BTN_*` scales, all 10 `Tone` mappings, headless `ui.lint_layout_frame` on GPU primitives, and contrast floors (`fg/bg >= 4.5`, `muted/bg >= 3.0`, `on_fill(accent/green/urgent) >= 3.0`) across all 10 shipped themes in `evoshell/themes/`.
-- **GPU layout audits (`bar`, `overlays`, `theme`)** — Headless `ui.lint_layout_frame` runs across the bar (normal + Windows taskbar mode), all 6 overlays (`Power`, `Clipboard`/Emoji, `Runner`/Start/Themes/Wallpapers, `Look Menu`, `OSD`, `Notifications`), and shared `theme` primitives.
+- **GPU layout audits (`bar`, `overlays`, `theme`)** — Headless `ui.lint_layout_frame` runs across the bar (normal + Windows taskbar mode), `evodesk` OSD & Notification stack, and shared `theme` primitives.
 - **TUI layout audits (`evorun`, `evodash`, `evopanel`, `evoplayer`, `evotop/tui`)** — All 5 TUI packages (including every panel in the `evopanel` sweep + GitHub) run both `tui.audit_frame` and `tui.lint_layout` across desktop and compact widths.
 - **Suite-wide runner ([scripts/verify-all](../scripts/verify-all))** — Runs `blood check --all-errors`, `blood test`, `blood lint --no-color`, and `blood lint --dead --no-color` across all 6 Blood repositories.

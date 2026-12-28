@@ -12,7 +12,9 @@ pub struct NotifToast {
     pub glyph: str,
     pub urgency: i64, // 0=low, 1=normal, 2=critical
     pub deadline_ns: u64,
+    pub image: str = "",
     pub exec_argv: Vec<str> = [],
+    pub right_exec_argv: Vec<str> = [],
 }
 
 pub struct NotifQueue {
@@ -77,9 +79,22 @@ priv fn parse_notify_toast(line: str, now_ns: u64, default_ms: u64) -> Option<No
     let summary = match root.get("summary") { .Some(v) => config.plain_text(v.as_str() ?? "", 140u64), .None => "" }
     let body = match root.get("body") { .Some(v) => config.plain_text(v.as_str() ?? "", 260u64), .None => "" }
     let glyph = match root.get("glyph") { .Some(v) => config.plain_text(v.as_str() ?? "", 16u64), .None => "" }
+    let image = match root.get("image") { .Some(v) => config.plain_text(v.as_str() ?? "", 512u64), .None => "" }
     let urgency = match root.get("urgency") { .Some(v) => v.as_i64() ?? 1, .None => 1 }
     let t_raw = match root.get("timeout") { .Some(v) => v.as_i64() ?? -1, .None => -1 }
     let exec_argv: Vec<str> = match root.get("exec_argv") {
+        .Some(v) => match v.as_str() {
+            .Some(raw_argv) => {
+                let t = raw_argv.trim_view()
+                if t.len() > 0u64 {
+                    try { std.json.decode<Vec<str>>(t)? } catch { std.json.Bad { .. } => [] }
+                } else { [] }
+            },
+            .None => [],
+        },
+        .None => [],
+    }
+    let right_exec_argv: Vec<str> = match root.get("right_exec_argv") {
         .Some(v) => match v.as_str() {
             .Some(raw_argv) => {
                 let t = raw_argv.trim_view()
@@ -110,8 +125,30 @@ priv fn parse_notify_toast(line: str, now_ns: u64, default_ms: u64) -> Option<No
         glyph: if glyph.len() > 0u64 { glyph } else if urgency >= 2 { "" } else { "󰂚" },
         urgency,
         deadline_ns: now_ns + dur_ms * 1000000u64,
+        image,
         exec_argv,
+        right_exec_argv,
     })
+}
+
+priv fn hit_test_notif_y(q: NotifQueue, win_h: f32, y: f32) -> Option<i64> {
+    let n = q.items.len()
+    if n == 0u64 { return .None }
+    // Cards are stacked with justify: .End inside the toast window.
+    let total_h: f32 = 0.0
+    for i in 0u64..n {
+        total_h += if q.items[i].body.len() > 0u64 { 92.0 } else { 66.0 }
+        if i + 1u64 < n { total_h += theme.CARD_GAP }
+    }
+    let cur_y: f32 = if win_h > total_h { win_h - total_h } else { 0.0 }
+    for i in 0u64..n {
+        let ch: f32 = if q.items[i].body.len() > 0u64 { 92.0 } else { 66.0 }
+        if y >= cur_y && y <= cur_y + ch {
+            return .Some(q.items[i].id)
+        }
+        cur_y += ch + theme.CARD_GAP
+    }
+    .Some(q.items[n - 1u64].id)
 }
 
 // ---- Notification Stack View ----
@@ -146,6 +183,12 @@ priv fn draw_notifications(s: OverlayUiState, mut v: ui.View<Msg>) {
             let nid = it.id
             v.row("ntf_${i}_${nid}", ui.Box { style: card_st, w: .Fill, h: .Hug, gap: theme.SPACE_MD, align: .Center }) { mut v =>
                 v.on_click(Msg.NotifClick { id: nid })
+                v.on_input({ move ev =>
+                    match ev.kind {
+                        .Down { button: ui.Button.Right, .. } => ui.Reply.Send(Msg.NotifRightClick { id: nid }),
+                        _ => ui.Reply.Pass,
+                    }
+                })
                 let ic_col = if it.urgency >= 2 { p.urgent } else { p.accent }
                 v.row("nic", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center }) { mut v =>
                     v.text("g", it.glyph, v.style(theme.icon_style(ic_col, theme.ICON_XL)))

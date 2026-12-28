@@ -92,7 +92,10 @@ pub fn apply_ui_msg(mut s: RunnerState, move msg: Msg, rows: u16) -> tui.Action 
             s.mode = match s.mode {
                 .Search => RunnerMode.Themes,
                 .Themes => RunnerMode.Wallpapers,
-                .Wallpapers => RunnerMode.Search,
+                .Wallpapers => RunnerMode.Looks,
+                .Looks => RunnerMode.Clipboard,
+                .Clipboard => RunnerMode.Emoji,
+                .Emoji => RunnerMode.Search,
             }
             s.query = ""
             s.sel = 0u64
@@ -175,9 +178,15 @@ priv fn dispatch_builtin_cmd(mut s: RunnerState, cmd_id: str) -> tui.Action need
     if cmd_id == "cmd_player" { proc.spawn_detached("${lib}/evoplayer", ["open"]) }
     else if cmd_id == "cmd_dash" { proc.spawn_detached("${lib}/evodashw", ["open"]) }
     else if cmd_id == "cmd_top" { proc.spawn_detached("${lib}/evotop", ["open"]) }
-    else if cmd_id == "cmd_looks" { proc.spawn_detached(evo, ["ipc", "shell", "toggle", "evo.sys.menu", "{\"view\":\"looks\"}"]) }
-    else if cmd_id == "cmd_clip" { proc.spawn_detached(evo, ["ipc", "shell", "toggle", "evo.sys.clipboard"]) }
-    else if cmd_id == "cmd_emoji" { proc.spawn_detached(evo, ["ipc", "shell", "toggle", "evo.sys.clipboard", "{\"tab\":\"emoji\"}"]) }
+    else if cmd_id == "cmd_looks" {
+        return apply_ui_msg(mut s, Msg.SetMode { mode: RunnerMode.Looks }, 20u16)
+    }
+    else if cmd_id == "cmd_clip" {
+        return apply_ui_msg(mut s, Msg.SetMode { mode: RunnerMode.Clipboard }, 20u16)
+    }
+    else if cmd_id == "cmd_emoji" {
+        return apply_ui_msg(mut s, Msg.SetMode { mode: RunnerMode.Emoji }, 20u16)
+    }
     else if cmd_id == "cmd_snap" { proc.spawn_detached("${home}/.local/bin/evosnap", []) }
     else if cmd_id == "cmd_lock" { proc.spawn_detached(evo, ["system", "lock"]) }
     else if cmd_id == "cmd_restart" { proc.spawn_detached(evo, ["system", "restart"]) }
@@ -201,6 +210,32 @@ pub fn activate_selected(mut s: RunnerState) -> tui.Action needs { std.sys.Fs, s
             let wp = s.wallpapers[s.wall_idxs[s.sel]]
             proc.spawn_detached("${home}/.local/bin/evotheme", ["wallpaper", "set", wp.path.clone()])
             return tui.Action.Quit
+        },
+        .Clipboard => {
+            if s.sel >= s.clip_idxs.len() { return tui.Action.None }
+            let it = s.clip_items[s.clip_idxs[s.sel]]
+            let _ = try {
+                let _ = proc.capture_output("${home}/.local/bin/evo", ["clip", "select", it.id.clone()], 256u64, 2_000_000_000u64)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            return tui.Action.Quit
+        },
+        .Emoji => {
+            if s.sel >= s.emoji_idxs.len() { return tui.Action.None }
+            let em = s.emoji_items[s.emoji_idxs[s.sel]]
+            let _ = try {
+                let _ = proc.capture_output("${home}/.local/bin/evo", ["clip", "copy", "-n", "--", em.glyph.clone()], 256u64, 2_000_000_000u64)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            save_emoji_recent(s.paths.state_dir, em.glyph)
+            return tui.Action.Quit
+        },
+        .Looks => {
+            return activate_looks_selected(mut s, 1)
         },
         .Search => {
             if s.sel >= s.results.len() { return tui.Action.None }
@@ -262,5 +297,120 @@ pub fn toggle_pin_selected(mut s: RunnerState) -> tui.Action needs { std.sys.Fs 
     s.pins = next
     save_pins(s.paths.config_dir, s.pins)
     recompute_state(mut s)
+    tui.Action.Redraw
+}
+
+priv fn run_looks_cmd(home: str, config_dir: str, args: Vec<str>) -> LooksState needs { std.sys.Fs, std.sys.Process } {
+    let (ok, out, _) = try {
+        proc.capture_output("${home}/.local/bin/evo", args, 4096u64, 2_500_000_000u64)?
+    } catch {
+        std.sys.IoError { .. } => (false, "", ""),
+    }
+    if ok && out.trim_view().len() > 0u64 {
+        parse_looks_json(out)
+    } else {
+        load_looks_live(config_dir)
+    }
+}
+
+pub fn activate_looks_selected(mut s: RunnerState, opacity_step: i64) -> tui.Action needs { std.sys.Fs, std.sys.Process } {
+    if s.sel >= s.looks_rows.len() { return tui.Action.None }
+    let row = s.looks_rows[s.sel].clone()
+    if row.kind == "toggle" {
+        s.looks = run_looks_cmd(s.paths.home, s.paths.config_dir, ["looks", "toggle", row.key])
+        recompute_state(mut s)
+        return tui.Action.Redraw
+    }
+    if row.kind == "opacity" {
+        let cur = if row.key == "active" { s.looks.active_opacity } else { s.looks.inactive_opacity }
+        let next = cur + opacity_step
+        let clamped = if opacity_step > 0 && cur >= 100 { 50 } else if next < 50 { 50 } else if next > 100 { 100 } else { next }
+        s.looks = run_looks_cmd(s.paths.home, s.paths.config_dir, ["looks", "set", row.key, "${clamped}"])
+        recompute_state(mut s)
+        return tui.Action.Redraw
+    }
+    if row.kind == "reset" {
+        s.looks = run_looks_cmd(s.paths.home, s.paths.config_dir, ["looks", "reset"])
+        recompute_state(mut s)
+        return tui.Action.Redraw
+    }
+    if row.kind == "panel" {
+        for i in 0u64..s.bar_panels.len() {
+            if s.bar_panels[i].id == row.key {
+                s.bar_panels[i].enabled = !s.bar_panels[i].enabled
+                save_bar_panels_disk(s.paths.config_dir, s.bar_panels, s.bar_widgets)
+                recompute_state(mut s)
+                return tui.Action.Redraw
+            }
+        }
+    }
+    if row.kind == "widget" {
+        for i in 0u64..s.bar_widgets.len() {
+            if s.bar_widgets[i].id == row.key {
+                s.bar_widgets[i].enabled = !s.bar_widgets[i].enabled
+                save_bar_panels_disk(s.paths.config_dir, s.bar_panels, s.bar_widgets)
+                recompute_state(mut s)
+                return tui.Action.Redraw
+            }
+        }
+    }
+    tui.Action.None
+}
+
+pub fn adjust_looks_opacity(mut s: RunnerState, idx: u64, delta: i32) -> tui.Action needs { std.sys.Fs, std.sys.Process } {
+    if idx >= s.looks_rows.len() { return tui.Action.None }
+    s.sel = idx
+    let row = s.looks_rows[idx].clone()
+    if row.kind != "opacity" { return tui.Action.Redraw }
+    let cur = if row.key == "active" { s.looks.active_opacity } else { s.looks.inactive_opacity }
+    let next = cur + delta.to_i64()
+    let clamped = if next < 50 { 50 } else if next > 100 { 100 } else { next }
+    if clamped != cur {
+        s.looks = run_looks_cmd(s.paths.home, s.paths.config_dir, ["looks", "set", row.key, "${clamped}"])
+        recompute_state(mut s)
+    }
+    tui.Action.Redraw
+}
+
+pub fn handle_looks_horiz(mut s: RunnerState, delta: i32) -> tui.Action needs { std.sys.Fs, std.sys.Process } {
+    if s.sel >= s.looks_rows.len() { return tui.Action.None }
+    let row = s.looks_rows[s.sel].clone()
+    if row.kind == "opacity" {
+        let step: i64 = if delta < 0 { -1 } else { 1 }
+        let cur = if row.key == "active" { s.looks.active_opacity } else { s.looks.inactive_opacity }
+        let next = cur + step
+        let clamped = if next < 50 { 50 } else if next > 100 { 100 } else { next }
+        if clamped != cur {
+            s.looks = run_looks_cmd(s.paths.home, s.paths.config_dir, ["looks", "set", row.key, "${clamped}"])
+            recompute_state(mut s)
+            return tui.Action.Redraw
+        }
+        return tui.Action.None
+    }
+    // Otherwise jump between left (Hyprland) and right (Bar) columns.
+    let target_side: u8 = if delta > 0 { 1u8 } else { 0u8 }
+    if row.side == target_side { return tui.Action.None }
+    for i in 0u64..s.looks_rows.len() {
+        if s.looks_rows[i].side == target_side {
+            s.sel = i
+            return tui.Action.Redraw
+        }
+    }
+    tui.Action.None
+}
+
+pub fn reorder_looks_panel(mut s: RunnerState, delta: i32) -> tui.Action needs { std.sys.Fs } {
+    if s.sel >= s.looks_rows.len() { return tui.Action.None }
+    let row = s.looks_rows[s.sel].clone()
+    if row.kind != "panel" { return tui.Action.None }
+    if !move_bar_panel(mut s.bar_panels, row.key, delta) { return tui.Action.None }
+    save_bar_panels_disk(s.paths.config_dir, s.bar_panels, s.bar_widgets)
+    recompute_state(mut s)
+    for i in 0u64..s.looks_rows.len() {
+        if s.looks_rows[i].kind == "panel" && s.looks_rows[i].key == row.key {
+            s.sel = i
+            break
+        }
+    }
     tui.Action.Redraw
 }

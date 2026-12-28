@@ -7,6 +7,9 @@ priv fn mode_title(mode: RunnerMode) -> str {
         .Search => "Search",
         .Themes => "Themes",
         .Wallpapers => "Wallpapers",
+        .Clipboard => "Clipboard",
+        .Emoji => "Emoji",
+        .Looks => "Looks",
     }
 }
 
@@ -15,6 +18,9 @@ priv fn mode_hue(mode: RunnerMode, pal: evotui.TuiPalette) -> tui.Color {
         .Search => pal.accent,
         .Themes => pal.magenta,
         .Wallpapers => pal.cyan,
+        .Clipboard => pal.blue,
+        .Emoji => pal.yellow,
+        .Looks => pal.green,
     }
 }
 
@@ -42,6 +48,9 @@ priv fn draw_search_box(mut v: tui.View<Msg>, s: RunnerState, cols: u16) {
             .Search => " ",
             .Themes => "󰸌 ",
             .Wallpapers => "󰏘 ",
+            .Clipboard => "󰅍 ",
+            .Emoji => "󰞅 ",
+            .Looks => "󰒠 ",
         }
         let max_q = if inner_w > 4u64 { inner_w - 4u64 } else { 8u64 }
         v.rich(tui.TextOptions { background: pal.bg, width: .Fill, height: .Fixed { cells: 1u16 } }) { mut v =>
@@ -52,9 +61,12 @@ priv fn draw_search_box(mut v: tui.View<Msg>, s: RunnerState, cols: u16) {
                 v.span("▏", tui.Style { foreground: hue, background: pal.bg, bold: true })
             } else {
                 let ph = match eff {
-                    .Search => "Search apps, math, or theme / wall…",
+                    .Search => "Search apps or do maths…",
                     .Themes => "Filter themes…",
                     .Wallpapers => "Filter wallpapers…",
+                    .Clipboard => "Search clipboard…",
+                    .Emoji => "Search emoji…",
+                    .Looks => "Filter looks & bar panels…",
                 }
                 v.span(evotui.truncate_width(ph, max_q), tui.Style { foreground: muted, background: pal.bg })
             }
@@ -299,6 +311,9 @@ pub fn draw_runner(s: RunnerState, mut v: tui.View<Msg>) {
             .Search => draw_search_results(mut v, s, cols, rows),
             .Themes => draw_themes_split(mut v, s, cols, rows),
             .Wallpapers => draw_wallpapers_split(mut v, s, cols, rows),
+            .Clipboard => draw_clipboard_split(mut v, s, cols, rows),
+            .Emoji => draw_emoji_grid(mut v, s, cols, rows),
+            .Looks => draw_looks_split(mut v, s, cols, rows),
         }
     }
 }
@@ -313,7 +328,6 @@ pub fn paint_evorun_fieldsets(
     let muted = evotui.muted_text(pal)
     let (eff, _) = effective_mode_and_filter(s)
     let hue = mode_hue(eff, pal)
-
     let _ = evotui.paint_top_notch(
         decl, laid, mut grid,
         evotui.NotchText { key: "search_panel", hotkey: "¹", left: mode_title(eff), right: "" },
@@ -328,19 +342,27 @@ pub fn paint_evorun_fieldsets(
         .Search => "Results",
         .Themes => "Themes",
         .Wallpapers => "Wallpapers",
+        .Clipboard => "History",
+        .Emoji => "Emoji",
+        .Looks => "Hyprland",
     }
-    let list_right = "${active_list_len(s)}"
+    let list_right = if eff == RunnerMode.Looks { "" } else { "${active_list_len(s)}" }
     let list_hue = match eff {
         .Search => pal.blue,
         .Themes => pal.magenta,
         .Wallpapers => pal.cyan,
+        .Clipboard => pal.blue,
+        .Emoji => pal.yellow,
+        .Looks => pal.green,
     }
-    let list_border = evotui.border_color(pal, list_hue, eff != RunnerMode.Search)
+    let looks_right_foc = eff == RunnerMode.Looks && s.sel < s.looks_rows.len() && s.looks_rows[s.sel].side == 1u8
+    let list_foc = eff != RunnerMode.Search && !looks_right_foc
+    let list_border = evotui.border_color(pal, list_hue, list_foc)
     let _ = evotui.paint_top_notch(
         decl, laid, mut grid,
         evotui.NotchText { key: "list_panel", hotkey: "²", left: list_left, right: list_right },
         list_border,
-        evotui.title_color(pal, list_hue, eff != RunnerMode.Search),
+        evotui.title_color(pal, list_hue, list_foc),
         pal.urgent,
         muted,
         pal.bg,
@@ -348,23 +370,56 @@ pub fn paint_evorun_fieldsets(
     if eff == RunnerMode.Search && s.sel < s.results.len() && s.results[s.sel].kind == "app" {
         let pin_hint = if s.results[s.sel].pinned { "alt+p unpin" } else { "alt+p pin" }
         let _ = evotui.paint_right_notch(decl, laid, mut grid, "list_panel", true, pin_hint, list_border, muted, pal.bg)
+    } else if eff == RunnerMode.Clipboard && s.clip_idxs.len() > 0u64 {
+        let _ = evotui.paint_right_notch(decl, laid, mut grid, "list_panel", true, "del · alt+x clear", list_border, muted, pal.bg)
+    } else if eff == RunnerMode.Emoji && s.emoji_idxs.len() > 0u64 && s.sel < s.emoji_idxs.len() {
+        let em_name = s.emoji_items[s.emoji_idxs[s.sel]].name
+        if em_name.len() > 0u64 {
+            let _ = evotui.paint_right_notch(decl, laid, mut grid, "list_panel", true, em_name, list_border, muted, pal.bg)
+        }
+    } else if eff == RunnerMode.Looks && s.sel < s.looks_rows.len() && s.looks_rows[s.sel].kind == "opacity" {
+        let _ = evotui.paint_right_notch(decl, laid, mut grid, "list_panel", true, "←/→ adjust", list_border, muted, pal.bg)
     }
 
-    if eff == RunnerMode.Themes || eff == RunnerMode.Wallpapers {
+    if eff == RunnerMode.Themes || eff == RunnerMode.Wallpapers || eff == RunnerMode.Clipboard || eff == RunnerMode.Looks {
+        let prev_left = if eff == RunnerMode.Looks { "Bar" } else { "Preview" }
         let prev_meta = match eff {
             .Themes => if s.theme_idxs.len() > 0u64 && s.sel < s.theme_idxs.len() { s.themes[s.theme_idxs[s.sel]].name.clone() } else { "" },
             .Wallpapers => if s.wall_idxs.len() > 0u64 && s.sel < s.wall_idxs.len() { s.wallpapers[s.wall_idxs[s.sel]].theme_name.clone() } else { "" },
+            .Clipboard => if s.clip_idxs.len() > 0u64 && s.sel < s.clip_idxs.len() {
+                let it = s.clip_items[s.clip_idxs[s.sel]]
+                if it.is_image {
+                    it.image_dims.clone()
+                } else {
+                    "${it.raw_text.len()} B"
+                }
+            } else {
+                ""
+            },
+            .Looks => {
+                let en: u64 = 0u64
+                for i in 0u64..s.bar_panels.len() { if s.bar_panels[i].enabled { en += 1u64 } }
+                for i in 0u64..s.bar_widgets.len() { if s.bar_widgets[i].enabled { en += 1u64 } }
+                let tot = s.bar_panels.len() + s.bar_widgets.len()
+                "${en}/${tot}"
+            },
             .Search => "",
+            .Emoji => "",
         }
+        let prev_hue = if eff == RunnerMode.Clipboard { pal.cyan } else { pal.blue }
+        let prev_border = evotui.border_color(pal, prev_hue, looks_right_foc)
         let _ = evotui.paint_top_notch(
             decl, laid, mut grid,
-            evotui.NotchText { key: "preview_panel", hotkey: "³", left: "Preview", right: prev_meta },
-            evotui.border_color(pal, pal.blue, false),
-            evotui.title_color(pal, pal.blue, false),
+            evotui.NotchText { key: "preview_panel", hotkey: "³", left: prev_left, right: prev_meta },
+            prev_border,
+            evotui.title_color(pal, prev_hue, looks_right_foc),
             pal.urgent,
             muted,
             pal.bg,
         )
+        if eff == RunnerMode.Looks && s.sel < s.looks_rows.len() && s.looks_rows[s.sel].kind == "panel" {
+            let _ = evotui.paint_right_notch(decl, laid, mut grid, "preview_panel", true, "alt+↑/↓ reorder", prev_border, muted, pal.bg)
+        }
     }
 }
 

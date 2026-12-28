@@ -1,0 +1,307 @@
+namespace evorun
+
+// Look Settings & Bar Panel visibility/ordering data, parsers, and persistence for evorun.
+
+@derive(Copy, Eq)
+pub struct LooksState {
+    pub rounding_on: bool,
+    pub gaps_on: bool,
+    pub animations_on: bool,
+    pub window_mode: bool,
+    pub active_opacity: i64,
+    pub inactive_opacity: i64,
+}
+
+pub fn LooksState.default() -> LooksState {
+    LooksState {
+        rounding_on: false,
+        gaps_on: false,
+        animations_on: true,
+        window_mode: false,
+        active_opacity: 97,
+        inactive_opacity: 88,
+    }
+}
+
+pub struct BarPanelEntry {
+    pub id: str,
+    pub name: str,
+    pub icon: str,
+    pub enabled: bool,
+}
+
+pub struct LooksRow {
+    pub side: u8,     // 0 = Hyprland (left), 1 = Bar (right)
+    pub kind: str,    // "toggle", "opacity", "reset", "panel", "widget"
+    pub key: str,
+    pub label: str,
+    pub icon: str,
+    pub enabled: bool,
+    pub pct: i64,
+}
+
+pub fn default_bar_panels() -> Vec<BarPanelEntry> {
+    [
+        BarPanelEntry { id: "evosync", name: "Evosync", icon: "󰋼", enabled: true },
+        BarPanelEntry { id: "watch", name: "Watch", icon: "󰿎", enabled: true },
+        BarPanelEntry { id: "github", name: "GitHub", icon: "", enabled: true },
+        BarPanelEntry { id: "secmon", name: "Evosec", icon: "󰒃", enabled: true },
+        BarPanelEntry { id: "network", name: "Network", icon: "󰈀", enabled: true },
+        BarPanelEntry { id: "wifi", name: "Wi-Fi", icon: "󰤨", enabled: true },
+        BarPanelEntry { id: "bluetooth", name: "Bluetooth", icon: "󰂯", enabled: true },
+        BarPanelEntry { id: "display", name: "Display", icon: "󰍹", enabled: true },
+        BarPanelEntry { id: "audio", name: "Audio", icon: "󰕾", enabled: true },
+        BarPanelEntry { id: "battery", name: "Battery", icon: "󰁹", enabled: true },
+    ]
+}
+
+pub fn default_bar_widgets() -> Vec<BarPanelEntry> {
+    [
+        BarPanelEntry { id: "btc", name: "BTC", icon: "󰠓", enabled: true },
+        BarPanelEntry { id: "spcx", name: "SPCX", icon: "󰐅", enabled: true },
+        BarPanelEntry { id: "nowplaying", name: "Now Playing", icon: "󰎈", enabled: true },
+        BarPanelEntry { id: "weather", name: "Weather", icon: "󰖐", enabled: true },
+        BarPanelEntry { id: "clock", name: "Clock", icon: "󰥔", enabled: true },
+    ]
+}
+
+priv fn find_bar_panel_by_id(list: Vec<BarPanelEntry>, id: str) -> i64 {
+    for i in 0u64..list.len() {
+        if list[i].id == id { return i.to_i64() }
+    }
+    -1
+}
+
+pub fn parse_looks_json(raw: str) -> LooksState {
+    let def = LooksState.default()
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return def }
+    let doc = try { std.json.Doc.parse(trimmed)? } catch { std.json.Bad { .. } => return def }
+    let root = doc.root()
+    if !root.is_object() { return def }
+    let ro = match root.get("roundingOn") { .Some(v) => v.as_bool() ?? def.rounding_on, .None => def.rounding_on }
+    let go = match root.get("gapsOn") { .Some(v) => v.as_bool() ?? def.gaps_on, .None => def.gaps_on }
+    let ao = match root.get("animationsOn") { .Some(v) => v.as_bool() ?? def.animations_on, .None => def.animations_on }
+    let wm = match root.get("windowMode") { .Some(v) => v.as_bool() ?? def.window_mode, .None => def.window_mode }
+    let act_f = match root.get("activeOpacity") { .Some(v) => v.as_f64() ?? 0.97, .None => 0.97 }
+    let inact_f = match root.get("inactiveOpacity") { .Some(v) => v.as_f64() ?? 0.88, .None => 0.88 }
+    let act_pct = (act_f * 100.0 + 0.5).to_i64()
+    let inact_pct = (inact_f * 100.0 + 0.5).to_i64()
+    LooksState {
+        rounding_on: ro,
+        gaps_on: go,
+        animations_on: ao,
+        window_mode: wm,
+        active_opacity: if act_pct < 50 { 50 } else if act_pct > 100 { 100 } else { act_pct },
+        inactive_opacity: if inact_pct < 50 { 50 } else if inact_pct > 100 { 100 } else { inact_pct },
+    }
+}
+
+pub fn parse_bar_panels_json(raw: str) -> Vec<BarPanelEntry> {
+    let defs = default_bar_panels()
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return defs }
+    let doc = try { std.json.Doc.parse(trimmed)? } catch { std.json.Bad { .. } => return defs }
+    let root = doc.root()
+    let .Some(bar) = root.get("bar") else { return defs }
+    let hidden = Set.new<str>()
+    if bar.get("hidden") is .Some(ha) && ha.is_array() {
+        let elems = ha.elems()
+        while elems.next(ha) is .Some(ev) {
+            let s = ev.as_str() ?? ""
+            if s.len() > 0u64 { let _ = hidden.insert(s) }
+        }
+    }
+    let out: Vec<BarPanelEntry> = []
+    if bar.get("order") is .Some(oa) && oa.is_array() {
+        let elems = oa.elems()
+        while elems.next(oa) is .Some(ev) {
+            let id = ev.as_str() ?? ""
+            let di = find_bar_panel_by_id(defs, id)
+            if di >= 0 && find_bar_panel_by_id(out, id) < 0 {
+                out.push(defs[di.to_u64()].clone())
+            }
+        }
+    }
+    for di in 0u64..defs.len() {
+        if find_bar_panel_by_id(out, defs[di].id) < 0 {
+            out.push(defs[di].clone())
+        }
+    }
+    for pi in 0u64..out.len() {
+        if hidden.contains_str(out[pi].id) || hidden.contains_str("evo.${out[pi].id}") {
+            out[pi].enabled = false
+        }
+    }
+    out
+}
+
+pub fn parse_bar_widgets_json(raw: str) -> Vec<BarPanelEntry> {
+    let out = default_bar_widgets()
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return out }
+    let doc = try { std.json.Doc.parse(trimmed)? } catch { std.json.Bad { .. } => return out }
+    let root = doc.root()
+    let .Some(bar) = root.get("bar") else { return out }
+    if bar.get("hidden") is .Some(ha) && ha.is_array() {
+        let elems = ha.elems()
+        while elems.next(ha) is .Some(ev) {
+            let s = ev.as_str() ?? ""
+            for wi in 0u64..out.len() {
+                if out[wi].id == s || "evo.${out[wi].id}" == s { out[wi].enabled = false }
+            }
+        }
+    }
+    out
+}
+
+pub fn merge_bar_panels_shell_json(existing_raw: str, panels: Vec<BarPanelEntry>, widgets: Vec<BarPanelEntry>) -> str {
+    let order_ids: Vec<str> = []
+    let known = Set.new<str>()
+    let new_hidden: Vec<str> = []
+    for i in 0u64..panels.len() {
+        order_ids.push(panels[i].id.clone())
+        let _ = known.insert(panels[i].id.clone())
+        let _ = known.insert("evo.${panels[i].id}")
+        if !panels[i].enabled { new_hidden.push(panels[i].id.clone()) }
+    }
+    for wi in 0u64..widgets.len() {
+        let _ = known.insert(widgets[wi].id.clone())
+        let _ = known.insert("evo.${widgets[wi].id}")
+        if !widgets[wi].enabled { new_hidden.push(widgets[wi].id.clone()) }
+    }
+
+    let doc_opt: Option<std.json.Doc> = if existing_raw.trim_view().len() > 0u64 {
+        try { .Some(std.json.Doc.parse(existing_raw.trim_view())?) } catch { std.json.Bad { .. } => .None }
+    } else {
+        .None
+    }
+
+    let final_hidden: Vec<str> = []
+    if doc_opt is .Some(doc) {
+        let root = doc.root()
+        if root.is_object() {
+            if root.get("bar") is .Some(bar) && bar.is_object() {
+                if bar.get("hidden") is .Some(ha) && ha.is_array() {
+                    let elems = ha.elems()
+                    while elems.next(ha) is .Some(ev) {
+                        if ev.as_str() is .Some(s) {
+                            if s.len() > 0u64 && !known.contains_str(s) {
+                                final_hidden.push(s)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0u64..new_hidden.len() {
+        final_hidden.push(new_hidden[i].clone())
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let wrote_bar = false
+    if doc_opt is .Some(doc) {
+        let root = doc.root()
+        if root.is_object() {
+            let fields = root.fields()
+            while fields.next(root) is .Some(f) {
+                if f.key_eq("bar") {
+                    wrote_bar = true
+                    w.key("bar")
+                    w.begin_object()
+                    if f.value.is_object() {
+                        let bfields = f.value.fields()
+                        while bfields.next(f.value) is .Some(bf) {
+                            if !bf.key_eq("order") && !bf.key_eq("hidden") {
+                                let _ = try { w.field_raw(bf.key_str(), bf.value.encode())?; true } catch { std.json.Bad { .. } => false }
+                            }
+                        }
+                    }
+                    w.field("order", order_ids)
+                    w.field("hidden", final_hidden)
+                    w.end_object()
+                } else {
+                    let _ = try { w.field_raw(f.key_str(), f.value.encode())?; true } catch { std.json.Bad { .. } => false }
+                }
+            }
+        } else {
+            w.field_i64("version", 1)
+        }
+    } else {
+        w.field_i64("version", 1)
+    }
+    if !wrote_bar {
+        w.key("bar")
+        w.begin_object()
+        w.field("order", order_ids)
+        w.field("hidden", final_hidden)
+        w.end_object()
+    }
+    w.end_object()
+    let compact = std.json.Writer.finish(move w)
+    let pretty = try { std.json.format_pretty(compact)? } catch { std.json.Bad { .. } => compact }
+    pretty.push("\n")
+    pretty
+}
+
+pub fn move_bar_panel(mut panels: Vec<BarPanelEntry>, id: str, delta: i32) -> bool {
+    let cur_i = find_bar_panel_by_id(panels, id)
+    if cur_i < 0 || panels.len() < 2u64 { return false }
+    let next_i = cur_i + delta.to_i64()
+    if next_i < 0 || next_i >= panels.len().to_i64() { return false }
+    panels.swap(cur_i.to_u64(), next_i.to_u64())
+    true
+}
+
+pub fn load_looks_live(config_dir: str) -> LooksState needs { std.sys.Fs } {
+    let raw = read_text_opt("${config_dir}/hypr-looks.json") ?? ""
+    parse_looks_json(raw)
+}
+
+pub fn load_bar_panels_live(config_dir: str) -> Vec<BarPanelEntry> needs { std.sys.Fs } {
+    let raw = read_text_opt("${config_dir}/shell.json") ?? ""
+    parse_bar_panels_json(raw)
+}
+
+pub fn load_bar_widgets_live(config_dir: str) -> Vec<BarPanelEntry> needs { std.sys.Fs } {
+    let raw = read_text_opt("${config_dir}/shell.json") ?? ""
+    parse_bar_widgets_json(raw)
+}
+
+pub fn save_bar_panels_disk(config_dir: str, panels: Vec<BarPanelEntry>, widgets: Vec<BarPanelEntry>) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(config_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let path = "${config_dir}/shell.json"
+    let existing = read_text_opt(path) ?? ""
+    let body = merge_bar_panels_shell_json(existing, panels, widgets)
+    let bs: [u8] = body
+    let _ = try { std.sys.Fs.write_atomic(path, bs)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn push_looks_if_match(mut out: Vec<LooksRow>, move row: LooksRow, q: str) {
+    if q.len() == 0u64 || ascii_lower(row.label).contains(q) || ascii_lower(row.key).contains(q) {
+        out.push(move row)
+    }
+}
+
+pub fn build_looks_rows(lk: LooksState, panels: Vec<BarPanelEntry>, widgets: Vec<BarPanelEntry>, query: str) -> Vec<LooksRow> {
+    let q = ascii_lower(query.trim())
+    let out: Vec<LooksRow> = []
+    push_looks_if_match(mut out, LooksRow { side: 0u8, kind: "toggle", key: "rounding", label: "Rounded corners", icon: "󰘖", enabled: lk.rounding_on, pct: 0 }, q)
+    push_looks_if_match(mut out, LooksRow { side: 0u8, kind: "toggle", key: "gaps", label: "Window gaps", icon: "󰕰", enabled: lk.gaps_on, pct: 0 }, q)
+    push_looks_if_match(mut out, LooksRow { side: 0u8, kind: "toggle", key: "animations", label: "Animations", icon: "󰚀", enabled: lk.animations_on, pct: 0 }, q)
+    push_looks_if_match(mut out, LooksRow { side: 0u8, kind: "toggle", key: "window-mode", label: "Windows mode", icon: "󰖳", enabled: lk.window_mode, pct: 0 }, q)
+    push_looks_if_match(mut out, LooksRow { side: 0u8, kind: "opacity", key: "active", label: "Active", icon: "󰃠", enabled: true, pct: lk.active_opacity }, q)
+    push_looks_if_match(mut out, LooksRow { side: 0u8, kind: "opacity", key: "inactive", label: "Inactive", icon: "󰃞", enabled: true, pct: lk.inactive_opacity }, q)
+    push_looks_if_match(mut out, LooksRow { side: 0u8, kind: "reset", key: "reset", label: "Reset defaults", icon: "󰜉", enabled: false, pct: 0 }, q)
+    for i in 0u64..panels.len() {
+        let p = panels[i]
+        push_looks_if_match(mut out, LooksRow { side: 1u8, kind: "panel", key: p.id.clone(), label: p.name.clone(), icon: p.icon.clone(), enabled: p.enabled, pct: 0 }, q)
+    }
+    for wi in 0u64..widgets.len() {
+        let w = widgets[wi]
+        push_looks_if_match(mut out, LooksRow { side: 1u8, kind: "widget", key: w.id.clone(), label: w.name.clone(), icon: w.icon.clone(), enabled: w.enabled, pct: 0 }, q)
+    }
+    out
+}

@@ -1,5 +1,7 @@
 namespace overlays
 
+// evodesk: lean non-interactive Wayland daemon (OSD, Notification toasts, wl_shm Wallpaper, IPC, desktop bridges).
+
 priv struct OverlayDirs {
     home: str,
     evoshell_root: str,
@@ -7,7 +9,6 @@ priv struct OverlayDirs {
     config_dir: str,
     theme_dir: str,
 }
-
 
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost, ui.WaylandHost, sys.Host, WpHost } {
@@ -26,7 +27,6 @@ pub fn main() -> u8 {
         let config_dir = paths.config_dir
         let dirs = OverlayDirs { home: home.clone(), evoshell_root: evoshell_root.clone(), state_dir: state_dir.clone(), config_dir: config_dir.clone(), theme_dir: theme_dir.clone() }
 
-        // Bind IPC Unix socket (0700 parent, S_ISSOCK safe stale unlink, 0600 non-blocking listener)
         let sock_path = ipc_socket_path(home)
         if sock_path.len() == 0u64 { return 1u8 }
         let sock_dir = try { std.path.parent(sock_path)? } catch { std.NotFound { .. } => "/" }
@@ -47,7 +47,6 @@ pub fn main() -> u8 {
         let .Some(listener) = move listener_opt else { return 1u8 }
         let listen_fd = std.os.into_raw(move listener)
 
-        // Watch ~/.themes (so symlink swaps of ~/.themes/current always notify) + theme/state/config dirs
         let theme_watcher = sys.DirWatcher.open()
         let _ = theme_watcher.watch_dir(themes_dir)
         let cur_theme_wd = theme_watcher.watch_dir(theme_dir)
@@ -55,18 +54,9 @@ pub fn main() -> u8 {
         let _ = theme_watcher.watch_dir(config_dir)
         let cur_theme_target = ((try { Option.Some(std.sys.Fs.read_link(theme_dir)?) } catch { std.sys.IoError { .. } => .None }) ?? "")
 
-        // Separate watcher for .desktop application dirs so config/state writes don't invalidate app cache
-        let apps_watcher = sys.DirWatcher.open()
-        let _ = apps_watcher.watch_dir("${home}/.local/share/applications")
-        let _ = apps_watcher.watch_dir("/usr/share/applications")
-        let _ = apps_watcher.watch_dir("${home}/.local/share/flatpak/exports/share/applications")
-        let _ = apps_watcher.watch_dir("/var/lib/flatpak/exports/share/applications")
-
-        // Zero-VRAM Wayland wl_shm wallpaper surfaces across all outputs (hotplug-aware)
         let wp_ok = WpHost.init() == 0
         let wp_fd = if wp_ok { WpHost.fd() } else { -1 }
 
-        // Event poller replaces the permanent 1x1 wgpu anchor window (saves ~250 MiB VRAM)
         let poller_opt: Option<std.sys.Poller> = try {
             .Some(std.sys.Poll.open()?)
         } catch {
@@ -75,7 +65,6 @@ pub fn main() -> u8 {
         let .Some(poller) = move poller_opt else {
             if wp_ok { WpHost.close() }
             theme_watcher.close()
-            apps_watcher.close()
             std.sys.Net.close_quiet(std.os.from_raw(listen_fd))
             let _ = try { std.sys.Fs.remove(sock_path)?; true } catch { std.sys.IoError { .. } => false }
             return 1u8
@@ -90,7 +79,6 @@ pub fn main() -> u8 {
             let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
             if wp_ok { WpHost.close() }
             theme_watcher.close()
-            apps_watcher.close()
             std.sys.Net.close_quiet(std.os.from_raw(listen_fd))
             let _ = try { std.sys.Fs.remove(sock_path)?; true } catch { std.sys.IoError { .. } => false }
             return 1u8
@@ -100,9 +88,6 @@ pub fn main() -> u8 {
             std.sys.Poll.register(mut poller, listen_fd, std.sys.Token { raw: 900u64 }, std.sys.Interest.of(.Readable))?
             if theme_watcher.is_open() {
                 std.sys.Poll.register(mut poller, theme_watcher.raw_fd(), std.sys.Token { raw: 901u64 }, std.sys.Interest.of(.Readable))?
-            }
-            if apps_watcher.is_open() {
-                std.sys.Poll.register(mut poller, apps_watcher.raw_fd(), std.sys.Token { raw: 902u64 }, std.sys.Interest.of(.Readable))?
             }
             if wp_fd >= 0 {
                 std.sys.Poll.register(mut poller, wp_fd, std.sys.Token { raw: 903u64 }, std.sys.Interest.of(.Readable))?
@@ -150,46 +135,8 @@ pub fn main() -> u8 {
         let s = OverlayUiState {
             pal: theme.load_live_with_looks(theme_dir, state_dir, config_dir),
             ctrl: OverlayController.new(),
-            ui_rev: 1u64,
             osd_rev: 0u64,
             quit: false,
-            power_sel: 0u64,
-            pinned_ids: [],
-            dock_apps: [],
-            dock_imgs: [],
-            dock_img_paths: [],
-            clip_tab: 0u8,
-            clip_query: "",
-            clip_sel: 0u64,
-            clip_items: [],
-            clip_thumb_map: Map.new<str, ClipThumbEntry>(),
-            emoji_items: [],
-            emoji_loaded: false,
-            emoji_img_map: Map.new<str, CachedImg>(),
-            emoji_sync_query: "",
-            emoji_sync_sel: 0u64,
-            emoji_sync_pending: true,
-            runner_tab: 0u8,
-            all_apps: [],
-            apps_loaded: false,
-            apps_dirty: false,
-            dock_icon_index: Map.new<str, str>(),
-            icon_path_cache: Map.new<str, str>(),
-            runner_query: "",
-            runner_sel: 0u64,
-            runner_results: [],
-            runner_runs_json: "",
-            runner_icon_map: Map.new<str, CachedImg>(),
-            menu_sel: 0u64,
-            menu_themes: [],
-            menu_wallpapers: [],
-            menu_thumb_map: Map.new<str, CachedImg>(),
-            menu_sync_pending: false,
-            looks: LooksState.default(),
-            bar_panels: default_bar_panels(),
-            bar_widgets: default_bar_widgets(),
-            bar_drag_id: "",
-            bar_drag_origin: 0u64,
             osd: OsdData.empty(),
             notifs: NotifQueue.new(),
             notif_output: init_notif_out,
@@ -203,12 +150,11 @@ pub fn main() -> u8 {
             mon_h: 1440,
             pending_msgs: [],
         }
-        refresh_dock_apps(mut s, home, config_dir, evoshell_root)
 
         let last_wp_rev: u64 = 0u64
 
         let notif_win = ui.Window.headless(.Dark)
-        let notif_scene = ui.Scene.open<Msg>(512u64, 380.0, 120.0)
+        let notif_scene = ui.Scene.open<Msg>(512u64, 400.0, 120.0)
         let notif_open = false
         let notif_open_w: f32 = 0.0
         let notif_open_h: f32 = 0.0
@@ -219,24 +165,6 @@ pub fn main() -> u8 {
         let notif_evs: Vec<ui.engine.HostEvent> = []
         let nk: u64 = 0u64
         while nk < 16u64 { notif_evs.push(ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }); nk += 1u64 }
-
-        let scrim_win = ui.Window.headless(.Dark)
-        let scrim_scene = ui.Scene.open<Msg>(32u64, 2560.0, 1440.0)
-        let scrim_open = false
-        let scrim_evs: Vec<ui.engine.HostEvent> = []
-        let sk: u64 = 0u64
-        while sk < 8u64 { scrim_evs.push(ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }); sk += 1u64 }
-
-        let ov_win = ui.Window.headless(.Dark)
-        let ov_scene = ui.Scene.open<Msg>(1024u64, 310.0, 280.0)
-        let opened_ov: OverlayKind = OverlayKind.None
-        let ov_open_w: f32 = 0.0
-        let ov_open_h: f32 = 0.0
-        let ov_open_bottom_left = false
-        let last_ov_rev: u64 = 0u64
-        let ov_evs: Vec<ui.engine.HostEvent> = []
-        let ok_ev: u64 = 0u64
-        while ok_ev < 32u64 { ov_evs.push(ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }); ok_ev += 1u64 }
 
         let osd_win = ui.Window.headless(.Dark)
         let osd_scene = ui.Scene.open<Msg>(256u64, 308.0, 68.0)
@@ -255,13 +183,10 @@ pub fn main() -> u8 {
             cancel_polkit_if_active(mut s, home)
             if notif_open && notif_win.is_open() { notif_win.close() }
             if osd_open && osd_win.is_open() { osd_win.close() }
-            if opened_ov != OverlayKind.None && ov_win.is_open() { ov_win.close() }
-            if scrim_open && scrim_win.is_open() { scrim_win.close() }
             if wp_ok { WpHost.close() }
             let _ = try { std.sys.Signals.close(move sig_watcher)?; true } catch { std.sys.IoError { .. } => false }
             let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
             theme_watcher.close()
-            apps_watcher.close()
             std.sys.Net.close_quiet(std.os.from_raw(listen_fd))
             let _ = try { std.sys.Fs.remove(sock_path)?; true } catch { std.sys.IoError { .. } => false }
         }
@@ -269,19 +194,15 @@ pub fn main() -> u8 {
         while !s.quit {
             let now_ns = std.sys.Clock.now()
 
-            // Drain any pending IPC clients
-            handle_ipc_clients(listen_fd, mut s, dirs, now_ns, ov_win, osd_win, notif_win, ov_open_w, ov_open_h, osd_open_w, osd_open_h, notif_open_w, notif_open_h)
+            handle_ipc_clients(listen_fd, mut s, dirs, now_ns, osd_win, notif_win, osd_open_w, osd_open_h, notif_open_w, notif_open_h)
 
-            // Auto-hide OSD when deadline expires
             if s.ctrl.osd_visible && s.osd.deadline_ns > 0u64 && now_ns >= s.osd.deadline_ns {
                 let _ = s.ctrl.hide_osd()
                 s.osd_rev = s.osd_rev.wrapping_add(1u64)
             }
 
-            // Expire finished notification toasts
             let _ = s.notifs.expire(now_ns)
 
-            // Reconcile zero-VRAM wl_shm wallpapers whenever wallpaper or fallback bg changes
             if wp_ok && last_wp_rev != s.wallpaper_rev {
                 last_wp_rev = s.wallpaper_rev
                 let bg_rgb = wp_color_rgb24(s.pal.bg)
@@ -296,103 +217,9 @@ pub fn main() -> u8 {
                 }
             }
 
-            // Reconcile interactive overlay window + dismiss scrim
-            if opened_ov != s.ctrl.active {
-                if opened_ov != OverlayKind.None && ov_win.is_open() { ov_win.close() }
-                if scrim_open && scrim_win.is_open() { scrim_win.close(); scrim_open = false }
-                opened_ov = s.ctrl.active
-                ov_open_w = 0.0
-                ov_open_h = 0.0
-                s.dock_imgs.clear()
-                s.dock_img_paths.clear()
-                s.runner_icon_map.clear()
-                s.clip_thumb_map.clear()
-                s.emoji_img_map.clear()
-                s.emoji_sync_pending = true
-                s.menu_thumb_map.clear()
-                s.menu_sync_pending = true
-                last_ov_rev = 0u64
-                if opened_ov != OverlayKind.None {
-                    let out_idx = sys.wl_output_index(s.mon_name)
-                    if !scrim_open {
-                        scrim_win = open_dismiss_scrim(s.mon_w.to_f32(), s.mon_h.to_f32(), out_idx)
-                        scrim_scene = ui.Scene.open<Msg>(32u64, s.mon_w.to_f32(), s.mon_h.to_f32())
-                        scrim_open = scrim_win.is_open()
-                    }
-                    if opened_ov == OverlayKind.Power {
-                        let (pw, ph) = power_window_size()
-                        ov_win = open_centered_overlay(pw, ph, "evo-panels-power", out_idx)
-                        ov_scene = ui.Scene.open<Msg>(512u64, pw, ph)
-                        ov_open_w = pw; ov_open_h = ph
-                    } else if opened_ov == OverlayKind.Clipboard {
-                        let (cw, ch) = clipboard_window_size()
-                        ov_win = open_centered_overlay(cw, ch, "evo-clipboard", out_idx)
-                        ov_scene = ui.Scene.open<Msg>(2048u64, cw, ch)
-                        ov_open_w = cw; ov_open_h = ch
-                    } else if opened_ov == OverlayKind.Runner {
-                        let (rw, rh) = runner_window_size(s)
-                        let want_bl = s.looks.window_mode && s.runner_tab == 0u8
-                        ov_win = if want_bl {
-                            open_bottom_left_overlay(rw, rh, 8, 8, "evo-runner", out_idx)
-                        } else {
-                            open_centered_overlay(rw, rh, "evo-runner", out_idx)
-                        }
-                        ov_scene = ui.Scene.open<Msg>(2048u64, rw, rh)
-                        ov_open_w = rw; ov_open_h = rh; ov_open_bottom_left = want_bl
-                    } else if opened_ov == OverlayKind.Menu {
-                        let (mw2, mh2) = menu_window_size()
-                        ov_win = open_centered_overlay(mw2, mh2, "evo-menu", out_idx)
-                        ov_scene = ui.Scene.open<Msg>(1024u64, mw2, mh2)
-                        ov_open_w = mw2; ov_open_h = mh2; ov_open_bottom_left = false
-                    }
-                }
-            }
-            // Dynamically resize or re-anchor Runner window when switching between Runner and Themes/Wallpapers tabs
-            if opened_ov == OverlayKind.Runner && ov_win.is_open() {
-                let (rw, rh) = runner_window_size(s)
-                let want_bl = s.looks.window_mode && s.runner_tab == 0u8
-                if want_bl != ov_open_bottom_left {
-                    let out_idx = sys.wl_output_index(s.mon_name)
-                    ov_win.close()
-                    s.dock_imgs.clear()
-                    s.dock_img_paths.clear()
-                    s.runner_icon_map.clear()
-                    s.menu_thumb_map.clear()
-                    s.menu_sync_pending = true
-                    ov_win = if want_bl {
-                        open_bottom_left_overlay(rw, rh, 8, 8, "evo-runner", out_idx)
-                    } else {
-                        open_centered_overlay(rw, rh, "evo-runner", out_idx)
-                    }
-                    ov_scene = ui.Scene.open<Msg>(2048u64, rw, rh)
-                    ov_open_w = rw
-                    ov_open_h = rh
-                    ov_open_bottom_left = want_bl
-                    last_ov_rev = 0u64
-                } else if rw != ov_open_w || rh != ov_open_h {
-                    ov_win.set_logical_size(rw.to_u32(), rh.to_u32())
-                    ov_scene = ui.Scene.open<Msg>(2048u64, rw, rh)
-                    ov_open_w = rw
-                    ov_open_h = rh
-                    last_ov_rev = 0u64
-                }
-                if s.runner_tab == 0u8 {
-                    if s.looks.window_mode {
-                        sync_dock_textures(mut ov_win, mut s)
-                    }
-                    sync_runner_textures(mut ov_win, mut s, home)
-                } else {
-                    sync_menu_thumbs(mut ov_win, mut s, home)
-                }
-            } else if opened_ov == OverlayKind.Clipboard && ov_win.is_open() {
-                sync_clip_thumbs(mut ov_win, mut s, evoshell_root, state_dir)
-                sync_emoji_textures(mut ov_win, mut s, evoshell_root, home)
-            }
-
-            // Reconcile OSD window (uses the Display panel's notification output/position/align)
+            let zero_f: f32 = 0.0
             let want_osd = s.ctrl.osd_visible
             let osd_target_mon = if s.notif_output.len() > 0u64 { s.notif_output.clone() } else { s.mon_name.clone() }
-            let zero_f: f32 = 0.0
             let (ow, oh) = if want_osd { osd_window_size(s) } else { (zero_f, zero_f) }
             let need_reopen_osd = want_osd && (!osd_open || osd_open_mon != osd_target_mon || osd_open_pos != s.notif_pos || osd_open_align != s.notif_align)
             if !want_osd && osd_open {
@@ -420,42 +247,6 @@ pub fn main() -> u8 {
                 last_osd_rev = 0u64
             }
 
-            // Paint dismiss scrim & check outside clicks
-            if scrim_open && scrim_win.is_open() {
-                let sc_k = scrim_scene.step_host_with(s, mut scrim_win, draw_dismiss_scrim)
-                if !(sc_k is ui.engine.FrameKind.Idle) {
-                    let _ = ui.Window.present(mut scrim_win, mut scrim_scene, sc_k, false)
-                }
-                let dn = scrim_win.poll(0u64, mut scrim_evs)
-                for di in 0u64..dn {
-                    if scrim_evs[di].kind == ui.engine.EV_DOWN {
-                        apply_msg(mut s, Msg.Dismiss, dirs, now_ns)
-                        break
-                    }
-                }
-            }
-
-            // Paint active overlay
-            if opened_ov != OverlayKind.None && ov_win.is_open() {
-                if last_ov_rev != s.ui_rev {
-                    last_ov_rev = s.ui_rev
-                    ov_scene.invalidate()
-                }
-                let ov_k = if opened_ov == OverlayKind.Power {
-                    ov_scene.step_host_with(s, mut ov_win, draw_power)
-                } else if opened_ov == OverlayKind.Clipboard {
-                    ov_scene.step_host_with(s, mut ov_win, draw_clipboard)
-                } else if opened_ov == OverlayKind.Runner {
-                    ov_scene.step_host_with(s, mut ov_win, draw_runner)
-                } else {
-                    ov_scene.step_host_with(s, mut ov_win, draw_menu)
-                }
-                if !(ov_k is ui.engine.FrameKind.Idle) {
-                    let _ = ui.Window.present(mut ov_win, mut ov_scene, ov_k, false)
-                }
-            }
-
-            // Paint OSD
             if osd_open && osd_win.is_open() {
                 if last_osd_rev != s.osd_rev {
                     last_osd_rev = s.osd_rev
@@ -467,7 +258,6 @@ pub fn main() -> u8 {
                 }
             }
 
-            // Reconcile & paint Notification toast stack (dynamic height resize via set_logical_size)
             let want_notif = s.notifs.items.len() > 0u64 && !s.ctrl.locked
             let (nw, nh) = if want_notif { notif_window_size(s.notifs) } else { (zero_f, zero_f) }
             let need_reopen_notif = want_notif && (!notif_open || notif_open_mon != s.notif_output || notif_open_pos != s.notif_pos || notif_open_align != s.notif_align)
@@ -506,41 +296,33 @@ pub fn main() -> u8 {
                 }
                 let nn = notif_win.poll(0u64, mut notif_evs)
                 for ni in 0u64..nn {
-                    let _ = ui.engine.dispatch_host_event_with(notif_evs[ni], mut notif_scene, mut s, { st, mut v =>
+                    let ev = notif_evs[ni]
+                    let _ = ui.engine.dispatch_host_event_with(ev, mut notif_scene, mut s, { st, mut v =>
                         draw_notifications(st, mut v)
                     }, { mut st, move msg, move cmds =>
                         st.pending_msgs.push(move msg)
                         move cmds
                     })
+                    if ev.kind == ui.engine.EV_MENU && s.pending_msgs.len() == 0u64 {
+                        if hit_test_notif_y(s.notifs, notif_open_h, ev.b.to_f32()) is .Some(hid) {
+                            s.pending_msgs.push(Msg.NotifRightClick { id: hid })
+                        }
+                    }
                     let qm = move s.pending_msgs
                     s.pending_msgs = []
                     for m in qm {
-                        apply_msg(mut s, m, dirs, now_ns)
+                        apply_notif_msg(mut s, m)
                     }
                 }
             }
 
-            // Compute smart deadline-aware sleep interval: instant wakeup via epoll when idle!
-            let wait_ms: u64 = if opened_ov != OverlayKind.None {
-                16u64
-            } else {
-                compute_idle_wait_ms(now_ns, osd_open, s.osd.deadline_ns, notif_open, s.notifs)
-            }
-
+            let wait_ms = compute_idle_wait_ms(now_ns, osd_open, s.osd.deadline_ns, notif_open, s.notifs)
             poll_evs.clear()
-            if opened_ov != OverlayKind.None && ov_win.is_open() {
-                pump_overlay(mut ov_win, mut ov_scene, mut ov_evs, mut s, wait_ms, dirs, now_ns)
-                let _ = try { std.sys.Poll.wait(mut poller, mut poll_evs, .Some(0u64))? } catch { std.sys.IoError { .. } => 0u64 }
-            } else {
-                let _ = try { std.sys.Poll.wait(mut poller, mut poll_evs, .Some(wait_ms * 1_000_000u64))? } catch { std.sys.IoError { .. } => 0u64 }
-            }
+            let _ = try { std.sys.Poll.wait(mut poller, mut poll_evs, .Some(wait_ms * 1_000_000u64))? } catch { std.sys.IoError { .. } => 0u64 }
             for pi in 0u64..poll_evs.len() {
                 let tok = poll_evs[pi].token.raw
                 if tok == 901u64 {
                     reload_on_inotify(theme_watcher, mut cur_theme_target, mut cur_theme_wd, mut s, dirs)
-                } else if tok == 902u64 {
-                    let _ = apps_watcher.drain()
-                    s.apps_dirty = true
                 } else if tok == 903u64 && wp_ok {
                     let wrc = WpHost.dispatch()
                     if wrc == 1 {

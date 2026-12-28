@@ -22,6 +22,31 @@ priv fn sample_runner_state(mode: RunnerMode) -> RunnerState {
         WallpaperEntry { path: "/home/seb/.themes/blood/wallpapers/hero.webp", filename: "hero.webp", theme_name: "blood", active: true },
         WallpaperEntry { path: "/home/seb/.themes/nord/wallpapers/sunset.webp", filename: "sunset.webp", theme_name: "nord", active: false },
     ]
+    s.clip_items = [
+        ClipItem {
+            id: "101",
+            preview: "hello from clipboard history",
+            raw_text: "hello from clipboard history\nsecond line of copied text",
+            is_image: false,
+            image_dims: "",
+            image_path: "",
+        },
+        ClipItem {
+            id: "100",
+            preview: "Image 549×130",
+            raw_text: "[[ binary data 21 KiB png 549x130 ]]",
+            is_image: true,
+            image_dims: "549×130",
+            image_path: "/tmp/test-clip.png",
+        },
+    ]
+    s.clip_loaded = true
+    s.emoji_items = [
+        EmojiItem { glyph: "😀", name: "grinning face", keywords: "smile happy" },
+        EmojiItem { glyph: "🔥", name: "fire", keywords: "flame hot lit" },
+        EmojiItem { glyph: "🚀", name: "rocket", keywords: "launch space ship" },
+    ]
+    s.emoji_loaded = true
     recompute_state(mut s)
     s
 }
@@ -94,4 +119,66 @@ test "evorun Search, Themes, and Wallpapers views pass tui.audit_frame and tui.l
     assert s_themes.sel == 1u64 && s_themes.preview_path.contains("nord")
     assert apply_ui_msg(mut s_themes, Msg.CycleMode, 20u16) is tui.Action.Redraw
     assert s_themes.mode == RunnerMode.Wallpapers
+}
+
+test "evorun Clipboard and Emoji parsers, filters, wrapping, and layout audits pass cleanly" {
+    let parsed = parse_clip_index("96\thello world\n95\t[[ binary data 21 KiB png 549x130 ]]\n", "/tmp/items")
+    assert parsed.len() == 2u64
+    assert !parsed[0u64].is_image && parsed[0u64].preview == "hello world"
+    assert parsed[1u64].is_image && parsed[1u64].image_dims == "549×130" && parsed[1u64].image_path == "/tmp/items/95.png"
+
+    let ems = parse_emoji_json("[{\"c\":\"🔥\",\"n\":\"fire\",\"k\":[\"flame\",\"lit\"]},{\"c\":\"🚀\",\"n\":\"rocket\",\"k\":[\"space\"]}]")
+    assert ems.len() == 2u64 && ems[0u64].glyph == "🔥"
+    let f_em = filter_emoji_indices(ems, "space", 10u64)
+    assert f_em.len() == 1u64 && f_em[0u64] == 1u64
+
+    let wrapped = wrap_preview_lines("one two three four five six", 10u64, 4u64)
+    assert wrapped.len() >= 2u64
+
+    let s_clip = sample_runner_state(RunnerMode.Clipboard)
+    let desk_c = render_runner_snapshot(s_clip, 76u16, 20u16)
+    let comp_c = render_runner_snapshot(s_clip, 56u16, 16u16)
+    assert desk_c.contains("¹Clipboard") && desk_c.contains("²History") && desk_c.contains("³Preview")
+    assert desk_c.contains("second line") && comp_c.contains("hello")
+
+    // Step to image entry and audit
+    assert apply_ui_msg(mut s_clip, Msg.StepRow { delta: 1i32 }, 20u16) is tui.Action.Redraw
+    assert s_clip.preview_path == "/tmp/test-clip.png"
+    let img_c = render_runner_snapshot(s_clip, 76u16, 20u16)
+    assert img_c.contains("549×130")
+
+    // Tab cycles Search -> Themes -> Wallpapers -> Looks -> Clipboard -> Emoji -> Search
+    assert apply_ui_msg(mut s_clip, Msg.CycleMode, 20u16) is tui.Action.Redraw
+    assert s_clip.mode == RunnerMode.Emoji
+    let desk_e = render_runner_snapshot(s_clip, 76u16, 20u16)
+    let comp_e = render_runner_snapshot(s_clip, 56u16, 16u16)
+    assert desk_e.contains("¹Emoji") && desk_e.contains("grinning face") && comp_e.contains("Emoji")
+    assert apply_ui_msg(mut s_clip, Msg.CycleMode, 20u16) is tui.Action.Redraw
+    assert s_clip.mode == RunnerMode.Search
+
+    let s_looks = sample_runner_state(RunnerMode.Wallpapers)
+    assert apply_ui_msg(mut s_looks, Msg.CycleMode, 20u16) is tui.Action.Redraw
+    assert s_looks.mode == RunnerMode.Looks
+    let desk_l = render_runner_snapshot(s_looks, 76u16, 20u16)
+    let comp_l = render_runner_snapshot(s_looks, 56u16, 16u16)
+    assert desk_l.contains("¹Looks") && desk_l.contains("²Hyprland") && desk_l.contains("³Bar")
+    assert desk_l.contains("Rounded corners") && comp_l.contains("Window gaps")
+    assert apply_ui_msg(mut s_looks, Msg.CycleMode, 20u16) is tui.Action.Redraw
+    assert s_looks.mode == RunnerMode.Clipboard
+
+    // Looks JSON & Bar Panel merge/reorder unit checks
+    let lk = parse_looks_json("{\"roundingOn\":true,\"gapsOn\":true,\"animationsOn\":false,\"activeOpacity\":0.92,\"inactiveOpacity\":0.85}")
+    assert lk.rounding_on && lk.gaps_on && !lk.animations_on && lk.active_opacity == 92 && lk.inactive_opacity == 85
+    let bp = default_bar_panels()
+    assert move_bar_panel(mut bp, "watch", -1i32)
+    assert bp[0u64].id == "watch" && bp[1u64].id == "evosync"
+    let merged = merge_bar_panels_shell_json("{\"version\":1}", bp, default_bar_widgets())
+    assert merged.contains("\"watch\"") && merged.contains("\"order\"")
+
+    // Empty states render cleanly
+    let s_empty = empty_state(evotui.default_palette())
+    s_empty.mode = RunnerMode.Clipboard
+    let _ = render_runner_snapshot(s_empty, 76u16, 20u16)
+    s_empty.mode = RunnerMode.Emoji
+    let _ = render_runner_snapshot(s_empty, 76u16, 20u16)
 }

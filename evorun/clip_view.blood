@@ -1,0 +1,166 @@
+namespace evorun
+
+// Pure TUI views for evorun Clipboard (list + Kitty image / wrapped text preview) and Emoji grid.
+
+pub fn emoji_grid_cols(cols: u16) -> u64 {
+    let inner: u64 = if cols > 4u16 { (cols - 4u16).to_u64() } else { 20u64 }
+    let n = inner / 5u64
+    if n < 4u64 { 4u64 } else if n > 14u64 { 14u64 } else { n }
+}
+
+pub fn draw_clipboard_split(mut v: tui.View<Msg>, s: RunnerState, cols: u16, rows: u16) {
+    let pal = s.pal
+    let muted = evotui.muted_text(pal)
+    let vis = visible_list_rows(rows)
+    let left_w: u16 = if cols >= 64u16 { 30u16 } else { 22u16 }
+    let inner_w: u64 = if left_w > 4u16 { (left_w - 4u16).to_u64() } else { 12u64 }
+    let prev_w: u64 = if cols > left_w + 5u16 { (cols - left_w - 5u16).to_u64() } else { 16u64 }
+
+    v.row_keyed("clip_split", tui.Box {
+        background: pal.bg,
+        width: .Fill,
+        height: .Fill,
+        gap: 1u8,
+    }) { mut v =>
+        v.col_keyed("list_panel", tui.Box {
+            background: pal.bg,
+            border: .Rounded,
+            border_color: evotui.border_color(pal, pal.blue, true),
+            padding: tui.Insets.x(1u8),
+            width: .Fixed { cells: left_w },
+            height: .Fill,
+        }) { mut v =>
+            if s.clip_idxs.len() == 0u64 {
+                v.col(tui.Box { background: pal.bg, width: .Fill, height: .Fill, justify: .Center, align: .Center }) { mut v =>
+                    v.text("No clipboard entries", tui.TextOptions { foreground: muted, background: pal.bg, align: .Center })
+                }
+            } else {
+                let end = if s.scroll + vis < s.clip_idxs.len() { s.scroll + vis } else { s.clip_idxs.len() }
+                for i in s.scroll..end {
+                    let it = s.clip_items[s.clip_idxs[i]]
+                    let is_sel = i == s.sel
+                    let row_bg = if is_sel { pal.selection_bg } else { pal.bg }
+                    let cell_bg = tui.Color.default()
+                    let ic = if it.is_image { "󰋩 " } else { "󰅍 " }
+                    let ic_col = if is_sel { pal.accent } else if it.is_image { pal.cyan } else { muted }
+                    let cap = if inner_w > 2u64 { inner_w - 2u64 } else { 8u64 }
+                    let lbl = evotui.truncate_width(it.preview, cap)
+
+                    v.row_keyed("cl_${i}", tui.Box {
+                        background: row_bg,
+                        width: .Fill,
+                        height: .Fixed { cells: 1u16 },
+                    }) { mut v =>
+                        v.on_click(Msg.ActivateRow { idx: i })
+                        v.rich(tui.TextOptions { background: cell_bg, width: .Fill, height: .Fixed { cells: 1u16 } }) { mut v =>
+                            v.span(ic, tui.Style { foreground: ic_col, background: cell_bg, bold: is_sel })
+                            v.span(lbl, tui.Style { foreground: pal.fg, background: cell_bg, bold: is_sel })
+                        }
+                    }
+                }
+            }
+        }
+
+        v.col_keyed("preview_panel", tui.Box {
+            background: pal.bg,
+            border: .Rounded,
+            border_color: evotui.border_color(pal, pal.cyan, false),
+            padding: tui.Insets.x(1u8),
+            width: .Fill,
+            height: .Fill,
+        }) { mut v =>
+            if s.clip_idxs.len() == 0u64 || s.sel >= s.clip_idxs.len() {
+                v.col(tui.Box { background: pal.bg, width: .Fill, height: .Fill, justify: .Center, align: .Center }) { mut v =>
+                    v.text("Nothing selected", tui.TextOptions { foreground: muted, background: pal.bg, align: .Center })
+                }
+            } else {
+                let it = s.clip_items[s.clip_idxs[s.sel]]
+                if it.is_image {
+                    if s.kitty_ok && s.preview_path.len() > 0u64 {
+                        v.spacer(.Fill, .Fill)
+                    } else {
+                        v.col(tui.Box { background: pal.bg, width: .Fill, height: .Fill, justify: .Center, align: .Center }) { mut v =>
+                            v.text(it.preview, tui.TextOptions { foreground: muted, background: pal.bg, align: .Center })
+                        }
+                    }
+                } else {
+                    let lines = wrap_preview_lines(it.raw_text, prev_w, vis)
+                    if lines.len() == 0u64 {
+                        v.col(tui.Box { background: pal.bg, width: .Fill, height: .Fill, justify: .Center, align: .Center }) { mut v =>
+                            v.text(evotui.truncate_width(it.preview, prev_w), tui.TextOptions { foreground: pal.fg, background: pal.bg })
+                        }
+                    } else {
+                        for li in 0u64..lines.len() {
+                            v.text(lines[li], tui.TextOptions {
+                                foreground: if li == 0u64 { pal.fg } else { muted },
+                                background: pal.bg,
+                                width: .Fill,
+                                height: .Fixed { cells: 1u16 },
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_emoji_grid(mut v: tui.View<Msg>, s: RunnerState, cols: u16, rows: u16) {
+    let pal = s.pal
+    let muted = evotui.muted_text(pal)
+    let vis = visible_list_rows(rows)
+    let gcols = emoji_grid_cols(cols)
+
+    v.col_keyed("list_panel", tui.Box {
+        background: pal.bg,
+        border: .Rounded,
+        border_color: evotui.border_color(pal, pal.yellow, true),
+        padding: tui.Insets.x(1u8),
+        width: .Fill,
+        height: .Fill,
+    }) { mut v =>
+        if s.emoji_idxs.len() == 0u64 {
+            v.col(tui.Box { background: pal.bg, width: .Fill, height: .Fill, justify: .Center, align: .Center }) { mut v =>
+                v.text("No matching emoji", tui.TextOptions { foreground: muted, background: pal.bg, align: .Center })
+            }
+            return
+        }
+        let safe_sel = if s.sel < s.emoji_idxs.len() { s.sel } else { 0u64 }
+        let sel_row = safe_sel / gcols
+        let start_row: u64 = if sel_row >= vis { sel_row - vis + 1u64 } else { 0u64 }
+        for r in 0u64..vis {
+            let row_start = (start_row + r) * gcols
+            if row_start >= s.emoji_idxs.len() { break }
+            v.row_keyed("emr_${r}", tui.Box {
+                background: pal.bg,
+                width: .Fill,
+                height: .Fixed { cells: 1u16 },
+                justify: .Start,
+            }) { mut v =>
+                let c: u64 = 0u64
+                while c < gcols && (row_start + c) < s.emoji_idxs.len() {
+                    let flat = row_start + c
+                    let em = s.emoji_items[s.emoji_idxs[flat]]
+                    let hot = flat == safe_sel
+                    let bg = if hot { pal.selection_bg } else { pal.bg }
+                    v.box_keyed("emc_${flat}", tui.Box {
+                        background: bg,
+                        hover_background: evotui.hover_bg(pal),
+                        width: .Fixed { cells: 5u16 },
+                        height: .Fixed { cells: 1u16 },
+                    }) { mut v =>
+                        v.on_click(Msg.ActivateRow { idx: flat })
+                        v.text(em.glyph, tui.TextOptions {
+                            foreground: pal.fg,
+                            background: tui.Color.default(),
+                            align: .Center,
+                            width: .Fill,
+                            height: .Fixed { cells: 1u16 },
+                        })
+                    }
+                    c += 1u64
+                }
+            }
+        }
+    }
+}
