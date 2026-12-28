@@ -282,6 +282,9 @@ priv fn load_secmon(mut s: PanelState) needs { std.sys.Fs } {
     let open_med: Vec<RowItem> = []
     let open_low: Vec<RowItem> = []
     let open_info: Vec<RowItem> = []
+    let target_open_nonbase = Map.new<str, i64>()
+    let target_worst_nonbase = Map.new<str, str>()
+    let has_findings_arr = false
     if has_audit && !audit_ok {
         let title = if audit_err.len() > 0u64 { audit_err.clone() } else { "Audit failed" }
         changed_rows.push(new_row(
@@ -298,6 +301,7 @@ priv fn load_secmon(mut s: PanelState) needs { std.sys.Fs } {
     match doc.get("findings") {
         .Some(arr) => {
             if arr.is_array() {
+                has_findings_arr = true
                 let it = arr.elems()
                 while it.next(arr) is .Some(f) {
                     let title = config.plain_text(j_str(f, "title"), 72u64)
@@ -308,11 +312,20 @@ priv fn load_secmon(mut s: PanelState) needs { std.sys.Fs } {
                     let first = j_str(f, "firstSeen")
                     let last = j_str(f, "lastSeen")
                     let (bdg, btone, ic) = secmon_sev_badge(sev, 1)
+                    let is_base_diff = fp.contains(":change:")
                     let changed = secmon_is_changed(fp, first, last)
+                    if !is_base_diff && target.len() > 0u64 {
+                        let prev_n = target_open_nonbase.lookup(target) ?? 0
+                        target_open_nonbase.insert(target.clone(), prev_n + 1)
+                        let prev_w = target_worst_nonbase.lookup(target) ?? "info"
+                        if secmon_sev_rank(sev) > secmon_sev_rank(prev_w) {
+                            target_worst_nonbase.insert(target.clone(), sev.clone())
+                        }
+                    }
                     let action = "secmon-hide"
                     let key = "${fp}\t${first}"
-                    let badge = if changed && fp.contains(":change:") { "ACCEPT" } else if changed { "NEW" } else { bdg }
-                    if fp.contains(":change:") {
+                    let badge = if changed && is_base_diff { "ACCEPT" } else if changed { "NEW" } else { bdg }
+                    if is_base_diff {
                         if secmon_change_target_facet(fp) is .Some((ct, facet)) {
                             action = "secmon-accept"
                             key = "${ct}\t${facet}"
@@ -345,21 +358,44 @@ priv fn load_secmon(mut s: PanelState) needs { std.sys.Fs } {
         .None => {},
     }
 
+    // Recompute per-target badges without local `:change:` baseline diffs inflating hosts to WARN.
+    if has_findings_arr {
+        for ti in 0u64..target_rows.len() {
+            let tname = target_rows[ti].label.clone()
+            if tname == "network" { continue }
+            let nb_open = target_open_nonbase.lookup(tname) ?? 0
+            let nb_worst = target_worst_nonbase.lookup(tname) ?? "info"
+            let (nb_bdg, nb_tone, nb_ic) = secmon_sev_badge(nb_worst, nb_open)
+            let row = target_rows[ti].clone()
+            row.icon = nb_ic
+            row.badge = nb_bdg
+            row.badge_tone = nb_tone
+            row.meta = if nb_open > 0 { "${nb_open} open" } else { "clean" }
+            row.active = nb_open > 0 && (nb_worst == "critical" || nb_worst == "high")
+            target_rows[ti] = row
+        }
+    }
+
+    let show_all_open = s.extra_bool_a
     let finding_rows: Vec<RowItem> = []
     for i in 0u64..open_crit.len() { finding_rows.push(open_crit[i].clone()) }
     for i in 0u64..open_high.len() { finding_rows.push(open_high[i].clone()) }
     for i in 0u64..open_med.len() { finding_rows.push(open_med[i].clone()) }
-    for i in 0u64..open_low.len() { finding_rows.push(open_low[i].clone()) }
-    for i in 0u64..open_info.len() { finding_rows.push(open_info[i].clone()) }
+    let hidden_low: u64 = open_low.len() + open_info.len()
+    if show_all_open {
+        for i in 0u64..open_low.len() { finding_rows.push(open_low[i].clone()) }
+        for i in 0u64..open_info.len() { finding_rows.push(open_info[i].clone()) }
+    }
 
+    let warn_c: i64 = if has_findings_arr { open_med.len().to_i64() } else { med_c }
     let hosts_scanned = target_rows.len() + app_rows.len()
-    s.accent_hint = if sev_c > 0 { TONE_URGENT } else if med_c > 0 { TONE_YELLOW } else { TONE_GREEN }
+    s.accent_hint = if sev_c > 0 { TONE_URGENT } else if warn_c > 0 { TONE_YELLOW } else { TONE_GREEN }
     s.subtitle = ""
     s.extra_str_b = ""
 
     // 2x4 Cloudflare-style summary grid (Severe/Warn, Low/Attacks, Hosts/Net, Audit/Checked)
     s.kpis.push(new_kpi("Severe", "${sev_c}", if sev_c > 0 { TONE_URGENT } else { TONE_GREEN }))
-    s.kpis.push(new_kpi("Warn", "${med_c}", if med_c > 0 { TONE_YELLOW } else { TONE_GREEN }))
+    s.kpis.push(new_kpi("Warn", "${warn_c}", if warn_c > 0 { TONE_YELLOW } else { TONE_GREEN }))
     s.kpis.push(new_kpi("Low", "${low_c}", if low_c > 0 { TONE_BLUE } else { TONE_MUTED }))
     s.kpis.push(new_kpi("Attacks", "${format_commas(attacks)}/24h", if attacks > 0 { TONE_ORANGE } else { TONE_MUTED }))
     s.kpis.push(new_kpi("Hosts", "${hosts_scanned}", TONE_FG))
@@ -394,9 +430,16 @@ priv fn load_secmon(mut s: PanelState) needs { std.sys.Fs } {
     let c_hue = if changed_rows.len() > 0u64 { TONE_YELLOW } else { TONE_GREEN }
     s.sections.push(new_section("Changed", "${changed_rows.len()}", c_hue, move changed_rows))
     s.sections.push(new_section("Fleet Targets", "${target_rows.len()}", TONE_CYAN, move target_rows))
-    let f_hue = if sev_c > 0 { TONE_URGENT } else if med_c > 0 { TONE_YELLOW } else { TONE_GREEN }
-    s.sections.push(new_section("Open", "${finding_rows.len()}", f_hue, move finding_rows))
-    s.status = "Enter clear · o agent · w report · r sync"
+    let f_hue = if sev_c > 0 { TONE_URGENT } else if warn_c > 0 { TONE_YELLOW } else { TONE_GREEN }
+    let open_sub = if show_all_open {
+        "${finding_rows.len()} all"
+    } else if hidden_low > 0u64 {
+        "${finding_rows.len()} (+${hidden_low} low)"
+    } else {
+        "${finding_rows.len()}"
+    }
+    s.sections.push(new_section("Open", open_sub, f_hue, move finding_rows))
+    s.status = "Enter clear · a all · o agent · w report · r sync"
 }
 
 // ---- 2 & 3. BTC (`PanelKind.Btc`) & SPCX (`PanelKind.Spcx`) ----

@@ -24,11 +24,113 @@ pub fn find_art(s: Model, path: str) -> Option<u64> {
     .None
 }
 
+priv fn art_decode_caps() -> image.Caps {
+    image.Caps {
+        max_pixels: image.MAX_RASTER_PIXELS,
+        max_chunks: image.DEFAULT_MAX_CHUNKS,
+    }
+}
+
+priv fn next_art_use(mut s: Model) -> u64 {
+    s.art_use_seq += 1u64
+    s.art_use_seq
+}
+
+pub fn touch_art(mut s: Model, ix: u64) {
+    if ix < s.arts.len() {
+        s.arts[ix].used = next_art_use(mut s)
+    }
+}
+
+pub fn has_usable_art(s: Model, path: str) -> bool {
+    if path.len() == 0u64 {
+        return false
+    }
+    match find_art(s, path) {
+        .Some(ix) => !s.arts[ix].failed && s.arts[ix].id != 0u32,
+        .None => true,
+    }
+}
+
+priv fn is_art_path_visible(s: Model, path: str) -> bool {
+    if path.len() == 0u64 {
+        return false
+    }
+    if path == s.art {
+        return true
+    }
+    let vis = visible_rows(s)
+    let is_idx = showing_index(s)
+    loop (i: i64 = 0) {
+        if i >= vis {
+            break
+        }
+        let idx = s.scroll + i
+        if is_idx {
+            if idx >= 0 && idx.to_u64() < s.index_rows.len() && s.index_rows[idx.to_u64()].thumb == path {
+                return true
+            }
+        } else if idx >= 0 && idx.to_u64() < s.tracks.len() && s.tracks[idx.to_u64()].thumb == path {
+            return true
+        }
+        continue(i + 1)
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn bytes_content_sig(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    let h: u64 = 14695981039346656037u64 ^ n
+    if n == 0u64 {
+        return h
+    }
+    let stride: u64 = if n > 4096u64 { n / 512u64 } else { 1u64 }
+    let i: u64 = 0u64
+    while i < n {
+        h = (h ^ bytes[i].to_u64()) * 1099511628211u64
+        i += stride
+    }
+    // Always mix the final 32 bytes so files with identical headers stay distinct
+    let tail_start = if n > 32u64 { n - 32u64 } else { 0u64 }
+    let j = tail_start
+    while j < n {
+        h = (h ^ bytes[j].to_u64()) * 1099511628211u64
+        j += 1u64
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+priv fn find_art_by_sig(s: Model, sig: u64) -> Option<u64> {
+    if sig == 0u64 {
+        return .None
+    }
+    for i in 0u64..s.arts.len() {
+        if !s.arts[i].failed && s.arts[i].content_sig == sig && s.arts[i].w > 0u32 && s.arts[i].h > 0u32 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
 priv fn evict_oldest_art(mut s: Model) {
     if s.arts.len() < MAX_ART_CACHE {
         return
     }
-    let victim: u64 = if s.arts[0u64].path == s.art && s.arts.len() > 1u64 { 1u64 } else { 0u64 }
+    let best: Option<u64> = .None
+    let best_used: u64 = 0u64
+    for i in 0u64..s.arts.len() {
+        if is_art_path_visible(s, s.arts[i].path) {
+            continue
+        }
+        if best is .None || s.arts[i].used < best_used {
+            best = .Some(i)
+            best_used = s.arts[i].used
+        }
+    }
+    let .Some(victim) = best else {
+        return
+    }
     let evicted: Option<ArtImage> = try {
         .Some(s.arts.remove(victim)?)
     } catch {
@@ -47,6 +149,7 @@ priv fn evict_oldest_art(mut s: Model) {
 
 priv fn push_failed_art(mut s: Model, path: str) {
     evict_oldest_art(mut s)
+    let stamp = next_art_use(mut s)
     s.arts.push(ArtImage {
         path: path.clone(),
         id: 0u32,
@@ -56,6 +159,8 @@ priv fn push_failed_art(mut s: Model, path: str) {
         png_b64: "",
         sent: false,
         failed: true,
+        used: stamp,
+        content_sig: 0u64,
     })
 }
 
@@ -111,7 +216,11 @@ priv fn round_image_corners(mut pixels: Vec<u8>, w: u32, h: u32, radius: f64) {
 }
 
 pub fn ensure_art(mut s: Model, path: str) needs { std.sys.Fs } {
-    if path.len() == 0u64 || find_art(s, path) is .Some(_) {
+    if path.len() == 0u64 {
+        return
+    }
+    if find_art(s, path) is .Some(existing) {
+        touch_art(mut s, existing)
         return
     }
     let bytes = std.sys.Fs.read(path) ?? []
@@ -119,8 +228,31 @@ pub fn ensure_art(mut s: Model, path: str) needs { std.sys.Fs } {
         push_failed_art(mut s, path)
         return
     }
+    let sig = bytes_content_sig(bytes.view_of())
+    if find_art_by_sig(s, sig) is .Some(src_ix) {
+        let reuse_w = s.arts[src_ix].w
+        let reuse_h = s.arts[src_ix].h
+        let reuse_rgba = s.arts[src_ix].rgba.clone()
+        let reuse_b64 = s.arts[src_ix].png_b64.clone()
+        evict_oldest_art(mut s)
+        let stamp = next_art_use(mut s)
+        s.arts.push(ArtImage {
+            path: path.clone(),
+            id: art_id(path),
+            w: reuse_w,
+            h: reuse_h,
+            rgba: move reuse_rgba,
+            png_b64: reuse_b64,
+            sent: false,
+            failed: false,
+            used: stamp,
+            content_sig: sig,
+        })
+        s.art_dirty = true
+        return
+    }
     let decoded: Option<image.Image> = try {
-        .Some(image.decode(bytes.view_of(), image.Caps.default())?)
+        .Some(image.decode(bytes.view_of(), art_decode_caps())?)
     } catch {
         image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
     }
@@ -128,8 +260,9 @@ pub fn ensure_art(mut s: Model, path: str) needs { std.sys.Fs } {
         push_failed_art(mut s, path)
         return
     }
+    let filter = if src.w > 1024u32 || src.h > 1024u32 { image.Filter.Box } else { image.Filter.Lanczos }
     let fitted: Option<image.Image> = try {
-        .Some(image.resample(src, 240u32, 240u32, image.Filter.Lanczos)?)
+        .Some(image.resample(src, 240u32, 240u32, filter)?)
     } catch {
         image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
     }
@@ -155,6 +288,7 @@ pub fn ensure_art(mut s: Model, path: str) needs { std.sys.Fs } {
         ""
     }
     evict_oldest_art(mut s)
+    let stamp = next_art_use(mut s)
     s.arts.push(ArtImage {
         path: path.clone(),
         id: art_id(path),
@@ -164,6 +298,8 @@ pub fn ensure_art(mut s: Model, path: str) needs { std.sys.Fs } {
         png_b64: b64,
         sent: false,
         failed: false,
+        used: stamp,
+        content_sig: sig,
     })
     s.art_dirty = true
 }

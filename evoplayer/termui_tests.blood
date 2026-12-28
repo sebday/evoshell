@@ -384,6 +384,69 @@ test "kitty escape sequence helpers emit expected commands" {
     assert(px[(20u64 * 40u64 + 20u64) * 4u64 + 3u64] == 255u8)
 }
 
+test "art cache decode caps accept 6500x6500 covers and LRU never evicts visible track thumbs" {
+    let caps = art_decode_caps()
+    assert(caps.max_pixels >= 6500u64 * 6500u64)
+
+    let s = make_fixture_model()
+    s.kitty = true
+    s.scroll = 0
+    s.page_size = 4
+    let vis_path = "art/visible_row0.jpg"
+    s.tracks[0u64].thumb = vis_path.clone()
+    s.art = "art/cover.jpg"
+
+    // Fill cache to MAX_ART_CACHE with visible row 0 at slot 0 (oldest FIFO slot)
+    s.arts.push(ArtImage {
+        path: vis_path.clone(),
+        id: 101u32,
+        w: 240u32,
+        h: 240u32,
+        rgba: [],
+        png_b64: "AA==",
+        sent: true,
+        failed: false,
+        used: 1u64,
+        content_sig: 11u64,
+    })
+    s.arts.push(ArtImage {
+        path: "art/offscreen_oldest.jpg",
+        id: 102u32,
+        w: 240u32,
+        h: 240u32,
+        rgba: [],
+        png_b64: "AA==",
+        sent: true,
+        failed: false,
+        used: 2u64,
+        content_sig: 12u64,
+    })
+    loop (i: u64 = 2u64) {
+        if i >= MAX_ART_CACHE {
+            break
+        }
+        s.arts.push(ArtImage {
+            path: "art/item_${i}.jpg",
+            id: (200u64 + i).to_u32(),
+            w: 240u32,
+            h: 240u32,
+            rgba: [],
+            png_b64: "AA==",
+            sent: true,
+            failed: false,
+            used: i + 10u64,
+            content_sig: i + 100u64,
+        })
+        continue(i + 1u64)
+    }
+
+    evict_oldest_art(mut s)
+    // Visible row 0 must survive eviction; offscreen lowest-used slot 1 must be evicted
+    assert(find_art(s, vis_path).is_some())
+    assert(find_art(s, "art/offscreen_oldest.jpg").is_none())
+    assert(s.evicted_ids.len() == 1u64 && s.evicted_ids[0u64] == 102u32)
+}
+
 test "headless render: standard 120x36 paints rounded fieldset notches, waveform, and tracks" {
     let s = make_fixture_model()
     let (rt, text) = render_headless(mut s, 120u16, 36u16)
