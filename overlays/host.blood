@@ -2,35 +2,6 @@ namespace overlays
 
 // ---- System Helpers (Hyprland focus, wpctl audio, desktop scan, icons, IPC) ----
 
-priv fn hypr_sock1_path() -> str needs { std.sys.Env } {
-    let rt = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
-    let sig = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? ""
-    if rt.len() == 0u64 || sig.len() == 0u64 { return "" }
-    "${rt}/hypr/${sig}/.socket.sock"
-}
-
-priv fn unix_roundtrip(sock_path: str, payload: str, max_bytes: u64) -> str needs { std.sys.Unix, std.sys.Net } {
-    if sock_path.len() == 0u64 { return "" }
-    let fd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Unix.connect(sock_path)?) } catch { std.sys.IoError { .. } => .None }
-    let fd = match move fd_opt { .Some(f) => move f, .None => return "" }
-    defer std.sys.Net.close_quiet(move fd)
-    let req: [u8] = payload
-    let ok = try { std.sys.Net.send(fd, req)?; true } catch { std.sys.IoError { .. } => false }
-    if !ok { return "" }
-    let out = std.bytes.Bytes.with_capacity(512u64)
-    let chunk = std.bytes.Bytes.with_capacity(1024u64)
-    while out.len() < max_bytes {
-        chunk.clear()
-        let n = try { std.sys.Net.recv(fd, mut chunk)? } catch { std.sys.IoError { .. } => 0u64 }
-        if n == 0u64 { break }
-        let avail = max_bytes - out.len()
-        let take = if chunk.len() < avail { chunk.len() } else { avail }
-        out.push_bytes(chunk.view_of()[0u64..take])
-    }
-    let decoded: Option<str> = try { Option.Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
-    decoded ?? ""
-}
-
 @derive(std.Json)
 priv struct HyprMonitor {
     name: Option<str>,
@@ -115,8 +86,8 @@ priv fn read_idle_lock_secs(config_dir: str, evoshell_root: str) -> str needs { 
     "1200"
 }
 
-priv fn focused_monitor_info() -> (str, i64, i64) needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
-    let raw = unix_roundtrip(hypr_sock1_path(), "j/monitors", 32768u64)
+priv fn focused_monitor_info() -> (str, i64, i64) needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let raw = sys.hypr_roundtrip("j/monitors", 32768u64)
     let trimmed = raw.trim_view()
     if trimmed.len() == 0u64 { return ("DP-1", 2560, 1440) }
     let mons: Vec<HyprMonitor> = try { std.json.decode<Vec<HyprMonitor>>(trimmed)? } catch { std.json.Bad { .. } => return ("DP-1", 2560, 1440) }

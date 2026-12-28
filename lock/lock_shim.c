@@ -1098,6 +1098,10 @@ int32_t evo_lock_run(
             { .fd = app.wake_pipe[0], .events = POLLIN },
         };
         int r = poll(pfds, 2, poll_ms);
+        if (r > 0 && (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            wl_display_cancel_read(app.dpy);
+            goto cleanup;
+        }
         if (r > 0 && (pfds[0].revents & POLLIN)) {
             if (wl_display_read_events(app.dpy) < 0) goto cleanup;
             if (wl_display_dispatch_pending(app.dpy) < 0) goto cleanup;

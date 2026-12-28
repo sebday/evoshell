@@ -62,6 +62,7 @@ typedef struct {
     bool has_utf8_string;
     bool has_text;
     bool is_sensitive;
+    bool is_self;
 } OfferState;
 
 typedef struct {
@@ -75,7 +76,6 @@ typedef struct {
     uint8_t *owned_data;
     size_t owned_len;
     char owned_mime[64];
-    bool ignore_next_sel;
 
     char state_dir[512];
     char items_dir[560];
@@ -405,6 +405,22 @@ static bool delete_entry_by_id(ClipCtx *ctx, uint64_t id) {
     return false;
 }
 
+static void release_owned_selection(ClipCtx *ctx, bool clear_wayland) {
+    if (!ctx) return;
+    if (clear_wayland && ctx->dev) {
+        ext_data_control_device_v1_set_selection(ctx->dev, NULL);
+        if (ctx->dpy) wl_display_flush(ctx->dpy);
+    }
+    if (ctx->owned_src) {
+        ext_data_control_source_v1_destroy(ctx->owned_src);
+        ctx->owned_src = NULL;
+    }
+    free(ctx->owned_data);
+    ctx->owned_data = NULL;
+    ctx->owned_len = 0;
+    ctx->owned_mime[0] = '\0';
+}
+
 static void clear_entries(ClipCtx *ctx) {
     for (size_t i = 0; i < ctx->count; i++) {
         char fpath[640];
@@ -413,6 +429,7 @@ static void clear_entries(ClipCtx *ctx) {
     }
     ctx->count = 0;
     save_index(ctx);
+    release_owned_selection(ctx, true);
 }
 
 /* ---- Wayland ext_data_control_source_v1 (selection ownership) ---- */
@@ -430,6 +447,10 @@ static void on_source_cancelled(void *data, struct ext_data_control_source_v1 *s
     ClipCtx *ctx = (ClipCtx *)data;
     if (ctx && ctx->owned_src == src) {
         ctx->owned_src = NULL;
+        free(ctx->owned_data);
+        ctx->owned_data = NULL;
+        ctx->owned_len = 0;
+        ctx->owned_mime[0] = '\0';
     }
     ext_data_control_source_v1_destroy(src);
 }
@@ -457,6 +478,7 @@ static bool set_wayland_selection(ClipCtx *ctx, const char *mime, const uint8_t 
     struct ext_data_control_source_v1 *src = ext_data_control_manager_v1_create_data_source(ctx->mgr);
     if (!src) return false;
     ext_data_control_source_v1_add_listener(src, &g_source_listener, ctx);
+    ext_data_control_source_v1_offer(src, "application/x-evoshell-clip-self");
     ext_data_control_source_v1_offer(src, mime);
     if (strncmp(mime, "text/plain", 10) == 0) {
         if (strcmp(mime, "text/plain;charset=utf-8") != 0) {
@@ -470,7 +492,6 @@ static bool set_wayland_selection(ClipCtx *ctx, const char *mime, const uint8_t 
         ext_data_control_source_v1_offer(src, "TEXT");
     }
     ctx->owned_src = src;
-    ctx->ignore_next_sel = true;
     ext_data_control_device_v1_set_selection(ctx->dev, src);
     wl_display_flush(ctx->dpy);
     return true;
@@ -482,7 +503,8 @@ static void on_offer_mime(void *data, struct ext_data_control_offer_v1 *offer, c
     (void)offer;
     OfferState *os = (OfferState *)data;
     if (!os || !mime) return;
-    if (strcmp(mime, "x-kde-passwordManagerHint") == 0) os->is_sensitive = true;
+    if (strcmp(mime, "application/x-evoshell-clip-self") == 0) os->is_self = true;
+    else if (strcmp(mime, "x-kde-passwordManagerHint") == 0) os->is_sensitive = true;
     else if (strcmp(mime, "image/png") == 0) os->has_png = true;
     else if (strcmp(mime, "image/jpeg") == 0) os->has_jpeg = true;
     else if (strcmp(mime, "text/plain;charset=utf-8") == 0) os->has_utf8 = true;
@@ -576,14 +598,18 @@ static uint8_t *receive_offer_bytes(ClipCtx *ctx, struct ext_data_control_offer_
 static void on_dev_selection(void *data, struct ext_data_control_device_v1 *dev, struct ext_data_control_offer_v1 *id) {
     (void)dev;
     ClipCtx *ctx = (ClipCtx *)data;
-    if (!id) return;
+    if (!id) {
+        release_owned_selection(ctx, false);
+        return;
+    }
     OfferState *os = ext_data_control_offer_v1_get_user_data(id);
-    if (ctx && ctx->ignore_next_sel) {
-        ctx->ignore_next_sel = false;
+    if (os && os->is_self) {
         ext_data_control_offer_v1_destroy(id);
         free(os);
         return;
     }
+    // External app now owns selection — drop any stale owned buffer immediately
+    release_owned_selection(ctx, false);
     if (ctx && os && !os->is_sensitive) {
         const char *pick_mime = NULL;
         const char *store_mime = NULL;
@@ -754,7 +780,7 @@ static void handle_client(ClipCtx *ctx, int cfd) {
     }
 
     if (strcmp(header, "PASTE") == 0) {
-        if (ctx->owned_data && ctx->owned_len > 0) {
+        if (ctx->owned_src && ctx->owned_data && ctx->owned_len > 0) {
             char hdr[128];
             int hn = snprintf(hdr, sizeof(hdr), "OK %s %zu\n", ctx->owned_mime, ctx->owned_len);
             if (write_all_fd(cfd, (const uint8_t *)hdr, (size_t)hn)) {
@@ -952,6 +978,10 @@ int main(void) {
             { .fd = ctx.sock_fd, .events = POLLIN },
         };
         int r = poll(pfds, 2, 500);
+        if (r > 0 && (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            wl_display_cancel_read(ctx.dpy);
+            break;
+        }
         if (r > 0 && (pfds[0].revents & POLLIN)) {
             if (wl_display_read_events(ctx.dpy) < 0) break;
             if (wl_display_dispatch_pending(ctx.dpy) < 0) break;

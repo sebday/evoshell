@@ -518,7 +518,12 @@ int32_t evo_wp_dispatch(void) {
         return -1;
     }
     struct pollfd pfd = { .fd = wl_display_get_fd(g_wp.dpy), .events = POLLIN };
-    if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+    int pr = poll(&pfd, 1, 0);
+    if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+        wl_display_cancel_read(g_wp.dpy);
+        return -1;
+    }
+    if (pr > 0 && (pfd.revents & POLLIN)) {
         if (wl_display_read_events(g_wp.dpy) < 0) return -1;
     } else {
         wl_display_cancel_read(g_wp.dpy);

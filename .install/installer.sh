@@ -305,7 +305,7 @@ EOF
 build_evoshell() {
     log "Building evoshell Blood binaries and C desktop bridges..."
     export PATH="${HOME}/.blood/bin:${PATH}"
-    export BLOOD_CC="${BLOOD_CC:-${HOME}/.local/libexec/blood-cc}"
+    unset BLOOD_CC
     mkdir -p "${EVOSHELL_ROOT}/.build"
     (
         cd "$EVOSHELL_ROOT"
@@ -316,6 +316,8 @@ build_evoshell() {
             "overlays.main:evodesk" \
             "lock.main:evolock" \
             "evoctl.main:evoctl" \
+            "evocollect.main:evocollect" \
+            "evotheme.main:evotheme" \
             "evodash.main:evodash" \
             "evogit.main:evogit" \
             "evopanel.main:evopanel" \
@@ -329,6 +331,10 @@ build_evoshell() {
             blood build --release --lto thin "$target" -o ".build/${out}.tmp"
             mv -f ".build/${out}.tmp" ".build/${out}"
         done
+
+        clang -std=c23 -O2 -Wall -Wextra bridges/clip_bridge.c bridges/protocols/ext-data-control-v1-protocol.c \
+            -Ibridges/protocols -o .build/evo-clip-bridge.tmp $(pkg-config --cflags --libs wayland-client)
+        mv -f .build/evo-clip-bridge.tmp .build/evo-clip-bridge
 
         clang -O2 -Wall -Wextra bridges/idle_bridge.c bridges/protocols/ext-idle-notify-v1-protocol.c \
             -Ibridges/protocols -o .build/evo-idle-bridge.tmp $(pkg-config --cflags --libs wayland-client)
