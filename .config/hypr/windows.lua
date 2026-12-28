@@ -197,6 +197,19 @@ for _, spec in ipairs(EVOPANEL_POPOUT_SPECS) do
 end
 
 hl.window_rule({
+	name = "evopanel-polkit-tui",
+	match = {
+		class = "^(com\\.mitchellh\\.ghostty|evo\\.panel)$",
+		title = "^Authenticate$",
+	},
+	float = true,
+	center = true,
+	pin = true,
+	no_anim = true,
+	size = { TUI_POPOUT_W_40, 192 },
+})
+
+hl.window_rule({
 	name = "opacity-media-players",
 	match = { class = "^(mpv|imv|imv-dir)$" },
 	opacity = "1 override 1 override",

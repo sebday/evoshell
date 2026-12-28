@@ -102,6 +102,37 @@ priv fn handle_screenshot(
     "{\"ok\":false,\"error\":\"bad_screenshot_target\"}\n"
 }
 
+priv fn write_polkit_prompt_file(p: PolkitPromptState) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let path = config.polkit_prompt_path()
+    if path.len() == 0u64 { return false }
+    let show_expected = p.expected_label.len() > 0u64 && polkit_expected_matches(p.expected_program, p.program, p.command_line)
+    let heading = if show_expected {
+        p.expected_label.clone()
+    } else {
+        "Authentication Required"
+    }
+    let obj = std.json.object()
+    obj.push("cookie", std.json.Value.Str { value: p.cookie.clone() })
+    obj.push("heading", std.json.Value.Str { value: heading })
+    obj.push("message", std.json.Value.Str { value: p.message.clone() })
+    obj.push("user", std.json.Value.Str { value: p.user.clone() })
+    obj.push("error", std.json.Value.Str { value: p.error.clone() })
+    let body = "${std.json.Value.encode(obj.finish())}\n"
+    let bytes: [u8] = body
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn remove_polkit_prompt_file() needs { std.sys.Env, std.sys.Fs } {
+    let path = config.polkit_prompt_path()
+    if path.len() == 0u64 { return }
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
 priv fn handle_ipc_clients(
     listen_fd: i32,
     mut s: OverlayUiState,
@@ -282,7 +313,7 @@ priv fn handle_ipc_clients(
                 }
             },
             IpcRequest.PolkitPrompt { cookie, message, user, program, command_line, error } => {
-                if s.ctrl.locked || !s.ctrl.summon(OV_POLKIT) {
+                if s.ctrl.locked {
                     if cookie.len() > 0u64 {
                         send_polkit_reply("CANCEL\t${cookie}\n", home)
                     }
@@ -291,8 +322,6 @@ priv fn handle_ipc_clients(
                     if s.polkit.cookie.len() > 0u64 && s.polkit.cookie != cookie {
                         cancel_polkit_if_active(mut s, home)
                     }
-                    let (mn, mw, mh) = focused_monitor_info()
-                    s.mon_name = mn; s.mon_w = mw; s.mon_h = mh
                     s.polkit.wipe_password()
                     s.polkit.cookie = cookie
                     s.polkit.message = message
@@ -305,12 +334,24 @@ priv fn handle_ipc_clients(
                         s.polkit.expected_program = ""
                         s.polkit.expected_until_ns = 0u64
                     }
-                    s.ui_rev = s.ui_rev.wrapping_add(1u64)
-                    "{\"ok\":true,\"polkit\":true}\n"
+                    let wrote = write_polkit_prompt_file(s.polkit)
+                    if wrote {
+                        proc.spawn_detached("${home}/.local/bin/evopanel", ["open", "polkit"])
+                        "{\"ok\":true,\"polkit\":true}\n"
+                    } else if s.ctrl.summon(OV_POLKIT) {
+                        let (mn, mw, mh) = focused_monitor_info()
+                        s.mon_name = mn; s.mon_w = mw; s.mon_h = mh
+                        s.ui_rev = s.ui_rev.wrapping_add(1u64)
+                        "{\"ok\":true,\"polkit\":true}\n"
+                    } else {
+                        send_polkit_reply("CANCEL\t${s.polkit.cookie}\n", home)
+                        "{\"ok\":false,\"error\":\"polkit_prompt_failed\"}\n"
+                    }
                 }
             },
             IpcRequest.PolkitClose { cookie } => {
                 if cookie.len() == 0u64 || s.polkit.cookie == cookie {
+                    remove_polkit_prompt_file()
                     s.polkit.wipe_password()
                     s.polkit.cookie = ""
                     s.polkit.program = ""
@@ -331,6 +372,7 @@ priv fn handle_ipc_clients(
                 "{\"ok\":true}\n"
             },
             IpcRequest.LockEngage => {
+                remove_polkit_prompt_file()
                 cancel_polkit_if_active(mut s, home)
                 let _ = s.ctrl.engage_lock()
                 s.ui_rev = s.ui_rev.wrapping_add(1u64)
@@ -346,6 +388,7 @@ priv fn handle_ipc_clients(
             },
             IpcRequest.Screenshot { path, target } => handle_screenshot(path, target, ov_win, osd_win, notif_win, s, ov_w, ov_h, osd_w, osd_h, notif_w, notif_h),
             IpcRequest.Shutdown => {
+                remove_polkit_prompt_file()
                 cancel_polkit_if_active(mut s, home)
                 s.quit = true
                 "{\"ok\":true,\"shutdown\":true}\n"
