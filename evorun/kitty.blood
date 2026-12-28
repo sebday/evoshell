@@ -1,0 +1,750 @@
+namespace evorun
+
+// Kitty graphics preview cache & placement for evorun (theme previews & wallpapers).
+
+priv const MAX_KITTY_CACHE: u64 = 96u64
+priv const PREVIEW_MAX_W: u32 = 960u32
+priv const PREVIEW_MAX_H: u32 = 540u32
+priv const ICON_PX: u32 = 48u32
+
+pub struct KittyEntry {
+    pub path: str,
+    pub id: u32,
+    pub w: u32,
+    pub h: u32,
+    pub png_b64: str,
+    pub sent: bool,
+    pub failed: bool,
+}
+
+pub struct KittyPreview {
+    pub entries: Vec<KittyEntry>,
+    pub active_id: u32,
+    pub last_placement_key: str,
+    pub dock_index: Map<str, str>,
+    pub icon_paths: Map<str, str>,
+    pub dock_loaded: bool,
+    pub tint_key: str,
+    pub tint_bg: (u8, u8, u8),
+    pub tint_mid: (u8, u8, u8),
+    pub tint_fg: (u8, u8, u8),
+}
+
+pub fn KittyPreview.new() -> KittyPreview {
+    KittyPreview {
+        entries: [],
+        active_id: 0u32,
+        last_placement_key: "",
+        dock_index: Map.new<str, str>(),
+        icon_paths: Map.new<str, str>(),
+        dock_loaded: false,
+        tint_key: "",
+        tint_bg: (0u8, 0u8, 0u8),
+        tint_mid: (0u8, 0u8, 0u8),
+        tint_fg: (255u8, 255u8, 255u8),
+    }
+}
+
+priv fn hex_nib_icon(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i32() }
+    if c >= 97u8 && c <= 102u8 { return (c - 97u8 + 10u8).to_i32() }
+    if c >= 65u8 && c <= 70u8 { return (c - 65u8 + 10u8).to_i32() }
+    -1
+}
+
+priv fn parse_hex_rgb_opt(hex: str) -> Option<(u8, u8, u8)> {
+    let t = hex.trim_view()
+    let off = if t.len() > 0u64 && t.byte(0u64) == 35u8 { 1u64 } else { 0u64 }
+    if off + 6u64 > t.len() { return .None }
+    let r = (hex_nib_icon(t.byte(off)) << 4) | hex_nib_icon(t.byte(off + 1u64))
+    let g = (hex_nib_icon(t.byte(off + 2u64)) << 4) | hex_nib_icon(t.byte(off + 3u64))
+    let b = (hex_nib_icon(t.byte(off + 4u64)) << 4) | hex_nib_icon(t.byte(off + 5u64))
+    if r < 0 || g < 0 || b < 0 { return .None }
+    .Some((r.to_u8(), g.to_u8(), b.to_u8()))
+}
+
+/// Syncs duotone icon tinting palette (`background`, `icon_highlight`, `foreground`) with active theme.
+/// Returns `true` when the tint palette changed and cached icon entries were invalidated.
+pub fn sync_icon_tint(mut kp: KittyPreview, theme_dir: str, pal: evotui.TuiPalette) -> bool needs { std.sys.Fs } {
+    let bg = evotui.color_rgb(pal.bg)
+    let mid = evotui.color_rgb(pal.accent)
+    let fg = evotui.color_rgb(pal.fg)
+    let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text("${theme_dir}/colors.toml")?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if raw_opt is .Some(raw) {
+        let root_opt: Option<toml.Value> = try { .Some(toml.parse(raw)?) } catch { toml.Error { .. } => .None }
+        if root_opt is .Some(toml.Value.Table { entries }) {
+            for e in entries {
+                if e.value is toml.Value.Str { v } {
+                    if e.key == "background" {
+                        if parse_hex_rgb_opt(v) is .Some(c) { bg = c }
+                    } else if e.key == "icon_highlight" {
+                        if parse_hex_rgb_opt(v) is .Some(c) { mid = c }
+                    } else if e.key == "foreground" {
+                        if parse_hex_rgb_opt(v) is .Some(c) { fg = c }
+                    }
+                }
+            }
+        }
+    }
+    let key = "${bg.0},${bg.1},${bg.2}|${mid.0},${mid.1},${mid.2}|${fg.0},${fg.1},${fg.2}"
+    if kp.tint_key == key { return false }
+    kp.tint_key = key
+    kp.tint_bg = bg
+    kp.tint_mid = mid
+    kp.tint_fg = fg
+    kp.entries.clear()
+    kp.icon_paths.clear()
+    kp.dock_index.clear()
+    kp.dock_loaded = false
+    kp.active_id = 0u32
+    kp.last_placement_key = ""
+    true
+}
+
+priv fn lerp_u8(a: u8, b: u8, t: f64) -> u8 {
+    let v = a.to_f64() + (b.to_f64() - a.to_f64()) * t
+    let cl = if v < 0.0 { 0.0 } else if v > 255.0 { 255.0 } else { v }
+    (cl + 0.5).to_i64().to_u8()
+}
+
+priv fn is_bilevel_icon(img: image.Image) -> bool {
+    let opaque: u64 = 0u64
+    let extreme: u64 = 0u64
+    let mid_cnt: u64 = 0u64
+    let n = img.pixels.len()
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        if img.pixels[i + 3u64] >= 128u8 {
+            opaque += 1u64
+            let luma = (img.pixels[i].to_u64() * 299u64 + img.pixels[i + 1u64].to_u64() * 587u64 + img.pixels[i + 2u64].to_u64() * 114u64) / 1000u64
+            if luma < 24u64 || luma > 231u64 {
+                extreme += 1u64
+            } else if luma >= 48u64 && luma <= 208u64 {
+                mid_cnt += 1u64
+            }
+        }
+        i += 4u64
+    }
+    if opaque == 0u64 { return false }
+    let ext_r = extreme.to_f64() / opaque.to_f64()
+    let mid_r = mid_cnt.to_f64() / opaque.to_f64()
+    ext_r >= 0.85 && mid_r <= 0.08
+}
+
+priv fn apply_duotone_tint(move img: image.Image, shadow: (u8, u8, u8), mid: (u8, u8, u8), highlight: (u8, u8, u8)) -> image.Image {
+    let bilevel = is_bilevel_icon(img)
+    let lut_r: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    let lut_g: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    let lut_b: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    for v in 0u64..256u64 {
+        let vf = v.to_f64()
+        if bilevel {
+            let t = vf / 255.0
+            lut_r.push(lerp_u8(shadow.0, mid.0, t))
+            lut_g.push(lerp_u8(shadow.1, mid.1, t))
+            lut_b.push(lerp_u8(shadow.2, mid.2, t))
+        } else if v < 128u64 {
+            let t = vf / 127.5
+            lut_r.push(lerp_u8(shadow.0, mid.0, t))
+            lut_g.push(lerp_u8(shadow.1, mid.1, t))
+            lut_b.push(lerp_u8(shadow.2, mid.2, t))
+        } else {
+            let t = (vf - 127.5) / 127.5
+            lut_r.push(lerp_u8(mid.0, highlight.0, t))
+            lut_g.push(lerp_u8(mid.1, highlight.1, t))
+            lut_b.push(lerp_u8(mid.2, highlight.2, t))
+        }
+    }
+    let n = img.pixels.len()
+    let out_px = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        let luma = (img.pixels[i].to_u64() * 299u64 + img.pixels[i + 1u64].to_u64() * 587u64 + img.pixels[i + 2u64].to_u64() * 114u64) / 1000u64
+        let idx = if luma > 255u64 { 255u64 } else { luma }
+        out_px.push_byte(lut_r[idx])
+        out_px.push_byte(lut_g[idx])
+        out_px.push_byte(lut_b[idx])
+        out_px.push_byte(img.pixels[i + 3u64])
+        i += 4u64
+    }
+    image.Image { w: img.w, h: img.h, pixels: out_px.into_vec() }
+}
+
+priv fn preview_id_for(path: str) -> u32 {
+    let h = path.hash()
+    let id = (h & 0x7fffffffu64).to_u32()
+    if id == 0u32 { 1u32 } else { id }
+}
+
+priv fn hex_lower_preview(bytes: [u8]) -> str {
+    let hex = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    for i in 0u64..bytes.len() {
+        let v = bytes[i].to_u64()
+        b.push_byte(hex.byte((v >> 4u64) & 15u64))
+        b.push_byte(hex.byte(v & 15u64))
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn thumb_cache_path(cache_dir: str, src: str, mtime: i64) -> str {
+    let key = "v2|${src}|${mtime}"
+    let kb: [u8] = key
+    let digest = hex_lower_preview(std.crypto.sha256(kb))
+    let short: view str = digest[0u64..24u64]
+    "${cache_dir}/evorun-thumbs/${short.to_owned()}.png"
+}
+
+priv fn downscale_rgba_fit(move img: image.Image, max_w: u32, max_h: u32) -> image.Image {
+    if img.w == 0u32 || img.h == 0u32 { return move img }
+    if img.w <= max_w && img.h <= max_h { return move img }
+    let sw = max_w.to_f64() / img.w.to_f64()
+    let sh = max_h.to_f64() / img.h.to_f64()
+    let scale = if sw < sh { sw } else { sh }
+    let nw = (img.w.to_f64() * scale + 0.5).to_i64()
+    let nh = (img.h.to_f64() * scale + 0.5).to_i64()
+    let dw: u32 = if nw < 1 { 1u32 } else { nw.to_u32() }
+    let dh: u32 = if nh < 1 { 1u32 } else { nh.to_u32() }
+    let out = std.bytes.Bytes.with_capacity(dw.to_u64() * dh.to_u64() * 4u64)
+    let src_w = img.w.to_u64()
+    let src_h = img.h.to_u64()
+    let dst_w = dw.to_u64()
+    let dst_h = dh.to_u64()
+    let pix_len = img.pixels.len()
+    for y in 0u64..dst_h {
+        let sy0 = (y * src_h) / dst_h
+        let sy1_raw = ((y + 1u64) * src_h) / dst_h
+        let sy1 = if sy1_raw > sy0 { sy1_raw } else if sy0 + 1u64 <= src_h { sy0 + 1u64 } else { src_h }
+        for x in 0u64..dst_w {
+            let sx0 = (x * src_w) / dst_w
+            let sx1_raw = ((x + 1u64) * src_w) / dst_w
+            let sx1 = if sx1_raw > sx0 { sx1_raw } else if sx0 + 1u64 <= src_w { sx0 + 1u64 } else { src_w }
+            let sr: u64 = 0u64
+            let sg: u64 = 0u64
+            let sb: u64 = 0u64
+            let sa: u64 = 0u64
+            let cnt: u64 = 0u64
+            for sy in sy0..sy1 {
+                let row_off = sy * src_w
+                for sx in sx0..sx1 {
+                    let off = (row_off + sx) * 4u64
+                    if off + 3u64 < pix_len {
+                        sr += img.pixels[off].to_u64()
+                        sg += img.pixels[off + 1u64].to_u64()
+                        sb += img.pixels[off + 2u64].to_u64()
+                        sa += img.pixels[off + 3u64].to_u64()
+                        cnt += 1u64
+                    }
+                }
+            }
+            if cnt > 0u64 {
+                let half = cnt / 2u64
+                out.push_byte(((sr + half) / cnt).to_u8())
+                out.push_byte(((sg + half) / cnt).to_u8())
+                out.push_byte(((sb + half) / cnt).to_u8())
+                out.push_byte(((sa + half) / cnt).to_u8())
+            } else {
+                out.push_byte(0u8)
+                out.push_byte(0u8)
+                out.push_byte(0u8)
+                out.push_byte(255u8)
+            }
+        }
+    }
+    image.Image { w: dw, h: dh, pixels: out.into_vec() }
+}
+
+priv fn png_dims(raw: [u8]) -> (u32, u32) {
+    if raw.len() < 24u64 { return (0u32, 0u32) }
+    if raw[0u64] != 137u8 || raw[1u64] != 80u8 || raw[2u64] != 78u8 || raw[3u64] != 71u8 {
+        return (0u32, 0u32)
+    }
+    let w = (raw[16u64].to_u32() << 24u32) | (raw[17u64].to_u32() << 16u32) | (raw[18u64].to_u32() << 8u32) | raw[19u64].to_u32()
+    let h = (raw[20u64].to_u32() << 24u32) | (raw[21u64].to_u32() << 16u32) | (raw[22u64].to_u32() << 8u32) | raw[23u64].to_u32()
+    (w, h)
+}
+
+priv fn load_or_build_thumb_png(src: str, cache_dir: str) -> Option<(u32, u32, Vec<u8>)> needs { std.sys.Fs, std.sys.Process, sys.Host } {
+    let st = sys.stat_meta(src, true)
+    if !sys.is_regular_file(st) { return .None }
+    let thumb_dir = "${cache_dir}/evorun-thumbs"
+    let thumb_p = thumb_cache_path(cache_dir, src, st.mtime)
+
+    if sys.is_regular_file(sys.stat_meta(thumb_p, true)) {
+        let cached: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(thumb_p)?) } catch { std.sys.IoError { .. } => .None }
+        if cached is .Some(bytes) {
+            let (cw, ch) = png_dims(bytes.view_of())
+            if cw > 0u32 && ch > 0u32 {
+                return .Some((cw, ch, bytes))
+            }
+        }
+    }
+
+    let _ = try { std.sys.Fs.make_dir_all(thumb_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(src)?) } catch { std.sys.IoError { .. } => .None }
+    if raw_opt is .Some(raw) {
+        let img_opt: Option<image.Image> = try {
+            .Some(image.decode(raw.view_of(), image.Caps.default())?)
+        } catch {
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
+        }
+        if img_opt is .Some(img) {
+            let small = downscale_rgba_fit(move img, PREVIEW_MAX_W, PREVIEW_MAX_H)
+            let sw = small.w
+            let sh = small.h
+            let png_opt: Option<Vec<u8>> = try {
+                .Some(image.png_encode(small)?)
+            } catch {
+                image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
+            }
+            if png_opt is .Some(png) && png.len() > 0u64 {
+                let _ = try { std.sys.Fs.write_atomic(thumb_p, png.view_of())?; true } catch { std.sys.IoError { .. } => false }
+                return .Some((sw, sh, png))
+            }
+        }
+    }
+
+    // Fallback for WebP / exotic formats via ffmpeg into the persistent PNG thumbnail cache.
+    let tmp_p = "${thumb_p}.tmp.${sys.getpid()}.png"
+    let vf = "scale=${PREVIEW_MAX_W}:${PREVIEW_MAX_H}:force_original_aspect_ratio=decrease:flags=lanczos"
+    let ran = try {
+        let (ok, _, _) = proc.capture_output("ffmpeg", ["-v", "error", "-y", "-i", src.clone(), "-vf", vf, "-frames:v", "1", tmp_p.clone()], 512u64, 4_000_000_000u64)?
+        ok
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ran && sys.is_regular_file(sys.stat_meta(tmp_p, true)) {
+        let _ = try { std.sys.Fs.rename(tmp_p, thumb_p)?; true } catch { std.sys.IoError { .. } => false }
+        let bytes_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(thumb_p)?) } catch { std.sys.IoError { .. } => .None }
+        if bytes_opt is .Some(bytes) {
+            let (cw, ch) = png_dims(bytes.view_of())
+            if cw > 0u32 && ch > 0u32 {
+                return .Some((cw, ch, bytes))
+            }
+        }
+    } else {
+        let _ = try { std.sys.Fs.remove(tmp_p)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    .None
+}
+
+priv fn kitty_transmit_b64(id: u32, b64: str) -> str {
+    let n = b64.len()
+    if n == 0u64 { return "" }
+    let chunk: u64 = 4096u64
+    let out = ""
+    let off: u64 = 0u64
+    while off < n {
+        let end = if off + chunk < n { off + chunk } else { n }
+        let more = if end < n { 1u64 } else { 0u64 }
+        if off == 0u64 {
+            out.push("\u{1b}_Ga=t,f=100,i=")
+            std.text.push_u64(mut out, id.to_u64())
+            out.push(",q=2,m=")
+            std.text.push_u64(mut out, more)
+            out.push(";")
+        } else {
+            out.push("\u{1b}_Gm=")
+            std.text.push_u64(mut out, more)
+            out.push(";")
+        }
+        let seg: view str = b64[off..end]
+        out.push(seg)
+        out.push("\u{1b}\\")
+        off = end
+    }
+    out
+}
+
+priv fn kitty_place(id: u32, placement_id: u32, col: u16, row: u16, cols: u16, rows: u16) -> str {
+    let out = "\u{1b}["
+    std.text.push_u64(mut out, row.to_u64() + 1u64)
+    out.push(";")
+    std.text.push_u64(mut out, col.to_u64() + 1u64)
+    out.push("H\u{1b}_Ga=p,i=")
+    std.text.push_u64(mut out, id.to_u64())
+    out.push(",p=")
+    std.text.push_u64(mut out, placement_id.to_u64())
+    out.push(",c=")
+    std.text.push_u64(mut out, cols.to_u64())
+    out.push(",r=")
+    std.text.push_u64(mut out, rows.to_u64())
+    out.push(",q=2,C=1\u{1b}\\")
+    out
+}
+
+pub fn kitty_clear_placements() -> str {
+    "\u{1b}_Ga=d,d=a,q=2\u{1b}\\"
+}
+
+pub fn kitty_clear_all() -> str {
+    "\u{1b}_Ga=d,d=A,q=2\u{1b}\\"
+}
+
+priv fn find_kitty_entry(kp: KittyPreview, path: str) -> Option<u64> {
+    for i in 0u64..kp.entries.len() {
+        if kp.entries[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+priv fn fit_preview_cells(img_w: u32, img_h: u32, col: u16, row: u16, box_cols: u16, box_rows: u16) -> (u16, u16, u16, u16) {
+    if img_w == 0u32 || img_h == 0u32 || box_cols == 0u16 || box_rows == 0u16 {
+        return (col, row, box_cols, box_rows)
+    }
+    // Typical monospace cell aspect ratio in Ghostty is 1:2 (width:height).
+    let box_px_w = box_cols.to_f64() * 10.0
+    let box_px_h = box_rows.to_f64() * 20.0
+    let sw = box_px_w / img_w.to_f64()
+    let sh = box_px_h / img_h.to_f64()
+    let scale = if sw < sh { sw } else { sh }
+    let draw_c_i = (img_w.to_f64() * scale / 10.0 + 0.5).to_i64()
+    let draw_r_i = (img_h.to_f64() * scale / 20.0 + 0.5).to_i64()
+    let dc = if draw_c_i < 2 { 2u16 } else if draw_c_i > box_cols.to_i64() { box_cols } else { draw_c_i.to_u16() }
+    let dr = if draw_r_i < 1 { 1u16 } else if draw_r_i > box_rows.to_i64() { box_rows } else { draw_r_i.to_u16() }
+    let cx = col + (box_cols - dc) / 2u16
+    let cy = row + (box_rows - dr) / 2u16
+    (cx, cy, dc, dr)
+}
+
+pub fn render_kitty_preview(
+    mut kp: KittyPreview,
+    path: str,
+    cache_dir: str,
+    rect_opt: Option<(u16, u16, u16, u16)>,
+    force_redraw: bool,
+) -> str needs { std.sys.Fs, std.sys.Process, sys.Host } {
+    let .Some((col, row, cols, rows)) = rect_opt else {
+        if kp.active_id != 0u32 {
+            kp.active_id = 0u32
+            kp.last_placement_key = ""
+            return kitty_clear_placements()
+        }
+        return ""
+    }
+    if path.len() == 0u64 || cols < 4u16 || rows < 2u16 {
+        if kp.active_id != 0u32 {
+            kp.active_id = 0u32
+            kp.last_placement_key = ""
+            return kitty_clear_placements()
+        }
+        return ""
+    }
+
+    let pkey = "${path}@${col},${row},${cols}x${rows}"
+    if !force_redraw && kp.last_placement_key == pkey && kp.active_id != 0u32 {
+        return ""
+    }
+
+    let ix_opt = find_kitty_entry(kp, path)
+    let ix: u64 = match ix_opt {
+        .Some(i) => i,
+        .None => {
+            if kp.entries.len() >= MAX_KITTY_CACHE {
+                let _ = try { let _ = kp.entries.remove(0u64)?; true } catch { std.NotFound { .. } => false }
+            }
+            match load_or_build_thumb_png(path, cache_dir) {
+                .Some((w, h, png)) => {
+                    let b64 = std.enc.base64_str(png.view_of(), std.enc.Base64.Standard)
+                    kp.entries.push(KittyEntry {
+                        path: path.clone(),
+                        id: preview_id_for(path),
+                        w,
+                        h,
+                        png_b64: b64,
+                        sent: false,
+                        failed: false,
+                    })
+                },
+                .None => {
+                    kp.entries.push(KittyEntry {
+                        path: path.clone(),
+                        id: 0u32,
+                        w: 0u32,
+                        h: 0u32,
+                        png_b64: "",
+                        sent: false,
+                        failed: true,
+                    })
+                },
+            }
+            kp.entries.len() - 1u64
+        },
+    }
+
+    if kp.entries[ix].failed || kp.entries[ix].id == 0u32 {
+        if kp.active_id != 0u32 {
+            kp.active_id = 0u32
+            kp.last_placement_key = ""
+            return kitty_clear_placements()
+        }
+        return ""
+    }
+
+    let out = kitty_clear_placements()
+    if !kp.entries[ix].sent {
+        out.push(kitty_transmit_b64(kp.entries[ix].id, kp.entries[ix].png_b64))
+        kp.entries[ix].sent = true
+    }
+    let (cx, cy, dc, dr) = fit_preview_cells(kp.entries[ix].w, kp.entries[ix].h, col, row, cols, rows)
+    out.push(kitty_place(kp.entries[ix].id, 1u32, cx, cy, dc, dr))
+    kp.active_id = kp.entries[ix].id
+    kp.last_placement_key = pkey
+    out
+}
+
+// ---- App Row Kitty Icons (lazy-resolved PNG / SVG -> 32x32 cached PNG) ----
+
+priv fn ensure_dock_index(mut kp: KittyPreview, home: str) needs { std.sys.Fs } {
+    if kp.dock_loaded { return }
+    kp.dock_loaded = true
+    let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text("${home}/.cache/evo-icons/dock/index.json")?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(raw) = raw_opt else { return }
+    let doc_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(raw)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return }
+    let root = doc.root()
+    if !root.is_object() { return }
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        if f.value.as_str() is .Some(fn_s) {
+            kp.dock_index.insert(f.key_str(), "${home}/.cache/evo-icons/dock/${fn_s}")
+        }
+    }
+}
+
+priv fn safe_icon_key(name: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(name.len() + 4u64)
+    for i in 0u64..name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 45u8 || c == 46u8 || c == 95u8
+        b.push_byte(if ok { c } else { 95u8 })
+    }
+    let s = std.bytes.Bytes.into_str_lossy(move b)
+    if s.len() == 0u64 { "icon" } else { s }
+}
+
+priv fn rasterize_svg_icon(svg_path: str, icon_name: str, cache_dir: str) -> str needs { std.sys.Fs, std.sys.Process, sys.Host } {
+    let dir = "${cache_dir}/evorun-icons"
+    let out = "${dir}/${safe_icon_key(icon_name)}.png"
+    if sys.is_regular_file(sys.stat_meta(out, true)) { return out }
+    let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try {
+        let _ = proc.capture_output("rsvg-convert", ["-w", "48", "-h", "48", "-o", out.clone(), svg_path.clone()], 256u64, 1_500_000_000u64)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if sys.is_regular_file(sys.stat_meta(out, true)) { out } else { "" }
+}
+
+priv fn resolve_app_icon_path(mut kp: KittyPreview, home: str, cache_dir: str, icon_name: str) -> str needs { std.sys.Fs, std.sys.Process, sys.Host } {
+    let nm = icon_name.trim()
+    if nm.len() == 0u64 { return "" }
+    if kp.icon_paths.lookup(nm) is .Some(cached) { return cached.clone() }
+    ensure_dock_index(mut kp, home)
+
+    let found = ""
+    if nm.starts_with("/") && sys.is_regular_file(sys.stat_meta(nm, true)) {
+        let lo = ascii_lower(nm)
+        if lo.ends_with(".svg") { found = rasterize_svg_icon(nm, nm, cache_dir) }
+        else if lo.ends_with(".png") || lo.ends_with(".jpg") || lo.ends_with(".jpeg") { found = nm.clone() }
+    }
+    if found.len() == 0u64 {
+        if kp.dock_index.lookup(nm) is .Some(dp) {
+            if sys.is_regular_file(sys.stat_meta(dp, true)) { found = dp.clone() }
+        }
+    }
+    if found.len() == 0u64 {
+        let roots: Vec<str> = [
+            "${home}/.local/share/icons/hicolor",
+            "/usr/share/icons/hicolor",
+            "/usr/share/icons/AdwaitaLegacy",
+            "/usr/share/icons/Adwaita",
+        ]
+        let sizes: Vec<str> = ["48x48", "64x64", "32x32", "128x128", "256x256", "24x24", "16x16"]
+        let cats: Vec<str> = ["apps", "devices", "categories", "places", "actions", "legacy"]
+        let done = false
+        for ri in 0u64..roots.len() {
+            if done { break }
+            for si in 0u64..sizes.len() {
+                if done { break }
+                for ci in 0u64..cats.len() {
+                    let cand = "${roots[ri]}/${sizes[si]}/${cats[ci]}/${nm}.png"
+                    if sys.is_regular_file(sys.stat_meta(cand, true)) {
+                        found = cand
+                        done = true
+                        break
+                    }
+                }
+            }
+        }
+        if found.len() == 0u64 {
+            let px1 = "/usr/share/pixmaps/${nm}.png"
+            let px2 = "${home}/.local/share/pixmaps/${nm}.png"
+            if sys.is_regular_file(sys.stat_meta(px1, true)) { found = px1 }
+            else if sys.is_regular_file(sys.stat_meta(px2, true)) { found = px2 }
+        }
+    }
+    if found.len() == 0u64 {
+        let sroots: Vec<str> = [
+            "${home}/.local/share/icons/hicolor/scalable",
+            "/usr/share/icons/hicolor/scalable",
+            "/usr/share/icons/Adwaita/scalable",
+            "${home}/.local/share/icons/evo-current/scalable",
+        ]
+        let cats: Vec<str> = ["apps", "devices", "categories", "places", "actions", "legacy"]
+        let done = false
+        for ri in 0u64..sroots.len() {
+            if done { break }
+            for ci in 0u64..cats.len() {
+                let sp = "${sroots[ri]}/${cats[ci]}/${nm}.svg"
+                if sys.is_regular_file(sys.stat_meta(sp, true)) {
+                    found = rasterize_svg_icon(sp, nm, cache_dir)
+                    done = true
+                    break
+                }
+            }
+        }
+        if found.len() == 0u64 {
+            let sym = "/usr/share/icons/Adwaita/symbolic/legacy/${nm}-symbolic.svg"
+            if sys.is_regular_file(sys.stat_meta(sym, true)) {
+                found = rasterize_svg_icon(sym, nm, cache_dir)
+            }
+        }
+        if found.len() == 0u64 {
+            let spx = "/usr/share/pixmaps/${nm}.svg"
+            if sys.is_regular_file(sys.stat_meta(spx, true)) {
+                found = rasterize_svg_icon(spx, nm, cache_dir)
+            }
+        }
+    }
+    kp.icon_paths.insert(nm.clone(), found.clone())
+    found
+}
+
+priv fn ensure_icon_entry(mut kp: KittyPreview, png_path: str, cache_dir: str) -> Option<u64> needs { std.sys.Fs, sys.Host } {
+    if png_path.len() == 0u64 { return .None }
+    if find_kitty_entry(kp, png_path) is .Some(ix) {
+        return if kp.entries[ix].failed || kp.entries[ix].id == 0u32 { .None } else { .Some(ix) }
+    }
+    if kp.entries.len() >= MAX_KITTY_CACHE {
+        let _ = try { let _ = kp.entries.remove(0u64)?; true } catch { std.NotFound { .. } => false }
+    }
+    let dir = "${cache_dir}/evorun-icons"
+    let st = sys.stat_meta(png_path, true)
+    let already_tinted = png_path.contains("/evo-icons/dock/")
+    let key = "ic3|${kp.tint_key}|${png_path}|${st.mtime}"
+    let kb: [u8] = key
+    let digest = hex_lower_preview(std.crypto.sha256(kb))
+    let short: view str = digest[0u64..20u64]
+    let cached_p = "${dir}/r48_${short.to_owned()}.png"
+    let final_png: Option<Vec<u8>> = if sys.is_regular_file(sys.stat_meta(cached_p, true)) {
+        try { .Some(std.sys.Fs.read(cached_p)?) } catch { std.sys.IoError { .. } => .None }
+    } else {
+        let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(png_path)?) } catch { std.sys.IoError { .. } => .None }
+        if raw_opt is .Some(raw) {
+            let img_opt: Option<image.Image> = try {
+                .Some(image.decode(raw.view_of(), image.Caps.default())?)
+            } catch {
+                image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
+            }
+            if img_opt is .Some(img) {
+                let small = downscale_rgba_fit(move img, ICON_PX, ICON_PX)
+                let tinted = if !already_tinted && kp.tint_key.len() > 0u64 {
+                    apply_duotone_tint(move small, kp.tint_bg, kp.tint_mid, kp.tint_fg)
+                } else {
+                    move small
+                }
+                let enc: Option<Vec<u8>> = try {
+                    .Some(image.png_encode(tinted)?)
+                } catch {
+                    image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
+                }
+                if enc is .Some(pbytes) && pbytes.len() > 0u64 {
+                    let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+                    let _ = try { std.sys.Fs.write_atomic(cached_p, pbytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
+                    .Some(pbytes)
+                } else { .None }
+            } else { .None }
+        } else { .None }
+    }
+    match final_png {
+        .Some(png) => {
+            let (w, h) = png_dims(png.view_of())
+            let b64 = std.enc.base64_str(png.view_of(), std.enc.Base64.Standard)
+            kp.entries.push(KittyEntry {
+                path: png_path.clone(),
+                id: preview_id_for("${kp.tint_key}|${png_path}"),
+                w,
+                h,
+                png_b64: b64,
+                sent: false,
+                failed: false,
+            })
+            .Some(kp.entries.len() - 1u64)
+        },
+        .None => {
+            kp.entries.push(KittyEntry {
+                path: png_path.clone(),
+                id: 0u32,
+                w: 0u32,
+                h: 0u32,
+                png_b64: "",
+                sent: false,
+                failed: true,
+            })
+            .None
+        },
+    }
+}
+
+pub fn resolve_visible_search_icons(mut kp: KittyPreview, mut s: RunnerState, rows: u16) needs { std.sys.Fs, std.sys.Process, sys.Host } {
+    let vis = visible_list_rows(rows)
+    if vis == 0u64 || s.results.len() == 0u64 { return }
+    let end = if s.scroll + vis < s.results.len() { s.scroll + vis } else { s.results.len() }
+    for i in s.scroll..end {
+        if s.results[i].kind != "app" || s.results[i].icon_name.len() == 0u64 || s.results[i].icon_png.len() > 0u64 {
+            continue
+        }
+        let png_p = resolve_app_icon_path(mut kp, s.paths.home, s.paths.cache_dir, s.results[i].icon_name)
+        if ensure_icon_entry(mut kp, png_p, s.paths.cache_dir) is .Some(_) {
+            s.results[i].icon_png = png_p
+        }
+    }
+}
+
+pub fn render_search_row_icons(
+    mut kp: KittyPreview,
+    s: RunnerState,
+    list_rect: Option<(u16, u16, u16, u16)>,
+) -> str needs { std.sys.Fs, sys.Host } {
+    let out = kitty_clear_placements()
+    kp.active_id = 0u32
+    kp.last_placement_key = ""
+    let .Some((lx, ly, _lw, lh)) = list_rect else { return out }
+    let vis = lh.to_u64()
+    if vis == 0u64 || s.results.len() == 0u64 { return out }
+    let end = if s.scroll + vis < s.results.len() { s.scroll + vis } else { s.results.len() }
+    let pid_seq: u32 = 10u32
+    for i in s.scroll..end {
+        let it = s.results[i]
+        if it.icon_png.len() == 0u64 { continue }
+        if ensure_icon_entry(mut kp, it.icon_png, s.paths.cache_dir) is .Some(ix) {
+            if !kp.entries[ix].sent {
+                out.push(kitty_transmit_b64(kp.entries[ix].id, kp.entries[ix].png_b64))
+                kp.entries[ix].sent = true
+            }
+            let row_y = ly + (i - s.scroll).to_u16()
+            out.push(kitty_place(kp.entries[ix].id, pid_seq, lx, row_y, 2u16, 1u16))
+            kp.active_id = kp.entries[ix].id
+            pid_seq += 1u32
+        }
+    }
+    out
+}

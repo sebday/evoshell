@@ -355,7 +355,7 @@ priv fn exec_prog(prog: str, tail_args: Vec<str>, p: EvoPaths) -> u8 needs { std
 }
 
 priv fn evo_usage_text() -> str {
-    "usage: evo <group> <command> [args...]\n\ngroups:\n  player    music library and playback\n  system    shell supervisor, lock, restart, power\n  ipc       evoshell IPC wrapper\n  notify    desktop notifications (send)\n  clip      Wayland clipboard & history (copy, paste, list, select, delete, clear)\n"
+    "usage: evo <group> <command> [args...]\n\ngroups:\n  player    music library and playback\n  system    shell supervisor, lock, restart, power\n  ipc       evoshell IPC wrapper\n  notify    desktop notifications (send)\n  clip      Wayland clipboard & history (copy, paste, list, select, delete, clear)\n  looks     Hyprland looks toggles & opacity (get, toggle, set, reset, apply-saved)\n  media     media key routing (play-pause, next, prev)\n  record    focused window screen recorder (toggle, stop, keep)\n  clean     reclaim temp files, caches, clipboard, scrollback & idle chats [-f]\n"
 }
 
 priv fn run_evo_ipc(args: Vec<str>, p: EvoPaths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio } {
@@ -458,14 +458,44 @@ priv fn run_evo_ipc(args: Vec<str>, p: EvoPaths) -> u8 needs { std.sys.Env, std.
         }
         if method == "toggle" || method == "summon" || method == "hide" {
             let panel_action = if method == "summon" { "open" } else if method == "hide" { "close" } else { "toggle" }
+            if arg1 == "evo.sys.runner" || arg1 == "runner" || arg1 == "evo.sys.themes" || arg1 == "evo.sys.wallpaper" {
+                let run_bin = "${p.home}/.local/bin/evorun"
+                if std.sys.Fs.exists(run_bin) ?? false {
+                    let rargs: Vec<str> = ["--launch", panel_action]
+                    if arg1 == "evo.sys.themes" || arg2.contains("themes") {
+                        rargs.push("--view")
+                        rargs.push("themes")
+                    } else if arg1 == "evo.sys.wallpaper" || arg2.contains("wallpapers") {
+                        rargs.push("--view")
+                        rargs.push("wallpapers")
+                    }
+                    return exec_prog(run_bin, rargs, p)
+                }
+            }
+            if arg1 == "evo.power" || arg1 == "power" {
+                match resolve_lib(p, "evopanel") {
+                    .Some(h_bin) => return exec_prog(h_bin, [panel_action, "power"], p),
+                    .None => {
+                        write_err("evo ipc: panel helper not found: evopanel")
+                        return 1u8
+                    },
+                }
+            }
+            if arg1 == "evo.git" || arg1 == "evo.github" || arg1 == "evo.panels.github" {
+                match resolve_lib(p, "evopanel") {
+                    .Some(h_bin) => return exec_prog(h_bin, [panel_action, "github"], p),
+                    .None => {
+                        write_err("evo ipc: panel helper not found: evopanel")
+                        return 1u8
+                    },
+                }
+            }
             let helper: Option<str> = if arg1 == "evo.panels.player" || arg1 == "evo.player" {
                 .Some("evoplayer")
             } else if arg1 == "evo.panels.top" || arg1 == "evo.top" {
                 .Some("evotop")
             } else if arg1 == "evo.shopify" || arg1 == "evo.dash" || arg1 == "evo.dashw" || arg1 == "evo.panels.dash" {
                 .Some("evodashw")
-            } else if arg1 == "evo.git" || arg1 == "evo.github" || arg1 == "evo.panels.github" {
-                .Some("evogit")
             } else {
                 .None
             }
@@ -489,7 +519,7 @@ priv fn run_evo_ipc(args: Vec<str>, p: EvoPaths) -> u8 needs { std.sys.Env, std.
     1u8
 }
 
-priv fn run_evo_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio } {
+priv fn run_evo_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, sys.Host } {
     let args = std.os.args()
     if args.len() == 0u64 {
         let u = evo_usage_text()
@@ -537,6 +567,18 @@ priv fn run_evo_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.s
     if group == "clip" {
         return run_evo_clip(tail)
     }
+    if group == "looks" {
+        return run_evo_looks(tail, p)
+    }
+    if group == "media" {
+        return run_evo_media(tail, p)
+    }
+    if group == "record" {
+        return run_evo_record(tail, p)
+    }
+    if group == "clean" {
+        return run_evo_clean(tail, p)
+    }
 
     write_err("evo: unknown group: ${group}")
     let u = evo_usage_text()
@@ -562,7 +604,7 @@ priv fn run_evoctl_cli() -> u8 needs { std.sys.Env, std.sys.Unix, std.sys.Net, s
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.ProcSys } {
+    provide { std.sys.Host, std.sys.ProcSys, sys.Host } {
         std.sys.Process.ignore_sigpipe()
         let prog_name = match std.os.argv0_bytes() {
             .Some(b) => path_basename(std.bytes.Bytes.into_str_lossy(move b)),
@@ -570,6 +612,9 @@ pub fn main() -> u8 {
         }
         if prog_name == "evo" {
             run_evo_cli()
+        } else if prog_name == "clean" {
+            let p = resolve_evo_paths()
+            run_evo_clean(std.os.args(), p)
         } else {
             run_evoctl_cli()
         }

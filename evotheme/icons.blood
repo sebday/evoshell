@@ -1,0 +1,446 @@
+namespace evotheme
+
+// Native Blood Adwaita icon theme builder & activator (replaces evoshell/bin/evo-theme-icons).
+
+priv const ICON_THEME_NAME: str = "evo-current"
+priv const ADWAITA_BASE: str = "/usr/share/icons/Adwaita"
+priv const ICON_RECIPE: str = "adwaita-2"
+priv const DEFAULT_ICON_HIGHLIGHT: str = "#62a0ea"
+
+priv struct IconPalette {
+    text: Rgb,
+    text_hex: str,
+    highlight: Rgb,
+    highlight_hex: str,
+    bg_hex: str,
+    fg_hex: str,
+    target_hue: f64,
+    sat_scale: f64,
+}
+
+priv fn min_f64(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+priv fn max_f64(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+priv fn wrap_unit(x: f64) -> f64 {
+    let v = x
+    while v < 0.0 { v = v + 1.0 }
+    while v >= 1.0 { v = v - 1.0 }
+    v
+}
+
+pub fn rgb_to_hls(c: Rgb) -> (f64, f64, f64) {
+    let r = c.r.to_f64() / 255.0
+    let g = c.g.to_f64() / 255.0
+    let b = c.b.to_f64() / 255.0
+    let maxc = max_f64(r, max_f64(g, b))
+    let minc = min_f64(r, min_f64(g, b))
+    let l = (minc + maxc) * 0.5
+    let delta = maxc - minc
+    if delta <= 0.0000001 {
+        return (0.0, l, 0.0)
+    }
+    let s = if l <= 0.5 { delta / (maxc + minc) } else { delta / (2.0 - maxc - minc) }
+    let rc = (maxc - r) / delta
+    let gc = (maxc - g) / delta
+    let bc = (maxc - b) / delta
+    let h = if r == maxc {
+        bc - gc
+    } else if g == maxc {
+        2.0 + rc - bc
+    } else {
+        4.0 + gc - rc
+    }
+    (wrap_unit(h / 6.0), l, s)
+}
+
+priv fn hls_channel(m1: f64, m2: f64, hue_in: f64) -> f64 {
+    let hue = wrap_unit(hue_in)
+    if hue < (1.0 / 6.0) { return m1 + (m2 - m1) * hue * 6.0 }
+    if hue < 0.5 { return m2 }
+    if hue < (2.0 / 3.0) { return m1 + (m2 - m1) * ((2.0 / 3.0) - hue) * 6.0 }
+    m1
+}
+
+priv fn clamp_u8_round(v: f64) -> u8 {
+    let scaled = v * 255.0 + 0.5
+    let n = scaled.to_i64()
+    if n < 0 { 0u8 } else if n > 255 { 255u8 } else { n.to_u8() }
+}
+
+pub fn hls_to_rgb(h: f64, l: f64, s: f64) -> Rgb {
+    if s <= 0.0000001 {
+        let g = clamp_u8_round(l)
+        return Rgb { r: g, g, b: g }
+    }
+    let m2 = if l <= 0.5 { l * (1.0 + s) } else { l + s - l * s }
+    let m1 = 2.0 * l - m2
+    Rgb {
+        r: clamp_u8_round(hls_channel(m1, m2, h + 1.0 / 3.0)),
+        g: clamp_u8_round(hls_channel(m1, m2, h)),
+        b: clamp_u8_round(hls_channel(m1, m2, h - 1.0 / 3.0)),
+    }
+}
+
+pub fn is_theme_blue(c: Rgb) -> bool {
+    let (h, _l, s) = rgb_to_hls(c)
+    let hue = h * 360.0
+    hue >= 195.0 && hue <= 250.0 && s >= 0.18
+}
+
+pub fn shift_theme_blue(c: Rgb, target_hue: f64, sat_scale: f64) -> Option<Rgb> {
+    if !is_theme_blue(c) { return .None }
+    let (_h, light, sat) = rgb_to_hls(c)
+    let new_sat = min_f64(1.0, sat * sat_scale)
+    if new_sat < 0.22 {
+        new_sat = min_f64(sat, 0.22)
+    }
+    .Some(hls_to_rgb(target_hue, light, new_sat))
+}
+
+priv fn icon_palette_from_toml(toml_txt: str) -> Option<IconPalette> {
+    let colors = parse_colors_toml(toml_txt)
+    let text_raw = colors.lookup("icon_text") ?? ""
+    if text_raw.trim_view().len() == 0u64 { return .None }
+    let hl_raw = colors.lookup("icon_highlight") ?? ""
+    let hl_str = if hl_raw.trim_view().len() > 0u64 { hl_raw } else { DEFAULT_ICON_HIGHLIGHT }
+    let bg_raw = colors.lookup("mantle") ?? ""
+    let bg_str = if bg_raw.trim_view().len() > 0u64 {
+        bg_raw
+    } else {
+        color_need(colors, "background", "#1e1e2e")
+    }
+    let fg_str = color_need(colors, "foreground", "#cdd6f4")
+
+    let text_hex = hex_strip(text_raw)
+    let highlight_hex = hex_strip(hl_str)
+    let bg_hex = hex_strip(bg_str)
+    let fg_hex = hex_strip(fg_str)
+    let text = parse_hex_rgb(text_hex)
+    let highlight = parse_hex_rgb(highlight_hex)
+
+    let base = Rgb { r: 0x62u8, g: 0xA0u8, b: 0xEAu8 }
+    let (_bh, _bl, base_sat) = rgb_to_hls(base)
+    let (target_hue, _tl, target_sat) = rgb_to_hls(highlight)
+    let sat_scale = if base_sat > 0.0 { target_sat / base_sat } else { 1.0 }
+
+    .Some(IconPalette {
+        text,
+        text_hex,
+        highlight,
+        highlight_hex,
+        bg_hex,
+        fg_hex,
+        target_hue,
+        sat_scale,
+    })
+}
+
+priv fn is_hex_byte(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+}
+
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+}
+
+pub fn recolor_svg_text(src: str, text_hex: str, target_hue: f64, sat_scale: f64) -> (bool, str) {
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let changed = false
+    let i: u64 = 0u64
+    while i < n {
+        if src.byte(i) == 35u8 && i + 7u64 <= n {
+            let all_hex = for k in 1u64..7u64 {
+                if !is_hex_byte(src.byte(i + k)) { break false }
+            } else {
+                true
+            }
+            let boundary_ok = i + 7u64 == n || !is_word_byte(src.byte(i + 7u64))
+            if all_hex && boundary_ok {
+                let raw_v: view str = src[(i + 1u64)..(i + 7u64)]
+                let key = ascii_lower(raw_v.to_owned())
+                if key == "2e3436" || key == "2e3434" {
+                    let repl = "#${text_hex}"
+                    let orig_v: view str = src[i..(i + 7u64)]
+                    if repl != orig_v.to_owned() { changed = true }
+                    out.push_str(repl)
+                    i += 7u64
+                    continue
+                }
+                if shift_theme_blue(parse_hex_rgb(key), target_hue, sat_scale) is .Some(shifted) {
+                    let repl = rgb_to_hex(shifted)
+                    let orig_v: view str = src[i..(i + 7u64)]
+                    if repl != orig_v.to_owned() { changed = true }
+                    out.push_str(repl)
+                    i += 7u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(src.byte(i))
+        i += 1u64
+    }
+    if !changed { return (false, src.clone()) }
+    (true, std.bytes.Bytes.into_str_lossy(move out))
+}
+
+priv fn recolor_svg_file(path: str, pal: IconPalette) needs { std.sys.Fs } {
+    let .Some(src) = read_text_opt(path) else { return }
+    let (changed, out) = recolor_svg_text(src, pal.text_hex, pal.target_hue, pal.sat_scale)
+    if !changed { return }
+    let bytes: [u8] = out
+    let b = std.bytes.Bytes.with_capacity(bytes.len())
+    b.push_bytes(bytes)
+    let _ = try { std.sys.Fs.write(path, b.into_vec())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn recolor_png_file(path: str, pal: IconPalette) needs { std.sys.Fs } {
+    let .Some(raw) = read_bytes_opt(path) else { return }
+    let img_opt: Option<image.Image> = try {
+        .Some(image.decode(raw.view_of(), image.Caps.default())?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
+    }
+    let .Some(img) = img_opt else { return }
+    let n = img.pixels.len()
+    let out_px = std.bytes.Bytes.with_capacity(n)
+    let changed = false
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        let r = img.pixels[i]
+        let g = img.pixels[i + 1u64]
+        let b = img.pixels[i + 2u64]
+        let a = img.pixels[i + 3u64]
+        if a >= 16u8 {
+            if shift_theme_blue(Rgb { r, g, b }, pal.target_hue, pal.sat_scale) is .Some(s) {
+                out_px.push_byte(s.r)
+                out_px.push_byte(s.g)
+                out_px.push_byte(s.b)
+                out_px.push_byte(a)
+                changed = true
+                i += 4u64
+                continue
+            }
+        }
+        out_px.push_byte(r)
+        out_px.push_byte(g)
+        out_px.push_byte(b)
+        out_px.push_byte(a)
+        i += 4u64
+    }
+    if !changed { return }
+    let out_img = image.Image { w: img.w, h: img.h, pixels: out_px.into_vec() }
+    let png_opt: Option<Vec<u8>> = try {
+        .Some(image.png_encode(out_img)?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
+    }
+    if png_opt is .Some(png) && png.len() > 0u64 {
+        let _ = try { std.sys.Fs.write(path, png)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+priv fn walk_recolor_svgs(dir: str, pal: IconPalette) needs { std.sys.Fs, sys.Host } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for i in 0u64..entries.len() {
+        let nm = entries[i].name
+        let full = "${dir}/${nm}"
+        let st = sys.stat_meta(full, false)
+        if sys.is_dir(st) && !sys.is_symlink(st) {
+            walk_recolor_svgs(full, pal)
+        } else if sys.is_regular_file(st) && nm.ends_with(".svg") {
+            recolor_svg_file(full, pal)
+        }
+    }
+}
+
+priv fn walk_recolor_16px(dir: str, root: str, pal: IconPalette) needs { std.sys.Fs, std.sys.Process, sys.Host } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    let category = basename(dir)
+    for i in 0u64..entries.len() {
+        let nm = entries[i].name
+        let full = "${dir}/${nm}"
+        let st = sys.stat_meta(full, false)
+        if sys.is_dir(st) && !sys.is_symlink(st) {
+            walk_recolor_16px(full, root, pal)
+        } else if sys.is_regular_file(st) && nm.ends_with(".png") && nm.len() > 4u64 {
+            let stem_v: view str = nm[0u64..(nm.len() - 4u64)]
+            let svg_path = "${root}/scalable/${category}/${stem_v.to_owned()}.svg"
+            if sys.is_regular_file(sys.stat_meta(svg_path, true)) {
+                let _ = capture_cmd("rsvg-convert", ["-w", "16", "-h", "16", "-o", full.clone(), svg_path], 512u64, 5000u64)
+            } else {
+                recolor_png_file(full, pal)
+            }
+        }
+    }
+}
+
+priv fn rewrite_index_theme(path: str) needs { std.sys.Fs, sys.Host } {
+    let .Some(src) = read_text_opt(path) else { return }
+    let out = std.bytes.Bytes.with_capacity(src.len() + 32u64)
+    for line in src.lines() {
+        if line.starts_with("Name=") {
+            out.push_str("Name=${ICON_THEME_NAME}\n")
+        } else if line.starts_with("Hidden=") {
+            out.push_str("Hidden=false\n")
+        } else {
+            out.push_str(line)
+            out.push_byte(10u8)
+        }
+    }
+    let txt = std.bytes.Bytes.into_str_lossy(move out)
+    let _ = atomic_write_text(path, txt, 420u32)
+}
+
+priv fn icon_cache_root(paths: config.Paths) -> str needs { std.sys.Env } {
+    let xdg_cache = std.sys.Env.var("XDG_CACHE_HOME") ?? "${paths.home}/.cache"
+    "${xdg_cache}/evo-icons"
+}
+
+priv fn icon_link_dir(paths: config.Paths) -> str needs { std.sys.Env } {
+    let xdg_data = std.sys.Env.var("XDG_DATA_HOME") ?? "${paths.home}/.local/share"
+    "${xdg_data}/icons"
+}
+
+priv fn icon_stamp_for(slug: str, pal: IconPalette) -> str needs { std.sys.Process } {
+    let (ok, out) = capture_cmd("pacman", ["-Q", "adwaita-icon-theme"], 256u64, 2000u64)
+    let pkg_ver = if ok && out.trim_view().len() > 0u64 { out.trim_view().to_owned() } else { "unknown" }
+    let raw = "${ICON_RECIPE}|${pal.text_hex}|${pal.highlight_hex}|${pal.bg_hex}|${pal.fg_hex}|${pkg_ver}|${slug}"
+    let b: [u8] = raw
+    sha256_hex(b)
+}
+
+pub fn ensure_icon_base() -> bool needs { std.sys.Stdio, sys.Host } {
+    if sys.is_regular_file(sys.stat_meta("${ADWAITA_BASE}/index.theme", true)) {
+        return true
+    }
+    std.sys.Stdio.eprintln("evotheme icons: install adwaita-icon-theme (sudo pacman -S adwaita-icon-theme)")
+    false
+}
+
+priv fn icon_cache_ready(cache_dir: str, expected_stamp: str) -> bool needs { std.sys.Fs, sys.Host } {
+    let cur_stamp = (read_text_opt("${cache_dir}/.stamp") ?? "").trim_view().to_owned()
+    cur_stamp == expected_stamp
+        && sys.is_regular_file(sys.stat_meta("${cache_dir}/index.theme", true))
+        && sys.is_regular_file(sys.stat_meta("${cache_dir}/icon-theme.cache", true))
+}
+
+pub fn build_theme_icons(slug: str, theme_dir: str, paths: config.Paths) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sys.Host } {
+    if !ensure_icon_base() { return false }
+    let toml_path = "${theme_dir}/${slug}/colors.toml"
+    let .Some(toml_txt) = read_text_opt(toml_path) else {
+        std.sys.Stdio.eprintln("evotheme icons: theme not found: ${slug}")
+        return false
+    }
+    let .Some(pal) = icon_palette_from_toml(toml_txt) else {
+        std.sys.Stdio.eprintln("evotheme icons: missing icon_text in ${toml_path}")
+        return false
+    }
+
+    let cache_root = icon_cache_root(paths)
+    let cache_dir = "${cache_root}/${slug}"
+    let expected_stamp = icon_stamp_for(slug, pal)
+
+    let _ = try { std.sys.Fs.make_dir_all(cache_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let .Some(lk) = sys.FileLock.acquire("${cache_dir}/.lock", false) else { return false }
+    defer lk.release()
+
+    if icon_cache_ready(cache_dir, expected_stamp) {
+        return true
+    }
+
+    let staging = "${cache_dir}.building"
+    rm_rf(staging)
+    let _ = try { std.sys.Fs.make_dir_all(staging)?; true } catch { std.sys.IoError { .. } => false }
+    let (rs_ok, _) = capture_cmd("rsync", ["-a", "--delete", "--copy-unsafe-links", "${ADWAITA_BASE}/", "${staging}/"], 4096u64, 30000u64)
+    if !rs_ok {
+        rm_rf(staging)
+        return false
+    }
+    rewrite_index_theme("${staging}/index.theme")
+    walk_recolor_svgs(staging, pal)
+
+    // Replace Adwaita's 16px-only bitmap symlink emblem with a crisp theme-coloured vector SVG.
+    let emblems_dir = "${staging}/scalable/emblems"
+    let _ = try { std.sys.Fs.make_dir_all(emblems_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let symlink_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\">\n  <rect x=\"22\" y=\"22\" width=\"38\" height=\"38\" rx=\"10\" fill=\"#${pal.bg_hex}\" stroke=\"#${pal.highlight_hex}\" stroke-width=\"2.5\"/>\n  <path d=\"M34 48 L48 34 M37 34 H48 V45\" fill=\"none\" stroke=\"#${pal.fg_hex}\" stroke-width=\"4\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\n</svg>\n"
+    let _ = atomic_write_text("${emblems_dir}/emblem-symbolic-link.svg", symlink_svg, 420u32)
+
+    walk_recolor_16px("${staging}/16x16", staging, pal)
+    let _ = capture_cmd("gtk-update-icon-cache", ["-f", staging.clone()], 4096u64, 15000u64)
+    let _ = atomic_write_text("${staging}/.stamp", expected_stamp, 420u32)
+
+    // Replace live cache contents while keeping .lock intact.
+    let old_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(cache_dir) catch { std.sys.IoError { .. } => [] }
+    for i in 0u64..old_entries.len() {
+        let nm = old_entries[i].name
+        if nm != ".lock" {
+            rm_rf("${cache_dir}/${nm}")
+        }
+    }
+    let new_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(staging) catch { std.sys.IoError { .. } => [] }
+    for i in 0u64..new_entries.len() {
+        let nm = new_entries[i].name
+        let moved = try { std.sys.Fs.rename("${staging}/${nm}", "${cache_dir}/${nm}")?; true } catch { std.sys.IoError { .. } => false }
+        if !moved {
+            copy_tree("${staging}/${nm}", "${cache_dir}/${nm}", false)
+        }
+    }
+    rm_rf(staging)
+    true
+}
+
+pub fn activate_theme_icons(slug: str, theme_dir: str, paths: config.Paths) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sys.Host } {
+    if slug.len() == 0u64 {
+        std.sys.Stdio.eprintln("evotheme icons: theme slug required")
+        return false
+    }
+    let toml_path = "${theme_dir}/${slug}/colors.toml"
+    let .Some(toml_txt) = read_text_opt(toml_path) else { return false }
+    let .Some(pal) = icon_palette_from_toml(toml_txt) else { return false }
+
+    let cache_root = icon_cache_root(paths)
+    let cache_dir = "${cache_root}/${slug}"
+    let expected_stamp = icon_stamp_for(slug, pal)
+    if !icon_cache_ready(cache_dir, expected_stamp) {
+        if !build_theme_icons(slug, theme_dir, paths) { return false }
+    }
+
+    let _ = try { std.sys.Fs.make_dir_all(cache_root)?; true } catch { std.sys.IoError { .. } => false }
+    let .Some(lk) = sys.FileLock.acquire("${cache_root}/.activate.lock", false) else { return false }
+    defer lk.release()
+
+    if current_theme_name(theme_dir) != slug {
+        return true
+    }
+
+    let icons_dir = icon_link_dir(paths)
+    let _ = try { std.sys.Fs.make_dir_all(icons_dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !sys.is_regular_file(sys.stat_meta("${cache_dir}/icon-theme.cache", true)) {
+        let _ = capture_cmd("gtk-update-icon-cache", ["-f", cache_dir.clone()], 4096u64, 15000u64)
+    }
+    let _ = sys.symlink_atomic(cache_dir, "${icons_dir}/${ICON_THEME_NAME}")
+    let _ = sys.symlink_atomic(cache_dir, "${icons_dir}/evo-${slug}")
+    let _ = sys.symlink_atomic(cache_dir, "${cache_root}/${ICON_THEME_NAME}")
+
+    let icon_theme = if sys.stat_meta("${icons_dir}/evo-${slug}", true).ok { "evo-${slug}" } else { ICON_THEME_NAME }
+    let _ = capture_cmd("gsettings", ["set", "org.gnome.desktop.interface", "icon-theme", "Adwaita"], 256u64, 1500u64)
+    let _ = capture_cmd("gsettings", ["set", "org.gnome.desktop.interface", "icon-theme", icon_theme], 256u64, 1500u64)
+    true
+}
+
+pub fn run_icons_cmd(args: Vec<str>, theme_dir: str, paths: config.Paths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sys.Host } {
+    let sub = if args.len() > 0u64 { args[0u64] } else { "" }
+    let slug = if args.len() > 1u64 { args[1u64] } else { "" }
+    if sub == "ensure-base" {
+        return if ensure_icon_base() { 0u8 } else { 1u8 }
+    }
+    if sub == "build" && slug.len() > 0u64 {
+        return if build_theme_icons(slug, theme_dir, paths) { 0u8 } else { 1u8 }
+    }
+    if sub == "activate" && slug.len() > 0u64 {
+        return if activate_theme_icons(slug, theme_dir, paths) { 0u8 } else { 1u8 }
+    }
+    std.sys.Stdio.eprintln("usage: evotheme icons ensure-base|build <slug>|activate <slug>")
+    1u8
+}

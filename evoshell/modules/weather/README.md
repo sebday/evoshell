@@ -8,7 +8,7 @@ This module ships with evoshell. The plugin id is `evo.weather`.
 
 ## Requirements
 
-- `python3`, `curl`, `jq`, and `bash` on PATH
+- Native `evocollect` (built with `evoshell`)
 
 Location is `$EVOSHELL_STATE/weather/location.json` (`~/.local/state/evoshell/weather/location.json`).
 

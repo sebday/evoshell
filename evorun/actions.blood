@@ -1,0 +1,266 @@
+namespace evorun
+
+// Actions & UI state transitions for evorun.
+
+priv fn split_shell_argv(cmd: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_sq = false
+    let in_dq = false
+    let i = 0u64
+    let n = cmd.len()
+    while i < n {
+        let b = cmd.byte(i)
+        if in_sq {
+            if b == 39u8 { in_sq = false } else { cur.push_byte(b) }
+        } else if in_dq {
+            if b == 34u8 { in_dq = false }
+            else if b == 92u8 && i + 1u64 < n { i += 1u64; cur.push_byte(cmd.byte(i)) }
+            else { cur.push_byte(b) }
+        } else {
+            if b == 39u8 { in_sq = true }
+            else if b == 34u8 { in_dq = true }
+            else if b == 32u8 || b == 9u8 {
+                if cur.len() > 0u64 {
+                    out.push(std.bytes.Bytes.into_str_lossy(move cur))
+                    cur = std.bytes.Bytes.new()
+                }
+            } else if b == 92u8 && i + 1u64 < n {
+                i += 1u64
+                cur.push_byte(cmd.byte(i))
+            } else {
+                cur.push_byte(b)
+            }
+        }
+        i += 1u64
+    }
+    if cur.len() > 0u64 {
+        out.push(std.bytes.Bytes.into_str_lossy(move cur))
+    }
+    out
+}
+
+priv fn record_app_run(mut s: RunnerState, app_id: str) needs { std.sys.Fs } {
+    if app_id.len() == 0u64 { return }
+    let counts = Map.new<str, i64>()
+    let trim = s.runs_json.trim_view()
+    if trim.len() > 0u64 {
+        let doc_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(trim)?) } catch { std.json.Bad { .. } => .None }
+        if doc_opt is .Some(doc) {
+            let root = doc.root()
+            if root.is_object() {
+                let it = root.fields()
+                while it.next(root) is .Some(f) {
+                    if f.value.as_i64() is .Some(v) {
+                        counts.insert(f.key_str(), v)
+                    }
+                }
+            }
+        }
+    }
+    let prev = counts.lookup(app_id) ?? 0
+    counts.insert(app_id.clone(), prev + 1)
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    let ks = counts.keys_view()
+    for i in 0u64..ks.len() {
+        let k = ks[i]
+        w.field_i64(k, counts.lookup(k) ?? 0)
+    }
+    w.end_object()
+    w.newline()
+    let body = w.finish()
+    s.runs_json = body.clone()
+    let _ = try { std.sys.Fs.make_dir_all(s.paths.state_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let bs: [u8] = body
+    let _ = try { std.sys.Fs.write_atomic("${s.paths.state_dir}/runner-runs.json", bs)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn clamp_scroll(mut s: RunnerState, vis: u64) {
+    if vis == 0u64 { return }
+    if s.sel < s.scroll {
+        s.scroll = s.sel
+    } else if s.sel >= s.scroll + vis {
+        s.scroll = s.sel - vis + 1u64
+    }
+}
+
+pub fn apply_ui_msg(mut s: RunnerState, move msg: Msg, rows: u16) -> tui.Action {
+    let vis = visible_list_rows(rows)
+    match msg {
+        Msg.CycleMode => {
+            s.mode = match s.mode {
+                .Search => RunnerMode.Themes,
+                .Themes => RunnerMode.Wallpapers,
+                .Wallpapers => RunnerMode.Search,
+            }
+            s.query = ""
+            s.sel = 0u64
+            s.scroll = 0u64
+            recompute_state(mut s)
+            tui.Action.Redraw
+        },
+        Msg.SetMode { mode } => {
+            s.mode = mode
+            s.query = ""
+            s.sel = 0u64
+            s.scroll = 0u64
+            recompute_state(mut s)
+            tui.Action.Redraw
+        },
+        Msg.SelectRow { idx } => {
+            let n = active_list_len(s)
+            if n == 0u64 { return tui.Action.None }
+            let clamped = if idx >= n { n - 1u64 } else { idx }
+            if s.sel != clamped {
+                s.sel = clamped
+                clamp_scroll(mut s, vis)
+                recompute_state(mut s)
+                tui.Action.Redraw
+            } else {
+                tui.Action.None
+            }
+        },
+        Msg.StepRow { delta } => {
+            let n = active_list_len(s)
+            if n == 0u64 { return tui.Action.None }
+            let next_i = s.sel.to_i64() + delta.to_i64()
+            let clamped: u64 = if next_i < 0 {
+                n - 1u64
+            } else if next_i >= n.to_i64() {
+                0u64
+            } else {
+                next_i.to_u64()
+            }
+            s.sel = clamped
+            clamp_scroll(mut s, vis)
+            recompute_state(mut s)
+            tui.Action.Redraw
+        },
+        Msg.ScrollBy { delta } => {
+            let n = active_list_len(s)
+            if n == 0u64 { return tui.Action.None }
+            let next_i = s.sel.to_i64() + delta.to_i64()
+            let clamped: u64 = if next_i <= 0 {
+                0u64
+            } else if next_i >= n.to_i64() {
+                n - 1u64
+            } else {
+                next_i.to_u64()
+            }
+            if clamped != s.sel {
+                s.sel = clamped
+                clamp_scroll(mut s, vis)
+                recompute_state(mut s)
+                tui.Action.Redraw
+            } else {
+                tui.Action.None
+            }
+        },
+        Msg.Quit => tui.Action.Quit,
+        _ => tui.Action.None,
+    }
+}
+
+priv fn dispatch_builtin_cmd(mut s: RunnerState, cmd_id: str) -> tui.Action needs { std.sys.Process } {
+    let home = s.paths.home
+    let evo = "${home}/.local/bin/evo"
+    let lib = "${home}/.local/lib/evoshell/bin"
+    if cmd_id == "cmd_themes" {
+        return apply_ui_msg(mut s, Msg.SetMode { mode: RunnerMode.Themes }, 20u16)
+    }
+    if cmd_id == "cmd_walls" {
+        return apply_ui_msg(mut s, Msg.SetMode { mode: RunnerMode.Wallpapers }, 20u16)
+    }
+    if cmd_id == "cmd_player" { proc.spawn_detached("${lib}/evoplayer", ["open"]) }
+    else if cmd_id == "cmd_dash" { proc.spawn_detached("${lib}/evodashw", ["open"]) }
+    else if cmd_id == "cmd_top" { proc.spawn_detached("${lib}/evotop", ["open"]) }
+    else if cmd_id == "cmd_looks" { proc.spawn_detached(evo, ["ipc", "shell", "toggle", "evo.sys.menu", "{\"view\":\"looks\"}"]) }
+    else if cmd_id == "cmd_clip" { proc.spawn_detached(evo, ["ipc", "shell", "toggle", "evo.sys.clipboard"]) }
+    else if cmd_id == "cmd_emoji" { proc.spawn_detached(evo, ["ipc", "shell", "toggle", "evo.sys.clipboard", "{\"tab\":\"emoji\"}"]) }
+    else if cmd_id == "cmd_snap" { proc.spawn_detached("${home}/.local/bin/evosnap", []) }
+    else if cmd_id == "cmd_lock" { proc.spawn_detached(evo, ["system", "lock"]) }
+    else if cmd_id == "cmd_restart" { proc.spawn_detached(evo, ["system", "restart"]) }
+    else if cmd_id == "cmd_reboot" { proc.spawn_detached(evo, ["system", "reboot"]) }
+    else if cmd_id == "cmd_off" { proc.spawn_detached(evo, ["system", "poweroff"]) }
+    tui.Action.Quit
+}
+
+pub fn activate_selected(mut s: RunnerState) -> tui.Action needs { std.sys.Fs, std.sys.Process } {
+    let (eff, _) = effective_mode_and_filter(s)
+    let home = s.paths.home
+    match eff {
+        .Themes => {
+            if s.sel >= s.theme_idxs.len() { return tui.Action.None }
+            let th = s.themes[s.theme_idxs[s.sel]]
+            proc.spawn_detached("${home}/.local/bin/evotheme", [th.name.clone()])
+            return tui.Action.Quit
+        },
+        .Wallpapers => {
+            if s.sel >= s.wall_idxs.len() { return tui.Action.None }
+            let wp = s.wallpapers[s.wall_idxs[s.sel]]
+            proc.spawn_detached("${home}/.local/bin/evotheme", ["wallpaper", "set", wp.path.clone()])
+            return tui.Action.Quit
+        },
+        .Search => {
+            if s.sel >= s.results.len() { return tui.Action.None }
+            let it = s.results[s.sel].clone()
+            if it.kind == "cmd" {
+                return dispatch_builtin_cmd(mut s, it.id)
+            }
+            if it.kind == "theme" {
+                proc.spawn_detached("${home}/.local/bin/evotheme", [it.exec_cmd.clone()])
+                return tui.Action.Quit
+            }
+            if it.kind == "math" {
+                proc.spawn_detached("${home}/.local/bin/evo", ["clip", "copy", "-n", "--", it.exec_cmd.clone()])
+                return tui.Action.Quit
+            }
+            if it.kind == "place" {
+                proc.spawn_detached("/usr/bin/ghostty", ["--gtk-single-instance=false", "--title=Yazi", "-e", "yazi", it.exec_cmd.clone()])
+                return tui.Action.Quit
+            }
+            if it.kind == "app" {
+                record_app_run(mut s, it.id)
+                let argv = split_shell_argv(it.exec_cmd)
+                if argv.len() > 0u64 {
+                    if it.terminal {
+                        let gargs: Vec<str> = ["--gtk-single-instance=false", "-e"]
+                        for i in 0u64..argv.len() { gargs.push(argv[i].clone()) }
+                        proc.spawn_detached("/usr/bin/ghostty", gargs)
+                    } else {
+                        let tail: Vec<str> = []
+                        for i in 1u64..argv.len() { tail.push(argv[i].clone()) }
+                        proc.spawn_detached(argv[0u64], tail)
+                    }
+                }
+                return tui.Action.Quit
+            }
+            tui.Action.Quit
+        },
+    }
+}
+
+pub fn toggle_pin_selected(mut s: RunnerState) -> tui.Action needs { std.sys.Fs } {
+    let (eff, _) = effective_mode_and_filter(s)
+    if eff != RunnerMode.Search || s.sel >= s.results.len() { return tui.Action.None }
+    let it = s.results[s.sel]
+    if it.kind != "app" { return tui.Action.None }
+    let id_lo = ascii_lower(it.id)
+    let nm_lo = ascii_lower(it.name)
+    let next: Vec<str> = []
+    let removed = false
+    for i in 0u64..s.pins.len() {
+        let p_lo = ascii_lower(s.pins[i])
+        if p_lo == id_lo || p_lo == nm_lo {
+            removed = true
+        } else {
+            next.push(s.pins[i].clone())
+        }
+    }
+    if !removed { next.push(it.id.clone()) }
+    s.pins = next
+    save_pins(s.paths.config_dir, s.pins)
+    recompute_state(mut s)
+    tui.Action.Redraw
+}

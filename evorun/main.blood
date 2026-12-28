@@ -1,0 +1,416 @@
+namespace evorun
+
+// Entrypoint, centered floating Ghostty launcher, and TUI event loop with Kitty preview.
+
+priv fn load_initial_state(init_mode: RunnerMode) -> RunnerState needs { std.sys.Fs, std.sys.Env } {
+    let p = config.load_paths()
+    let pal = evotui.load_live_palette_dirs(p.theme_dir, p.state_dir)
+    let s = empty_state(move pal)
+    s.mode = init_mode
+    s.apps = load_desktop_apps(p.home)
+    s.pins = load_pins(p.config_dir, p.evoshell_root)
+    s.runs_json = read_text_opt("${p.state_dir}/runner-runs.json") ?? ""
+    s.themes = load_themes(p.home, s.pal)
+    s.wallpapers = load_wallpapers(p.home, p.state_dir)
+    s.paths = move p
+    recompute_state(mut s)
+    s
+}
+
+priv fn push_codepoint(mut s: str, cp: u32) {
+    let b = std.bytes.Bytes.new()
+    if cp < 0x80u32 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        b.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        b.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        b.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+    s.push(std.bytes.Bytes.into_str_lossy(move b))
+}
+
+priv fn write_raw_host(mut host: terminal.Host, seq: str) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if seq.len() == 0u64 { return }
+    let wrapped = "\u{1b}[?2026h\u{1b}7${seq}\u{1b}8\u{1b}[?2026l"
+    let bs: [u8] = wrapped
+    let _ = host.write(bs)
+}
+
+priv fn want_kitty() -> bool needs { std.sys.Env } {
+    if (std.sys.Env.var("TMUX") ?? "").len() > 0u64 { return false }
+    if (std.sys.Env.var("ZELLIJ") ?? "").len() > 0u64 { return false }
+    if (std.sys.Env.var("STY") ?? "").len() > 0u64 { return false }
+    let term = std.sys.Env.var("TERM") ?? ""
+    let prog = std.sys.Env.var("TERM_PROGRAM") ?? ""
+    prog == "ghostty"
+        || prog == "kitty"
+        || term.contains("ghostty")
+        || term.contains("kitty")
+        || (std.sys.Env.var("KITTY_WINDOW_ID") ?? "").len() > 0u64
+}
+
+priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    sys.Host,
+} {
+    std.sys.Process.ignore_sigpipe()
+
+    let run_cfg = tui.RunConfig {
+        alt_screen: true,
+        mouse: true,
+        kitty: true,
+        probes: false,
+        title: "Runner",
+        init_cap: 256u64,
+    }
+    let host = tui.open_host(run_cfg)
+    if !host.is_tty() {
+        std.sys.Stdio.eprintln("evorun: stdout/stdin must be an interactive TTY")
+        let _ = host.close()
+        return 1u8
+    }
+
+    let state = load_initial_state(init_mode)
+    let caps = terminal.caps_from_env()
+    state.kitty_ok = want_kitty()
+    let ws = host.size()
+    let cols = if ws.ws_col > 0u16 { ws.ws_col } else { 76u16 }
+    let rows = if ws.ws_row > 0u16 { ws.ws_row } else { 20u16 }
+    let mode = if state.pal.is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+
+    let rt = tui.Runtime.new<Msg>(cols, rows, mode, caps, run_cfg)
+    rt.set_ground_follow(false)
+    rt.set_theme(evotui.to_tui_theme(state.pal, caps.color))
+    rt.set_title("Runner")
+
+    let wch = terminal.WakeChannel.open()
+    let themes_root = if state.paths.home.len() > 0u64 { "${state.paths.home}/.themes" } else { "" }
+    let watcher = evotui.ThemeWatcher.open_dirs(themes_root, state.paths.theme_dir, state.paths.state_dir, [])
+    let kp = KittyPreview.new()
+
+    let scratch: Vec<u8> = Vec.with_capacity<u8>(4096u64)
+    for _ in 0u64..4096u64 { scratch.push(0u8) }
+    let events: Vec<terminal.Event> = []
+    let painted_once = false
+    let running = true
+
+    while running {
+        let frame_now = host.now()
+        if rt.is_dirty() || !painted_once {
+            let (eff, _) = effective_mode_and_filter(state)
+            if state.kitty_ok && eff == RunnerMode.Search {
+                if sync_icon_tint(mut kp, state.paths.theme_dir, state.pal) {
+                    for ri in 0u64..state.results.len() {
+                        state.results[ri].icon_png = ""
+                    }
+                    write_raw_host(mut host, kitty_clear_all())
+                }
+                resolve_visible_search_icons(mut kp, mut state, rt.rows)
+            }
+            let _ = rt.render_with_canvas(frame_now, { mut v =>
+                draw_runner(state, mut v)
+            }, { decl, laid, mut grid =>
+                paint_evorun_fieldsets(decl, laid, mut grid, state)
+            })
+            let _ = host.apply(mut rt.modes)
+            if !rt.flush(mut host) { break }
+            if state.kitty_ok {
+                if eff == RunnerMode.Search {
+                    let lrect = list_inner_rect(rt.view.decl, rt.laid)
+                    let seq = render_search_row_icons(mut kp, state, lrect)
+                    write_raw_host(mut host, seq)
+                } else {
+                    let rect = preview_inner_rect(rt.view.decl, rt.laid)
+                    let seq = render_kitty_preview(mut kp, state.preview_path, state.paths.cache_dir, rect, true)
+                    write_raw_host(mut host, seq)
+                }
+            }
+            painted_once = true
+        }
+
+        let poll_now = host.now()
+        let next_due = rt.keys.wait_deadline(poll_now + 2_000_000_000u64)
+        let wait_ns: i64 = if next_due > poll_now { (next_due - poll_now).to_i64() } else { 0 }
+        host.sync_input_deadline(rt.keys.deadline)
+        let ready = wch.wait_host(mut host, watcher.raw_fd(), wait_ns)
+        if ready == -std.os.EINTR { continue }
+        if ready < 0 { break }
+        let wake_now = host.now()
+
+        if (ready & terminal.WAIT_RESIZE) != 0 {
+            rt.note_host_size(host.size())
+            rt.mark_dirty()
+        }
+        if (ready & terminal.WAIT_RESUMED) != 0 {
+            rt.note_host_size(host.size())
+            rt.enc.note_resume()
+            terminal.redraw(mut rt.grid, mut rt.enc)
+            rt.mark_dirty()
+        }
+        if (ready & terminal.WAIT_EXTRA) != 0 {
+            let _ = watcher.drain_and_rearm()
+            let next_pal = evotui.load_live_palette_dirs(state.paths.theme_dir, state.paths.state_dir)
+            if next_pal != state.pal {
+                state.pal = next_pal
+                let tm = if state.pal.is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+                rt.set_mode(tm)
+                rt.set_theme(evotui.to_tui_theme(state.pal, rt.caps.color))
+                if state.kitty_ok && sync_icon_tint(mut kp, state.paths.theme_dir, state.pal) {
+                    for ri in 0u64..state.results.len() {
+                        state.results[ri].icon_png = ""
+                    }
+                    write_raw_host(mut host, kitty_clear_all())
+                }
+                rt.mark_dirty()
+            }
+        }
+
+        if (ready & terminal.WAIT_INPUT) != 0 || (rt.keys.deadline != 0u64 && wake_now >= rt.keys.deadline) {
+            let read_n = host.read(wake_now, mut scratch)
+            if read_n < 0 { break }
+            events.clear()
+            if read_n > 0 {
+                let is_rep = host.last_read_was_report()
+                let full_slice = scratch.view_of()
+                rt.step_host_bytes(full_slice[0u64..read_n.to_u64()], is_rep, host.now(), mut events)
+            } else if rt.keys.deadline != 0u64 && wake_now >= rt.keys.deadline {
+                let full_slice = scratch.view_of()
+                rt.step_host_bytes(full_slice[0u64..0u64], false, wake_now, mut events)
+            }
+            rt.compact_rx()
+
+            for ei in 0u64..events.len() {
+                let ev = events[ei]
+                match ev {
+                    .Resize { cols: rc, rows: rr, .. } => {
+                        if rc > 0u32 && rr > 0u32 {
+                            rt.resize(rc.to_u16(), rr.to_u16())
+                            rt.mark_dirty()
+                        }
+                    },
+                    .Key { code, mods, kind, .. } => {
+                        if kind == terminal.KEY_RELEASE { continue }
+                        let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+                        let has_alt = (mods & terminal.MOD_ALT) != 0u8
+                        if code == terminal.KEY_ESCAPE || (has_ctrl && (code == 99u32 || code == 67u32)) {
+                            running = false
+                        } else if code == terminal.KEY_ENTER {
+                            let act = activate_selected(mut state)
+                            match act {
+                                .Quit => { running = false },
+                                .Redraw => { rt.mark_dirty() },
+                                .None => {},
+                            }
+                        } else if code == terminal.KEY_TAB && !has_ctrl && !has_alt {
+                            let _ = apply_ui_msg(mut state, Msg.CycleMode, rt.rows)
+                            rt.mark_dirty()
+                        } else if code == terminal.KEY_UP || (has_ctrl && code == 107u32) {
+                            let _ = apply_ui_msg(mut state, Msg.StepRow { delta: -1i32 }, rt.rows)
+                            rt.mark_dirty()
+                        } else if code == terminal.KEY_DOWN || (has_ctrl && code == 106u32) {
+                            let _ = apply_ui_msg(mut state, Msg.StepRow { delta: 1i32 }, rt.rows)
+                            rt.mark_dirty()
+                        } else if has_alt && (code == 112u32 || code == 80u32) {
+                            if toggle_pin_selected(mut state) is tui.Action.Redraw { rt.mark_dirty() }
+                        } else if has_ctrl && (code == 117u32 || code == 85u32) {
+                            if state.query.len() > 0u64 {
+                                state.query = ""
+                                state.sel = 0u64
+                                state.scroll = 0u64
+                                recompute_state(mut state)
+                                rt.mark_dirty()
+                            }
+                        } else if code == terminal.KEY_BACKSPACE {
+                            if state.query.len() > 0u64 {
+                                state.query = pop_last_utf8_char(state.query)
+                                state.sel = 0u64
+                                state.scroll = 0u64
+                                recompute_state(mut state)
+                                rt.mark_dirty()
+                            }
+                        } else if !has_ctrl && !has_alt && code >= 32u32 && code <= 0x10FFFFu32 && code != 127u32 {
+                            push_codepoint(mut state.query, code)
+                            state.sel = 0u64
+                            state.scroll = 0u64
+                            recompute_state(mut state)
+                            rt.mark_dirty()
+                        }
+                    },
+                    .Mouse { kind: mk, .. } => {
+                        if mk == terminal.MOUSE_SCROLL_DOWN {
+                            if apply_ui_msg(mut state, Msg.ScrollBy { delta: 1i32 }, rt.rows) is tui.Action.Redraw {
+                                rt.mark_dirty()
+                            }
+                        } else if mk == terminal.MOUSE_SCROLL_UP {
+                            if apply_ui_msg(mut state, Msg.ScrollBy { delta: -1i32 }, rt.rows) is tui.Action.Redraw {
+                                rt.mark_dirty()
+                            }
+                        } else if rt.route_event(ev) is .Some(ix) {
+                            if rt.msg_at(ix) is .Some(m) {
+                                match m {
+                                    Msg.ActivateRow { idx } => {
+                                        let _ = apply_ui_msg(mut state, Msg.SelectRow { idx }, rt.rows)
+                                        let act = activate_selected(mut state)
+                                        match act {
+                                            .Quit => { running = false },
+                                            .Redraw => { rt.mark_dirty() },
+                                            .None => {},
+                                        }
+                                    },
+                                    other => {
+                                        if apply_ui_msg(mut state, move other, rt.rows) is tui.Action.Redraw {
+                                            rt.mark_dirty()
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+                if !running { break }
+            }
+        }
+    }
+
+    if state.kitty_ok {
+        write_raw_host(mut host, kitty_clear_all())
+    }
+    watcher.close()
+    wch.close()
+    let _ = host.close()
+    0u8
+}
+
+// ---- Centered Floating Ghostty Launcher (`evorun --launch [toggle|open|close] [--view themes|wallpapers]`) ----
+
+priv fn self_evorun_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    let env_bin = std.sys.Env.var("EVORUN_BIN") ?? ""
+    if env_bin.len() > 0u64 && (std.sys.Fs.exists(env_bin) ?? false) { return env_bin }
+    try { std.sys.Fs.read_link("/proc/self/exe")? } catch { std.sys.IoError { .. } => "evorun" }
+}
+
+priv fn close_evorun_windows() -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let addrs = sys.hypr_find_panel_addrs(["Runner"], ["com.mitchellh.ghostty"], ["evo.run", "evorun"], "")
+    let closed = false
+    for i in 0u64..addrs.len() {
+        if sys.hypr_close_window(addrs[i]) { closed = true }
+    }
+    closed
+}
+
+priv fn run_launcher(args: Vec<str>) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Process,
+} {
+    let cmd = "toggle"
+    let view_arg = ""
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--view" && i + 1u64 < args.len() {
+            view_arg = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a == "toggle" || a == "open" || a == "close" {
+            cmd = a.clone()
+        }
+        i += 1u64
+    }
+
+    if cmd == "close" {
+        let _ = close_evorun_windows()
+        return 0u8
+    }
+    if cmd == "toggle" {
+        if close_evorun_windows() { return 0u8 }
+    }
+    let existing = sys.hypr_find_panel_addrs(["Runner"], ["com.mitchellh.ghostty"], ["evo.run", "evorun"], "")
+    if existing.len() > 0u64 { return 0u8 }
+
+    let home = std.sys.Env.var("HOME") ?? ""
+    let bin = self_evorun_bin()
+    let g_args: Vec<str> = [
+        "+new-window",
+        "--working-directory=${home}",
+        "--title=Runner",
+        "-e",
+        bin.clone(),
+    ]
+    if view_arg.len() > 0u64 {
+        g_args.push("--view")
+        g_args.push(view_arg.clone())
+    }
+    let (ok, _, _) = try {
+        proc.capture_output("/usr/bin/ghostty", g_args, 256u64, 3_000_000_000u64)?
+    } catch {
+        std.sys.IoError { .. } => (false, "", ""),
+    }
+    if ok { return 0u8 }
+
+    let fb_args: Vec<str> = [
+        "--gtk-single-instance=false",
+        "--class=evo.run",
+        "--title=Runner",
+        "--window-width=76",
+        "--window-height=20",
+        "-e",
+        bin,
+    ]
+    if view_arg.len() > 0u64 {
+        fb_args.push("--view")
+        fb_args.push(view_arg)
+    }
+    proc.spawn_detached("/usr/bin/ghostty", fb_args)
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        sys.Host,
+    } {
+        let args = std.os.args()
+        if args.len() > 0u64 && args[0u64] == "--launch" {
+            return run_launcher(args)
+        }
+        let init_mode = RunnerMode.Search
+        let i = 0u64
+        while i < args.len() {
+            if args[i] == "--view" && i + 1u64 < args.len() {
+                let v = ascii_lower(args[i + 1u64])
+                if v == "themes" || v == "theme" { init_mode = RunnerMode.Themes }
+                else if v == "wallpapers" || v == "wallpaper" || v == "walls" { init_mode = RunnerMode.Wallpapers }
+                i += 2u64
+                continue
+            }
+            i += 1u64
+        }
+        run_tui(init_mode)
+    }
+}

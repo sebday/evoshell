@@ -2,13 +2,13 @@
 
 Native Blood (`0.0.25`) Hyprland desktop shell, TUIs, C bridges, themes, and Arch dotfiles. Zero Quickshell. Per-host overrides live in gitignored `hosts/`; secrets live in `pass` (`evoshell/`).
 
-> **UI changes:** Read [docs/HIG.md](docs/HIG.md) before modifying any UI (`bar/`, `overlays/`, `lock/`, `theme/`, `evotui/`, `evopanel/`, `evogit/`, `evodash/`, `evoplayer/`, `evotop/tui/`). Use canonical tokens/primitives, fit panels to content, avoid full-row background fills, decorative leading arrows, and redundant footer help lines.
+> **UI changes:** Read [docs/HIG.md](docs/HIG.md) before modifying any UI (`bar/`, `overlays/`, `lock/`, `theme/`, `evotui/`, `evopanel/`, `evorun/`, `evodash/`, `evoplayer/`, `evotop/tui/`). Use canonical tokens/primitives, fit panels to content, avoid full-row background fills, decorative leading arrows, and redundant footer help lines.
 
 ## Workspace
 
 - **Shared libs**: `theme/` (GPU tokens/primitives), `evotui/` (TUI palette/fieldset/widgets), `config/`, `ipc/`, `proc/`, `sys/`
 - **GPU daemons**: `bar/` (`evobar`), `overlays/` (`evodesk`), `lock/` (`evolock`), `bridges/` (C bridges spawned by `evodesk`: clip, idle, notify, polkit, tray)
-- **CLI & TUIs**: `evoctl/` (`evo`/`evoctl`), `evopanel/`, `evogit/`, `evodash/`, `evoplayer/` (TUI), `evotop/` (`evotop` daemon/CLI + `evotop-tui`)
+- **CLI & TUIs**: `evoctl/` (`evo`/`evoctl`), `evopanel/`, `evorun/`, `evodash/`, `evoplayer/` (TUI), `evotop/` (`evotop` daemon/CLI/TUI)
 - **Assets & dotfiles**: `evoshell/` (themes, units, helper scripts), `.config/` (Hyprland, Ghostty, Yazi, mimeapps), `.install/`, `scripts/`
 
 Paths (`EVOSHELL_{ROOT,LIB,BIN,CONFIG,STATE,CACHE}`) resolve in [evoshell/bin/evo-paths-lib](evoshell/bin/evo-paths-lib) and [config/lib.blood](config/lib.blood). Secrets go through [evoshell/bin/evo-secrets-lib](evoshell/bin/evo-secrets-lib).
@@ -25,8 +25,8 @@ scripts/verify-all             # Run all four gates across all 6 Blood repos
 
 # Atomic release builds (never overwrite running binaries in place):
 # Targets: bar.main->evobar, overlays.main->evodesk, evoctl.main->evoctl,
-# evodash.main->evodash, evogit.main->evogit, evopanel.main->evopanel,
-# evoplayer.main->evoplayer, evotop.main->evotop, evotop_tui.main->evotop-tui, lock.main->evolock
+# evodash.main->evodash, evopanel.main->evopanel, evorun.main->evorun,
+# evoplayer.main->evoplayer, evotop.main->evotop, lock.main->evolock
 blood build --release --lto thin <entry> -o .build/<bin>.tmp && mv -f .build/<bin>.tmp .build/<bin>
 ```
 
@@ -35,8 +35,8 @@ blood build --release --lto thin <entry> -o .build/<bin>.tmp && mv -f .build/<bi
 | `bar/`, `theme/` | Rebuild `bar.main`, `systemctl --user restart evobar.service` |
 | `overlays/`, `theme/`, `bridges/` | Rebuild `overlays.main` / bridge, `systemctl --user restart evodesk.service` |
 | `evoctl/` | Rebuild `evoctl.main` (`~/.local/bin/{evo,evoctl}` symlink here) |
-| `evotop/` | Rebuild `evotop.main` / `evotop_tui.main`, `evotop restart` |
-| `evodash/`, `evogit/`, `evopanel/`, `evoplayer/`, `evotui/` | Rebuild affected binary and reopen window |
+| `evotop/` | Rebuild `evotop.main`, `evotop restart` |
+| `evodash/`, `evopanel/`, `evorun/`, `evoplayer/`, `evotui/` | Rebuild affected binary and reopen window |
 | `shell.json`, `theme.json`, `hypr-looks.json` | Live (watched) |
 | `.config/hypr/` | `hyprctl reload` |
 

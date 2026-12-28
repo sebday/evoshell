@@ -1,0 +1,365 @@
+namespace evoctl
+
+// Native Hyprland looks toggles + window/panel opacity (replaces evoshell/bin/evo-hyprland).
+
+priv const ROUNDING_ON: i64 = 7
+priv const GAPS_IN_ON: i64 = 8
+priv const GAPS_OUT_ON: i64 = 16
+priv const DEFAULT_ACTIVE_OPACITY: f64 = 0.97
+priv const DEFAULT_INACTIVE_OPACITY: f64 = 0.88
+priv const MENU_SPECIAL_WS: str = "special:evomenu"
+
+@derive(Copy)
+pub struct LooksState {
+    pub rounding_on: bool,
+    pub gaps_on: bool,
+    pub animations_on: bool,
+    pub window_mode: bool,
+    pub active_opacity: f64,
+    pub inactive_opacity: f64,
+}
+
+priv fn default_looks_state() -> LooksState {
+    LooksState {
+        rounding_on: false,
+        gaps_on: false,
+        animations_on: true,
+        window_mode: false,
+        active_opacity: DEFAULT_ACTIVE_OPACITY,
+        inactive_opacity: DEFAULT_INACTIVE_OPACITY,
+    }
+}
+
+pub fn format_opacity_2dp(val: f64) -> str {
+    let clamped = if val < 0.0 { 0.0 } else if val > 1.0 { 1.0 } else { val }
+    let hundredths = (clamped * 100.0 + 0.5).to_i64()
+    let whole = hundredths / 100
+    let frac = hundredths % 100
+    let f_str = if frac < 10 { "0${frac}" } else { "${frac}" }
+    "${whole}.${f_str}"
+}
+
+pub fn format_looks_json(st: LooksState) -> str {
+    let rounding = if st.rounding_on { ROUNDING_ON } else { 0 }
+    let r_str = if st.rounding_on { "true" } else { "false" }
+    let g_str = if st.gaps_on { "true" } else { "false" }
+    let a_str = if st.animations_on { "true" } else { "false" }
+    let w_str = if st.window_mode { "true" } else { "false" }
+    let ao = format_opacity_2dp(st.active_opacity)
+    let io = format_opacity_2dp(st.inactive_opacity)
+    "{\"roundingOn\":${r_str},\"rounding\":${rounding},\"gapsOn\":${g_str},\"animationsOn\":${a_str},\"windowMode\":${w_str},\"activeOpacity\":${ao},\"inactiveOpacity\":${io}}\n"
+}
+
+priv fn json_bool(node: std.json.DocNode, key: str, def: bool) -> bool {
+    match node.get(key) {
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b,
+            .None => match v.as_i64() {
+                .Some(n) => n != 0,
+                .None => def,
+            },
+        },
+        .None => def,
+    }
+}
+
+priv fn json_f64(node: std.json.DocNode, key: str, def: f64) -> f64 {
+    match node.get(key) {
+        .Some(v) => match v.as_f64() {
+            .Some(f) => f,
+            .None => match v.as_i64() {
+                .Some(n) => n.to_f64(),
+                .None => def,
+            },
+        },
+        .None => def,
+    }
+}
+
+pub fn parse_looks_json_text(raw: str) -> Option<LooksState> {
+    let doc_opt: Option<std.json.Doc> = try {
+        .Some(std.json.Doc.parse(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(doc) = doc_opt else { return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    .Some(LooksState {
+        rounding_on: json_bool(root, "roundingOn", false),
+        gaps_on: json_bool(root, "gapsOn", false),
+        animations_on: json_bool(root, "animationsOn", true),
+        window_mode: json_bool(root, "windowMode", false),
+        active_opacity: json_f64(root, "activeOpacity", DEFAULT_ACTIVE_OPACITY),
+        inactive_opacity: json_f64(root, "inactiveOpacity", DEFAULT_INACTIVE_OPACITY),
+    })
+}
+
+priv fn first_token_i64(s: str) -> Option<i64> {
+    let t = s.trim_view()
+    let end = 0u64
+    while end < t.len() && t.byte(end) != 32u8 && t.byte(end) != 9u8 {
+        end += 1u64
+    }
+    if end == 0u64 { return .None }
+    let tok: view str = t[0u64..end]
+    try { .Some(std.num.parse_i64(tok)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn hypr_option_i64(opt: str, def: i64) -> i64 needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let raw = sys.hypr_roundtrip("j/getoption ${opt}", 4096u64)
+    let doc_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(raw)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return def }
+    let r = doc.root()
+    if r.get("int") is .Some(n) {
+        if n.as_i64() is .Some(v) { return v }
+    }
+    if r.get("custom") is .Some(c) {
+        if c.as_str() is .Some(s) {
+            if first_token_i64(s) is .Some(v) { return v }
+        }
+    }
+    if r.get("css") is .Some(c) {
+        if c.as_str() is .Some(s) {
+            if first_token_i64(s) is .Some(v) { return v }
+        }
+    }
+    def
+}
+
+priv fn hypr_option_f64(opt: str, def: f64) -> f64 needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let raw = sys.hypr_roundtrip("j/getoption ${opt}", 4096u64)
+    let doc_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(raw)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return def }
+    let r = doc.root()
+    if r.get("float") is .Some(n) {
+        if n.as_f64() is .Some(v) { return v }
+    }
+    if r.get("int") is .Some(n) {
+        if n.as_i64() is .Some(v) { return v.to_f64() }
+    }
+    def
+}
+
+priv fn hypr_option_bool(opt: str, def: bool) -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let raw = sys.hypr_roundtrip("j/getoption ${opt}", 4096u64)
+    let doc_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(raw)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return def }
+    let r = doc.root()
+    if r.get("bool") is .Some(n) {
+        if n.as_bool() is .Some(b) { return b }
+    }
+    if r.get("int") is .Some(n) {
+        if n.as_i64() is .Some(v) { return v != 0 }
+    }
+    def
+}
+
+priv fn read_looks_from_hypr() -> LooksState needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let rounding = hypr_option_i64("decoration:rounding", 0)
+    let gaps_in = hypr_option_i64("general:gaps_in", 0)
+    let gaps_out = hypr_option_i64("general:gaps_out", 0)
+    LooksState {
+        rounding_on: rounding == ROUNDING_ON,
+        gaps_on: gaps_in == GAPS_IN_ON && gaps_out == GAPS_OUT_ON,
+        animations_on: hypr_option_bool("animations:enabled", true),
+        window_mode: false,
+        active_opacity: hypr_option_f64("decoration:active_opacity", DEFAULT_ACTIVE_OPACITY),
+        inactive_opacity: hypr_option_f64("decoration:inactive_opacity", DEFAULT_INACTIVE_OPACITY),
+    }
+}
+
+priv fn looks_json_path(p: EvoPaths) -> str {
+    "${p.evoshell_config}/hypr-looks.json"
+}
+
+priv fn read_looks_state(p: EvoPaths) -> LooksState needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let path = looks_json_path(p)
+    let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if txt_opt is .Some(txt) {
+        if parse_looks_json_text(txt) is .Some(st) {
+            return st
+        }
+    }
+    read_looks_from_hypr()
+}
+
+priv fn write_looks_state(p: EvoPaths, st: LooksState) -> bool needs { std.sys.Fs, sys.Host } {
+    let _ = try { std.sys.Fs.make_dir_all(p.evoshell_config)?; true } catch { std.sys.IoError { .. } => false }
+    let path = looks_json_path(p)
+    let tmp = "${path}.tmp.${sys.getpid()}"
+    let json = format_looks_json(st)
+    let bytes: [u8] = json
+    let b = std.bytes.Bytes.with_capacity(bytes.len())
+    b.push_bytes(bytes)
+    let ok = try { std.sys.Fs.write(tmp, b.into_vec())?; true } catch { std.sys.IoError { .. } => false }
+    if !ok { return false }
+    let moved = try { std.sys.Fs.rename(tmp, path)?; true } catch { std.sys.IoError { .. } => false }
+    if !moved {
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    moved
+}
+
+priv fn apply_looks_live(st: LooksState) needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // Window mode keeps compositor corners square; roundingOn still drives shell UI.
+    let rounding = if st.rounding_on && !st.window_mode { ROUNDING_ON } else { 0 }
+    let gaps_in = if st.gaps_on { GAPS_IN_ON } else { 0 }
+    let gaps_out = if st.gaps_on { GAPS_OUT_ON } else { 0 }
+    let anim = if st.animations_on { "true" } else { "false" }
+    let ao = format_opacity_2dp(st.active_opacity)
+    let io = format_opacity_2dp(st.inactive_opacity)
+    let cmd = "eval hl.config({ decoration = { rounding = ${rounding}, active_opacity = ${ao}, inactive_opacity = ${io} }, general = { gaps_in = ${gaps_in}, gaps_out = ${gaps_out} }, animations = { enabled = ${anim} } })"
+    let _ = sys.hypr_roundtrip(cmd, 4096u64)
+}
+
+pub fn apply_looks_toggle(st: LooksState, key: str) -> Option<LooksState> {
+    let next = st
+    if key == "rounding" {
+        next.rounding_on = !next.rounding_on
+        return .Some(next)
+    }
+    if key == "gaps" {
+        next.gaps_on = !next.gaps_on
+        return .Some(next)
+    }
+    if key == "animations" {
+        next.animations_on = !next.animations_on
+        return .Some(next)
+    }
+    if key == "window-mode" || key == "windowMode" {
+        if next.window_mode {
+            next.window_mode = false
+        } else {
+            next.window_mode = true
+            next.rounding_on = true
+            next.gaps_on = true
+            next.active_opacity = 1.0
+            next.inactive_opacity = 1.0
+        }
+        return .Some(next)
+    }
+    .None
+}
+
+priv fn menu_special_visible() -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let raw = sys.hypr_roundtrip("j/monitors", 32768u64)
+    let doc_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(raw)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return false }
+    let root = doc.root()
+    if !root.is_array() { return false }
+    let it = root.elems()
+    while it.next(root) is .Some(m) {
+        if json_bool(m, "focused", false) {
+            if m.get("specialWorkspace") is .Some(sw) {
+                if sw.get("name") is .Some(nm) {
+                    if (nm.as_str() ?? "") == MENU_SPECIAL_WS { return true }
+                }
+            }
+            return false
+        }
+    }
+    false
+}
+
+priv fn menu_special_toggle() needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = sys.hypr_roundtrip("eval hl.dispatch(hl.dsp.workspace.toggle_special(\"evomenu\"))", 4096u64)
+}
+
+priv fn looks_usage_text() -> str {
+    "usage: evo looks get|apply-saved|reset|toggle <rounding|gaps|animations|window-mode>|set <active|inactive> <0-100>|menu-special <open|close>\n"
+}
+
+pub fn run_evo_looks(args: Vec<str>, p: EvoPaths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, sys.Host } {
+    let sub = if args.len() > 0u64 { args[0u64] } else { "" }
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        write_out(looks_usage_text())
+        return 0u8
+    }
+    if sub == "get" {
+        let st = read_looks_state(p)
+        write_out(format_looks_json(st))
+        return 0u8
+    }
+    if sub == "apply-saved" {
+        let st = read_looks_state(p)
+        apply_looks_live(st)
+        return 0u8
+    }
+    if sub == "set" {
+        let key = if args.len() > 1u64 { args[1u64] } else { "" }
+        let val_s = if args.len() > 2u64 { args[2u64] } else { "" }
+        if key != "active" && key != "inactive" {
+            write_err("evo looks: unknown key: ${key}")
+            return 1u8
+        }
+        let pct_opt: Option<i64> = try { .Some(std.num.parse_i64(val_s.trim_view())?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        let .Some(pct) = pct_opt else {
+            write_err("evo looks: value must be an integer percent")
+            return 1u8
+        }
+        if pct < 0 || pct > 100 {
+            write_err("evo looks: value must be between 0 and 100")
+            return 1u8
+        }
+        let st = read_looks_state(p)
+        let op = pct.to_f64() / 100.0
+        if key == "active" { st.active_opacity = op } else { st.inactive_opacity = op }
+        let _ = write_looks_state(p, st)
+        apply_looks_live(st)
+        write_out(format_looks_json(st))
+        return 0u8
+    }
+    if sub == "toggle" {
+        let key = if args.len() > 1u64 { args[1u64] } else { "" }
+        let cur = read_looks_state(p)
+        let .Some(next) = apply_looks_toggle(cur, key) else {
+            write_err("evo looks: unknown key: ${key}")
+            return 1u8
+        }
+        let _ = write_looks_state(p, next)
+        if key == "window-mode" || key == "windowMode" {
+            let _ = sys.hypr_roundtrip("reload", 4096u64)
+        } else {
+            apply_looks_live(next)
+        }
+        write_out(format_looks_json(next))
+        return 0u8
+    }
+    if sub == "reset" {
+        let cur = read_looks_state(p)
+        let def = default_looks_state()
+        let _ = write_looks_state(p, def)
+        if cur.window_mode {
+            let _ = sys.hypr_roundtrip("reload", 4096u64)
+        } else {
+            apply_looks_live(def)
+        }
+        write_out(format_looks_json(def))
+        return 0u8
+    }
+    if sub == "menu-special" {
+        let act = if args.len() > 1u64 { args[1u64] } else { "" }
+        if act == "open" {
+            if !menu_special_visible() { menu_special_toggle() }
+            return 0u8
+        }
+        if act == "close" {
+            if menu_special_visible() { menu_special_toggle() }
+            return 0u8
+        }
+        write_err("usage: evo looks menu-special <open|close>")
+        return 1u8
+    }
+    write_err(looks_usage_text())
+    1u8
+}

@@ -435,9 +435,9 @@ static void clear_entries(ClipCtx *ctx) {
 /* ---- Wayland ext_data_control_source_v1 (selection ownership) ---- */
 
 static void on_source_send(void *data, struct ext_data_control_source_v1 *src, const char *mime, int32_t fd) {
-    (void)src; (void)mime;
+    (void)mime;
     ClipCtx *ctx = (ClipCtx *)data;
-    if (ctx && ctx->owned_data && ctx->owned_len > 0) {
+    if (ctx && ctx->owned_src == src && ctx->owned_data && ctx->owned_len > 0) {
         (void)write_all_fd(fd, ctx->owned_data, ctx->owned_len);
     }
     close(fd);
@@ -466,17 +466,11 @@ static bool set_wayland_selection(ClipCtx *ctx, const char *mime, const uint8_t 
     if (!copy) return false;
     if (len > 0) memcpy(copy, data, len);
 
-    if (ctx->owned_src) {
-        ext_data_control_source_v1_destroy(ctx->owned_src);
-        ctx->owned_src = NULL;
-    }
-    free(ctx->owned_data);
-    ctx->owned_data = copy;
-    ctx->owned_len = len;
-    snprintf(ctx->owned_mime, sizeof(ctx->owned_mime), "%s", mime);
-
     struct ext_data_control_source_v1 *src = ext_data_control_manager_v1_create_data_source(ctx->mgr);
-    if (!src) return false;
+    if (!src) {
+        free(copy);
+        return false;
+    }
     ext_data_control_source_v1_add_listener(src, &g_source_listener, ctx);
     ext_data_control_source_v1_offer(src, "application/x-evoshell-clip-self");
     ext_data_control_source_v1_offer(src, mime);
@@ -491,8 +485,19 @@ static bool set_wayland_selection(ClipCtx *ctx, const char *mime, const uint8_t 
         ext_data_control_source_v1_offer(src, "STRING");
         ext_data_control_source_v1_offer(src, "TEXT");
     }
+
+    struct ext_data_control_source_v1 *old_src = ctx->owned_src;
+    free(ctx->owned_data);
+    ctx->owned_data = copy;
+    ctx->owned_len = len;
+    snprintf(ctx->owned_mime, sizeof(ctx->owned_mime), "%s", mime);
     ctx->owned_src = src;
+
+    /* Replace selection BEFORE destroying old_src so compositor never emits a transient selection(NULL). */
     ext_data_control_device_v1_set_selection(ctx->dev, src);
+    if (old_src) {
+        ext_data_control_source_v1_destroy(old_src);
+    }
     wl_display_flush(ctx->dpy);
     return true;
 }
@@ -598,18 +603,13 @@ static uint8_t *receive_offer_bytes(ClipCtx *ctx, struct ext_data_control_offer_
 static void on_dev_selection(void *data, struct ext_data_control_device_v1 *dev, struct ext_data_control_offer_v1 *id) {
     (void)dev;
     ClipCtx *ctx = (ClipCtx *)data;
-    if (!id) {
-        release_owned_selection(ctx, false);
-        return;
-    }
+    if (!id) return;
     OfferState *os = ext_data_control_offer_v1_get_user_data(id);
     if (os && os->is_self) {
         ext_data_control_offer_v1_destroy(id);
         free(os);
         return;
     }
-    // External app now owns selection — drop any stale owned buffer immediately
-    release_owned_selection(ctx, false);
     if (ctx && os && !os->is_sensitive) {
         const char *pick_mime = NULL;
         const char *store_mime = NULL;

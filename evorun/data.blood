@@ -1,0 +1,703 @@
+namespace evorun
+
+// ---- Models, Messages, Calculator, Desktop Scanner & Fuzzy Ranking ----
+
+@derive(Copy, Eq)
+pub enum RunnerMode {
+    Search,
+    Themes,
+    Wallpapers,
+}
+
+@derive(Copy, Eq)
+pub enum Msg {
+    SelectRow { idx: u64 }
+    ActivateRow { idx: u64 }
+    StepRow { delta: i32 }
+    CycleMode
+    SetMode { mode: RunnerMode }
+    ScrollBy { delta: i32 }
+    TogglePin
+    Submit
+    Quit
+}
+
+pub struct DesktopApp {
+    pub id: str,
+    pub name: str,
+    pub exec_cmd: str,
+    pub icon: str,
+    pub terminal: bool,
+    pub keywords: str,
+}
+
+pub struct RunnerItem {
+    pub kind: str, // "app", "cmd", "theme", "math", "place"
+    pub id: str,
+    pub name: str,
+    pub subtitle: str,
+    pub icon: str,
+    pub icon_name: str,
+    pub icon_png: str,
+    pub exec_cmd: str,
+    pub terminal: bool,
+    pub pinned: bool,
+    pub score: i64,
+}
+
+pub struct ThemeEntry {
+    pub name: str,
+    pub preview_path: str,
+    pub active: bool,
+    pub accent: tui.Color,
+    pub green: tui.Color,
+    pub blue: tui.Color,
+    pub yellow: tui.Color,
+}
+
+pub struct WallpaperEntry {
+    pub path: str,
+    pub filename: str,
+    pub theme_name: str,
+    pub active: bool,
+}
+
+pub struct RunnerState {
+    pub paths: config.Paths,
+    pub pal: evotui.TuiPalette,
+    pub mode: RunnerMode,
+    pub query: str,
+    pub apps: Vec<DesktopApp>,
+    pub pins: Vec<str>,
+    pub runs_json: str,
+    pub results: Vec<RunnerItem>,
+    pub themes: Vec<ThemeEntry>,
+    pub wallpapers: Vec<WallpaperEntry>,
+    pub theme_idxs: Vec<u64>,
+    pub wall_idxs: Vec<u64>,
+    pub sel: u64,
+    pub scroll: u64,
+    pub preview_path: str,
+    pub kitty_ok: bool,
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 { b.push_byte(c + 32u8) } else { b.push_byte(c) }
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+pub fn pop_last_utf8_char(s: str) -> str {
+    if s.len() == 0u64 { return "" }
+    let end = s.len() - 1u64
+    while end > 0u64 && (s.byte(end) & 0xC0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    let v: view str = s[0u64..end]
+    v.to_owned()
+}
+
+// ---- Desktop Entry Parser ----
+
+priv fn clean_desktop_exec(raw: str) -> str {
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == 37u8 && i + 1u64 < n {
+            if raw.byte(i + 1u64) == 37u8 { bytes.push(37u8) }
+            i += 2u64
+            continue
+        }
+        bytes.push(b)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move bytes)).trim()
+}
+
+pub fn parse_desktop_file(id: str, text: str) -> Option<DesktopApp> {
+    let in_entry = false
+    let name = ""
+    let exec_cmd = ""
+    let icon = ""
+    let keywords = ""
+    let terminal = false
+    let hidden = false
+    let no_display = false
+    let typ = ""
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim_view()
+        if line.len() == 0u64 || line.byte(0u64) == 35u8 { continue }
+        if line.byte(0u64) == 91u8 {
+            in_entry = line == "[Desktop Entry]"
+            continue
+        }
+        if !in_entry { continue }
+        let eq = try { line.find("=")? } catch { std.NotFound { .. } => continue }
+        let k_v: view str = line[0u64..eq]
+        let v_v: view str = line[(eq + 1u64)..line.len()]
+        let k = k_v.trim_view()
+        let v = v_v.trim_view()
+        if k == "Type" { typ = v.to_owned() }
+        else if k == "Name" && name.len() == 0u64 { name = v.to_owned() }
+        else if k == "Exec" && exec_cmd.len() == 0u64 { exec_cmd = clean_desktop_exec(v.to_owned()) }
+        else if k == "Icon" && icon.len() == 0u64 { icon = v.to_owned() }
+        else if k == "Keywords" && keywords.len() == 0u64 { keywords = v.to_owned() }
+        else if k == "Terminal" { terminal = ascii_lower(v.to_owned()) == "true" }
+        else if k == "Hidden" { hidden = ascii_lower(v.to_owned()) == "true" }
+        else if k == "NoDisplay" { no_display = ascii_lower(v.to_owned()) == "true" }
+    }
+    if hidden || no_display || name.len() == 0u64 || exec_cmd.len() == 0u64 { return .None }
+    if typ.len() > 0u64 && typ != "Application" { return .None }
+    .Some(DesktopApp { id: id.clone(), name, exec_cmd, icon, terminal, keywords })
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn scan_desktop_dir(dir: str, mut seen: Set<str>, mut apps: Vec<DesktopApp>) needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for i in 0u64..entries.len() {
+        let nm = entries[i].name
+        if !nm.ends_with(".desktop") || nm.len() <= 8u64 { continue }
+        let id_v: view str = nm[0u64..(nm.len() - 8u64)]
+        let id = id_v.to_owned()
+        if seen.contains(id) { continue }
+        if read_text_opt("${dir}/${nm}") is .Some(content) {
+            let _ = seen.insert(id.clone())
+            if parse_desktop_file(id, content) is .Some(app) {
+                apps.push(move app)
+            }
+        }
+    }
+}
+
+pub fn load_desktop_apps(home: str) -> Vec<DesktopApp> needs { std.sys.Fs } {
+    let apps: Vec<DesktopApp> = []
+    let seen = Set.new<str>()
+    scan_desktop_dir("${home}/.local/share/applications", mut seen, mut apps)
+    scan_desktop_dir("/usr/share/applications", mut seen, mut apps)
+    scan_desktop_dir("${home}/.local/share/flatpak/exports/share/applications", mut seen, mut apps)
+    scan_desktop_dir("/var/lib/flatpak/exports/share/applications", mut seen, mut apps)
+    apps
+}
+
+pub fn load_pins(config_dir: str, evoshell_root: str) -> Vec<str> needs { std.sys.Fs } {
+    let raw = read_text_opt("${config_dir}/pins.json")
+        ?? read_text_opt("${evoshell_root}/modules/dock/pins.json")
+        ?? ""
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return [] }
+    try { std.json.decode<Vec<str>>(trimmed)? } catch { std.json.Bad { .. } => [] }
+}
+
+pub fn save_pins(config_dir: str, pins: Vec<str>) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(config_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let body = "${std.json.encode(pins)}\n"
+    let bs: [u8] = body
+    let _ = try { std.sys.Fs.write_atomic("${config_dir}/pins.json", bs)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn app_pin_index(pins: Vec<str>, app_id: str, app_name: str) -> i64 {
+    let id_lo = ascii_lower(app_id)
+    let nm_lo = ascii_lower(app_name)
+    for i in 0u64..pins.len() {
+        let p = ascii_lower(pins[i])
+        if p == id_lo || p == nm_lo { return i.to_i64() }
+    }
+    -1
+}
+
+// ---- Themes & Wallpapers Loaders ----
+
+priv fn is_image_ext(name: str) -> bool {
+    let lo = ascii_lower(name)
+    lo.ends_with(".png") || lo.ends_with(".jpg") || lo.ends_with(".jpeg") || lo.ends_with(".webp")
+}
+
+priv fn hex_nib(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i32() }
+    if c >= 97u8 && c <= 102u8 { return (c - 97u8 + 10u8).to_i32() }
+    if c >= 65u8 && c <= 70u8 { return (c - 65u8 + 10u8).to_i32() }
+    -1
+}
+
+priv fn parse_hex_tui_color(hex: str, fb: tui.Color) -> tui.Color {
+    let t = hex.trim_view()
+    let off = if t.len() > 0u64 && t.byte(0u64) == 35u8 { 1u64 } else { 0u64 }
+    if off + 6u64 > t.len() { return fb }
+    let r = (hex_nib(t.byte(off)) << 4) | hex_nib(t.byte(off + 1u64))
+    let g = (hex_nib(t.byte(off + 2u64)) << 4) | hex_nib(t.byte(off + 3u64))
+    let b = (hex_nib(t.byte(off + 4u64)) << 4) | hex_nib(t.byte(off + 5u64))
+    if r < 0 || g < 0 || b < 0 { return fb }
+    tui.Color.rgb(r.to_u8(), g.to_u8(), b.to_u8())
+}
+
+priv fn parse_theme_swatches(toml_txt: str, fb: evotui.TuiPalette) -> (tui.Color, tui.Color, tui.Color, tui.Color) {
+    let root = try { toml.parse(toml_txt)? } catch { toml.Error { .. } => return (fb.accent, fb.green, fb.blue, fb.yellow) }
+    let accent = fb.accent
+    let green = fb.green
+    let blue = fb.blue
+    let yellow = fb.yellow
+    if root is toml.Value.Table { entries } {
+        for e in entries {
+            if e.value is toml.Value.Str { v } {
+                if e.key == "accent" { accent = parse_hex_tui_color(v, accent) }
+                else if e.key == "color2" { green = parse_hex_tui_color(v, green) }
+                else if e.key == "color4" { blue = parse_hex_tui_color(v, blue) }
+                else if e.key == "color3" { yellow = parse_hex_tui_color(v, yellow) }
+            }
+        }
+    }
+    (accent, green, blue, yellow)
+}
+
+pub fn load_themes(home: str, pal: evotui.TuiPalette) -> Vec<ThemeEntry> needs { std.sys.Fs } {
+    let out: Vec<ThemeEntry> = []
+    let themes_dir = "${home}/.themes"
+    let cur = (read_text_opt("${themes_dir}/current/.theme-name") ?? "").trim()
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(themes_dir) catch { std.sys.IoError { .. } => return out }
+    let names: Vec<str> = []
+    for i in 0u64..entries.len() {
+        let nm = entries[i].name
+        if nm != "current" && nm != "shared" && !nm.starts_with(".") {
+            if std.sys.Fs.exists("${themes_dir}/${nm}/colors.toml") ?? false {
+                names.push(nm.clone())
+            }
+        }
+    }
+    names.sort()
+    for i in 0u64..names.len() {
+        let nm = names[i]
+        let toml_txt = read_text_opt("${themes_dir}/${nm}/colors.toml") ?? ""
+        let (ac, gr, bl, yl) = parse_theme_swatches(toml_txt, pal)
+        let prev = "${themes_dir}/${nm}/preview.png"
+        if !(std.sys.Fs.exists(prev) ?? false) {
+            prev = ""
+            let wfiles: Vec<std.sys.DirEntry> = std.sys.Fs.list("${themes_dir}/${nm}/wallpapers") catch { std.sys.IoError { .. } => [] }
+            for wi in 0u64..wfiles.len() {
+                if is_image_ext(wfiles[wi].name) {
+                    prev = "${themes_dir}/${nm}/wallpapers/${wfiles[wi].name}"
+                    break
+                }
+            }
+        }
+        out.push(ThemeEntry {
+            name: nm.clone(),
+            preview_path: prev,
+            active: nm == cur,
+            accent: ac,
+            green: gr,
+            blue: bl,
+            yellow: yl,
+        })
+    }
+    out
+}
+
+pub fn load_wallpapers(home: str, state_dir: str) -> Vec<WallpaperEntry> needs { std.sys.Fs } {
+    let out: Vec<WallpaperEntry> = []
+    let active_wp = (read_text_opt("${state_dir}/wallpaper") ?? "").trim()
+    let themes_dir = "${home}/.themes"
+    let cur_theme = (read_text_opt("${themes_dir}/current/.theme-name") ?? "").trim()
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(themes_dir) catch { std.sys.IoError { .. } => return out }
+    let names: Vec<str> = []
+    for i in 0u64..entries.len() {
+        let nm = entries[i].name
+        if nm != "current" && nm != "shared" && !nm.starts_with(".") {
+            if std.sys.Fs.exists("${themes_dir}/${nm}/wallpapers") ?? false {
+                names.push(nm.clone())
+            }
+        }
+    }
+    names.sort()
+    // Put current theme's wallpapers first so they're immediately handy.
+    let ordered: Vec<str> = []
+    if cur_theme.len() > 0u64 {
+        for i in 0u64..names.len() {
+            if names[i] == cur_theme { ordered.push(names[i].clone()) }
+        }
+    }
+    for i in 0u64..names.len() {
+        if names[i] != cur_theme { ordered.push(names[i].clone()) }
+    }
+    for ti in 0u64..ordered.len() {
+        let tname = ordered[ti]
+        let wdir = "${themes_dir}/${tname}/wallpapers"
+        let wfiles: Vec<std.sys.DirEntry> = std.sys.Fs.list(wdir) catch { std.sys.IoError { .. } => continue }
+        let fnames: Vec<str> = []
+        for wi in 0u64..wfiles.len() {
+            if is_image_ext(wfiles[wi].name) { fnames.push(wfiles[wi].name.clone()) }
+        }
+        fnames.sort()
+        for fi in 0u64..fnames.len() {
+            let fn_s = fnames[fi]
+            let full = "${wdir}/${fn_s}"
+            out.push(WallpaperEntry {
+                path: full.clone(),
+                filename: fn_s.clone(),
+                theme_name: tname.clone(),
+                active: full == active_wp || (active_wp.ends_with("/${fn_s}") && tname == cur_theme),
+            })
+        }
+    }
+    out
+}
+
+// ---- Fuzzy Ranking & State Recomputation ----
+
+pub fn fuzzy_score(haystack: str, needle: str) -> i64 {
+    if needle.len() == 0u64 { return 1 }
+    let h = ascii_lower(haystack)
+    if h == needle { return 1000 }
+    if h.starts_with(needle) { return 700 }
+    let m = fuzzy.Matcher.new(.Insensitive)
+    let nb: [u8] = needle
+    let hb: [u8] = haystack
+    match m.score_only(nb, hb) {
+        .Some(sc) => {
+            let bonus: i64 = if h.contains(needle) { 400 } else { 100 }
+            bonus + (if sc > 0 { sc } else { 0 })
+        },
+        .None => 0,
+    }
+}
+
+priv struct RunnerPlace {
+    alias: str,
+    name: str,
+    rel: str,
+}
+
+priv fn runner_places() -> Vec<RunnerPlace> {
+    [
+        RunnerPlace { alias: "gh", name: "Home", rel: "" },
+        RunnerPlace { alias: "gd", name: "Downloads", rel: "Downloads" },
+        RunnerPlace { alias: "gp", name: "Projects", rel: "Projects" },
+        RunnerPlace { alias: "gw", name: "Work", rel: "Work" },
+        RunnerPlace { alias: "gg", name: "GoogleWork", rel: "GoogleWork" },
+    ]
+}
+
+priv fn place_item(place: RunnerPlace, home: str, score: i64) -> RunnerItem {
+    let shown = if place.rel.len() == 0u64 { "~" } else { "~/${place.rel}" }
+    let path = if place.rel.len() == 0u64 { home.clone() } else { "${home}/${place.rel}" }
+    RunnerItem {
+        kind: "place",
+        id: "place_${place.alias}",
+        name: place.name.clone(),
+        subtitle: "${place.alias}  ${shown}",
+        icon: "󰉋",
+        icon_name: "",
+        icon_png: "",
+        exec_cmd: path,
+        terminal: false,
+        pinned: false,
+        score,
+    }
+}
+
+priv fn fallback_app_glyph(id: str, name: str, terminal: bool) -> str {
+    let lo = ascii_lower("${id} ${name}")
+    if terminal || lo.contains("ghostty") || lo.contains("term") || lo.contains("kitty") { return "" }
+    if lo.contains("brave") || lo.contains("firefox") || lo.contains("chrom") || lo.contains("browser") { return "󰖟" }
+    if lo.contains("mpv") || lo.contains("vlc") || lo.contains("video") { return "" }
+    if lo.contains("music") || lo.contains("spotify") || lo.contains("audio") { return "󰎈" }
+    if lo.contains("code") || lo.contains("cursor") || lo.contains("nvim") || lo.contains("vim") { return "󰨞" }
+    if lo.contains("steam") || lo.contains("game") { return "󰓓" }
+    if lo.contains("obsidian") || lo.contains("note") { return "󰠮" }
+    if lo.contains("file") || lo.contains("yazi") || lo.contains("thunar") { return "󰉋" }
+    if lo.contains("gimp") || lo.contains("photo") || lo.contains("craft") || lo.contains("imv") { return "󰏘" }
+    if lo.contains("discord") || lo.contains("telegram") || lo.contains("signal") { return "󰭹" }
+    if lo.contains("sparrow") || lo.contains("bitcoin") || lo.contains("wallet") { return "󰠓" }
+    "󰀻"
+}
+
+pub fn build_search_results(
+    query: str,
+    apps: Vec<DesktopApp>,
+    themes: Vec<ThemeEntry>,
+    home: str,
+    runs_json: str,
+    pins: Vec<str>,
+) -> Vec<RunnerItem> {
+    let q_trim = query.trim()
+    let q = ascii_lower(q_trim)
+    let out: Vec<RunnerItem> = []
+
+    if home.len() > 0u64 {
+        let places = runner_places()
+        for pi in 0u64..places.len() {
+            if q == places[pi].alias {
+                out.push(place_item(places[pi], home, 2600))
+                return out
+            }
+        }
+    }
+
+    if q.len() >= 3u64 {
+        if eval_math_expr(query) is .Some(res) && res != q_trim {
+            out.push(RunnerItem {
+                kind: "math",
+                id: "math",
+                name: "= ${res}",
+                subtitle: "Copy result (${q_trim})",
+                icon: "󰪚",
+                icon_name: "",
+                icon_png: "",
+                exec_cmd: res,
+                terminal: false,
+                pinned: false,
+                score: 3000,
+            })
+        }
+    }
+
+    if q.len() > 0u64 && home.len() > 0u64 {
+        let places = runner_places()
+        for pi in 0u64..places.len() {
+            let pl = places[pi]
+            let shown = if pl.rel.len() == 0u64 { "~" } else { "~/${pl.rel}" }
+            let nlo = ascii_lower(pl.name)
+            let slo = ascii_lower(shown)
+            let sc: i64 = if q == nlo || q == slo { 2200 }
+                else if pl.alias.starts_with(q) { 1900 }
+                else if nlo.starts_with(q) || slo.starts_with(q) { 1600 }
+                else if nlo.contains(q) || slo.contains(q) { 1200 }
+                else { 0 }
+            if sc > 0 { out.push(place_item(pl, home, sc)) }
+        }
+    }
+
+    let app_names_lo = Set.new<str>()
+    for i in 0u64..apps.len() { let _ = app_names_lo.insert(ascii_lower(apps[i].name)) }
+
+    let cmds: Vec<RunnerItem> = [
+        RunnerItem { kind: "cmd", id: "cmd_player", name: "Evoplayer", subtitle: "Music player", icon: "󰎈", icon_name: "", icon_png: "", exec_cmd: "", terminal: false, pinned: false, score: 0 },
+        RunnerItem { kind: "cmd", id: "cmd_dash", name: "Dashboard", subtitle: "Shopify, AI & Monitor", icon: "󰕮", icon_name: "", icon_png: "", exec_cmd: "", terminal: false, pinned: false, score: 0 },
+        RunnerItem { kind: "cmd", id: "cmd_top", name: "Evotop", subtitle: "System monitor", icon: "󰍛", icon_name: "", icon_png: "", exec_cmd: "", terminal: false, pinned: false, score: 0 },
+        RunnerItem { kind: "cmd", id: "cmd_themes", name: "Themes", subtitle: "Switch desktop theme", icon: "󰸌", icon_name: "", icon_png: "", exec_cmd: "", terminal: false, pinned: false, score: 0 },
+        RunnerItem { kind: "cmd", id: "cmd_walls", name: "Wallpapers", subtitle: "Choose wallpaper", icon: "󰏘", icon_name: "", icon_png: "", exec_cmd: "", terminal: false, pinned: false, score: 0 },
+        RunnerItem { kind: "cmd", id: "cmd_looks", name: "Looks & Settings", subtitle: "Gaps, rounding, opacity", icon: "󰒠", icon_name: "", icon_png: "", exec_cmd: "", terminal: false, pinned: false, score: 0 },
+        RunnerItem { kind: "cmd", id: "cmd_clip", name: "Clipboard", subtitle: "Clipboard history", icon: "󰅍", icon_name: "", icon_png: "", exec_cmd: "", terminal: false, pinned: false, score: 0 },
+        RunnerItem { kind: "cmd", id: "cmd_emoji", name: "Emoji", subtitle: "Emoji picker", icon: "󰞅", icon_name: "", icon_png: "", exec_cmd: "", terminal: false, pinned: false, score: 0 },
+        RunnerItem { kind: "cmd", id: "cmd_snap", name: "Screenshot", subtitle: "Capture screen (evosnap)", icon: "󰆴", icon_name: "", icon_png: "", exec_cmd: "", terminal: false, pinned: false, score: 0 },
+        RunnerItem { kind: "cmd", id: "cmd_lock", name: "Lock", subtitle: "Lock screen", icon: "󰌾", icon_name: "", icon_png: "", exec_cmd: "", terminal: false, pinned: false, score: 0 },
+        RunnerItem { kind: "cmd", id: "cmd_restart", name: "Restart shell", subtitle: "Restart evoshell", icon: "󰑐", icon_name: "", icon_png: "", exec_cmd: "", terminal: false, pinned: false, score: 0 },
+        RunnerItem { kind: "cmd", id: "cmd_reboot", name: "Reboot", subtitle: "Reboot system", icon: "󰜉", icon_name: "", icon_png: "", exec_cmd: "", terminal: false, pinned: false, score: 0 },
+        RunnerItem { kind: "cmd", id: "cmd_off", name: "Shutdown", subtitle: "Power off system", icon: "󰐥", icon_name: "", icon_png: "", exec_cmd: "", terminal: false, pinned: false, score: 0 },
+    ]
+    for ci in 0u64..cmds.len() {
+        let c = cmds[ci]
+        if !app_names_lo.contains(ascii_lower(c.name)) {
+            let sc = if q.len() == 0u64 {
+                150 - ci.to_i64()
+            } else {
+                let s1 = fuzzy_score(c.name, q)
+                let s2 = fuzzy_score(c.subtitle, q) / 2
+                if s1 >= s2 { s1 } else { s2 }
+            }
+            if sc > 0 {
+                out.push(RunnerItem {
+                    kind: c.kind.clone(), id: c.id.clone(), name: c.name.clone(),
+                    subtitle: c.subtitle.clone(), icon: c.icon.clone(),
+                    icon_name: "", icon_png: "",
+                    exec_cmd: "", terminal: false, pinned: false, score: sc,
+                })
+            }
+        }
+    }
+
+    let runs_doc_opt: Option<std.json.Doc> = if runs_json.trim_view().len() > 0u64 {
+        try { .Some(std.json.Doc.parse(runs_json.trim_view())?) } catch { std.json.Bad { .. } => .None }
+    } else { .None }
+
+    for ai in 0u64..apps.len() {
+        let a = apps[ai]
+        let pin_idx = app_pin_index(pins, a.id, a.name)
+        let is_pinned = pin_idx >= 0
+        let run_boost: i64 = match runs_doc_opt {
+            .Some(d) => match d.root().get(a.id) {
+                .Some(v) => {
+                    let rc = v.as_i64() ?? 0
+                    let cl = if rc < 0 { 0 } else if rc > 100 { 100 } else { rc }
+                    cl * 15
+                },
+                .None => 0,
+            },
+            .None => 0,
+        }
+        let sc = if q.len() == 0u64 {
+            if is_pinned { 1500 - pin_idx } else { 200 + run_boost }
+        } else {
+            let s1 = fuzzy_score(a.name, q)
+            let s2 = fuzzy_score(a.id, q) - 50
+            let s3 = fuzzy_score(a.keywords, q) / 2
+            let best = if s1 >= s2 { s1 } else { s2 }
+            let best2 = if best >= s3 { best } else { s3 }
+            if best2 > 0 { best2 + run_boost + (if is_pinned { 1000 } else { 0 }) } else { 0 }
+        }
+        if sc > 0 {
+            out.push(RunnerItem {
+                kind: "app",
+                id: a.id.clone(),
+                name: a.name.clone(),
+                subtitle: "",
+                icon: fallback_app_glyph(a.id, a.name, a.terminal),
+                icon_name: a.icon.clone(),
+                icon_png: "",
+                exec_cmd: a.exec_cmd.clone(),
+                terminal: a.terminal,
+                pinned: is_pinned,
+                score: sc,
+            })
+        }
+    }
+
+    if q.len() >= 2u64 {
+        for ti in 0u64..themes.len() {
+            let th = themes[ti]
+            let sc = fuzzy_score(th.name, q)
+            if sc > 0 {
+                out.push(RunnerItem {
+                    kind: "theme",
+                    id: "theme_${th.name}",
+                    name: th.name.clone(),
+                    subtitle: "Theme",
+                    icon: "󰸌",
+                    icon_name: "",
+                    icon_png: "",
+                    exec_cmd: th.name.clone(),
+                    terminal: false,
+                    pinned: false,
+                    score: sc - 40,
+                })
+            }
+        }
+    }
+
+    out.sort_by_key { it => 1000000 - it.score }
+    if out.len() > 32u64 { out.truncate(32u64) }
+    out
+}
+
+priv fn match_prefix_word(lo: str, prefix: str) -> Option<str> {
+    if !lo.starts_with(prefix) { return .None }
+    let plen = prefix.len()
+    if lo.len() == plen { return .Some("") }
+    if lo.byte(plen) == 32u8 {
+        let rest: view str = lo[plen..lo.len()]
+        return .Some(rest.trim_view().to_owned())
+    }
+    .None
+}
+
+pub fn effective_mode_and_filter(s: RunnerState) -> (RunnerMode, str) {
+    if s.mode == RunnerMode.Themes || s.mode == RunnerMode.Wallpapers {
+        return (s.mode, s.query.trim())
+    }
+    let lo = ascii_lower(s.query.trim())
+    if match_prefix_word(lo, "themes") is .Some(r) { return (RunnerMode.Themes, r) }
+    if match_prefix_word(lo, "theme") is .Some(r) { return (RunnerMode.Themes, r) }
+    if match_prefix_word(lo, "wallpapers") is .Some(r) { return (RunnerMode.Wallpapers, r) }
+    if match_prefix_word(lo, "wallpaper") is .Some(r) { return (RunnerMode.Wallpapers, r) }
+    if match_prefix_word(lo, "walls") is .Some(r) { return (RunnerMode.Wallpapers, r) }
+    if match_prefix_word(lo, "wall") is .Some(r) { return (RunnerMode.Wallpapers, r) }
+    (RunnerMode.Search, s.query.clone())
+}
+
+pub fn active_list_len(s: RunnerState) -> u64 {
+    let (eff, _) = effective_mode_and_filter(s)
+    match eff {
+        .Search => s.results.len(),
+        .Themes => s.theme_idxs.len(),
+        .Wallpapers => s.wall_idxs.len(),
+    }
+}
+
+pub fn recompute_state(mut s: RunnerState) {
+    let (eff, flt) = effective_mode_and_filter(s)
+    let f_lo = ascii_lower(flt)
+    match eff {
+        .Search => {
+            s.results = build_search_results(s.query, s.apps, s.themes, s.paths.home, s.runs_json, s.pins)
+            s.preview_path = ""
+        },
+        .Themes => {
+            let idxs: Vec<u64> = []
+            for i in 0u64..s.themes.len() {
+                if f_lo.len() == 0u64 || ascii_lower(s.themes[i].name).contains(f_lo) {
+                    idxs.push(i)
+                }
+            }
+            s.theme_idxs = idxs
+        },
+        .Wallpapers => {
+            let idxs: Vec<u64> = []
+            for i in 0u64..s.wallpapers.len() {
+                if f_lo.len() == 0u64
+                    || ascii_lower(s.wallpapers[i].filename).contains(f_lo)
+                    || ascii_lower(s.wallpapers[i].theme_name).contains(f_lo)
+                {
+                    idxs.push(i)
+                }
+            }
+            s.wall_idxs = idxs
+        },
+    }
+    let n = active_list_len(s)
+    if n == 0u64 {
+        s.sel = 0u64
+        s.scroll = 0u64
+        s.preview_path = ""
+        return
+    }
+    if s.sel >= n { s.sel = n - 1u64 }
+    if s.scroll > s.sel { s.scroll = s.sel }
+    match eff {
+        .Search => { s.preview_path = "" },
+        .Themes => {
+            s.preview_path = s.themes[s.theme_idxs[s.sel]].preview_path.clone()
+        },
+        .Wallpapers => {
+            s.preview_path = s.wallpapers[s.wall_idxs[s.sel]].path.clone()
+        },
+    }
+}
+
+pub fn empty_state(move pal: evotui.TuiPalette) -> RunnerState {
+    RunnerState {
+        paths: config.Paths {
+            home: "",
+            evoshell_root: "",
+            config_dir: "",
+            state_dir: "",
+            cache_dir: "",
+            theme_dir: "",
+        },
+        pal,
+        mode: RunnerMode.Search,
+        query: "",
+        apps: [],
+        pins: [],
+        runs_json: "",
+        results: [],
+        themes: [],
+        wallpapers: [],
+        theme_idxs: [],
+        wall_idxs: [],
+        sel: 0u64,
+        scroll: 0u64,
+        preview_path: "",
+        kitty_ok: false,
+    }
+}

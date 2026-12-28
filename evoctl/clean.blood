@@ -1,0 +1,490 @@
+namespace evoctl
+
+// Native desktop & cache cleanup utility (replaces evoshell/bin/clean, zero Python).
+
+@derive(Copy)
+priv enum CleanKind {
+    Dir,
+    Tmp,
+    Clipboard,
+    History,
+    File,
+    Scrollback,
+    GrokChats,
+    AgyChats,
+    Journal,
+    Coredumps,
+}
+
+priv struct CleanItem {
+    label: str,
+    kind: CleanKind,
+    path: str,
+    bytes: u64,
+}
+
+priv fn run_inherit_ok(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child_opt: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(child) = move child_opt else { return false }
+    try {
+        match std.sys.IoChild.wait(move child)? {
+            .Code { code } => code == 0,
+            _ => false,
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn format_iec_bytes(n: u64) -> str {
+    if n < 1024u64 { return "${n}B" }
+    let units: Vec<str> = ["KiB", "MiB", "GiB", "TiB"]
+    let val = n.to_f64() / 1024.0
+    let ui: u64 = 0u64
+    while val >= 1024.0 && ui + 1u64 < units.len() {
+        val = val / 1024.0
+        ui += 1u64
+    }
+    if val >= 10.0 {
+        let rounded = (val + 0.5).to_i64()
+        "${rounded}${units[ui]}"
+    } else {
+        let tenths = (val * 10.0 + 0.5).to_i64()
+        let whole = tenths / 10
+        let frac = tenths % 10
+        "${whole}.${frac}${units[ui]}"
+    }
+}
+
+priv fn pad_left_8(s: str) -> str {
+    if s.len() >= 8u64 { return s.clone() }
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    for _ in 0u64..(8u64 - s.len()) { b.push_byte(32u8) }
+    b.push_str(s)
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn entry_size_bytes(path: str) -> u64 needs { std.sys.Fs, sys.Host } {
+    let st = sys.stat_meta(path, false)
+    if !st.ok { return 0u64 }
+    if sys.is_dir(st) && !sys.is_symlink(st) {
+        let total = st.size
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return total }
+        for i in 0u64..entries.len() {
+            total += entry_size_bytes("${path}/${entries[i].name}")
+        }
+        return total
+    }
+    st.size
+}
+
+pub fn dir_size_bytes(path: str) -> u64 needs { std.sys.Fs, sys.Host } {
+    if !sys.is_dir(sys.stat_meta(path, false)) { return 0u64 }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return 0u64 }
+    if entries.len() == 0u64 { return 0u64 }
+    entry_size_bytes(path)
+}
+
+pub fn rm_rf_clean(path: str) needs { std.sys.Fs, sys.Host } {
+    let st = sys.stat_meta(path, false)
+    if !st.ok { return }
+    if sys.is_dir(st) && !sys.is_symlink(st) {
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => [] }
+        for i in 0u64..entries.len() {
+            rm_rf_clean("${path}/${entries[i].name}")
+        }
+    }
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn empty_dir_clean(path: str) needs { std.sys.Fs, std.sys.Stdio, sys.Host } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return }
+    let failed = false
+    for i in 0u64..entries.len() {
+        let full = "${path}/${entries[i].name}"
+        rm_rf_clean(full)
+        if sys.stat_meta(full, false).ok { failed = true }
+    }
+    if failed {
+        write_err("warning: could not remove everything in ${path}")
+    }
+}
+
+priv fn tmp_user_bytes(dir: str, my_uid: u64) -> u64 needs { std.sys.Fs, sys.Host } {
+    if !sys.is_dir(sys.stat_meta(dir, true)) { return 0u64 }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return 0u64 }
+    let sum = 0u64
+    for i in 0u64..entries.len() {
+        let full = "${dir}/${entries[i].name}"
+        let st = sys.stat_meta(full, false)
+        if st.ok && st.uid == my_uid {
+            sum += entry_size_bytes(full)
+        }
+    }
+    sum
+}
+
+pub fn parse_proc_net_unix_paths(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let first = true
+    for line in raw.lines() {
+        if first { first = false; continue }
+        let i = 0u64
+        let n = line.len()
+        let cols: i64 = 0
+        while i < n && cols < 7 {
+            while i < n && (line.byte(i) == 32u8 || line.byte(i) == 9u8) { i += 1u64 }
+            if i >= n { break }
+            while i < n && line.byte(i) != 32u8 && line.byte(i) != 9u8 { i += 1u64 }
+            cols += 1
+        }
+        while i < n && (line.byte(i) == 32u8 || line.byte(i) == 9u8) { i += 1u64 }
+        if cols == 7 && i < n {
+            let p_v: view str = line[i..n]
+            let p = p_v.trim_view().to_owned()
+            if p.starts_with("/") { out.push(p) }
+        }
+    }
+    out
+}
+
+pub fn path_has_open_socket(entry: str, sockets: Vec<str>) -> bool {
+    let prefix = "${entry}/"
+    for i in 0u64..sockets.len() {
+        let s = sockets[i]
+        if s == entry || s.starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn empty_tmp_clean(dir: str, my_uid: u64, sockets: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, sys.Host } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for i in 0u64..entries.len() {
+        let full = "${dir}/${entries[i].name}"
+        let st = sys.stat_meta(full, false)
+        if !st.ok || st.uid != my_uid { continue }
+        if (is_socket_meta(st) || sys.is_dir(st)) && path_has_open_socket(full, sockets) {
+            write_err("warning: left ${full} in place, a process still has it open")
+            continue
+        }
+        rm_rf_clean(full)
+        if sys.stat_meta(full, false).ok {
+            write_err("warning: could not remove ${full}")
+        }
+    }
+}
+
+priv fn bash_history_path(home: str) -> str needs { std.sys.Env } {
+    let hist = non_empty_env("HISTFILE", "")
+    if hist.len() > 0u64 { return hist }
+    let sh = non_empty_env("SHELL", "")
+    if sh.ends_with("zsh") { "${home}/.zsh_history" } else { "${home}/.bash_history" }
+}
+
+priv fn file_is_open_in_proc(path: str) -> bool needs { std.sys.Fs, sys.Host } {
+    let procs: Vec<std.sys.DirEntry> = std.sys.Fs.list("/proc") catch { std.sys.IoError { .. } => return false }
+    for pi in 0u64..procs.len() {
+        let pnm = procs[pi].name
+        if pnm.len() == 0u64 || pnm.byte(0u64) < 48u8 || pnm.byte(0u64) > 57u8 { continue }
+        let fds: Vec<std.sys.DirEntry> = std.sys.Fs.list("/proc/${pnm}/fd") catch { std.sys.IoError { .. } => continue }
+        for fi in 0u64..fds.len() {
+            if sys.readlink("/proc/${pnm}/fd/${fds[fi].name}") is .Some(target) {
+                if target == path { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn parse_proc_stat_ppid(stat_txt: str) -> Option<i64> {
+    // Format: "<pid> (<comm>) <state> <ppid> ..." — find last ')' to handle spaces in comm.
+    let i = stat_txt.len()
+    let close_idx = 0u64
+    let found = false
+    while i > 0u64 {
+        i -= 1u64
+        if stat_txt.byte(i) == 41u8 { close_idx = i; found = true; break }
+    }
+    if !found || close_idx + 2u64 >= stat_txt.len() { return .None }
+    let rest = stat_txt[(close_idx + 2u64)..stat_txt.len()].clone()
+    let parts = rest.split(" ")
+    if parts.len() < 2u64 { return .None }
+    try { .Some(std.num.parse_i64(parts[1u64])?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn read_text_opt_clean(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn find_ghostty_ptys() -> Vec<str> needs { std.sys.Fs, sys.Host } {
+    let gpids = Set.new<i64>()
+    let procs: Vec<std.sys.DirEntry> = std.sys.Fs.list("/proc") catch { std.sys.IoError { .. } => return [] }
+    for i in 0u64..procs.len() {
+        let nm = procs[i].name
+        if nm.len() == 0u64 || nm.byte(0u64) < 48u8 || nm.byte(0u64) > 57u8 { continue }
+        let .Some(comm) = read_text_opt_clean("/proc/${nm}/comm") else { continue }
+        if comm.trim_view() == "ghostty" {
+            let pid_opt: Option<i64> = try { .Some(std.num.parse_i64(nm)?) } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            if pid_opt is .Some(pid) { let _ = gpids.insert(pid) }
+        }
+    }
+    if gpids.len() == 0u64 { return [] }
+
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    for i in 0u64..procs.len() {
+        let nm = procs[i].name
+        if nm.len() == 0u64 || nm.byte(0u64) < 48u8 || nm.byte(0u64) > 57u8 { continue }
+        let .Some(stat_txt) = read_text_opt_clean("/proc/${nm}/stat") else { continue }
+        let .Some(ppid) = parse_proc_stat_ppid(stat_txt) else { continue }
+        if !gpids.contains(ppid) { continue }
+        if sys.readlink("/proc/${nm}/fd/0") is .Some(dev) {
+            if dev.starts_with("/dev/pts/") && !seen.contains(dev) {
+                let _ = seen.insert(dev.clone())
+                out.push(dev)
+            }
+        }
+    }
+    out
+}
+
+priv fn collect_old_journal_bytes(cutoff_sec: i64) -> u64 needs { std.sys.Fs, sys.Host } {
+    let base = "/var/log/journal"
+    if !sys.is_dir(sys.stat_meta(base, true)) { return 0u64 }
+    let total = 0u64
+    let dirs: Vec<std.sys.DirEntry> = std.sys.Fs.list(base) catch { std.sys.IoError { .. } => return 0u64 }
+    for i in 0u64..dirs.len() {
+        let sub = "${base}/${dirs[i].name}"
+        let files: Vec<std.sys.DirEntry> = std.sys.Fs.list(sub) catch { std.sys.IoError { .. } => continue }
+        for j in 0u64..files.len() {
+            let nm = files[j].name
+            if !nm.contains("@") && !nm.ends_with(".journal~") { continue }
+            let st = sys.stat_meta("${sub}/${nm}", false)
+            if sys.is_regular_file(st) && st.mtime < cutoff_sec {
+                total += st.size
+            }
+        }
+    }
+    total
+}
+
+priv fn collect_old_coredumps(today_start: i64) -> (Vec<str>, u64) needs { std.sys.Fs, sys.Host } {
+    let dir = "/var/lib/systemd/coredump"
+    let files: Vec<str> = []
+    let total = 0u64
+    if !sys.is_dir(sys.stat_meta(dir, true)) { return (files, total) }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return (files, total) }
+    for i in 0u64..entries.len() {
+        let full = "${dir}/${entries[i].name}"
+        let st = sys.stat_meta(full, false)
+        if sys.is_regular_file(st) && st.mtime < today_start && st.size > 0u64 {
+            files.push(full)
+            total += st.size
+        }
+    }
+    (files, total)
+}
+
+priv fn push_item(mut items: Vec<CleanItem>, label: str, kind: CleanKind, path: str, bytes: u64) {
+    if bytes == 0u64 { return }
+    items.push(CleanItem { label: label.clone(), kind, path: path.clone(), bytes })
+}
+
+pub fn run_evo_clean(args: Vec<str>, p: EvoPaths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, sys.Host } {
+    let force = false
+    if args.len() > 1u64 {
+        write_err("usage: clean [-f]")
+        return 1u8
+    }
+    if args.len() == 1u64 {
+        let a = args[0u64]
+        if a == "-h" || a == "--help" || a == "help" {
+            write_out("usage: clean [-f]\n")
+            return 0u8
+        }
+        if a == "-f" {
+            force = true
+        } else {
+            write_err("usage: clean [-f]")
+            return 1u8
+        }
+    }
+    if force && !run_inherit_ok("sudo", ["-v"]) {
+        return 1u8
+    }
+
+    let home = p.home
+    let cache = non_empty_env("XDG_CACHE_HOME", "${home}/.cache")
+    let trash = "${non_empty_env("XDG_DATA_HOME", "${home}/.local/share")}/Trash"
+    let my_uid = (std.os.current_euid() ?? 1000u32).to_u64()
+    let items: Vec<CleanItem> = []
+
+    push_item(mut items, "${trash}/files", .Dir, "${trash}/files", dir_size_bytes("${trash}/files"))
+    push_item(mut items, "${trash}/info", .Dir, "${trash}/info", dir_size_bytes("${trash}/info"))
+    push_item(mut items, "${trash}/expunged", .Dir, "${trash}/expunged", dir_size_bytes("${trash}/expunged"))
+    push_item(mut items, "${cache}/thumbnails", .Dir, "${cache}/thumbnails", dir_size_bytes("${cache}/thumbnails"))
+    push_item(mut items, "${home}/.thumbnails", .Dir, "${home}/.thumbnails", dir_size_bytes("${home}/.thumbnails"))
+    push_item(mut items, "${home}/.cursor/plans", .Dir, "${home}/.cursor/plans", dir_size_bytes("${home}/.cursor/plans"))
+    push_item(mut items, "${home}/Downloads/screenshots", .Dir, "${home}/Downloads/screenshots", dir_size_bytes("${home}/Downloads/screenshots"))
+    push_item(mut items, "/tmp (your files)", .Tmp, "/tmp", tmp_user_bytes("/tmp", my_uid))
+    push_item(mut items, "/var/tmp (your files)", .Tmp, "/var/tmp", tmp_user_bytes("/var/tmp", my_uid))
+
+    let clip_bytes = dir_size_bytes("${p.evoshell_state}/clipboard") + dir_size_bytes("${p.evoshell_state}/clipboard-previews")
+    push_item(mut items, "clipboard (pins kept)", .Clipboard, "clipboard", clip_bytes)
+
+    let hist_file = bash_history_path(home)
+    let hist_st = sys.stat_meta(hist_file, true)
+    if sys.is_regular_file(hist_st) {
+        push_item(mut items, hist_file, .History, hist_file, hist_st.size)
+    }
+
+    let comfy_log = "${home}/.comfy/comfyui.log"
+    let comfy_st = sys.stat_meta(comfy_log, true)
+    if sys.is_regular_file(comfy_st) {
+        items.push(CleanItem { label: comfy_log.clone(), kind: .File, path: comfy_log.clone(), bytes: comfy_st.size })
+    }
+
+    let ghostty_ptys = find_ghostty_ptys()
+    if ghostty_ptys.len() > 0u64 {
+        let lbl = if ghostty_ptys.len() == 1u64 {
+            "ghostty scrollback (1 terminal)"
+        } else {
+            "ghostty scrollback (${ghostty_ptys.len()} terminals)"
+        }
+        items.push(CleanItem { label: lbl, kind: .Scrollback, path: "-", bytes: 0u64 })
+    }
+
+    push_item(mut items, "${cache}/yay", .Dir, "${cache}/yay", dir_size_bytes("${cache}/yay"))
+    push_item(mut items, "${cache}/fontconfig", .Dir, "${cache}/fontconfig", dir_size_bytes("${cache}/fontconfig"))
+
+    let ghome = grok_home_dir(home)
+    let grok_scan = collect_grok_chats(ghome)
+    if grok_scan.ids.len() > 0u64 {
+        push_item(mut items, "grok chats (${grok_scan.ids.len()}, not in use)", .GrokChats, "grok-chats", grok_scan.total_bytes)
+    }
+    if collect_agy_chat_bytes() is .Some(agy_bytes) {
+        push_item(mut items, "agy chats (not in use)", .AgyChats, "agy-chats", agy_bytes)
+    }
+
+    let coredump_files: Vec<str> = []
+    if force {
+        let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+        let dt = sys.localtime(now_s)
+        let today_start = sys.mktime_local(dt.year, dt.month, dt.day, 0, 0, 0)
+        let week_ago = now_s - 7 * 86400
+        push_item(mut items, "journal (older than 7 days)", .Journal, "journal", collect_old_journal_bytes(week_ago))
+        let (cd_files, cd_bytes) = collect_old_coredumps(today_start)
+        coredump_files = cd_files
+        if coredump_files.len() > 0u64 {
+            push_item(mut items, "core dumps (${coredump_files.len()}, before today)", .Coredumps, "coredumps", cd_bytes)
+        }
+    }
+
+    if grok_scan.busy_skipped == 1u64 {
+        write_err("warning: left 1 grok chat in place, a process still has it open")
+    } else if grok_scan.busy_skipped > 1u64 {
+        write_err("warning: left ${grok_scan.busy_skipped} grok chats in place, a process still has it open")
+    }
+
+    if items.len() == 0u64 {
+        write_out("Nothing to clean.\n")
+        return 0u8
+    }
+
+    let total = 0u64
+    write_out("clean:\n")
+    for i in 0u64..items.len() {
+        total += items[i].bytes
+        match items[i].kind {
+            .Scrollback => write_out("            ${items[i].label}\n"),
+            _ => write_out("  ${pad_left_8(format_iec_bytes(items[i].bytes))}  ${items[i].label}\n"),
+        }
+    }
+    write_out("  ${pad_left_8(format_iec_bytes(total))}  total\n")
+
+    let unix_raw = read_text_opt_clean("/proc/net/unix") ?? ""
+    let sockets = parse_proc_net_unix_paths(unix_raw)
+    let cleaned_fonts = false
+
+    write_out("Removing:\n")
+    for i in 0u64..items.len() {
+        write_out("  ${items[i].label}\n")
+        match items[i].kind {
+            .Dir => {
+                empty_dir_clean(items[i].path)
+                if items[i].path == "${cache}/fontconfig" { cleaned_fonts = true }
+            },
+            .Tmp => empty_tmp_clean(items[i].path, my_uid, sockets),
+            .Clipboard => {
+                if run_evo_clip(["clear"]) != 0u8 {
+                    write_err("warning: could not clear clipboard history")
+                }
+            },
+            .History => {
+                let empty: Vec<u8> = []
+                let ok = try { std.sys.Fs.write(items[i].path, empty)?; true } catch { std.sys.IoError { .. } => false }
+                if !ok { write_err("warning: could not clear ${items[i].path}") }
+            },
+            .File => {
+                if file_is_open_in_proc(items[i].path) {
+                    write_err("warning: ${items[i].path} is still open; removed the path, the running process keeps the old file until it exits")
+                }
+                let ok = try { std.sys.Fs.remove(items[i].path)?; true } catch { std.sys.IoError { .. } => false }
+                if !ok { write_err("warning: could not remove ${items[i].path}") }
+            },
+            .Scrollback => {
+                for pi in 0u64..ghostty_ptys.len() {
+                    let dev = ghostty_ptys[pi]
+                    let seq: Vec<u8> = [27u8, 91u8, 51u8, 74u8]
+                    let ok = try { std.sys.Fs.write(dev, seq)?; true } catch { std.sys.IoError { .. } => false }
+                    if !ok { write_err("warning: could not clear scrollback on ${dev}") }
+                }
+            },
+            .GrokChats => remove_grok_chats(ghome, grok_scan.ids),
+            .AgyChats => remove_agy_chats(),
+            .Journal => {
+                let _ = run_inherit_ok("sudo", ["journalctl", "--vacuum-time=7d"])
+            },
+            .Coredumps => {
+                if coredump_files.len() > 0u64 {
+                    let rm_args: Vec<str> = ["rm", "-f", "--"]
+                    for ci in 0u64..coredump_files.len() { rm_args.push(coredump_files[ci].clone()) }
+                    let _ = run_inherit_ok("sudo", rm_args)
+                }
+            },
+        }
+    }
+
+    if cleaned_fonts {
+        if which_in_path("fc-cache") is .Some(fc) {
+            let _ = run_cmd_ok(fc, ["-r"], 15000u64)
+        }
+    }
+    write_out("Cleaned.\n")
+    0u8
+}

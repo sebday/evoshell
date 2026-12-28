@@ -2,6 +2,7 @@
 
 local home = os.getenv("HOME") or ""
 local evo = home .. "/.local/bin/evo"
+local evorun = home .. "/.local/bin/evorun"
 local lib = os.getenv("EVOSHELL_BIN") or (home .. "/.local/lib/evoshell/bin")
 local shell_ipc = evo .. " ipc"
 
@@ -25,13 +26,13 @@ end
 bindd("XF86AudioRaiseVolume", "Volume up", hl.dsp.exec_cmd(shell_ipc .. " evo.sys.media.audio stepUp"), { locked = true, repeating = true })
 bindd("XF86AudioLowerVolume", "Volume down", hl.dsp.exec_cmd(shell_ipc .. " evo.sys.media.audio stepDown"), { locked = true, repeating = true })
 bindd("XF86AudioMute", "Mute volume", hl.dsp.exec_cmd(shell_ipc .. " evo.sys.media.audio toggleMute"), { locked = true, repeating = true })
-bindd("XF86AudioPlay", "Play/Pause media", hl.dsp.exec_cmd(lib .. "/evo-media-keys play-pause"), { locked = true })
-bindd("XF86AudioPause", "Pause media", hl.dsp.exec_cmd(lib .. "/evo-media-keys play-pause"), { locked = true })
-bindd("XF86AudioNext", "Next media track", hl.dsp.exec_cmd(lib .. "/evo-media-keys next"), { locked = true })
-bindd("XF86AudioPrev", "Previous media track", hl.dsp.exec_cmd(lib .. "/evo-media-keys prev"), { locked = true })
+bindd("XF86AudioPlay", "Play/Pause media", hl.dsp.exec_cmd(evo .. " media play-pause"), { locked = true })
+bindd("XF86AudioPause", "Pause media", hl.dsp.exec_cmd(evo .. " media play-pause"), { locked = true })
+bindd("XF86AudioNext", "Next media track", hl.dsp.exec_cmd(evo .. " media next"), { locked = true })
+bindd("XF86AudioPrev", "Previous media track", hl.dsp.exec_cmd(evo .. " media prev"), { locked = true })
 bindd("XF86MonBrightnessUp", "Brightness up", hl.dsp.exec_cmd("brightnessctl set +5%"), { locked = true, repeating = true })
 bindd("XF86MonBrightnessDown", "Brightness down", hl.dsp.exec_cmd("brightnessctl set 5%-"), { locked = true, repeating = true })
-bindd("XF86PowerOff", "Power menu", hl.dsp.exec_cmd(shell_ipc .. " shell toggle evo.power"), { locked = true })
+bindd("XF86PowerOff", "Power menu", hl.dsp.exec_cmd(lib .. "/evopanel toggle power"), { locked = true })
 bindd("PRINT", "Screenshot", hl.dsp.exec_cmd("evosnap"))
 -- Lid close locks even when logind ignores the switch, such as while docked.
 -- Suspend still belongs to logind; the lock service locks again before sleep.
@@ -74,13 +75,13 @@ if window_mode then
 		end
 	end
 
-	bindd("SUPER + Super_L", "Start Menu", hl.dsp.exec_cmd(shell_ipc .. " shell toggle evo.sys.runner"), { release = true })
-	bindd("SUPER + R", "Start Menu / Run", hl.dsp.exec_cmd(shell_ipc .. " shell toggle evo.sys.runner"))
-	bindd("SUPER + Escape", "Power", hl.dsp.exec_cmd(shell_ipc .. " shell toggle evo.power"))
+	bindd("SUPER + Super_L", "Start Menu", hl.dsp.exec_cmd(evorun .. " --launch toggle"), { release = true })
+	bindd("SUPER + R", "Start Menu / Run", hl.dsp.exec_cmd(evorun .. " --launch toggle"))
+	bindd("SUPER + Escape", "Power", hl.dsp.exec_cmd(lib .. "/evopanel toggle power"))
 	bindd("SUPER + L", "Lock Screen", hl.dsp.exec_cmd(evo .. " system lock"))
 	bindd("SUPER + F5", "Restart evoshell", hl.dsp.exec_cmd(evo .. " system restart"))
 	bindd("SUPER + V", "Clipboard", hl.dsp.exec_cmd(shell_ipc .. " shell toggle evo.sys.clipboard"))
-	bindd("SUPER + Home", "Theme picker", hl.dsp.exec_cmd(shell_ipc .. " shell toggle evo.sys.runner '{\"view\":\"themes\"}'"))
+	bindd("SUPER + Home", "Theme picker", hl.dsp.exec_cmd(evorun .. " --launch toggle --view themes"))
 
 	bindd("SUPER + SHIFT + S", "Screenshot", hl.dsp.exec_cmd("evosnap"))
 
@@ -124,22 +125,22 @@ if window_mode then
 end
 
 -- Evoshell panels and system
-bindd("SUPER + Escape", "Power", hl.dsp.exec_cmd(shell_ipc .. " shell toggle evo.power"))
+bindd("SUPER + Escape", "Power", hl.dsp.exec_cmd(lib .. "/evopanel toggle power"))
 bindd("SUPER + minus", "Previous wallpaper", hl.dsp.exec_cmd(lib .. "/evo-wallpaper prev"))
 bindd("SUPER + equal", "Next wallpaper", hl.dsp.exec_cmd(lib .. "/evo-wallpaper next"))
 bindd("SUPER + ALT + minus", "Previous theme", hl.dsp.exec_cmd(lib .. "/evo-theme prev"))
 bindd("SUPER + ALT + equal", "Next theme", hl.dsp.exec_cmd(lib .. "/evo-theme next"))
-bindd("SUPER + Home", "Theme picker", hl.dsp.exec_cmd(shell_ipc .. " shell toggle evo.sys.runner '{\"view\":\"themes\"}'"))
+bindd("SUPER + Home", "Theme picker", hl.dsp.exec_cmd(evorun .. " --launch toggle --view themes"))
 bindd("SUPER + L", "Lock Screen", hl.dsp.exec_cmd(evo .. " system lock"))
 bindd("SUPER + F5", "Restart evoshell", hl.dsp.exec_cmd(evo .. " system restart"))
 bindd("SUPER + I", "Colour Picker", hl.dsp.exec_cmd("hyprpicker -al"))
 bindd("SUPER + V", "Clipboard", hl.dsp.exec_cmd(shell_ipc .. " shell toggle evo.sys.clipboard"))
-bindd("SUPER + R", "Runner", hl.dsp.exec_cmd(shell_ipc .. " shell toggle evo.sys.runner"))
+bindd("SUPER + R", "Runner", hl.dsp.exec_cmd(evorun .. " --launch toggle"))
 bindd("SUPER + ALT + W", "Dashboard", hl.dsp.exec_cmd(lib .. "/evodashw"))
 bindd("SUPER + ALT + P", "Evoplayer", hl.dsp.exec_cmd(lib .. "/evoplayer"))
 bindd("SUPER + ALT + T", "Evotop", hl.dsp.exec_cmd(lib .. "/evotop"))
 
-bindd("SUPER + PRINT", "Record window", hl.dsp.exec_cmd(lib .. "/evo-screenrecord"))
+bindd("SUPER + PRINT", "Record window", hl.dsp.exec_cmd(evo .. " record"))
 
 -- Desktop: programs and window management
 bindd("SUPER + Return", "Terminal", hl.dsp.exec_cmd(terminal))

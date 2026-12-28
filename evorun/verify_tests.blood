@@ -1,0 +1,97 @@
+namespace evorun
+
+priv fn test_caps() -> terminal.Caps {
+    terminal.caps_for("xterm-256color", "truecolor", .None, .Some("ghostty"))
+}
+
+priv fn sample_runner_state(mode: RunnerMode) -> RunnerState {
+    let s = empty_state(evotui.default_palette())
+    s.paths.home = "/home/seb"
+    s.mode = mode
+    s.apps = [
+        DesktopApp { id: "brave-browser", name: "Brave", exec_cmd: "brave", icon: "brave", terminal: false, keywords: "web browser" },
+        DesktopApp { id: "ghostty", name: "Ghostty", exec_cmd: "ghostty", icon: "ghostty", terminal: false, keywords: "terminal" },
+        DesktopApp { id: "mpv", name: "mpv Media Player", exec_cmd: "mpv", icon: "mpv", terminal: false, keywords: "video" },
+    ]
+    s.pins = ["brave-browser"]
+    s.themes = [
+        ThemeEntry { name: "blood", preview_path: "/home/seb/.themes/blood/preview.png", active: true, accent: s.pal.accent, green: s.pal.green, blue: s.pal.blue, yellow: s.pal.yellow },
+        ThemeEntry { name: "nord", preview_path: "/home/seb/.themes/nord/preview.png", active: false, accent: s.pal.blue, green: s.pal.green, blue: s.pal.cyan, yellow: s.pal.yellow },
+    ]
+    s.wallpapers = [
+        WallpaperEntry { path: "/home/seb/.themes/blood/wallpapers/hero.webp", filename: "hero.webp", theme_name: "blood", active: true },
+        WallpaperEntry { path: "/home/seb/.themes/nord/wallpapers/sunset.webp", filename: "sunset.webp", theme_name: "nord", active: false },
+    ]
+    recompute_state(mut s)
+    s
+}
+
+priv fn render_runner_snapshot(s: RunnerState, cols: u16, rows: u16) -> str {
+    let cfg = tui.RunConfig { title: "Runner" }
+    let rt = tui.Runtime.new<Msg>(cols, rows, ui.tokens.Theme.Dark, test_caps(), cfg)
+    rt.set_theme(evotui.to_tui_theme(s.pal, test_caps().color))
+    let _ = rt.render_with_canvas(1000u64, { mut v =>
+        draw_runner(s, mut v)
+    }, { d, l, mut g =>
+        paint_evorun_fieldsets(d, l, mut g, s)
+    })
+    assert tui.lint_layout(rt.view.decl, rt.laid).len() == 0u64
+    assert tui.audit_frame(rt.view.decl, rt.laid, rt.grid).len() == 0u64
+    assert tui.audit_focus(rt).len() == 0u64
+    rt.capture_text()
+}
+
+test "calculator, desktop parser, fuzzy ranking, and folder aliases work cleanly" {
+    assert eval_math_expr("2 + 3 * 4") == .Some("14")
+    assert eval_math_expr("£1,200 / 4") == .Some("300")
+    assert eval_math_expr("10 / 0") is .None
+
+    let d = parse_desktop_file("brave", "[Desktop Entry]\nType=Application\nName=Brave\nExec=brave %U\nKeywords=web;browser;\n")
+    assert d is .Some(_)
+    if d is .Some(app) {
+        assert app.name == "Brave" && app.exec_cmd == "brave" && !app.terminal
+    }
+    assert parse_desktop_file("hidden", "[Desktop Entry]\nType=Application\nName=Hidden\nExec=foo\nNoDisplay=true\n") is .None
+
+    let s = sample_runner_state(RunnerMode.Search)
+    assert s.results.len() > 0u64
+    assert s.results[0u64].id == "brave-browser" && s.results[0u64].pinned
+
+    s.query = "gp"
+    recompute_state(mut s)
+    assert s.results.len() == 1u64 && s.results[0u64].kind == "place" && s.results[0u64].exec_cmd == "/home/seb/Projects"
+
+    s.query = "12 * 12"
+    recompute_state(mut s)
+    assert s.results[0u64].kind == "math" && s.results[0u64].exec_cmd == "144"
+
+    s.query = "theme no"
+    let (eff, flt) = effective_mode_and_filter(s)
+    assert eff == RunnerMode.Themes && flt == "no"
+}
+
+test "evorun Search, Themes, and Wallpapers views pass tui.audit_frame and tui.lint_layout at desktop and compact sizes" {
+    let s_search = sample_runner_state(RunnerMode.Search)
+    let desk_s = render_runner_snapshot(s_search, 76u16, 20u16)
+    let comp_s = render_runner_snapshot(s_search, 56u16, 16u16)
+    assert desk_s.contains("¹Search") && desk_s.contains("²Results") && desk_s.contains("Brave")
+    assert comp_s.contains("Brave")
+
+    let s_themes = sample_runner_state(RunnerMode.Themes)
+    let desk_t = render_runner_snapshot(s_themes, 76u16, 20u16)
+    let comp_t = render_runner_snapshot(s_themes, 56u16, 16u16)
+    assert desk_t.contains("¹Themes") && desk_t.contains("³Preview") && desk_t.contains("blood")
+    assert comp_t.contains("nord")
+
+    let s_walls = sample_runner_state(RunnerMode.Wallpapers)
+    let desk_w = render_runner_snapshot(s_walls, 76u16, 20u16)
+    let comp_w = render_runner_snapshot(s_walls, 56u16, 16u16)
+    assert desk_w.contains("¹Wallpapers") && desk_w.contains("³Preview") && desk_w.contains("hero.webp")
+    assert comp_w.contains("sunset.webp")
+
+    // Mode cycling & stepping work cleanly
+    assert apply_ui_msg(mut s_themes, Msg.StepRow { delta: 1i32 }, 20u16) is tui.Action.Redraw
+    assert s_themes.sel == 1u64 && s_themes.preview_path.contains("nord")
+    assert apply_ui_msg(mut s_themes, Msg.CycleMode, 20u16) is tui.Action.Redraw
+    assert s_themes.mode == RunnerMode.Wallpapers
+}

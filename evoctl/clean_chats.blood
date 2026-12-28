@@ -1,0 +1,328 @@
+namespace evoctl
+
+// Native Grok and agy idle-chat scanning and cleanup (zero Python).
+
+priv fn is_hex_ch(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+}
+
+pub fn is_uuid_str(s: str) -> bool {
+    if s.len() != 36u64 { return false }
+    for i in 0u64..36u64 {
+        let c = s.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if c != 45u8 { return false }
+        } else if !is_hex_ch(c) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_substr(haystack: str, needle: str, start: u64) -> Option<u64> {
+    let nlen = needle.len()
+    if nlen == 0u64 || start + nlen > haystack.len() { return .None }
+    let limit = haystack.len() - nlen + 1u64
+    for i in start..limit {
+        let ok = for k in 0u64..nlen {
+            if haystack.byte(i + k) != needle.byte(k) { break false }
+        } else {
+            true
+        }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+pub fn extract_grok_busy_uuid(target: str) -> Option<str> {
+    if find_substr(target, "agent-host/sessions/", 0u64) is .Some(pos) {
+        let s = pos + 20u64
+        if s + 36u64 <= target.len() && (s + 36u64 == target.len() || target.byte(s + 36u64) == 47u8) {
+            let cand_v: view str = target[s..(s + 36u64)]
+            let cand = cand_v.to_owned()
+            if is_uuid_str(cand) { return .Some(cand) }
+        }
+    }
+    if find_substr(target, "agent-transcripts/", 0u64) is .Some(pos) {
+        let s = pos + 18u64
+        if s + 36u64 <= target.len() && (s + 36u64 == target.len() || target.byte(s + 36u64) == 47u8) {
+            let cand_v: view str = target[s..(s + 36u64)]
+            let cand = cand_v.to_owned()
+            if is_uuid_str(cand) { return .Some(cand) }
+        }
+    }
+    if find_substr(target, "/.grok/sessions/", 0u64) is .Some(pos) {
+        let cur = pos + 16u64
+        while cur < target.len() && target.byte(cur) != 47u8 { cur += 1u64 }
+        if cur < target.len() && target.byte(cur) == 47u8 {
+            let s = cur + 1u64
+            if s + 36u64 <= target.len() && (s + 36u64 == target.len() || target.byte(s + 36u64) == 47u8) {
+                let cand_v: view str = target[s..(s + 36u64)]
+                let cand = cand_v.to_owned()
+                if is_uuid_str(cand) { return .Some(cand) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn grok_home_dir(home: str) -> str needs { std.sys.Env } {
+    non_empty_env("GROK_HOME", "${home}/.grok")
+}
+
+priv fn mark_busy_grok_chats(grok_home: str) -> Set<str> needs { std.sys.Fs, sys.Host } {
+    let busy = Set.new<str>()
+    let active_path = "${grok_home}/active_sessions.json"
+    let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(active_path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if raw_opt is .Some(raw) {
+        let doc_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(raw)?) } catch { std.json.Bad { .. } => .None }
+        if doc_opt is .Some(doc) {
+            let root = doc.root()
+            if root.is_array() {
+                let it = root.elems()
+                while it.next(root) is .Some(row) {
+                    if !row.is_object() { continue }
+                    let sid = if row.get("session_id") is .Some(n) { n.as_str() ?? "" } else { "" }
+                    let pid = if row.get("pid") is .Some(n) { n.as_i64() ?? 0 } else { 0 }
+                    if sid.len() > 0u64 && pid > 0 && sys.is_dir(sys.stat_meta("/proc/${pid}", true)) {
+                        let _ = busy.insert(sid.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    // Scan live process fds & cwds pointing into grok session trees.
+    let procs: Vec<std.sys.DirEntry> = std.sys.Fs.list("/proc") catch { std.sys.IoError { .. } => return busy }
+    for pi in 0u64..procs.len() {
+        let pnm = procs[pi].name
+        if pnm.len() == 0u64 || pnm.byte(0u64) < 48u8 || pnm.byte(0u64) > 57u8 { continue }
+        if sys.readlink("/proc/${pnm}/cwd") is .Some(cwd) {
+            if cwd.contains("grok") {
+                if extract_grok_busy_uuid(cwd) is .Some(id) { let _ = busy.insert(id) }
+            }
+        }
+        let fds: Vec<std.sys.DirEntry> = std.sys.Fs.list("/proc/${pnm}/fd") catch { std.sys.IoError { .. } => continue }
+        for fi in 0u64..fds.len() {
+            if sys.readlink("/proc/${pnm}/fd/${fds[fi].name}") is .Some(target) {
+                if target.contains("grok") {
+                    if extract_grok_busy_uuid(target) is .Some(id) { let _ = busy.insert(id) }
+                }
+            }
+        }
+    }
+    busy
+}
+
+priv struct GrokScanResult {
+    ids: Vec<str>,
+    total_bytes: u64,
+    busy_skipped: u64,
+}
+
+priv fn collect_grok_chats(grok_home: str) -> GrokScanResult needs { std.sys.Fs, std.sys.Stdio, sys.Host } {
+    write_err("Scanning grok chats...")
+    let busy = mark_busy_grok_chats(grok_home)
+    let sessions_dir = "${grok_home}/agent-host/sessions"
+    if !sys.is_dir(sys.stat_meta(sessions_dir, true)) {
+        return GrokScanResult { ids: [], total_bytes: 0u64, busy_skipped: 0u64 }
+    }
+
+    let extra = Map.new<str, u64>()
+    let projects_dir = "${grok_home}/agent-host/projects"
+    let projs: Vec<std.sys.DirEntry> = std.sys.Fs.list(projects_dir) catch { std.sys.IoError { .. } => [] }
+    for i in 0u64..projs.len() {
+        let td = "${projects_dir}/${projs[i].name}/agent-transcripts"
+        let t_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(td) catch { std.sys.IoError { .. } => continue }
+        for j in 0u64..t_entries.len() {
+            let id = t_entries[j].name
+            if !is_uuid_str(id) { continue }
+            let sz = dir_size_bytes("${td}/${id}")
+            let prev = extra.lookup(id) ?? 0u64
+            extra.insert(id.clone(), prev + sz)
+        }
+    }
+
+    let legacy_sessions = "${grok_home}/sessions"
+    let ls_proj: Vec<std.sys.DirEntry> = std.sys.Fs.list(legacy_sessions) catch { std.sys.IoError { .. } => [] }
+    for i in 0u64..ls_proj.len() {
+        let pdir = "${legacy_sessions}/${ls_proj[i].name}"
+        let items: Vec<std.sys.DirEntry> = std.sys.Fs.list(pdir) catch { std.sys.IoError { .. } => continue }
+        for j in 0u64..items.len() {
+            let id = items[j].name
+            if !is_uuid_str(id) { continue }
+            let sz = dir_size_bytes("${pdir}/${id}")
+            let prev = extra.lookup(id) ?? 0u64
+            extra.insert(id.clone(), prev + sz)
+        }
+    }
+
+    let ids: Vec<str> = []
+    let total: u64 = 0u64
+    let busy_skipped: u64 = 0u64
+    let sess: Vec<std.sys.DirEntry> = std.sys.Fs.list(sessions_dir) catch { std.sys.IoError { .. } => [] }
+    for i in 0u64..sess.len() {
+        let id = sess[i].name
+        let full = "${sessions_dir}/${id}"
+        if !sys.is_dir(sys.stat_meta(full, false)) || !is_uuid_str(id) { continue }
+        if busy.contains(id) {
+            busy_skipped += 1u64
+            continue
+        }
+        let sz = dir_size_bytes(full) + (extra.lookup(id) ?? 0u64)
+        ids.push(id.clone())
+        total += sz
+    }
+    GrokScanResult { ids, total_bytes: total, busy_skipped }
+}
+
+priv fn forget_grok_chat_index(grok_home: str, ids: Vec<str>) needs { std.sys.Env, std.sys.Process, std.sys.Stdio, sys.Host } {
+    if ids.len() == 0u64 { return }
+    let db = "${grok_home}/agent-host/data.sqlite"
+    if !sys.is_regular_file(sys.stat_meta(db, true)) { return }
+    let .Some(sql_bin) = which_in_path("sqlite3") else { return }
+    let sql = std.bytes.Bytes.with_capacity(ids.len() * 64u64 + 64u64)
+    sql.push_str("PRAGMA busy_timeout=10000;\nBEGIN;\n")
+    for i in 0u64..ids.len() {
+        if is_uuid_str(ids[i]) {
+            sql.push_str("DELETE FROM ItemTable WHERE key LIKE '%${ids[i]}%';\n")
+        }
+    }
+    sql.push_str("COMMIT;\n")
+    let ok = try {
+        let (ran, _out, _err) = proc.run_stdin(sql_bin, [db], sql.view_of(), 4096u64)?
+        ran
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok {
+        write_err("warning: could not update the grok session index")
+    }
+}
+
+priv fn remove_grok_chats(grok_home: str, ids: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sys.Host } {
+    let busy = mark_busy_grok_chats(grok_home)
+    let del_dir = "${grok_home}/agent-host/deleted-sessions"
+    let _ = try { std.sys.Fs.make_dir_all(del_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let removed: Vec<str> = []
+    let total = ids.len()
+    for i in 0u64..total {
+        let id = ids[i]
+        let n = i + 1u64
+        write_out("  grok chats ${n}/${total}\r")
+        if !is_uuid_str(id) {
+            write_err("\nwarning: skipped grok chat ${id}, id is not a session uuid")
+            continue
+        }
+        if busy.contains(id) {
+            write_err("\nwarning: left grok chat ${id} in place, a process still has it open")
+            continue
+        }
+        let sdir = "${grok_home}/agent-host/sessions/${id}"
+        if sys.stat_meta(sdir, false).ok {
+            rm_rf_clean(sdir)
+        }
+        let projects_dir = "${grok_home}/agent-host/projects"
+        let projs: Vec<std.sys.DirEntry> = std.sys.Fs.list(projects_dir) catch { std.sys.IoError { .. } => [] }
+        for pi in 0u64..projs.len() {
+            let cand = "${projects_dir}/${projs[pi].name}/agent-transcripts/${id}"
+            if sys.stat_meta(cand, false).ok { rm_rf_clean(cand) }
+        }
+        let legacy_sessions = "${grok_home}/sessions"
+        let ls_proj: Vec<std.sys.DirEntry> = std.sys.Fs.list(legacy_sessions) catch { std.sys.IoError { .. } => [] }
+        for pi in 0u64..ls_proj.len() {
+            let cand = "${legacy_sessions}/${ls_proj[pi].name}/${id}"
+            if sys.stat_meta(cand, false).ok { rm_rf_clean(cand) }
+        }
+        let _ = try { std.sys.Fs.remove("${grok_home}/agent-host/session-writers/${id}.lock")?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove("${grok_home}/agent-host/session-leases/${id}.lock")?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove("${grok_home}/agent-host/last-heads/${id}.json")?; true } catch { std.sys.IoError { .. } => false }
+        let empty: Vec<u8> = []
+        let _ = try { std.sys.Fs.write("${del_dir}/${id}", empty)?; true } catch { std.sys.IoError { .. } => false }
+        removed.push(id.clone())
+    }
+    if total > 0u64 {
+        write_out("  grok chats ${total}/${total}\n")
+    }
+    if removed.len() > 0u64 {
+        forget_grok_chat_index(grok_home, removed)
+    }
+    // Prune empty project directories under ~/.grok/sessions
+    let ls_proj: Vec<std.sys.DirEntry> = std.sys.Fs.list("${grok_home}/sessions") catch { std.sys.IoError { .. } => [] }
+    for pi in 0u64..ls_proj.len() {
+        let pdir = "${grok_home}/sessions/${ls_proj[pi].name}"
+        let sub: Vec<std.sys.DirEntry> = std.sys.Fs.list(pdir) catch { std.sys.IoError { .. } => continue }
+        if sub.len() == 0u64 {
+            let _ = try { std.sys.Fs.remove(pdir)?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+}
+
+pub fn parse_agy_dry_run_bytes(line: str) -> u64 {
+    // Matches "... (<float> <B|KB|MB|GB|TB> on disk)"
+    let .Some(marker) = find_substr(line, " on disk)", 0u64) else { return 0u64 }
+    let open = marker
+    let found_open = false
+    while open > 0u64 {
+        open -= 1u64
+        if line.byte(open) == 40u8 { found_open = true; break }
+    }
+    if !found_open { return 0u64 }
+    let inner_v: view str = line[(open + 1u64)..marker]
+    let inner = inner_v.trim_view()
+    if inner.len() == 0u64 { return 0u64 }
+    let num_end = 0u64
+    while num_end < inner.len() {
+        let c = inner.byte(num_end)
+        if (c >= 48u8 && c <= 57u8) || c == 46u8 { num_end += 1u64 } else { break }
+    }
+    if num_end == 0u64 { return 0u64 }
+    let num_v: view str = inner[0u64..num_end]
+    let val_opt: Option<f64> = try { .Some(std.num.parse_f64(num_v)?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(val) = val_opt else { return 0u64 }
+    let unit_v: view str = inner[num_end..inner.len()]
+    let unit = unit_v.trim_view()
+    let scale: f64 = if unit == "B" {
+        1.0
+    } else if unit == "KB" {
+        1024.0
+    } else if unit == "MB" {
+        1048576.0
+    } else if unit == "GB" {
+        1073741824.0
+    } else if unit == "TB" {
+        1099511627776.0
+    } else {
+        return 0u64
+    }
+    let prod = val * scale
+    if prod < 0.0 { 0u64 } else { prod.to_i64().to_u64() }
+}
+
+priv fn collect_agy_chat_bytes() -> Option<u64> needs { std.sys.Env, std.sys.Process, std.sys.Stdio, sys.Host } {
+    let .Some(agy_bin) = which_in_path("agy") else { return .None }
+    write_err("Scanning agy chats...")
+    let (ok, out, _) = try {
+        proc.capture_output(agy_bin, ["conversations", "clean", "--dry-run", "--older-than", "1s"], 8192u64, 15_000_000_000u64)?
+    } catch {
+        std.sys.IoError { .. } => (false, "", ""),
+    }
+    if !ok { return .Some(0u64) }
+    for line in out.lines() {
+        return .Some(parse_agy_dry_run_bytes(line))
+    }
+    .Some(0u64)
+}
+
+priv fn remove_agy_chats() needs { std.sys.Env, std.sys.Process, std.sys.Stdio, sys.Host } {
+    let .Some(agy_bin) = which_in_path("agy") else { return }
+    write_out("  removing unused agy chats\n")
+    if !run_cmd_ok(agy_bin, ["conversations", "clean", "--yes", "--older-than", "1s"], 30000u64) {
+        write_err("warning: could not clean unused agy chats")
+    }
+}

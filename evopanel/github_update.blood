@@ -1,49 +1,17 @@
-namespace evogit
+namespace evopanel
 
-priv const THEME_POLL_FALLBACK_NS: u64 = 2_000_000_000u64
+
 priv const CACHE_POLL_FALLBACK_NS: u64 = 3_000_000_000u64
-priv const THEME_POLL_WATCH_NS: u64 = 45_000_000_000u64
+
 priv const CACHE_POLL_WATCH_NS: u64 = 20_000_000_000u64
 priv const AUTO_REFRESH_NS: u64 = 300_000_000_000u64
-priv const SPINNER_TICK_NS: u64 = 100_000_000u64
+
 priv const OPS_POLL_NS: u64 = 1_000_000_000u64
 priv const REFRESH_COOLDOWN_NS: i64 = 3_000_000_000
 
-/// Real vertical scroll ceiling from active `tui.Scroll` slots (`0` when no scroll overflow).
-pub fn max_scroll_y(decl: tui.engine.Decl, laid: tui.engine.Laid) -> u32 {
-    if decl.scrolls.len() == 0u64 {
-        return 0u32
-    }
-    let best: u64 = 0u64
-    for si in 0u64..decl.scrolls.len() {
-        let node = decl.scrolls[si].node.to_u64()
-        if node < laid.content_h.len() && node < laid.inner.len() {
-            let ch = laid.content_h[node]
-            let ih = laid.inner[node].h.to_u64()
-            if ch > ih {
-                let lim = ch - ih
-                if lim > best {
-                    best = lim
-                }
-            }
-        }
-    }
-    if best > 100000u64 { 100000u32 } else { best.to_u32() }
-}
 
-priv fn scroll_viewport_h(decl: tui.engine.Decl, laid: tui.engine.Laid) -> u64 {
-    if decl.scrolls.len() == 0u64 {
-        return 10u64
-    }
-    let node = decl.scrolls[0u64].node.to_u64()
-    if node < laid.inner.len() && laid.inner[node].h > 0u16 {
-        laid.inner[node].h.to_u64()
-    } else {
-        10u64
-    }
-}
 
-pub fn apply_scroll_by(mut s: GhTuiState, delta: i32, max_y: u32) -> tui.Action {
+pub fn gh_apply_scroll_by(mut s: GhTuiState, delta: i32, max_y: u32) -> tui.Action {
     let cur = s.scroll_y.to_i64()
     let next_i = cur + delta.to_i64()
     let limit = max_y.to_i64()
@@ -67,8 +35,9 @@ priv fn ensure_repo_visible(mut s: GhTuiState, rows: u16, view_h: u64, max_y: u3
     if rn == 0u64 || view_h == 0u64 {
         return
     }
+    let .Some(sel_raw) = s.selected_repo else { return }
     let rh = repo_row_height(rows).to_u64()
-    let sel = if s.selected_repo < rn { s.selected_repo } else { rn - 1u64 }
+    let sel = if sel_raw < rn { sel_raw } else { rn - 1u64 }
     let item_top: u64 = 0u64
     let item_h: u64 = rh
     if rh <= 1u64 {
@@ -106,9 +75,9 @@ priv fn ensure_repo_visible(mut s: GhTuiState, rows: u16, view_h: u64, max_y: u3
 }
 
 /// Pure UI state transitions (shared between live runtime and headless `verify_tests`).
-pub fn apply_ui_msg(mut s: GhTuiState, move msg: Msg) -> tui.Action {
+pub fn gh_apply_ui_msg(mut s: GhTuiState, move msg: GhMsg) -> tui.Action {
     match msg {
-        Msg.FocusSection { idx } => {
+        GhMsg.FocusSection { idx } => {
             let clamped = if idx >= SECTION_COUNT { SECTION_COUNT - 1u8 } else { idx }
             if s.focused_section != clamped {
                 s.focused_section = clamped
@@ -117,15 +86,15 @@ pub fn apply_ui_msg(mut s: GhTuiState, move msg: Msg) -> tui.Action {
                 tui.Action.None
             }
         },
-        Msg.FocusNext => {
+        GhMsg.FocusNext => {
             s.focused_section = (s.focused_section + 1u8) % SECTION_COUNT
             tui.Action.Redraw
         },
-        Msg.FocusPrev => {
+        GhMsg.FocusPrev => {
             s.focused_section = if s.focused_section == 0u8 { SECTION_COUNT - 1u8 } else { s.focused_section - 1u8 }
             tui.Action.Redraw
         },
-        Msg.SelectDay { idx } => {
+        GhMsg.SelectDay { idx } => {
             let cn = s.gh.cells.len()
             if cn == 0u64 {
                 return tui.Action.None
@@ -138,7 +107,7 @@ pub fn apply_ui_msg(mut s: GhTuiState, move msg: Msg) -> tui.Action {
                 tui.Action.None
             }
         },
-        Msg.StepDay { delta } => {
+        GhMsg.StepDay { delta } => {
             let cn = s.gh.cells.len()
             if cn == 0u64 {
                 return tui.Action.None
@@ -157,23 +126,23 @@ pub fn apply_ui_msg(mut s: GhTuiState, move msg: Msg) -> tui.Action {
             s.focused_section = SECTION_ACTIVITY
             if changed { tui.Action.Redraw } else { tui.Action.None }
         },
-        Msg.SelectRepo { idx } => {
+        GhMsg.SelectRepo { idx } => {
             let rn = s.gh.repos.len()
             if rn == 0u64 {
                 return tui.Action.None
             }
             let clamped = if idx >= rn { rn - 1u64 } else { idx }
-            let changed = s.selected_repo != clamped || s.focused_section != SECTION_REPOS
-            s.selected_repo = clamped
+            let changed = s.selected_repo != .Some(clamped) || s.focused_section != SECTION_REPOS
+            s.selected_repo = .Some(clamped)
             s.focused_section = SECTION_REPOS
             if changed { tui.Action.Redraw } else { tui.Action.None }
         },
-        Msg.ToggleRepoExpand { idx } => {
+        GhMsg.ToggleRepoExpand { idx } => {
             let rn = s.gh.repos.len()
             if idx >= rn {
                 return tui.Action.None
             }
-            s.selected_repo = idx
+            s.selected_repo = .Some(idx)
             s.focused_section = SECTION_REPOS
             let key = if s.gh.repos[idx].path.len() > 0u64 {
                 s.gh.repos[idx].path.clone()
@@ -195,31 +164,36 @@ pub fn apply_ui_msg(mut s: GhTuiState, move msg: Msg) -> tui.Action {
             s.expanded_repos = next
             tui.Action.Redraw
         },
-        Msg.StepRepo { delta } => {
+        GhMsg.StepRepo { delta } => {
             let rn = s.gh.repos.len()
             if rn == 0u64 {
                 return tui.Action.None
             }
-            let next_i = s.selected_repo.to_i64() + delta.to_i64()
-            let max_i = (rn - 1u64).to_i64()
-            let clamped: u64 = if next_i <= 0 {
-                0u64
-            } else if next_i >= max_i {
-                rn - 1u64
-            } else {
-                next_i.to_u64()
+            let clamped: u64 = match s.selected_repo {
+                .None => if delta < 0i32 { rn - 1u64 } else { 0u64 },
+                .Some(cur) => {
+                    let next_i = cur.to_i64() + delta.to_i64()
+                    let max_i = (rn - 1u64).to_i64()
+                    if next_i <= 0 {
+                        0u64
+                    } else if next_i >= max_i {
+                        rn - 1u64
+                    } else {
+                        next_i.to_u64()
+                    }
+                },
             }
-            let changed = s.selected_repo != clamped || s.focused_section != SECTION_REPOS
-            s.selected_repo = clamped
+            let changed = s.selected_repo != .Some(clamped) || s.focused_section != SECTION_REPOS
+            s.selected_repo = .Some(clamped)
             s.focused_section = SECTION_REPOS
             if changed { tui.Action.Redraw } else { tui.Action.None }
         },
-        Msg.ScrollBy { delta } => apply_scroll_by(mut s, delta, 2000u32),
-        Msg.ToggleHelp => {
+        GhMsg.ScrollBy { delta } => gh_apply_scroll_by(mut s, delta, 2000u32),
+        GhMsg.ToggleHelp => {
             s.help_open = !s.help_open
             tui.Action.Redraw
         },
-        Msg.CloseHelp => {
+        GhMsg.CloseHelp => {
             if s.help_open {
                 s.help_open = false
                 tui.Action.Redraw
@@ -227,7 +201,7 @@ pub fn apply_ui_msg(mut s: GhTuiState, move msg: Msg) -> tui.Action {
                 tui.Action.None
             }
         },
-        Msg.Quit => tui.Action.Quit,
+        GhMsg.Quit => tui.Action.Quit,
         _ => tui.Action.None,
     }
 }
@@ -253,9 +227,9 @@ pub fn mark_pushing(mut s: GhTuiState, path: str, now_ns: i64) -> bool {
 }
 
 /// Live message dispatcher including non-blocking commit/push, lazygit/xdg-open, and background refresh.
-pub fn apply_msg(mut s: GhTuiState, move msg: Msg) -> tui.Action needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn gh_apply_msg(mut s: GhTuiState, move msg: GhMsg) -> tui.Action needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
     match msg {
-        Msg.CommitRepo { path } => {
+        GhMsg.CommitRepo { path } => {
             let now = std.sys.Clock.wall().ns
             if mark_committing(mut s, path, now) {
                 spawn_commit_repos(s.paths.evoshell_root, [path])
@@ -263,9 +237,9 @@ pub fn apply_msg(mut s: GhTuiState, move msg: Msg) -> tui.Action needs { std.sys
             }
             tui.Action.None
         },
-        Msg.CommitSelected => {
-            if s.selected_repo < s.gh.repos.len() {
-                let r = s.gh.repos[s.selected_repo]
+        GhMsg.CommitSelected => {
+            if s.selected_repo is .Some(sel) && sel < s.gh.repos.len() {
+                let r = s.gh.repos[sel]
                 if r.dirty_count > 0 && r.path.len() > 0u64 {
                     let now = std.sys.Clock.wall().ns
                     if mark_committing(mut s, r.path.clone(), now) {
@@ -276,7 +250,7 @@ pub fn apply_msg(mut s: GhTuiState, move msg: Msg) -> tui.Action needs { std.sys
             }
             tui.Action.None
         },
-        Msg.CommitAll => {
+        GhMsg.CommitAll => {
             let paths: Vec<str> = []
             let now = std.sys.Clock.wall().ns
             for i in 0u64..s.gh.repos.len() {
@@ -291,7 +265,7 @@ pub fn apply_msg(mut s: GhTuiState, move msg: Msg) -> tui.Action needs { std.sys
             }
             tui.Action.None
         },
-        Msg.PushRepo { path } => {
+        GhMsg.PushRepo { path } => {
             let now = std.sys.Clock.wall().ns
             if mark_pushing(mut s, path, now) {
                 spawn_push_repos(s.paths.evoshell_root, [path])
@@ -299,9 +273,9 @@ pub fn apply_msg(mut s: GhTuiState, move msg: Msg) -> tui.Action needs { std.sys
             }
             tui.Action.None
         },
-        Msg.PushSelected => {
-            if s.selected_repo < s.gh.repos.len() {
-                let r = s.gh.repos[s.selected_repo]
+        GhMsg.PushSelected => {
+            if s.selected_repo is .Some(sel) && sel < s.gh.repos.len() {
+                let r = s.gh.repos[sel]
                 if r.unpushed > 0 && r.path.len() > 0u64 {
                     let now = std.sys.Clock.wall().ns
                     if mark_pushing(mut s, r.path.clone(), now) {
@@ -312,7 +286,7 @@ pub fn apply_msg(mut s: GhTuiState, move msg: Msg) -> tui.Action needs { std.sys
             }
             tui.Action.None
         },
-        Msg.PushAll => {
+        GhMsg.PushAll => {
             let paths: Vec<str> = []
             let now = std.sys.Clock.wall().ns
             for i in 0u64..s.gh.repos.len() {
@@ -327,31 +301,31 @@ pub fn apply_msg(mut s: GhTuiState, move msg: Msg) -> tui.Action needs { std.sys
             }
             tui.Action.None
         },
-        Msg.OpenProfile => {
+        GhMsg.OpenProfile => {
             if s.gh.profile_url.len() > 0u64 {
                 open_url_xdg(s.gh.profile_url)
             }
             tui.Action.None
         },
-        Msg.OpenUrl { url } => {
+        GhMsg.OpenUrl { url } => {
             open_url_xdg(url)
             tui.Action.None
         },
-        Msg.OpenRepo { idx } => {
+        GhMsg.OpenRepo { idx } => {
             if idx < s.gh.repos.len() {
                 open_repo_action(s.gh.repos[idx])
             }
             tui.Action.None
         },
-        Msg.OpenSelectedRepo => {
+        GhMsg.OpenSelectedRepo => {
             if s.focused_section == SECTION_ACTIVITY && s.gh.repos.len() == 0u64 {
                 open_url_xdg(s.gh.profile_url)
-            } else if s.selected_repo < s.gh.repos.len() {
-                open_repo_action(s.gh.repos[s.selected_repo])
+            } else if s.selected_repo is .Some(sel) && sel < s.gh.repos.len() {
+                open_repo_action(s.gh.repos[sel])
             }
             tui.Action.None
         },
-        Msg.OpenRepoWeb { idx } => {
+        GhMsg.OpenRepoWeb { idx } => {
             if idx < s.gh.repos.len() {
                 let web = remote_to_https_url(s.gh.repos[idx].remote)
                 if web.len() > 0u64 {
@@ -362,7 +336,7 @@ pub fn apply_msg(mut s: GhTuiState, move msg: Msg) -> tui.Action needs { std.sys
             }
             tui.Action.None
         },
-        Msg.Refresh => {
+        GhMsg.Refresh => {
             let now = std.sys.Clock.wall().ns
             if !s.refreshing || (now - s.last_refresh_ns) >= REFRESH_COOLDOWN_NS {
                 s.refreshing = true
@@ -371,7 +345,7 @@ pub fn apply_msg(mut s: GhTuiState, move msg: Msg) -> tui.Action needs { std.sys
             }
             tui.Action.None
         },
-        Msg.ManualRefresh => {
+        GhMsg.ManualRefresh => {
             let now = std.sys.Clock.wall().ns
             if !s.refreshing || (now - s.last_refresh_ns) >= REFRESH_COOLDOWN_NS {
                 s.refreshing = true
@@ -380,33 +354,33 @@ pub fn apply_msg(mut s: GhTuiState, move msg: Msg) -> tui.Action needs { std.sys
             }
             tui.Action.None
         },
-        other => apply_ui_msg(mut s, move other),
+        other => gh_apply_ui_msg(mut s, move other),
     }
 }
 
-priv fn dispatch_live_msg(
+priv fn gh_dispatch_live_msg(
     mut state: GhTuiState,
-    rt: tui.Runtime<Msg>,
-    move msg: Msg,
+    rt: tui.Runtime<GhMsg>,
+    move msg: GhMsg,
 ) -> tui.Action needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
     match msg {
-        Msg.ScrollBy { delta } => apply_scroll_by(mut state, delta, max_scroll_y(rt.view.decl, rt.laid)),
-        Msg.StepRepo { delta } => {
-            let act = apply_ui_msg(mut state, Msg.StepRepo { delta })
+        GhMsg.ScrollBy { delta } => gh_apply_scroll_by(mut state, delta, max_scroll_y(rt.view.decl, rt.laid)),
+        GhMsg.StepRepo { delta } => {
+            let act = gh_apply_ui_msg(mut state, GhMsg.StepRepo { delta })
             ensure_repo_visible(mut state, rt.rows, scroll_viewport_h(rt.view.decl, rt.laid), max_scroll_y(rt.view.decl, rt.laid))
             act
         },
-        Msg.SelectRepo { idx } => {
-            let act = apply_ui_msg(mut state, Msg.SelectRepo { idx })
+        GhMsg.SelectRepo { idx } => {
+            let act = gh_apply_ui_msg(mut state, GhMsg.SelectRepo { idx })
             ensure_repo_visible(mut state, rt.rows, scroll_viewport_h(rt.view.decl, rt.laid), max_scroll_y(rt.view.decl, rt.laid))
             act
         },
-        other => apply_msg(mut state, move other),
+        other => gh_apply_msg(mut state, move other),
     }
 }
 
 /// Maps terminal keyboard events to `evogit` messages.
-pub fn key_to_msg(code: u32, mods: u8, kind: u8, s: GhTuiState) -> Option<Msg> {
+pub fn gh_key_to_msg(code: u32, mods: u8, kind: u8, s: GhTuiState) -> Option<GhMsg> {
     if kind == terminal.KEY_RELEASE {
         return .None
     }
@@ -417,7 +391,7 @@ pub fn key_to_msg(code: u32, mods: u8, kind: u8, s: GhTuiState) -> Option<Msg> {
 
     // Ctrl+C always quits
     if has_ctrl && (code == 99u32 || code == 67u32) {
-        return .Some(Msg.Quit)
+        return .Some(GhMsg.Quit)
     }
 
     if s.help_open {
@@ -425,53 +399,53 @@ pub fn key_to_msg(code: u32, mods: u8, kind: u8, s: GhTuiState) -> Option<Msg> {
             return .None
         }
         if evotui.is_help_key(code, has_shift) || code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER {
-            return .Some(Msg.CloseHelp)
+            return .Some(GhMsg.CloseHelp)
         }
         if code == 113u32 || code == 81u32 {
-            return .Some(Msg.Quit)
+            return .Some(GhMsg.Quit)
         }
         return .None
     }
 
     // Navigation keys supporting key-repeat
     if code == terminal.KEY_TAB && !has_ctrl && !has_alt {
-        return .Some(if has_shift { Msg.FocusPrev } else { Msg.FocusNext })
+        return .Some(if has_shift { GhMsg.FocusPrev } else { GhMsg.FocusNext })
     }
     if !has_ctrl && !has_alt {
         if code == terminal.KEY_LEFT {
-            return .Some(Msg.StepDay { delta: -1i32 })
+            return .Some(GhMsg.StepDay { delta: -1i32 })
         }
         if code == terminal.KEY_RIGHT {
-            return .Some(Msg.StepDay { delta: 1i32 })
+            return .Some(GhMsg.StepDay { delta: 1i32 })
         }
-        if code == 32u32 && s.gh.repos.len() > 0u64 {
-            return .Some(Msg.ToggleRepoExpand { idx: s.selected_repo })
+        if code == 32u32 && s.selected_repo is .Some(sel) && sel < s.gh.repos.len() {
+            return .Some(GhMsg.ToggleRepoExpand { idx: sel })
         }
         if code == 106u32 || code == terminal.KEY_DOWN {
-            return .Some(Msg.StepRepo { delta: 1i32 })
+            return .Some(GhMsg.StepRepo { delta: 1i32 })
         }
         if code == 107u32 || code == terminal.KEY_UP {
-            return .Some(Msg.StepRepo { delta: -1i32 })
+            return .Some(GhMsg.StepRepo { delta: -1i32 })
         }
         if code == terminal.KEY_PAGE_DOWN {
-            return .Some(Msg.ScrollBy { delta: 6i32 })
+            return .Some(GhMsg.ScrollBy { delta: 6i32 })
         }
         if code == terminal.KEY_PAGE_UP {
-            return .Some(Msg.ScrollBy { delta: -6i32 })
+            return .Some(GhMsg.ScrollBy { delta: -6i32 })
         }
         if code == terminal.KEY_HOME {
-            return .Some(Msg.SelectRepo { idx: 0u64 })
+            return .Some(GhMsg.SelectRepo { idx: 0u64 })
         }
         if code == terminal.KEY_END && s.gh.repos.len() > 0u64 {
-            return .Some(Msg.SelectRepo { idx: s.gh.repos.len() - 1u64 })
+            return .Some(GhMsg.SelectRepo { idx: s.gh.repos.len() - 1u64 })
         }
     }
     if has_ctrl && !has_alt {
         if code == 100u32 {
-            return .Some(Msg.ScrollBy { delta: 6i32 })
+            return .Some(GhMsg.ScrollBy { delta: 6i32 })
         }
         if code == 117u32 {
-            return .Some(Msg.ScrollBy { delta: -6i32 })
+            return .Some(GhMsg.ScrollBy { delta: -6i32 })
         }
     }
 
@@ -480,42 +454,45 @@ pub fn key_to_msg(code: u32, mods: u8, kind: u8, s: GhTuiState) -> Option<Msg> {
         return .None
     }
     if evotui.is_help_key(code, has_shift) {
-        return .Some(Msg.ToggleHelp)
+        return .Some(GhMsg.ToggleHelp)
     }
     if code == 113u32 || code == 81u32 || code == terminal.KEY_ESCAPE {
-        return .Some(Msg.Quit)
+        return .Some(GhMsg.Quit)
     }
     if code == 49u32 {
-        return .Some(Msg.FocusSection { idx: SECTION_ACTIVITY })
+        return .Some(GhMsg.FocusSection { idx: SECTION_ACTIVITY })
     }
     if code == 50u32 {
-        return .Some(Msg.FocusSection { idx: SECTION_REPOS })
+        return .Some(GhMsg.FocusSection { idx: SECTION_REPOS })
     }
     if code == 99u32 && !has_shift {
-        return .Some(Msg.CommitSelected)
+        return .Some(GhMsg.CommitSelected)
     }
     if code == 67u32 || (code == 99u32 && has_shift) {
-        return .Some(Msg.CommitAll)
+        return .Some(GhMsg.CommitAll)
     }
     if code == 112u32 && !has_shift {
-        return .Some(Msg.PushSelected)
+        return .Some(GhMsg.PushSelected)
     }
     if code == 80u32 || (code == 112u32 && has_shift) {
-        return .Some(Msg.PushAll)
+        return .Some(GhMsg.PushAll)
     }
     if code == terminal.KEY_ENTER || (code == 108u32 && !has_shift) || (code == 103u32 && !has_shift) {
-        return .Some(Msg.OpenSelectedRepo)
+        return .Some(GhMsg.OpenSelectedRepo)
     }
     if code == 71u32 || (code == 103u32 && has_shift) {
-        return .Some(Msg.OpenRepoWeb { idx: s.selected_repo })
+        if s.selected_repo is .Some(sel) {
+            return .Some(GhMsg.OpenRepoWeb { idx: sel })
+        }
+        return .None
     }
     if code == 114u32 || code == 82u32 {
-        return .Some(Msg.ManualRefresh)
+        return .Some(GhMsg.ManualRefresh)
     }
     .None
 }
 
-priv fn ensure_dir(dir: str) needs { std.sys.Fs } {
+priv fn gh_ensure_dir(dir: str) needs { std.sys.Fs } {
     if dir.len() == 0u64 {
         return
     }
@@ -527,19 +504,19 @@ priv fn ensure_dir(dir: str) needs { std.sys.Fs } {
     }
 }
 
-priv fn setup_inotify(p: config.Paths) -> evotui.ThemeWatcher needs { sys.Host, std.sys.Fs, std.sys.Env } {
+priv fn gh_setup_inotify(p: config.Paths) -> evotui.ThemeWatcher needs { sys.Host, std.sys.Fs, std.sys.Env } {
     let extra: Vec<str> = []
     if p.cache_dir.len() > 0u64 {
         let gh_dir = "${p.cache_dir}/github"
-        ensure_dir(gh_dir)
+        gh_ensure_dir(gh_dir)
         extra.push(gh_dir)
     }
     let commit_dir = github_commit_lock_dir()
     let push_dir = github_push_lock_dir()
-    ensure_dir(commit_dir)
-    ensure_dir(push_dir)
-    ensure_dir(p.state_dir)
-    ensure_dir(p.config_dir)
+    gh_ensure_dir(commit_dir)
+    gh_ensure_dir(push_dir)
+    gh_ensure_dir(p.state_dir)
+    gh_ensure_dir(p.config_dir)
     extra.push(commit_dir)
     extra.push(push_dir)
     extra.push(p.config_dir.clone())
@@ -547,16 +524,13 @@ priv fn setup_inotify(p: config.Paths) -> evotui.ThemeWatcher needs { sys.Host, 
     evotui.ThemeWatcher.open_dirs(themes_root, p.theme_dir, p.state_dir, extra)
 }
 
-priv fn sync_runtime_theme(mut rt: tui.Runtime<Msg>, pal: evotui.TuiPalette) {
+priv fn gh_sync_runtime_theme(mut rt: tui.Runtime<GhMsg>, pal: evotui.TuiPalette) {
     let mode = if pal.is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
     rt.set_mode(mode)
     rt.set_theme(evotui.to_tui_theme(pal, rt.caps.color))
     rt.mark_dirty()
 }
 
-priv fn min_u64(a: u64, b: u64) -> u64 {
-    if a < b { a } else { b }
-}
 
 priv fn sync_evogit_window_height(
     s: GhTuiState,
@@ -573,5 +547,5 @@ priv fn sync_evogit_window_height(
     }
     let target_h = (want.to_u64() * 20u64 + 32u64).to_i64()
     let bar_top = sys.hypr_bar_is_top(s.paths.config_dir)
-    let _ = sys.hypr_resize_floating_panel("GitHub", ["evo.git", "evogit", "com.mitchellh.ghostty"], target_h, bar_top)
+    let _ = sys.hypr_resize_floating_panel("GitHub", ["evo.panel", "com.mitchellh.ghostty"], target_h, bar_top)
 }

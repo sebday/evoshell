@@ -1,0 +1,66 @@
+namespace evoctl
+
+test "looks JSON roundtrip, opacity formatting, and window-mode toggle" {
+    assert format_opacity_2dp(0.97) == "0.97"
+    assert format_opacity_2dp(1.0) == "1.00"
+    assert format_opacity_2dp(0.05) == "0.05"
+
+    let st = LooksState {
+        rounding_on: false,
+        gaps_on: false,
+        animations_on: true,
+        window_mode: false,
+        active_opacity: 0.97,
+        inactive_opacity: 0.88,
+    }
+    let json = format_looks_json(st)
+    assert json.contains("\"rounding\":0")
+    assert json.contains("\"activeOpacity\":0.97")
+    let parsed = parse_looks_json_text(json)
+    assert parsed is .Some(_)
+    if parsed is .Some(p) {
+        assert !p.rounding_on && p.animations_on && !p.window_mode
+    }
+
+    let toggled = apply_looks_toggle(st, "window-mode")
+    assert toggled is .Some(_)
+    if toggled is .Some(w) {
+        assert w.window_mode && w.rounding_on && w.gaps_on
+        assert format_opacity_2dp(w.active_opacity) == "1.00"
+    }
+    assert apply_looks_toggle(st, "invalid") is .None
+}
+
+test "screenrecord region parser and temp recording path validation" {
+    let rect = parse_active_window_region("{\"at\":[120,40],\"size\":[1440,900]}")
+    assert rect == .Some("1440x900+120+40")
+    assert parse_active_window_region("{}") is .None
+
+    assert is_valid_temp_recording("/tmp/evosnap/screenrecording-2026-12-28_18-00-00.mp4")
+    assert !is_valid_temp_recording("/tmp/evosnap/../evil.mp4")
+    assert !is_valid_temp_recording("/tmp/other/a.mp4")
+    assert !is_valid_temp_recording("/tmp/evosnap/not-mp4.png")
+}
+
+test "clean helpers parse UUIDs, agy bytes, unix sockets, and IEC sizes" {
+    let u = "123e4567-e89b-12d3-a456-426614174000"
+    assert is_uuid_str(u)
+    assert !is_uuid_str("not-a-uuid")
+    assert extract_grok_busy_uuid("/home/seb/.grok/agent-host/sessions/${u}/log") == .Some(u.clone())
+    assert extract_grok_busy_uuid("/home/seb/.grok/sessions/proj/${u}") == .Some(u.clone())
+    assert extract_grok_busy_uuid("/home/seb/.grok/other/file") is .None
+
+    assert parse_agy_dry_run_bytes("Would remove 12 conversations (42.5 MB on disk)") == 44564480u64
+    assert parse_agy_dry_run_bytes("Would remove 0 conversations (0 B on disk)") == 0u64
+    assert parse_agy_dry_run_bytes("no match here") == 0u64
+
+    let raw_unix = "Num       RefCount Protocol Flags    Type St Inode Path\n0000: 00000002 00000000 00010000 0001 01 12345 /tmp/org.chromium.Chromium.abc/SingletonSocket\n0001: 00000002 00000000 00010000 0001 01 12346 @abstract\n"
+    let socks = parse_proc_net_unix_paths(raw_unix)
+    assert socks.len() == 1u64
+    assert path_has_open_socket("/tmp/org.chromium.Chromium.abc", socks)
+    assert !path_has_open_socket("/tmp/evosnap", socks)
+
+    assert format_iec_bytes(512u64) == "512B"
+    assert format_iec_bytes(1024u64) == "1.0KiB"
+    assert format_iec_bytes(15u64 * 1024u64 * 1024u64) == "15MiB"
+}

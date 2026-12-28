@@ -142,30 +142,8 @@ end
 local POPOUT_MOVE_X = "min(max(cursor_x - window_w * 0.5, 12), monitor_w - window_w - 12)"
 local POPOUT_MOVE_Y = shell_bar_is_top() and "40" or "monitor_h - window_h - 40"
 
-hl.window_rule({
-	name = "evogit-tui-popout",
-	match = { class = "^(evo\\.git|evogit)$" },
-	float = true,
-	no_anim = true,
-	size = { TUI_POPOUT_W_40, 212 },
-	move = { POPOUT_MOVE_X, POPOUT_MOVE_Y },
-})
-
--- Shared Ghostty instance (quake console) opens GitHub as a normal window.
--- Class stays com.mitchellh.ghostty; the title is what marks the popout.
-hl.window_rule({
-	name = "evogit-tui-popout-shared",
-	match = {
-		class = "^com\\.mitchellh\\.ghostty$",
-		title = "^GitHub$",
-	},
-	float = true,
-	no_anim = true,
-	size = { TUI_POPOUT_W_40, 212 },
-	move = { POPOUT_MOVE_X, POPOUT_MOVE_Y },
-})
-
 local EVOPANEL_POPOUT_SPECS = {
+	{ slug = "github", title = "GitHub", size = { TUI_POPOUT_W_40, 212 } },
 	{ slug = "evosync", title = "EvoSync", size = { TUI_POPOUT_W_40, 192 } },
 	{ slug = "watch", title = "Watch", size = { TUI_POPOUT_W_40, 352 } },
 	{ slug = "secmon", title = "Security", size = { TUI_POPOUT_W, 620 } },
@@ -206,6 +184,31 @@ hl.window_rule({
 	pin = true,
 	no_anim = true,
 	size = { TUI_POPOUT_W_40, 192 },
+})
+
+hl.window_rule({
+	name = "evopanel-power-tui",
+	match = {
+		class = "^(com\\.mitchellh\\.ghostty|evo\\.panel)$",
+		title = "^Power$",
+	},
+	float = true,
+	center = true,
+	pin = true,
+	no_anim = true,
+	size = { 352, 172 },
+})
+
+hl.window_rule({
+	name = "evorun-tui",
+	match = {
+		class = "^(com\\.mitchellh\\.ghostty|evo\\.run)$",
+		title = "^Runner$",
+	},
+	float = true,
+	center = true,
+	no_anim = true,
+	size = { 792, 440 },
 })
 
 hl.window_rule({
@@ -402,14 +405,30 @@ local function tui_popout_slug(win)
 	return TUI_POPOUT_TITLES[title] or TUI_POPOUT_TITLES[initial]
 end
 
-local function is_evogit_window(win)
+local function is_centered_tui_popout(win)
 	if not win then
 		return false
 	end
 	local class = win.class or win.initial_class or win.initialClass or ""
-	if class == "evo.git" or class == "evogit" then
+	if class == "evo.run" or class == "evorun" then
 		return true
 	end
+	if class == "com.mitchellh.ghostty" or class == "evo.panel" then
+		local title = win.title or ""
+		local initial = win.initial_title or win.initialTitle or ""
+		return title == "Runner" or initial == "Runner" or title == "Power" or initial == "Power"
+	end
+	return false
+end
+
+local function is_evogit_window(win)
+	if not win then
+		return false
+	end
+	if is_centered_tui_popout(win) then
+		return true
+	end
+	local class = win.class or win.initial_class or win.initialClass or ""
 	if class == "evo.panel" or class == "com.mitchellh.ghostty" then
 		return tui_popout_slug(win) ~= nil
 	end
@@ -538,7 +557,9 @@ local function track_evogit_open(win)
 	if not addr or not win.floating then
 		return true
 	end
-	position_evogit_popout(win)
+	if not is_centered_tui_popout(win) then
+		position_evogit_popout(win)
+	end
 	local prev_addr = evogit_popout_addr
 	if prev_addr and prev_addr ~= addr then
 		local prev_win = hl.get_window("address:" .. prev_addr)

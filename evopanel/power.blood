@@ -1,0 +1,213 @@
+namespace evopanel
+
+// Centered runner-style Power menu TUI runtime (`evopanel power`, Super+Escape).
+
+priv fn exec_power_action(idx: u64, home: str) needs { std.sys.Process } {
+    let evo = "${home}/.local/bin/evo"
+    if idx == 0u64 {
+        proc.spawn_detached(evo, ["system", "lock"])
+    } else if idx == 1u64 {
+        proc.spawn_detached("systemctl", ["suspend"])
+    } else if idx == 2u64 {
+        proc.spawn_detached("hyprctl", ["dispatch", "exit"])
+    } else if idx == 3u64 {
+        proc.spawn_detached(evo, ["system", "reboot"])
+    } else if idx == 4u64 {
+        proc.spawn_detached(evo, ["system", "shutdown"])
+    }
+}
+
+pub fn power_key_to_msg(code: u32, mods: u8, kind: u8) -> Option<PowerMsg> {
+    if kind == terminal.KEY_RELEASE { return .None }
+    let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    let has_alt = (mods & terminal.MOD_ALT) != 0u8
+    let has_shift = (mods & terminal.MOD_SHIFT) != 0u8
+    if has_ctrl && (code == 99u32 || code == 67u32) { return .Some(PowerMsg.Cancel) }
+    if has_ctrl || has_alt { return .None }
+
+    if code == terminal.KEY_ESCAPE || code == 113u32 || code == 81u32 { return .Some(PowerMsg.Cancel) }
+    if code == terminal.KEY_ENTER || code == 32u32 { return .Some(PowerMsg.Confirm) }
+    if code == terminal.KEY_UP || code == 107u32 || code == terminal.KEY_LEFT || code == 104u32 || (code == terminal.KEY_TAB && has_shift) {
+        return .Some(PowerMsg.Step { delta: -1i32 })
+    }
+    if code == terminal.KEY_DOWN || code == 106u32 || code == terminal.KEY_RIGHT || code == 108u32 || code == terminal.KEY_TAB {
+        return .Some(PowerMsg.Step { delta: 1i32 })
+    }
+    if code >= 49u32 && code <= 53u32 {
+        return .Some(PowerMsg.Run { idx: (code - 49u32).to_u64() })
+    }
+    .None
+}
+
+pub fn apply_power_step(mut vs: PowerViewState, delta: i32) {
+    let n = power_action_specs().len()
+    if n == 0u64 { return }
+    let next = vs.sel.to_i64() + delta.to_i64()
+    vs.sel = if next < 0 {
+        n - 1u64
+    } else if next >= n.to_i64() {
+        0u64
+    } else {
+        next.to_u64()
+    }
+}
+
+pub fn run_power_tui() -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    sys.Host,
+} {
+    std.sys.Process.ignore_sigpipe()
+    let run_cfg = tui.RunConfig {
+        alt_screen: true,
+        mouse: true,
+        kitty: true,
+        probes: false,
+        title: "Power",
+        init_cap: 128u64,
+    }
+    let host = tui.open_host(run_cfg)
+    if !host.is_tty() {
+        std.sys.Stdio.eprintln("evopanel: stdout/stdin must be an interactive TTY")
+        let _ = host.close()
+        return 1u8
+    }
+
+    let paths = config.load_paths()
+    let pal = evotui.load_live_palette_dirs(paths.theme_dir, paths.state_dir)
+    let vs = PowerViewState { pal, sel: 0u64 }
+    let wch = terminal.WakeChannel.open()
+    let watcher = setup_theme_watcher(paths)
+
+    let ws = host.size()
+    let cols = if ws.ws_col > 0u16 { ws.ws_col } else { 32u16 }
+    let rows = if ws.ws_row > 0u16 { ws.ws_row } else { 7u16 }
+    let caps = terminal.caps_from_env()
+    let mode = if vs.pal.is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+
+    let rt = tui.Runtime.new<PowerMsg>(cols, rows, mode, caps, run_cfg)
+    rt.set_ground_follow(false)
+    rt.set_theme(evotui.to_tui_theme(vs.pal, caps.color))
+    rt.set_title("Power")
+
+    let scratch: Vec<u8> = Vec.with_capacity<u8>(4096u64)
+    for _ in 0u64..4096u64 { scratch.push(0u8) }
+    let events: Vec<terminal.Event> = []
+    let painted_once = false
+    let running = true
+    let chosen: Option<u64> = .None
+
+    while running {
+        let frame_now = host.now()
+        if rt.is_dirty() || !painted_once {
+            let _ = rt.render_with_canvas(frame_now, { mut v =>
+                draw_power_tui(vs, mut v)
+            }, { decl, laid, mut grid =>
+                paint_power_fieldset(decl, laid, mut grid, vs)
+            })
+            let _ = host.apply(mut rt.modes)
+            if !rt.flush(mut host) { break }
+            painted_once = true
+        }
+
+        let poll_now = host.now()
+        let next_due = rt.keys.wait_deadline(poll_now + 2_000_000_000u64)
+        let wait_ns: i64 = if next_due > poll_now { (next_due - poll_now).to_i64() } else { 0 }
+        host.sync_input_deadline(rt.keys.deadline)
+        let ready = wch.wait_host(mut host, watcher.raw_fd(), wait_ns)
+        if ready == -std.os.EINTR { continue }
+        if ready < 0 { break }
+        let wake_now = host.now()
+
+        if (ready & terminal.WAIT_RESIZE) != 0 {
+            rt.note_host_size(host.size())
+            rt.mark_dirty()
+        }
+        if (ready & terminal.WAIT_RESUMED) != 0 {
+            rt.note_host_size(host.size())
+            rt.enc.note_resume()
+            terminal.redraw(mut rt.grid, mut rt.enc)
+            rt.mark_dirty()
+        }
+        if (ready & terminal.WAIT_EXTRA) != 0 {
+            if watcher.poll_reload(vs.pal) is .Some(fresh) {
+                vs.pal = fresh
+                let tm = if vs.pal.is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+                rt.set_mode(tm)
+                rt.set_theme(evotui.to_tui_theme(vs.pal, rt.caps.color))
+                rt.mark_dirty()
+            }
+        }
+
+        if (ready & terminal.WAIT_INPUT) != 0 || (rt.keys.deadline != 0u64 && wake_now >= rt.keys.deadline) {
+            let read_n = host.read(wake_now, mut scratch)
+            if read_n < 0 { break }
+            events.clear()
+            if read_n > 0 {
+                let is_rep = host.last_read_was_report()
+                let slice = scratch.view_of()
+                rt.step_host_bytes(slice[0u64..read_n.to_u64()], is_rep, host.now(), mut events)
+            } else if rt.keys.deadline != 0u64 && wake_now >= rt.keys.deadline {
+                let slice = scratch.view_of()
+                rt.step_host_bytes(slice[0u64..0u64], false, wake_now, mut events)
+            }
+            rt.compact_rx()
+
+            for ei in 0u64..events.len() {
+                let ev = events[ei]
+                match ev {
+                    .Resize { cols: rc, rows: rr, .. } => {
+                        if rc > 0u32 && rr > 0u32 {
+                            rt.resize(rc.to_u16(), rr.to_u16())
+                            rt.mark_dirty()
+                        }
+                    },
+                    .Key { code, mods, kind, .. } => {
+                        if power_key_to_msg(code, mods, kind) is .Some(m) {
+                            match m {
+                                .Cancel => { running = false },
+                                .Confirm => { chosen = .Some(vs.sel); running = false },
+                                .Run { idx } => { chosen = .Some(idx); running = false },
+                                .Step { delta } => {
+                                    apply_power_step(mut vs, delta)
+                                    rt.mark_dirty()
+                                },
+                            }
+                        }
+                    },
+                    .Mouse { .. } => {
+                        if rt.route_event(ev) is .Some(ix) {
+                            if rt.msg_at(ix) is .Some(m) {
+                                match m {
+                                    .Run { idx } => { chosen = .Some(idx); running = false },
+                                    .Cancel => { running = false },
+                                    .Confirm => { chosen = .Some(vs.sel); running = false },
+                                    .Step { delta } => {
+                                        apply_power_step(mut vs, delta)
+                                        rt.mark_dirty()
+                                    },
+                                }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+                if !running { break }
+            }
+        }
+    }
+
+    watcher.close()
+    wch.close()
+    let _ = host.close()
+    if chosen is .Some(idx) {
+        exec_power_action(idx, paths.home)
+    }
+    0u8
+}

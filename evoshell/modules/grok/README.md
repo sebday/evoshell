@@ -8,7 +8,7 @@ EvoShell discovers `modules/grok/manifest.json` at startup. Add `{ "id": "evo.gr
 
 ## Requirements
 
-- `curl`, `jq` and `/usr/bin/python3`
+- Native `evocollect` (built with `evoshell`)
 - Cursor CLI or the Cursor IDE signed in on this machine
 - `agy` at `~/.local/bin/agy` or on `PATH`, signed in, for the Gemini quota boxes
 

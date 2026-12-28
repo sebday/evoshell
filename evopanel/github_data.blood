@@ -1,4 +1,4 @@
-namespace evogit
+namespace evopanel
 
 // ---- Section Constants & Spinner Frames ----
 
@@ -11,7 +11,7 @@ pub const COMMIT_START_GRACE_NS: i64 = 3_000_000_000
 // ---- Messages ----
 
 @derive(Eq)
-pub enum Msg {
+pub enum GhMsg {
     FocusSection { idx: u8 }
     FocusNext
     FocusPrev
@@ -165,44 +165,6 @@ priv fn format_day_readout(cell: HeatmapCell) -> str {
     "${date_lbl} · ${count_lbl}"
 }
 
-pub fn format_commas(n: i64) -> str {
-    if n == std.i64.MIN {
-        return "-9,223,372,036,854,775,808"
-    }
-    let neg = n < 0
-    let v = if neg { -n } else { n }
-    let digits = "${v}"
-    let len = digits.len()
-    if len <= 3u64 {
-        return if neg { "-${digits}" } else { digits }
-    }
-    let out = if neg { "-" } else { "" }
-    for i in 0u64..len {
-        let rem = len - i
-        if i > 0u64 && rem % 3u64 == 0u64 {
-            out.push_byte(44u8)
-        }
-        let b = digits.byte(i)
-        if b < 128u8 {
-            out.push_byte(b)
-        }
-    }
-    out
-}
-
-pub fn shorten_home_path(path: str, home: str) -> str {
-    if home.len() > 0u64 && path.starts_with(home) {
-        let rest_start = home.len()
-        if rest_start == path.len() {
-            return "~"
-        }
-        if path.byte(rest_start) == 47u8 {
-            let tail: view str = path[rest_start..path.len()]
-            return "~${tail}"
-        }
-    }
-    path.clone()
-}
 
 /// Converts a GitHub SSH or HTTPS git remote URL into a safe `https://github.com/...` URL.
 pub fn remote_to_https_url(remote: str) -> str {
@@ -281,7 +243,7 @@ pub struct GhTuiState {
     pub raw_dirty: str,
     pub focused_section: u8,
     pub selected_day: u64,
-    pub selected_repo: u64,
+    pub selected_repo: Option<u64>,
     pub expanded_repos: Vec<str>,
     pub scroll_y: u32,
     pub committing: Vec<str>,
@@ -328,10 +290,10 @@ pub fn clamp_selections(mut s: GhTuiState) {
     }
     let rn = s.gh.repos.len()
     if rn == 0u64 {
-        s.selected_repo = 0u64
+        s.selected_repo = .None
         s.scroll_y = 0u32
-    } else if s.selected_repo >= rn {
-        s.selected_repo = rn - 1u64
+    } else if s.selected_repo is .Some(sel) && sel >= rn {
+        s.selected_repo = .Some(rn - 1u64)
     }
 }
 
@@ -638,7 +600,7 @@ pub fn sync_active_ops(mut s: GhTuiState) -> bool needs { std.sys.Fs, std.sys.En
     cc || cp
 }
 
-priv fn read_optional(path: str) -> Option<str> needs { std.sys.Fs } {
+priv fn gh_read_optional(path: str) -> Option<str> needs { std.sys.Fs } {
     if path.len() == 0u64 {
         return .None
     }
@@ -651,10 +613,10 @@ priv fn read_optional(path: str) -> Option<str> needs { std.sys.Fs } {
 }
 
 priv fn read_github_raw_files(p: config.Paths) -> (str, str) needs { std.sys.Fs } {
-    let gh_raw = read_optional("${p.cache_dir}/github/github.json") ?? ""
-    let dirty_raw = read_optional("${p.cache_dir}/github/repo-dirty.json") ?? ""
+    let gh_raw = gh_read_optional("${p.cache_dir}/github/github.json") ?? ""
+    let dirty_raw = gh_read_optional("${p.cache_dir}/github/repo-dirty.json") ?? ""
     if gh_raw.len() == 0u64 {
-        let fallback = read_optional("${p.cache_dir}/github/status.json") ?? ""
+        let fallback = gh_read_optional("${p.cache_dir}/github/status.json") ?? ""
         if fallback.len() > 0u64 {
             return (fallback, dirty_raw)
         }
@@ -662,7 +624,7 @@ priv fn read_github_raw_files(p: config.Paths) -> (str, str) needs { std.sys.Fs 
     (gh_raw, dirty_raw)
 }
 
-pub fn empty_state(move pal: evotui.TuiPalette) -> GhTuiState {
+pub fn gh_empty_state(move pal: evotui.TuiPalette) -> GhTuiState {
     GhTuiState {
         paths: config.Paths {
             home: "",
@@ -678,7 +640,7 @@ pub fn empty_state(move pal: evotui.TuiPalette) -> GhTuiState {
         raw_dirty: "",
         focused_section: SECTION_REPOS,
         selected_day: 0u64,
-        selected_repo: 0u64,
+        selected_repo: .None,
         expanded_repos: [],
         scroll_y: 0u32,
         committing: [],
@@ -706,7 +668,7 @@ pub fn load_cached_state(move p: config.Paths) -> GhTuiState needs { std.sys.Fs,
     let ps: Vec<i64> = []
     for _ in 0u64..init_pushing.len() { ps.push(0) }
 
-    let s = empty_state(move pal)
+    let s = gh_empty_state(move pal)
     s.paths = move p
     s.gh = gh
     s.raw_gh = gh_raw
@@ -720,7 +682,7 @@ pub fn load_cached_state(move p: config.Paths) -> GhTuiState needs { std.sys.Fs,
     s
 }
 
-pub fn reload_theme(mut s: GhTuiState) -> bool needs { std.sys.Fs } {
+pub fn gh_reload_theme(mut s: GhTuiState) -> bool needs { std.sys.Fs } {
     let next = evotui.load_live_palette_dirs(s.paths.theme_dir, s.paths.state_dir)
     if next != s.pal {
         s.pal = next

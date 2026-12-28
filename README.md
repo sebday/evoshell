@@ -43,9 +43,6 @@ The companion `webthemes` extension themes websites in Brave from the live palet
 ### Osaka Jade
 [![screenshot](evoshell/themes/osaka-jade/preview.png)](evoshell/themes/osaka-jade/preview.png)
 
-### Rosé Pine
-[![screenshot](evoshell/themes/rose-pine/preview.png)](evoshell/themes/rose-pine/preview.png)
-
 ### Rose Pink
 [![screenshot](evoshell/themes/rose-pink/preview.png)](evoshell/themes/rose-pink/preview.png)
 
@@ -73,9 +70,9 @@ bash scripts/link-dotfiles
 bash scripts/install
 ```
 
-`scripts/link-dotfiles` atomically symlinks `.bashrc` and shared `.config/` directories (`hypr`, `bash`, `ghostty`, `fastfetch`, `imv`, `lazygit`, `mise`, `nano`, `yazi`, `mimeapps.list`, browser/Electron flags) into `$HOME`, plus the Sparrow launcher and desktop entry. `scripts/install` links `evoshell/` runtime helpers, built `.build/*` binaries (`evobar`, `evodesk`, `evolock`, `evodash`, `evogit`, `evopanel`, `evoplayer`, `evotop`, `evotop-tui`, `evoctl`, `evocollect`, `evotheme`, and C desktop bridges `evo-clip-bridge`, `evo-idle-bridge`, `evo-notify-bridge`, `evo-polkit-bridge`, `evo-tray-bridge`), `~/.themes`, systemd units (`evoshell`, `evobar`, `evodesk`, `evotheme`, `evosync`), companion repos (`evoplayer`, `evosync`, `evosnap`, `evotorrent`, `evosec`), and seeds missing private machine configs from `pass` when unlocked (`scripts/restore-private-config`). Machine-specific overrides live in gitignored `hosts/<host>/` (applied via `bash scripts/apply-host <host>`) and untracked `~/.config/bash/local`.
+`scripts/link-dotfiles` atomically symlinks `.bashrc` and shared `.config/` directories (`hypr`, `bash`, `ghostty`, `fastfetch`, `imv`, `lazygit`, `mise`, `nano`, `yazi`, `mimeapps.list`, browser/Electron flags) into `$HOME`, plus the Sparrow launcher and desktop entry. `scripts/install` links `evoshell/` runtime helpers, built `.build/*` binaries (`evobar`, `evodesk`, `evolock`, `evodash`, `evopanel`, `evorun`, `evoplayer`, `evotop`, `evoctl`, `evocollect`, `evotheme`, and C desktop bridges `evo-clip-bridge`, `evo-idle-bridge`, `evo-notify-bridge`, `evo-polkit-bridge`, `evo-tray-bridge`), `~/.themes`, systemd units (`evoshell`, `evobar`, `evodesk`, `evotheme`, `evosync`), companion repos (`evoplayer`, `evosync`, `evosnap`, `evotorrent`, `evosec`), and seeds missing private machine configs from `pass` when unlocked (`scripts/restore-private-config`). Machine-specific overrides live in gitignored `hosts/<host>/` (applied via `bash scripts/apply-host <host>`) and untracked `~/.config/bash/local`.
 
-All native Blood terminal UIs (`evodash`, `evogit`, `evopanel`, `evoplayer`, and `evotop` daemon/CLI/TUI) live directly in this workspace and share `evotui/`, `config/`, `ipc/`, `proc/`, and `sys/`. UI design tokens and verification gates are defined in [docs/HIG.md](docs/HIG.md).
+All native Blood terminal UIs (`evodash`, `evopanel`, `evorun`, `evoplayer`, and `evotop` daemon/CLI/TUI) live directly in this workspace and share `evotui/`, `config/`, `ipc/`, `proc/`, and `sys/`. UI design tokens and verification gates are defined in [docs/HIG.md](docs/HIG.md).
 
 ### Companion Suite (all branch `blood`)
 
@@ -96,11 +93,10 @@ scripts/verify-all                                    # check, test, lint, and d
 blood build --release --lto thin bar.main -o .build/evobar.tmp && mv -f .build/evobar.tmp .build/evobar
 blood build --release --lto thin overlays.main -o .build/evodesk.tmp && mv -f .build/evodesk.tmp .build/evodesk
 blood build --release --lto thin evodash.main -o .build/evodash.tmp && mv -f .build/evodash.tmp .build/evodash
-blood build --release --lto thin evogit.main -o .build/evogit.tmp && mv -f .build/evogit.tmp .build/evogit
 blood build --release --lto thin evopanel.main -o .build/evopanel.tmp && mv -f .build/evopanel.tmp .build/evopanel
+blood build --release --lto thin evorun.main -o .build/evorun.tmp && mv -f .build/evorun.tmp .build/evorun
 blood build --release --lto thin evoplayer.main -o .build/evoplayer.tmp && mv -f .build/evoplayer.tmp .build/evoplayer
 blood build --release --lto thin evotop.main -o .build/evotop.tmp && mv -f .build/evotop.tmp .build/evotop
-blood build --release --lto thin evotop_tui.main -o .build/evotop-tui.tmp && mv -f .build/evotop-tui.tmp .build/evotop-tui
 blood build --release --lto thin lock.main -o .build/evolock.tmp && mv -f .build/evolock.tmp .build/evolock
 blood build --release --lto thin evoctl.main -o .build/evoctl.tmp && mv -f .build/evoctl.tmp .build/evoctl
 blood build --release --lto thin evocollect.main -o .build/evocollect.tmp && mv -f .build/evocollect.tmp .build/evocollect
