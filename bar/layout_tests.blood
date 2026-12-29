@@ -69,6 +69,9 @@ pub layer FakeBarFeed: Feed {
     fn evoplayer_rpc(_method: str) {}
     fn query_hypr_ws() -> (str, str) { ("{\"id\":10}", "[{\"id\":1},{\"id\":2},{\"id\":10}]") }
     fn query_hypr_monitors() -> str { "[{\"name\":\"HDMI-A-1\",\"width\":2560,\"height\":1440,\"refreshRate\":60.0,\"scale\":1.0,\"focused\":true,\"disabled\":false}]" }
+    fn query_hypr_cursorpos() -> str { "{\"x\": 1280, \"y\": 100}" }
+    fn save_bar_placement(_config_dir: str, _out: str, _pos: str, _prev_out: str) {}
+    fn save_bar_orders(_config_dir: str, _center: Vec<str>, _left: Vec<str>, _right: Vec<str>) {}
     fn query_hypr_clients() -> str { "[{\"address\":\"0x101\",\"mapped\":true,\"class\":\"brave-browser\",\"title\":\"Docs — Brave\",\"workspace\":{\"id\":10,\"name\":\"10\"}},{\"address\":\"0x102\",\"mapped\":true,\"class\":\"com.mitchellh.ghostty\",\"title\":\"nvim\",\"workspace\":{\"id\":-99,\"name\":\"special:minimized\"}}]" }
     fn query_hypr_activewindow() -> str { "{\"address\":\"0x101\",\"class\":\"brave-browser\",\"title\":\"Docs — Brave\"}" }
     fn taskbar_click_window(_address: str, _focused: bool, _minimized: bool, _active_ws: u8) {}
@@ -270,5 +273,76 @@ test "bar views stay free of host calls and raw colors" {
         }
         assert lines <= 800u64
     }
+    }
+}
+
+test "bar drag-to-relocate resolves monitor/edge and losslessly patches shell.json" {
+    assert parse_cursor_pos("{\"x\": 4359, \"y\": 120}") == .Some((4359, 120))
+    assert parse_cursor_pos("not json") is .None
+
+    let rects: Vec<MonitorRect> = [
+        MonitorRect { name: "HDMI-A-1", ws_id: 1, x: 0, y: 0, w: 2560, h: 1440, scale: 1.0 },
+        MonitorRect { name: "DP-1", ws_id: 2, x: 2560, y: 0, w: 2560, h: 1440, scale: 1.5 },
+    ]
+    assert resolve_bar_drop_target(rects, 500, 120) == .Some(("HDMI-A-1", "top"))
+    assert resolve_bar_drop_target(rects, 500, 1300) == .Some(("HDMI-A-1", "bottom"))
+    assert resolve_bar_drop_target(rects, 4100, 200) == .Some(("DP-1", "top"))
+    assert resolve_bar_drop_target(rects, 4100, 1200) == .Some(("DP-1", "bottom"))
+    // Out-of-bounds cursor still snaps to nearest monitor
+    assert resolve_bar_drop_target(rects, 9000, 50) == .Some(("DP-1", "top"))
+
+    // Paired notifications move with bar; bar.order & idle preserved
+    let existing = "{\"bar\":{\"output\":\"DP-1\",\"position\":\"bottom\",\"order\":[\"evosync\",\"audio\"],\"hidden\":[\"watch\"]},\"notifications\":{\"output\":\"DP-1\",\"position\":\"bottom\",\"align\":\"right\"},\"idle\":{\"lock\":900}}"
+    let merged = merge_bar_placement_shell_json(existing, PlacementPatch { output: "HDMI-A-1", position: "top", prev_output: "DP-1" })
+    let doc = std.json.Doc.parse(merged.trim_view())?
+    let root = doc.root()
+    if root.get("bar") is .Some(b) {
+        assert j_str(b, "output") == "HDMI-A-1"
+        assert j_str(b, "position") == "top"
+        assert parse_str_arr_field(b, "order").len() == 2u64
+        assert parse_str_arr_field(b, "hidden").len() == 1u64
+    } else {
+        assert false
+    }
+    if root.get("notifications") is .Some(n) {
+        assert j_str(n, "output") == "HDMI-A-1"
+        assert j_str(n, "position") == "top"
+        assert j_str(n, "align") == "right"
+    } else {
+        assert false
+    }
+    if root.get("idle") is .Some(id) {
+        assert j_i64(id, "lock") == 900
+    } else {
+        assert false
+    }
+
+    // Split notifications on a different monitor stay independent
+    let split_raw = "{\"bar\":{\"output\":\"DP-1\",\"position\":\"bottom\"},\"notifications\":{\"output\":\"HDMI-A-1\",\"position\":\"top\",\"align\":\"center\"}}"
+    let merged_split = merge_bar_placement_shell_json(split_raw, PlacementPatch { output: "DP-2", position: "top", prev_output: "DP-1" })
+    let doc2 = std.json.Doc.parse(merged_split.trim_view())?
+    if doc2.root().get("notifications") is .Some(n2) {
+        assert j_str(n2, "output") == "HDMI-A-1"
+        assert j_str(n2, "position") == "top"
+    } else {
+        assert false
+    }
+
+    // Visible-only drag reorder preserves hidden/absent slots in place
+    let ord: Vec<str> = ["evosync", "watch", "wifi", "audio", "battery"]
+    let vis: Vec<str> = ["evosync", "watch", "audio"]
+    assert reorder_visible_slug(mut ord, vis, "evosync", 2u64)
+    assert ord[0u64] == "watch" && ord[1u64] == "audio" && ord[2u64] == "wifi" && ord[3u64] == "evosync" && ord[4u64] == "battery"
+
+    let merged_ord = merge_bar_orders_shell_json("{\"bar\":{\"output\":\"DP-1\",\"position\":\"bottom\"}}", ord, ["spcx", "btc"], ["clock", "weather", "nowplaying"])
+    let doc3 = std.json.Doc.parse(merged_ord.trim_view())?
+    if doc3.root().get("bar") is .Some(b3) {
+        assert j_str(b3, "output") == "DP-1"
+        let lo = parse_str_arr_field(b3, "leftOrder")
+        let ro = parse_str_arr_field(b3, "rightOrder")
+        assert lo.len() == 2u64 && lo[0u64] == "spcx"
+        assert ro.len() == 3u64 && ro[0u64] == "clock"
+    } else {
+        assert false
     }
 }

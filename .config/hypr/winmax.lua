@@ -62,7 +62,7 @@ end
 
 local POPOUT_TITLES = {
 	GitHub = true, EvoSync = true, Watch = true, Security = true, Network = true,
-	["Wi-Fi"] = true, Bluetooth = true, Displays = true,
+	["Wi-Fi"] = true, Bluetooth = true,
 	Audio = true, Volume = true, Battery = true, BTC = true, SPCX = true,
 	["Now Playing"] = true, Weather = true, Calendar = true,
 }

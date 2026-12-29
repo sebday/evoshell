@@ -1,8 +1,9 @@
 namespace overlays
 
-// ---- Step 4: Bounded Notification Toast Queue + 4-Output Wallpaper View ----
+// ---- Unified TUI-Styled Notification & OSD Toast Stack ----
 
 pub const NOTIF_MAX_VISIBLE: u64 = 4u64
+pub const TOAST_WIDTH: f32 = 380.0
 
 pub struct NotifToast {
     pub id: i64,
@@ -131,80 +132,126 @@ priv fn parse_notify_toast(line: str, now_ns: u64, default_ms: u64) -> Option<No
     })
 }
 
-priv fn hit_test_notif_y(q: NotifQueue, win_h: f32, y: f32) -> Option<i64> {
+priv fn notif_card_h(it: NotifToast) -> f32 {
+    if it.body.len() > 0u64 { 92.0 } else { 66.0 }
+}
+
+priv fn hit_test_notif_y_with_osd(q: NotifQueue, osd_visible: bool, win_h: f32, y: f32) -> Option<i64> {
     let n = q.items.len()
     if n == 0u64 { return .None }
-    // Cards are stacked with justify: .End inside the toast window.
+    // Cards are stacked with justify: .End inside the unified toast window; OSD sits at the bottom.
     let total_h: f32 = 0.0
     for i in 0u64..n {
-        total_h += if q.items[i].body.len() > 0u64 { 92.0 } else { 66.0 }
-        if i + 1u64 < n { total_h += theme.CARD_GAP }
+        total_h += notif_card_h(q.items[i])
+        if i + 1u64 < n || osd_visible { total_h += theme.CARD_GAP }
     }
+    if osd_visible { total_h += OSD_CARD_H }
     let cur_y: f32 = if win_h > total_h { win_h - total_h } else { 0.0 }
+    if y < cur_y { return .None }
     for i in 0u64..n {
-        let ch: f32 = if q.items[i].body.len() > 0u64 { 92.0 } else { 66.0 }
+        let ch = notif_card_h(q.items[i])
         if y >= cur_y && y <= cur_y + ch {
             return .Some(q.items[i].id)
         }
         cur_y += ch + theme.CARD_GAP
     }
+    if osd_visible && y >= cur_y {
+        return .None
+    }
     .Some(q.items[n - 1u64].id)
 }
 
-// ---- Notification Stack View ----
+priv fn hit_test_notif_y(q: NotifQueue, win_h: f32, y: f32) -> Option<i64> {
+    hit_test_notif_y_with_osd(q, false, win_h, y)
+}
+
+// ---- Unified TUI-Styled Toast Stack View ----
 
 priv fn notif_window_size(q: NotifQueue) -> (f32, f32) {
     let n = q.items.len()
-    if n == 0u64 { return (400.0, 72.0) }
+    if n == 0u64 { return (TOAST_WIDTH, OSD_CARD_H + theme.SPACE_XS) }
     let h: f32 = 0.0
     for i in 0u64..n {
-        h += if q.items[i].body.len() > 0u64 { 92.0 } else { 66.0 }
+        h += notif_card_h(q.items[i])
         if i + 1u64 < n { h += theme.CARD_GAP }
     }
-    (400.0, h + theme.SPACE_XS)
+    (TOAST_WIDTH, h + theme.SPACE_XS)
+}
+
+priv fn unified_toast_window_size(s: OverlayUiState) -> (f32, f32) {
+    let n = s.notifs.items.len()
+    let has_osd = s.ctrl.osd_visible
+    if n == 0u64 && !has_osd {
+        return (TOAST_WIDTH, OSD_CARD_H + theme.SPACE_XS)
+    }
+    let h: f32 = 0.0
+    for i in 0u64..n {
+        h += notif_card_h(s.notifs.items[i])
+        if i + 1u64 < n || has_osd { h += theme.CARD_GAP }
+    }
+    if has_osd { h += OSD_CARD_H }
+    (TOAST_WIDTH, h + theme.SPACE_XS)
+}
+
+priv fn draw_notif_card(it: NotifToast, i: u64, p: theme.Palette, mut v: ui.View<Msg>) {
+    let nid = it.id
+    let hue = if it.urgency >= 2 {
+        theme.tone_color(p, theme.Tone.Urgent)
+    } else if it.urgency == 0 {
+        theme.tone_color(p, theme.Tone.Muted)
+    } else {
+        theme.tone_color(p, theme.Tone.Accent)
+    }
+    let title = if it.app.len() > 0u64 && it.app != "evoshell" {
+        theme.truncate_utf8(it.app, 20u64)
+    } else {
+        "Notice"
+    }
+    let right_meta = if it.urgency >= 2 { "urgent" } else { "" }
+
+    let outer_st = v.style(ui.Style {
+        pad: ui.Insets.xy(theme.SPACE_SM, theme.SPACE_XS),
+        radius: theme.RADIUS_MD,
+        bg: .Some(p.bg),
+        clip_children: true,
+    })
+
+    v.col("ntf_${i}_${nid}", ui.Box { style: outer_st, w: .Fill, h: .Hug }) { mut v =>
+        v.on_click(Msg.NotifClick { id: nid })
+        v.on_input({ move ev =>
+            match ev.kind {
+                .Down { button: ui.Button.Right, .. } => ui.Reply.Send(Msg.NotifRightClick { id: nid }),
+                _ => ui.Reply.Pass,
+            }
+        })
+        let fs = theme.open_fieldset_hue(mut v, "fs", theme.SPACE_XS, .Hug, hue, true, p)
+        v.row("nhd", ui.Box { w: .Fill, h: .Hug, gap: theme.SPACE_SM, align: .Center }) { mut v =>
+            v.row("nic", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0), align: .Center, justify: .Center }) { mut v =>
+                v.text("g", it.glyph, v.style(theme.icon_style(hue, theme.ICON_MD)))
+            }
+            v.text("sm", theme.truncate_utf8(it.summary, 30u64), v.style(theme.text_style(p.fg, theme.TYPE_UI, true)))
+        }
+        if it.body.len() > 0u64 {
+            v.row("nbw", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                pad: ui.Insets { left: 28.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true },
+            }) { mut v =>
+                v.text("bd", theme.truncate_utf8(it.body, 42u64), v.style(theme.muted_style(p, theme.TYPE_SUB)))
+            }
+        }
+        theme.close_fieldset_tui(mut v, move fs, "", title, right_meta, hue, true, p)
+    }
 }
 
 priv fn draw_notifications(s: OverlayUiState, mut v: ui.View<Msg>) {
     let p = s.pal
     v.col("ntf_stack", ui.Box { w: .Fill, h: .Fill, gap: theme.CARD_GAP, justify: .End }) { mut v =>
         for i in 0u64..s.notifs.items.len() {
-            let it = s.notifs.items[i]
-            let b_col = if it.urgency >= 2 { p.urgent } else if it.urgency == 0 { p.divider } else { p.accent }
-            let base_card = theme.overlay_card_style(p, b_col)
-            let card_st = v.style(ui.Style {
-                pad: base_card.pad,
-                radius: base_card.radius,
-                bg: base_card.bg,
-                hover_bg: .Some(ui.Color.with_alpha(p.mantle, p.active_opacity)),
-                border_w: base_card.border_w,
-                border: base_card.border,
-                clip_children: base_card.clip_children,
-            })
-            let nid = it.id
-            v.row("ntf_${i}_${nid}", ui.Box { style: card_st, w: .Fill, h: .Hug, gap: theme.SPACE_MD, align: .Center }) { mut v =>
-                v.on_click(Msg.NotifClick { id: nid })
-                v.on_input({ move ev =>
-                    match ev.kind {
-                        .Down { button: ui.Button.Right, .. } => ui.Reply.Send(Msg.NotifRightClick { id: nid }),
-                        _ => ui.Reply.Pass,
-                    }
-                })
-                let ic_col = if it.urgency >= 2 { p.urgent } else { p.accent }
-                v.row("nic", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center }) { mut v =>
-                    v.text("g", it.glyph, v.style(theme.icon_style(ic_col, theme.ICON_XL)))
-                }
-                v.col("ntxt", ui.Box { w: .Fill, h: .Hug, gap: theme.SPACE_XS }) { mut v =>
-                    v.row("nhd", ui.Box { w: .Fill, h: .Hug, gap: theme.CARD_GAP, align: .Center, justify: .SpaceBetween }) { mut v =>
-                        v.text("sm", theme.truncate_utf8(it.summary, 26u64), v.style(theme.text_style(p.fg, theme.TYPE_TERM, true)))
-                        if it.app.len() > 0u64 && it.app != "evoshell" {
-                            v.text("ap", theme.truncate_utf8(it.app, 12u64), v.style(theme.muted_style(p, theme.TYPE_SUB)))
-                        }
-                    }
-                    if it.body.len() > 0u64 {
-                        v.text("bd", theme.truncate_utf8(it.body, 60u64), v.style(theme.muted_style(p, theme.TYPE_UI)))
-                    }
-                }
-            }
+            draw_notif_card(s.notifs.items[i], i, p, mut v)
+        }
+        if s.ctrl.osd_visible {
+            draw_osd_card(s, mut v)
         }
     }
 }

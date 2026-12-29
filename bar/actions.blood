@@ -120,9 +120,184 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { Feed } {
                 s.bar_rev = s.bar_rev.wrapping_add(1u64)
             }
         },
+        Msg.BarDragStart => {},
+        Msg.BarDragMove { dx, dy } => {
+            if !s.bar_dragging && (dx * dx + dy * dy) >= 256.0 {
+                s.bar_dragging = true
+                s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            }
+        },
+        Msg.BarDragEnd { dx, dy } => {
+            let moved = s.bar_dragging || (dx * dx + dy * dy) >= 256.0
+            let was_dragging = s.bar_dragging
+            s.bar_dragging = false
+            if moved {
+                if parse_cursor_pos(Feed.query_hypr_cursorpos()) is .Some((cx, cy)) {
+                    let rects = parse_monitor_rects(Feed.query_hypr_monitors())
+                    if resolve_bar_drop_target(rects, cx, cy) is .Some((next_out, next_pos)) {
+                        if next_out != s.bar_output || next_pos != s.bar_pos {
+                            let prev_out = s.bar_output.clone()
+                            s.bar_output = next_out.clone()
+                            s.bar_pos = next_pos.clone()
+                            Feed.save_bar_placement(s.paths.config_dir, next_out, next_pos, prev_out)
+                        }
+                    }
+                }
+            }
+            if was_dragging || moved {
+                s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            }
+        },
+        Msg.BarDragCancel => {
+            if s.bar_dragging {
+                s.bar_dragging = false
+                s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            }
+        },
+        Msg.BarItemDragStart { group, slug } => {
+            s.item_drag_group = group
+            s.item_drag_slug = slug.clone()
+            s.item_drag_moved = false
+            s.item_drag_origin = bar_visible_index(s, group, slug)
+        },
+        Msg.BarItemDragMove { group, slug, dx } => {
+            if s.item_drag_group != group || s.item_drag_slug != slug {
+                s.item_drag_group = group
+                s.item_drag_slug = slug.clone()
+                s.item_drag_moved = false
+                s.item_drag_origin = bar_visible_index(s, group, slug)
+            }
+            if !s.item_drag_moved && (dx >= 6.0 || dx <= -6.0) {
+                s.item_drag_moved = true
+                s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            }
+            if s.item_drag_moved {
+                let vis = visible_bar_group_slugs(s, group)
+                if vis.len() > 1u64 {
+                    let stride: f32 = if group == 1u8 {
+                        if s.window_mode { 36.0 } else { 38.0 }
+                    } else if group == 2u8 {
+                        96.0
+                    } else {
+                        80.0
+                    }
+                    let shifted = dx / stride
+                    let delta: i64 = if shifted >= 0.0 { (shifted + 0.5).to_i64() } else { (shifted - 0.5).to_i64() }
+                    let raw_t = s.item_drag_origin.to_i64() + delta
+                    let max_i = (vis.len() - 1u64).to_i64()
+                    let clamped: u64 = if raw_t < 0 { 0u64 } else if raw_t > max_i { max_i.to_u64() } else { raw_t.to_u64() }
+                    let reordered = if group == 1u8 {
+                        reorder_visible_slug(mut s.bar_order, vis, slug, clamped)
+                    } else if group == 2u8 {
+                        reorder_visible_slug(mut s.bar_left_order, vis, slug, clamped)
+                    } else if group == 3u8 {
+                        reorder_visible_slug(mut s.bar_right_order, vis, slug, clamped)
+                    } else {
+                        false
+                    }
+                    if reordered {
+                        s.bar_rev = s.bar_rev.wrapping_add(1u64)
+                    }
+                }
+            }
+        },
+        Msg.BarItemDragEnd { group, slug, dx } => {
+            let was_moved = s.item_drag_moved
+            let was_click = !was_moved && dx > -6.0 && dx < 6.0
+            s.item_drag_group = 0u8
+            s.item_drag_slug = ""
+            s.item_drag_moved = false
+            if was_moved {
+                Feed.save_bar_orders(s.paths.config_dir, s.bar_order, s.bar_left_order, s.bar_right_order)
+            } else if was_click {
+                activate_bar_item_click(mut s, group, slug)
+            }
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+        },
+        Msg.BarItemDragCancel => {
+            if s.item_drag_group != 0u8 || s.item_drag_moved {
+                s.item_drag_group = 0u8
+                s.item_drag_slug = ""
+                s.item_drag_moved = false
+                s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            }
+        },
         Msg.Quit => {
             s.quit = true
         },
+    }
+}
+
+priv fn visible_bar_group_slugs(s: State, group: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    if group == 1u8 {
+        for i in 0u64..s.bar_order.len() {
+            let slug = s.bar_order[i]
+            if is_bar_item_hidden(s.bar_hidden, slug) { continue }
+            if slug == "battery" && !s.battery.present { continue }
+            if slug == "wifi" && !s.wifi.has_device { continue }
+            out.push(slug.clone())
+        }
+    } else if group == 2u8 {
+        for i in 0u64..s.bar_left_order.len() {
+            let slug = s.bar_left_order[i]
+            if is_bar_item_hidden(s.bar_hidden, slug) { continue }
+            if slug == "btc" && s.btc.ok { out.push(slug.clone()) }
+            else if slug == "spcx" && s.spcx.ok { out.push(slug.clone()) }
+        }
+    } else if group == 3u8 {
+        for i in 0u64..s.bar_right_order.len() {
+            let slug = s.bar_right_order[i]
+            if is_bar_item_hidden(s.bar_hidden, slug) { continue }
+            if slug == "nowplaying" {
+                if !s.window_mode && s.now_playing.connected && s.now_playing.title.len() > 0u64 {
+                    out.push(slug.clone())
+                }
+            } else if slug == "weather" || slug == "clock" {
+                out.push(slug.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn bar_visible_index(s: State, group: u8, slug: str) -> u64 {
+    let vis = visible_bar_group_slugs(s, group)
+    for i in 0u64..vis.len() {
+        if vis[i] == slug { return i }
+    }
+    0u64
+}
+
+priv fn activate_bar_item_click(mut s: State, _group: u8, slug: str) needs { Feed } {
+    if slug == "github" {
+        apply_msg(mut s, Msg.ToggleGithubTui)
+    } else if slug == "nowplaying" {
+        apply_msg(mut s, Msg.TogglePlayback)
+    } else if slug == "evosync" {
+        apply_msg(mut s, Msg.TogglePopout { id: .EvoSync })
+    } else if slug == "watch" {
+        apply_msg(mut s, Msg.TogglePopout { id: .Watch })
+    } else if slug == "secmon" {
+        apply_msg(mut s, Msg.TogglePopout { id: .Secmon })
+    } else if slug == "network" {
+        apply_msg(mut s, Msg.TogglePopout { id: .Network })
+    } else if slug == "wifi" {
+        apply_msg(mut s, Msg.TogglePopout { id: .Wifi })
+    } else if slug == "bluetooth" {
+        apply_msg(mut s, Msg.TogglePopout { id: .Bluetooth })
+    } else if slug == "audio" {
+        apply_msg(mut s, Msg.TogglePopout { id: .Audio })
+    } else if slug == "battery" {
+        apply_msg(mut s, Msg.TogglePopout { id: .Battery })
+    } else if slug == "btc" {
+        apply_msg(mut s, Msg.TogglePopout { id: .Btc })
+    } else if slug == "spcx" {
+        apply_msg(mut s, Msg.TogglePopout { id: .Spcx })
+    } else if slug == "weather" {
+        apply_msg(mut s, Msg.TogglePopout { id: .Weather })
+    } else if slug == "clock" {
+        apply_msg(mut s, Msg.TogglePopout { id: .Calendar })
     }
 }
 

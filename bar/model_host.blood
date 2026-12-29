@@ -66,4 +66,277 @@ pub fn first_connected_monitor(mons: Vec<MonitorItem>) -> str {
     ""
 }
 
+/// Parses Hyprland `j/cursorpos` JSON (`{"x": ..., "y": ...}`) into global logical coordinates.
+pub fn parse_cursor_pos(raw: str) -> Option<(i64, i64)> {
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return .None }
+    let d = try { std.json.Doc.parse(trimmed)? } catch { std.json.Bad { .. } => return .None }
+    let root = d.root()
+    if !root.is_object() { return .None }
+    let x_ok = !(root.get("x") is .None)
+    let y_ok = !(root.get("y") is .None)
+    if !x_ok || !y_ok { return .None }
+    .Some((j_i64(root, "x"), j_i64(root, "y")))
+}
+
+/// Maps a global cursor coordinate `(cx, cy)` onto the target monitor name and edge (`"top"` or `"bottom"`).
+pub fn resolve_bar_drop_target(rects: Vec<MonitorRect>, cx: i64, cy: i64) -> Option<(str, str)> {
+    if rects.len() == 0u64 { return .None }
+    let best_idx: u64 = 0u64
+    let best_d2: i64 = -1
+    for i in 0u64..rects.len() {
+        let m = rects[i]
+        if m.name.len() == 0u64 || m.w <= 0 || m.h <= 0 { continue }
+        let nx = if cx < m.x { m.x } else if cx >= m.x + m.w { m.x + m.w - 1 } else { cx }
+        let ny = if cy < m.y { m.y } else if cy >= m.y + m.h { m.y + m.h - 1 } else { cy }
+        let dx = cx - nx
+        let dy = cy - ny
+        let d2 = dx * dx + dy * dy
+        if best_d2 < 0 || d2 < best_d2 {
+            best_d2 = d2
+            best_idx = i
+        }
+    }
+    if best_d2 < 0 { return .None }
+    let picked = rects[best_idx]
+    let pos = if cy < picked.y + (picked.h / 2) { "top" } else { "bottom" }
+    .Some((picked.name.clone(), pos))
+}
+
+pub struct PlacementPatch {
+    pub output: str,
+    pub position: str,
+    pub prev_output: str,
+}
+
+/// Losslessly updates `bar` placement in `shell.json` (and moves `notifications` along when paired).
+pub fn merge_bar_placement_shell_json(existing_raw: str, patch: PlacementPatch) -> str {
+    let out = patch.output
+    let pos = patch.position
+    let prev_out = patch.prev_output
+    let eff_pos = if pos == "top" { "top" } else { "bottom" }
+    let doc_opt: Option<std.json.Doc> = if existing_raw.trim_view().len() > 0u64 {
+        try { .Some(std.json.Doc.parse(existing_raw.trim_view())?) } catch { std.json.Bad { .. } => .None }
+    } else {
+        .None
+    }
+
+    let cur_notif_out = ""
+    let cur_notif_align = "center"
+    if doc_opt is .Some(doc) {
+        let root = doc.root()
+        if root.is_object() {
+            if root.get("notifications") is .Some(n) && n.is_object() {
+                cur_notif_out = j_str(n, "output")
+                let al = j_str(n, "align")
+                if al == "left" || al == "center" || al == "right" { cur_notif_align = al }
+            }
+        }
+    }
+    let move_notifs = cur_notif_out.len() == 0u64 || (prev_out.len() > 0u64 && cur_notif_out == prev_out)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let wrote_bar = false
+    let wrote_notifs = false
+    if doc_opt is .Some(doc) {
+        let root = doc.root()
+        if root.is_object() {
+            let fields = root.fields()
+            while fields.next(root) is .Some(f) {
+                if f.key_eq("bar") {
+                    wrote_bar = true
+                    w.key("bar")
+                    w.begin_object()
+                    if f.value.is_object() {
+                        let bf = f.value.fields()
+                        while bf.next(f.value) is .Some(b) {
+                            let skip_np = move_notifs && b.key_eq("notificationPlacements")
+                            if !b.key_eq("output") && !b.key_eq("position") && !b.key_eq("placements") && !skip_np {
+                                let _ = try { w.field_raw(b.key_str(), b.value.encode())?; true } catch { std.json.Bad { .. } => false }
+                            }
+                        }
+                    }
+                    if out.len() > 0u64 { w.field_str("output", out) }
+                    w.field_str("position", eff_pos)
+                    if out.len() > 0u64 {
+                        w.key("placements")
+                        w.begin_array()
+                        w.begin_object()
+                        w.field_str("output", out)
+                        w.field_str("position", eff_pos)
+                        w.end_object()
+                        w.end_array()
+                    }
+                    if move_notifs && out.len() > 0u64 {
+                        w.key("notificationPlacements")
+                        w.begin_array()
+                        w.begin_object()
+                        w.field_str("output", out)
+                        w.field_str("position", eff_pos)
+                        w.field_str("align", cur_notif_align)
+                        w.end_object()
+                        w.end_array()
+                    }
+                    w.end_object()
+                } else if f.key_eq("notifications") && move_notifs {
+                    wrote_notifs = true
+                    w.key("notifications")
+                    w.begin_object()
+                    if f.value.is_object() {
+                        let nf = f.value.fields()
+                        while nf.next(f.value) is .Some(n) {
+                            if !n.key_eq("output") && !n.key_eq("position") && !n.key_eq("align") {
+                                let _ = try { w.field_raw(n.key_str(), n.value.encode())?; true } catch { std.json.Bad { .. } => false }
+                            }
+                        }
+                    }
+                    if out.len() > 0u64 { w.field_str("output", out) }
+                    w.field_str("position", eff_pos)
+                    w.field_str("align", cur_notif_align)
+                    w.end_object()
+                } else {
+                    let _ = try { w.field_raw(f.key_str(), f.value.encode())?; true } catch { std.json.Bad { .. } => false }
+                }
+            }
+        }
+    }
+    if !wrote_bar {
+        w.key("bar")
+        w.begin_object()
+        if out.len() > 0u64 { w.field_str("output", out) }
+        w.field_str("position", eff_pos)
+        if out.len() > 0u64 {
+            w.key("placements")
+            w.begin_array()
+            w.begin_object()
+            w.field_str("output", out)
+            w.field_str("position", eff_pos)
+            w.end_object()
+            w.end_array()
+        }
+        if move_notifs && out.len() > 0u64 {
+            w.key("notificationPlacements")
+            w.begin_array()
+            w.begin_object()
+            w.field_str("output", out)
+            w.field_str("position", eff_pos)
+            w.field_str("align", cur_notif_align)
+            w.end_object()
+            w.end_array()
+        }
+        w.end_object()
+    }
+    if move_notifs && !wrote_notifs {
+        w.key("notifications")
+        w.begin_object()
+        if out.len() > 0u64 { w.field_str("output", out) }
+        w.field_str("position", eff_pos)
+        w.field_str("align", cur_notif_align)
+        w.end_object()
+    }
+    w.end_object()
+    "${w.finish()}\n"
+}
+
+/// Moves `slug` to `target_vis_idx` within `visible_slugs`, mapping visible slots back into `order`.
+pub fn reorder_visible_slug(mut order: Vec<str>, visible_slugs: Vec<str>, slug: str, target_vis_idx: u64) -> bool {
+    if visible_slugs.len() < 2u64 { return false }
+    let cur_vis: i64 = -1
+    for i in 0u64..visible_slugs.len() {
+        if visible_slugs[i] == slug {
+            cur_vis = i.to_i64()
+            break
+        }
+    }
+    if cur_vis < 0 { return false }
+    let dst = if target_vis_idx >= visible_slugs.len() { visible_slugs.len() - 1u64 } else { target_vis_idx }
+    if cur_vis.to_u64() == dst { return false }
+
+    let next_vis: Vec<str> = []
+    for i in 0u64..visible_slugs.len() {
+        if i != cur_vis.to_u64() {
+            next_vis.push(visible_slugs[i].clone())
+        }
+    }
+    let final_vis: Vec<str> = []
+    let inserted = false
+    for i in 0u64..next_vis.len() {
+        if i == dst {
+            final_vis.push(slug.clone())
+            inserted = true
+        }
+        final_vis.push(next_vis[i].clone())
+    }
+    if !inserted {
+        final_vis.push(slug.clone())
+    }
+
+    let vis_set = Set.new<str>()
+    for i in 0u64..visible_slugs.len() {
+        let _ = vis_set.insert(visible_slugs[i].clone())
+    }
+    let vi: u64 = 0u64
+    let changed = false
+    for oi in 0u64..order.len() {
+        if vis_set.contains_str(order[oi]) && vi < final_vis.len() {
+            if order[oi] != final_vis[vi] {
+                order[oi] = final_vis[vi].clone()
+                changed = true
+            }
+            vi += 1u64
+        }
+    }
+    changed
+}
+
+/// Losslessly persists `bar.order`, `bar.leftOrder`, and `bar.rightOrder` into `shell.json`.
+pub fn merge_bar_orders_shell_json(existing_raw: str, center: Vec<str>, left: Vec<str>, right: Vec<str>) -> str {
+    let doc_opt: Option<std.json.Doc> = if existing_raw.trim_view().len() > 0u64 {
+        try { .Some(std.json.Doc.parse(existing_raw.trim_view())?) } catch { std.json.Bad { .. } => .None }
+    } else {
+        .None
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let wrote_bar = false
+    if doc_opt is .Some(doc) {
+        let root = doc.root()
+        if root.is_object() {
+            let fields = root.fields()
+            while fields.next(root) is .Some(f) {
+                if f.key_eq("bar") {
+                    wrote_bar = true
+                    w.key("bar")
+                    w.begin_object()
+                    if f.value.is_object() {
+                        let bf = f.value.fields()
+                        while bf.next(f.value) is .Some(b) {
+                            if !b.key_eq("order") && !b.key_eq("leftOrder") && !b.key_eq("rightOrder") {
+                                let _ = try { w.field_raw(b.key_str(), b.value.encode())?; true } catch { std.json.Bad { .. } => false }
+                            }
+                        }
+                    }
+                    w.field("order", center)
+                    w.field("leftOrder", left)
+                    w.field("rightOrder", right)
+                    w.end_object()
+                } else {
+                    let _ = try { w.field_raw(f.key_str(), f.value.encode())?; true } catch { std.json.Bad { .. } => false }
+                }
+            }
+        }
+    }
+    if !wrote_bar {
+        w.key("bar")
+        w.begin_object()
+        w.field("order", center)
+        w.field("leftOrder", left)
+        w.field("rightOrder", right)
+        w.end_object()
+    }
+    w.end_object()
+    "${w.finish()}\n"
+}
+
 // ---- Battery Model & Pure Sysfs Parser ----

@@ -153,36 +153,26 @@ pub fn main() -> u8 {
 
         let last_wp_rev: u64 = 0u64
 
-        let notif_win = ui.Window.headless(.Dark)
-        let notif_scene = ui.Scene.open<Msg>(512u64, 400.0, 120.0)
-        let notif_open = false
-        let notif_open_w: f32 = 0.0
-        let notif_open_h: f32 = 0.0
-        let notif_open_mon = ""
-        let notif_open_pos = ""
-        let notif_open_align = ""
-        let last_notif_rev: u64 = 0u64
+        let toast_win = ui.Window.headless(.Dark)
+        let toast_scene = ui.Scene.open<Msg>(512u64, TOAST_WIDTH, OSD_CARD_H + theme.SPACE_XS)
+        let toast_open = false
+        let toast_open_w: f32 = 0.0
+        let toast_open_h: f32 = 0.0
+        let toast_open_mon = ""
+        let toast_open_pos = ""
+        let toast_open_align = ""
+        let toast_open_ignores_mouse = false
+        let last_toast_rev: u64 = 0u64
         let notif_evs: Vec<ui.engine.HostEvent> = []
         let nk: u64 = 0u64
         while nk < 16u64 { notif_evs.push(ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }); nk += 1u64 }
-
-        let osd_win = ui.Window.headless(.Dark)
-        let osd_scene = ui.Scene.open<Msg>(256u64, 308.0, 68.0)
-        let osd_open = false
-        let osd_open_mon = ""
-        let osd_open_pos = ""
-        let osd_open_align = ""
-        let osd_open_w: f32 = 0.0
-        let osd_open_h: f32 = 0.0
-        let last_osd_rev: u64 = 0u64
 
         let poll_evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(16u64)
 
         defer {
             remove_polkit_prompt_file()
             cancel_polkit_if_active(mut s, home)
-            if notif_open && notif_win.is_open() { notif_win.close() }
-            if osd_open && osd_win.is_open() { osd_win.close() }
+            if toast_open && toast_win.is_open() { toast_win.close() }
             if wp_ok { WpHost.close() }
             let _ = try { std.sys.Signals.close(move sig_watcher)?; true } catch { std.sys.IoError { .. } => false }
             let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
@@ -194,7 +184,7 @@ pub fn main() -> u8 {
         while !s.quit {
             let now_ns = std.sys.Clock.now()
 
-            handle_ipc_clients(listen_fd, mut s, dirs, now_ns, osd_win, notif_win, osd_open_w, osd_open_h, notif_open_w, notif_open_h)
+            handle_ipc_clients(listen_fd, mut s, dirs, now_ns, toast_win, toast_open_w, toast_open_h)
 
             if s.ctrl.osd_visible && s.osd.deadline_ns > 0u64 && now_ns >= s.osd.deadline_ns {
                 let _ = s.ctrl.hide_osd()
@@ -218,105 +208,71 @@ pub fn main() -> u8 {
             }
 
             let zero_f: f32 = 0.0
-            let want_osd = s.ctrl.osd_visible
-            let osd_target_mon = if s.notif_output.len() > 0u64 { s.notif_output.clone() } else { s.mon_name.clone() }
-            let (ow, oh) = if want_osd { osd_window_size(s) } else { (zero_f, zero_f) }
-            let need_reopen_osd = want_osd && (!osd_open || osd_open_mon != osd_target_mon || osd_open_pos != s.notif_pos || osd_open_align != s.notif_align)
-            if !want_osd && osd_open {
-                if osd_win.is_open() { osd_win.close() }
-                osd_open = false
-                osd_open_w = 0.0
-                osd_open_h = 0.0
-            } else if need_reopen_osd {
-                if osd_open && osd_win.is_open() { osd_win.close() }
-                let out_idx = sys.wl_output_index(osd_target_mon)
-                osd_win = open_placed_overlay(ow, oh, 42, 16, s.notif_pos, s.notif_align, "evo-osd", true, out_idx)
-                osd_scene = ui.Scene.open<Msg>(256u64, ow, oh)
-                osd_open = osd_win.is_open()
-                osd_open_mon = osd_target_mon
-                osd_open_pos = s.notif_pos.clone()
-                osd_open_align = s.notif_align.clone()
-                osd_open_w = ow
-                osd_open_h = oh
-                last_osd_rev = 0u64
-            } else if want_osd && osd_open && (ow != osd_open_w || oh != osd_open_h) {
-                osd_win.set_logical_size(ow.to_u32(), oh.to_u32())
-                osd_scene = ui.Scene.open<Msg>(256u64, ow, oh)
-                osd_open_w = ow
-                osd_open_h = oh
-                last_osd_rev = 0u64
+            let want_toast = !s.ctrl.locked && (s.notifs.items.len() > 0u64 || s.ctrl.osd_visible)
+            let want_ignores_mouse = s.notifs.items.len() == 0u64
+            let target_mon = if s.notif_output.len() > 0u64 { s.notif_output.clone() } else { s.mon_name.clone() }
+            let (tw, th) = if want_toast { unified_toast_window_size(s) } else { (zero_f, zero_f) }
+            let need_reopen_toast = want_toast && (!toast_open || toast_open_mon != target_mon || toast_open_pos != s.notif_pos || toast_open_align != s.notif_align || toast_open_ignores_mouse != want_ignores_mouse)
+            if !want_toast && toast_open {
+                if toast_win.is_open() { toast_win.close() }
+                toast_open = false
+                toast_open_w = 0.0
+                toast_open_h = 0.0
+            } else if need_reopen_toast {
+                if toast_open && toast_win.is_open() { toast_win.close() }
+                let t_out = sys.wl_output_index(target_mon)
+                toast_win = open_placed_overlay(tw, th, 42, 16, s.notif_pos, s.notif_align, "evo-notifications", want_ignores_mouse, t_out)
+                toast_scene = ui.Scene.open<Msg>(512u64, tw, th)
+                toast_open = toast_win.is_open()
+                toast_open_w = tw
+                toast_open_h = th
+                toast_open_mon = target_mon
+                toast_open_pos = s.notif_pos.clone()
+                toast_open_align = s.notif_align.clone()
+                toast_open_ignores_mouse = want_ignores_mouse
+                last_toast_rev = 0u64
+            } else if want_toast && toast_open && (tw != toast_open_w || th != toast_open_h) {
+                toast_win.set_logical_size(tw.to_u32(), th.to_u32())
+                toast_scene = ui.Scene.open<Msg>(512u64, tw, th)
+                toast_open_w = tw
+                toast_open_h = th
+                last_toast_rev = 0u64
             }
-
-            if osd_open && osd_win.is_open() {
-                if last_osd_rev != s.osd_rev {
-                    last_osd_rev = s.osd_rev
-                    osd_scene.invalidate()
+            if toast_open && toast_win.is_open() {
+                let cur_rev = s.notifs.rev.wrapping_add(s.osd_rev.wrapping_mul(1000003u64)).wrapping_add(1u64)
+                if last_toast_rev != cur_rev {
+                    last_toast_rev = cur_rev
+                    toast_scene.invalidate()
                 }
-                let osd_k = osd_scene.step_host_with(s, mut osd_win, draw_osd)
-                if !(osd_k is ui.engine.FrameKind.Idle) {
-                    let _ = ui.Window.present(mut osd_win, mut osd_scene, osd_k, false)
+                let tk_f = toast_scene.step_host_with(s, mut toast_win, draw_notifications)
+                if !(tk_f is ui.engine.FrameKind.Idle) {
+                    let _ = ui.Window.present(mut toast_win, mut toast_scene, tk_f, false)
                 }
-            }
-
-            let want_notif = s.notifs.items.len() > 0u64 && !s.ctrl.locked
-            let (nw, nh) = if want_notif { notif_window_size(s.notifs) } else { (zero_f, zero_f) }
-            let need_reopen_notif = want_notif && (!notif_open || notif_open_mon != s.notif_output || notif_open_pos != s.notif_pos || notif_open_align != s.notif_align)
-            if !want_notif && notif_open {
-                if notif_win.is_open() { notif_win.close() }
-                notif_open = false
-                notif_open_w = 0.0
-                notif_open_h = 0.0
-            } else if need_reopen_notif {
-                if notif_open && notif_win.is_open() { notif_win.close() }
-                let n_out = sys.wl_output_index(s.notif_output)
-                notif_win = open_placed_overlay(nw, nh, 42, 16, s.notif_pos, s.notif_align, "evo-notifications", false, n_out)
-                notif_scene = ui.Scene.open<Msg>(512u64, nw, nh)
-                notif_open = notif_win.is_open()
-                notif_open_w = nw
-                notif_open_h = nh
-                notif_open_mon = s.notif_output.clone()
-                notif_open_pos = s.notif_pos.clone()
-                notif_open_align = s.notif_align.clone()
-                last_notif_rev = 0u64
-            } else if want_notif && notif_open && (nw != notif_open_w || nh != notif_open_h) {
-                notif_win.set_logical_size(nw.to_u32(), nh.to_u32())
-                notif_scene = ui.Scene.open<Msg>(512u64, nw, nh)
-                notif_open_w = nw
-                notif_open_h = nh
-                last_notif_rev = 0u64
-            }
-            if notif_open && notif_win.is_open() {
-                if last_notif_rev != s.notifs.rev {
-                    last_notif_rev = s.notifs.rev
-                    notif_scene.invalidate()
-                }
-                let nk_f = notif_scene.step_host_with(s, mut notif_win, draw_notifications)
-                if !(nk_f is ui.engine.FrameKind.Idle) {
-                    let _ = ui.Window.present(mut notif_win, mut notif_scene, nk_f, false)
-                }
-                let nn = notif_win.poll(0u64, mut notif_evs)
-                for ni in 0u64..nn {
-                    let ev = notif_evs[ni]
-                    let _ = ui.engine.dispatch_host_event_with(ev, mut notif_scene, mut s, { st, mut v =>
-                        draw_notifications(st, mut v)
-                    }, { mut st, move msg, move cmds =>
-                        st.pending_msgs.push(move msg)
-                        move cmds
-                    })
-                    if ev.kind == ui.engine.EV_MENU && s.pending_msgs.len() == 0u64 {
-                        if hit_test_notif_y(s.notifs, notif_open_h, ev.b.to_f32()) is .Some(hid) {
-                            s.pending_msgs.push(Msg.NotifRightClick { id: hid })
+                if !toast_open_ignores_mouse {
+                    let nn = toast_win.poll(0u64, mut notif_evs)
+                    for ni in 0u64..nn {
+                        let ev = notif_evs[ni]
+                        let _ = ui.engine.dispatch_host_event_with(ev, mut toast_scene, mut s, { st, mut v =>
+                            draw_notifications(st, mut v)
+                        }, { mut st, move msg, move cmds =>
+                            st.pending_msgs.push(move msg)
+                            move cmds
+                        })
+                        if ev.kind == ui.engine.EV_MENU && s.pending_msgs.len() == 0u64 {
+                            if hit_test_notif_y_with_osd(s.notifs, s.ctrl.osd_visible, toast_open_h, ev.b.to_f32()) is .Some(hid) {
+                                s.pending_msgs.push(Msg.NotifRightClick { id: hid })
+                            }
+                        }
+                        let qm = move s.pending_msgs
+                        s.pending_msgs = []
+                        for m in qm {
+                            apply_notif_msg(mut s, m)
                         }
                     }
-                    let qm = move s.pending_msgs
-                    s.pending_msgs = []
-                    for m in qm {
-                        apply_notif_msg(mut s, m)
-                    }
                 }
             }
 
-            let wait_ms = compute_idle_wait_ms(now_ns, osd_open, s.osd.deadline_ns, notif_open, s.notifs)
+            let wait_ms = compute_idle_wait_ms(now_ns, toast_open && s.ctrl.osd_visible, s.osd.deadline_ns, toast_open && s.notifs.items.len() > 0u64, s.notifs)
             poll_evs.clear()
             let _ = try { std.sys.Poll.wait(mut poller, mut poll_evs, .Some(wait_ms * 1_000_000u64))? } catch { std.sys.IoError { .. } => 0u64 }
             for pi in 0u64..poll_evs.len() {

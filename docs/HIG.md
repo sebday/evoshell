@@ -24,7 +24,7 @@ Design system, interaction contracts, and automated enforcement rules for EvoShe
 | **Top/bottom status bar** (`evobar`) | Always-on layer-shell (`evobar.service`) | `pkg/ui` + `theme/` (`BAR_HEIGHT` = 30px / 42px Windows mode) |
 | **System overlays** (`evodesk`) | OSD, Notifications, Wallpaper (non-interactive daemon + bridges) | `pkg/ui` layer-shell + `theme/` |
 | **Runner / Themes / Wallpapers / Clipboard / Emoji / Looks** (`evorun`) | `Super+R`, `Super+Home`, `Super+V` (`Tab` cycles all 6) | Centered floating Ghostty TUI (`76×20`, `792×440px`) + Kitty graphics preview |
-| **Bar popout panels** (`evopanel`) | Clicking bar tray pills (`EvoSync`, `Watch`, `Network`, `Wi-Fi`, `Bluetooth`, `Displays`, `Volume`, `Battery`, `BTC`, `SPCX`, `Weather`, `Calendar`, `GitHub`) | Floating Ghostty TUI — **40 cols** (`432px`), height fitted to content via native Hyprland IPC (`sys/hypr.blood`) |
+| **Bar popout panels** (`evopanel`) | Clicking bar tray pills (`EvoSync`, `Watch`, `Network`, `Wi-Fi`, `Bluetooth`, `Volume`, `Battery`, `BTC`, `SPCX`, `Weather`, `Calendar`, `GitHub`) | Floating Ghostty TUI — **40 cols** (`432px`), height fitted to content via native Hyprland IPC (`sys/hypr.blood`) |
 | **Security panel** (`evopanel secmon`) | Clicking Secmon pill | Floating Ghostty TUI — **50 cols** (`532px`) for multi-host finding lines |
 | **System dialogs** (`evopanel polkit`, `evopanel power`) | `pkexec` via `evo-polkit-bridge`, `Super+Escape` Power | Centered, pinned floating Ghostty TUI (`40×8` Polkit, `32×7` Power) |
 | **Full-screen TUI apps** (`evodash`, `evoplayer`, `evotop`) | `Super+Alt+W`, `Super+Alt+P`, `Super+Alt+T` | Tiled/workspace Ghostty TUI + `evotui/` |

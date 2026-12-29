@@ -1,6 +1,6 @@
 namespace evopanel
 
-// ---- System Views (`wifi`, `bluetooth`, `display`, `battery`) ----
+// ---- System Views (`wifi`, `bluetooth`, `battery`) ----
 // Exclusively owned by Stage 2 worker `panel-system`.
 
 priv fn draw_empty_body(mut v: tui.View<Msg>, s: PanelState, fallback_msg: str) {
@@ -332,198 +332,7 @@ priv fn draw_bluetooth_panel(s: PanelState, mut v: tui.View<Msg>) {
     }
 }
 
-// ---- 4. Displays View (`¹Bar` + `²Notifications` with per-monitor Top/Bottom) ----
-
-/// Computes the content-fitted terminal row count for the Displays popout panel.
-pub fn display_desired_rows(s: PanelState) -> u16 {
-    let n = if s.sections.len() > 0u64 { s.sections[0u64].rows.len() } else { 0u64 }
-    let each_h = if n == 0u64 { 3u64 } else { n + 2u64 }
-    let want = each_h * 2u64
-    if want < 6u64 {
-        6u16
-    } else if want > 22u64 {
-        22u16
-    } else {
-        want.to_u16()
-    }
-}
-
-priv fn draw_edge_chip(mut v: tui.View<Msg>, key: str, label: str, active: bool, hue: ui.tokens.PackedColor, action_id: str, pal: evotui.TuiPalette) {
-    let txt = " ${label} "
-    let w = std.text.str_width(txt).to_u16()
-    let bg = if active { chip_hover_bg(pal, hue) } else { chip_bg(pal, pal.muted) }
-    let fg = if active { hue } else { evotui.muted_text(pal) }
-    v.box_keyed(key, tui.Box {
-        background: bg,
-        hover_background: chip_hover_bg(pal, hue),
-        width: .Fixed { cells: w },
-        height: .Fixed { cells: 1u16 },
-    }) { mut v =>
-        v.on_click(Msg.RunAction { id: action_id.clone() })
-        v.text(txt, tui.TextOptions { foreground: fg, background: ui.tokens.PackedColor.default(), width: .Fixed { cells: w }, bold: active })
-    }
-}
-
-priv fn draw_display_target_row(
-    mut v: tui.View<Msg>,
-    flat_idx: u64,
-    item: RowItem,
-    s: PanelState,
-    inner_w: u16,
-    is_bar: bool,
-    active_out: str,
-    active_pos: str,
-) {
-    let pal = s.pal
-    let muted = evotui.muted_text(pal)
-    let accent = if is_bar { pal.green } else { pal.cyan }
-    let is_sel = flat_idx == s.selected
-    let row_bg = if is_sel { pal.selection_bg } else { pal.bg }
-    let hbg = if is_sel { row_bg } else { evotui.hover_bg(pal) }
-    let cell_bg = ui.tokens.PackedColor.default()
-
-    let info = decode_display_row_key(item.key)
-    let mon = if info.name.len() > 0u64 { info.name.clone() } else { item.label.clone() }
-    let is_here = active_out == mon
-    let is_top = is_here && active_pos == "top"
-    let is_bot = is_here && active_pos != "top"
-    let mode_txt = if info.width > 0 && info.height > 0 { "${info.width}×${info.height}" } else { "" }
-
-    let iw = inner_w.to_u64()
-    let ico_w = std.text.str_width(item.icon) + 1u64
-    let chips_w: u64 = 14u64
-    let show_mode = mode_txt.len() > 0u64 && iw >= ico_w + std.text.str_width(mon) + std.text.str_width(mode_txt) + chips_w + 4u64
-    let mode_w: u64 = if show_mode { std.text.str_width(mode_txt) + 2u64 } else { 0u64 }
-    let name_cap: u64 = if iw > ico_w + chips_w + mode_w + 2u64 { iw - ico_w - chips_w - mode_w - 1u64 } else { 6u64 }
-    let name_s = evotui.truncate_width(mon, name_cap)
-    let ico_col = if info.disabled { muted } else if is_here { accent } else { pal.muted }
-    let name_col = if info.disabled { muted } else if is_here { accent } else { pal.fg }
-    let pfx = if is_bar { "disp-bar-set:" } else { "disp-notif-set:" }
-    let ktag = if is_bar { "b" } else { "n" }
-
-    v.row_keyed("row_${flat_idx}", tui.Box {
-        background: row_bg,
-        hover_background: hbg,
-        padding: tui.Insets.x(1u8),
-        width: .Fill,
-        height: .Fixed { cells: 1u16 },
-        justify: .SpaceBetween,
-        gap: 1u8,
-    }) { mut v =>
-        v.on_hover(Msg.Hover { idx: flat_idx })
-        v.on_click(Msg.Select { idx: flat_idx })
-        v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
-            v.span("${item.icon} ", tui.Style { foreground: ico_col, background: cell_bg, bold: is_here })
-            v.span(name_s, tui.Style { foreground: name_col, background: cell_bg, bold: is_sel || is_here })
-            if show_mode {
-                v.span("  ${mode_txt}", tui.Style { foreground: muted, background: cell_bg })
-            }
-        }
-        v.row(tui.Box { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 }, gap: 1u8 }) { mut v =>
-            draw_edge_chip(mut v, "${ktag}_t_${flat_idx}", "Top", is_top, accent, "${pfx}${mon}|top", pal)
-            draw_edge_chip(mut v, "${ktag}_b_${flat_idx}", "Bottom", is_bot, accent, "${pfx}${mon}|bottom", pal)
-        }
-    }
-}
-
-priv fn draw_display_panel(s: PanelState, mut v: tui.View<Msg>) {
-    let cols = v.width()
-    let rows = v.height()
-    let pal = s.pal
-    let bar_out = s.extra_str_a.clone()
-    let bar_pos = if s.extra_str_b == "top" { "top" } else { "bottom" }
-    let np_parts = split_pipe(s.extra_str_c)
-    let notif_out = if np_parts.len() > 0u64 && np_parts[0].len() > 0u64 { np_parts[0].clone() } else { bar_out.clone() }
-    let notif_pos = if np_parts.len() > 1u64 && np_parts[1] == "top" { "top" } else { "bottom" }
-
-    let bar_n = if s.sections.len() > 0u64 { s.sections[0u64].rows.len() } else { 0u64 }
-    let notif_n = if s.sections.len() > 1u64 { s.sections[1u64].rows.len() } else { 0u64 }
-    let each_inner_h: u64 = if rows >= 6u16 { ((rows / 2u16) - 2u16).to_u64() } else { 1u64 }
-    let bar_scroll = bar_n > each_inner_h
-    let notif_scroll = notif_n > each_inner_h
-    let bar_w: u16 = if bar_scroll {
-        if cols > 5u16 { cols - 5u16 } else { 20u16 }
-    } else {
-        if cols > 4u16 { cols - 4u16 } else { 20u16 }
-    }
-    let notif_w: u16 = if notif_scroll {
-        if cols > 5u16 { cols - 5u16 } else { 20u16 }
-    } else {
-        if cols > 4u16 { cols - 4u16 } else { 20u16 }
-    }
-
-    v.col_keyed("panel_root", tui.Box {
-        background: pal.bg,
-        width: .Fill,
-        height: .Fill,
-    }) { mut v =>
-        let hdr_focused = s.focused_section == 0u8
-        v.col_keyed("panel_header", tui.Box {
-            background: pal.bg,
-            border: .Rounded,
-            border_color: evotui.border_color(pal, pal.green, hdr_focused),
-            padding: tui.Insets.zero(),
-            width: .Fill,
-            height: .FillWeight { weight: 1u8 },
-        }) { mut v =>
-            if bar_n == 0u64 {
-                draw_empty_body(mut v, s, "No Hyprland outputs reported")
-            } else {
-                v.scroll("panel_bar_scroll", tui.Scroll {
-                    background: pal.bg,
-                    offset_y: if s.focused_section == 0u8 { s.scroll } else { 0u32 },
-                    width: .Fill,
-                    height: .Fill,
-                    scrollbar: bar_scroll,
-                }) { mut v =>
-                    v.col_keyed("panel_bar_rows", tui.Box {
-                        background: pal.bg,
-                        width: .Fill,
-                        height: .Hug,
-                    }) { mut v =>
-                        for i in 0u64..bar_n {
-                            draw_display_target_row(mut v, i, s.sections[0u64].rows[i], s, bar_w, true, bar_out.clone(), bar_pos.clone())
-                        }
-                    }
-                }
-            }
-        }
-
-        let body_focused = s.focused_section == 1u8
-        v.col_keyed("panel_body", tui.Box {
-            background: pal.bg,
-            border: .Rounded,
-            border_color: evotui.border_color(pal, pal.cyan, body_focused),
-            padding: tui.Insets.zero(),
-            width: .Fill,
-            height: .FillWeight { weight: 1u8 },
-        }) { mut v =>
-            if notif_n == 0u64 {
-                draw_empty_body(mut v, s, "No Hyprland outputs reported")
-            } else {
-                v.scroll("panel_notif_scroll", tui.Scroll {
-                    background: pal.bg,
-                    offset_y: if s.focused_section == 1u8 { s.scroll } else { 0u32 },
-                    width: .Fill,
-                    height: .Fill,
-                    scrollbar: notif_scroll,
-                }) { mut v =>
-                    v.col_keyed("panel_notif_rows", tui.Box {
-                        background: pal.bg,
-                        width: .Fill,
-                        height: .Hug,
-                    }) { mut v =>
-                        for i in 0u64..notif_n {
-                            draw_display_target_row(mut v, bar_n + i, s.sections[1u64].rows[i], s, notif_w, false, notif_out.clone(), notif_pos.clone())
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-// ---- 5. Battery View (`¹Battery` with Charge Meter + KPIs + `²Power Profile`) ----
+// ---- 4. Battery View (`¹Battery` with Charge Meter + KPIs + `²Power Profile`) ----
 
 priv fn draw_profile_row(mut v: tui.View<Msg>, flat_idx: u64, item: RowItem, s: PanelState, scroll_w: u16) {
     let pal = s.pal
@@ -671,8 +480,6 @@ pub fn draw_system_panel(s: PanelState, mut v: tui.View<Msg>) {
         draw_wifi_panel(s, mut v)
     } else if s.panel == PanelKind.Bluetooth {
         draw_bluetooth_panel(s, mut v)
-    } else if s.panel == PanelKind.Display {
-        draw_display_panel(s, mut v)
     } else if s.panel == PanelKind.Battery {
         draw_battery_panel(s, mut v)
     } else {
@@ -687,13 +494,6 @@ pub fn paint_system_fieldsets(
     s: PanelState,
 ) {
     let pal = s.pal
-    if s.panel == PanelKind.Display {
-        let hdr_focused = s.focused_section == 0u8
-        let body_focused = s.focused_section == 1u8
-        paint_section_fieldset(decl, laid, mut grid, "panel_header", 1u64, "Bar", "", pal.green, hdr_focused, pal)
-        paint_section_fieldset(decl, laid, mut grid, "panel_body", 2u64, "Notifications", "", pal.cyan, body_focused, pal)
-        return
-    }
     let hdr_hue = if s.panel == PanelKind.Battery {
         tone_color(pal, s.accent_hint)
     } else {
@@ -725,8 +525,6 @@ pub fn paint_system_fieldsets(
         "Networks"
     } else if s.panel == PanelKind.Bluetooth {
         "Devices"
-    } else if s.panel == PanelKind.Display {
-        "Outputs"
     } else if s.panel == PanelKind.Battery {
         "Power Profile"
     } else {
