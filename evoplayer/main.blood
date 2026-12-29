@@ -19,21 +19,12 @@ pub fn run_tui() -> u8 needs {
         std.sys.Process.ignore_sigpipe()
         let socket_path = load_socket_path()
         let home = std.sys.Env.var("HOME") ?? ""
+        let xdg_cache = std.sys.Env.var("XDG_CACHE_HOME") ?? "${home}/.cache"
         let mut_state = blank_model(socket_path)
         mut_state.home = home.clone()
+        mut_state.cache_dir = xdg_cache
         mut_state.pal = evotui.load_live_palette(home)
         mut_state.kitty = want_kitty()
-
-        let boot = call_daemon(mut_state.socket, "state.get", std.json.Value.Null)
-        if boot.ok {
-            apply_state(mut mut_state, boot.data)
-            sync_track_waveform(mut mut_state)
-        } else {
-            mut_state.error = boot.error.clone()
-        }
-        refresh_counts(mut mut_state)
-        load_view(mut mut_state)
-        warm_visible_art(mut mut_state)
 
         let config = tui.RunConfig {
             alt_screen: true,
@@ -63,6 +54,29 @@ pub fn run_tui() -> u8 needs {
         rt.note_host_size(ws)
         sync_layout_metrics(mut mut_state, cols, rows)
 
+        // Instant first paint on the open TTY before daemon RPCs / art warming.
+        let _ = rt.render_with_canvas(
+            h.now(),
+            { mut v => draw_tui(mut_state, mut v) },
+            { decl, laid, mut grid => paint_all_canvases(decl, laid, mut grid, mut_state) },
+        )
+        let _ = h.apply(mut rt.modes)
+        let _ = rt.flush(mut h)
+
+        let last_wave_sub_w: u64 = match keyed_node_rect(rt.view.decl, rt.laid, "wave_canvas") {
+            .Some(area) => area.w.to_u64() * 2u64,
+            .None => 0u64,
+        }
+
+        let boot = call_daemon(mut_state.socket, "state.get", std.json.Value.Null)
+        if boot.ok {
+            apply_state(mut mut_state, boot.data)
+            sync_track_waveform(mut mut_state)
+        } else {
+            mut_state.error = boot.error.clone()
+        }
+        load_view(mut mut_state)
+
         let wake = terminal.WakeChannel.open()
         defer terminal.WakeChannel.close(move wake)
         let theme_watcher = evotui.ThemeWatcher.open(home)
@@ -79,6 +93,7 @@ pub fn run_tui() -> u8 needs {
         let last_reconnect_ns = now0
         let next_theme_ns = now0 + THEME_POLL_NS
         let next_job_ns = now0 + 500_000_000u64
+        let counts_pending = true
         let quit = false
         let need_render = true
 
@@ -110,12 +125,18 @@ pub fn run_tui() -> u8 needs {
                 }
                 sync_layout_metrics(mut mut_state, rt.cols, rt.rows)
                 warm_visible_art(mut mut_state)
+                if last_wave_sub_w > 0u64 {
+                    ensure_wave_profile(mut mut_state, last_wave_sub_w)
+                }
                 let now_draw = h.now()
                 let _ = rt.render_with_canvas(
                     now_draw,
                     { mut v => draw_tui(mut_state, mut v) },
                     { decl, laid, mut grid => paint_all_canvases(decl, laid, mut grid, mut_state) },
                 )
+                if keyed_node_rect(rt.view.decl, rt.laid, "wave_canvas") is .Some(warea) {
+                    last_wave_sub_w = warea.w.to_u64() * 2u64
+                }
                 let _ = h.apply(mut rt.modes)
                 if !rt.flush(mut h) {
                     break
@@ -127,6 +148,11 @@ pub fn run_tui() -> u8 needs {
                 }
                 place_visible_art(mut mut_state, rt, mut h)
                 need_render = false
+                if counts_pending {
+                    counts_pending = false
+                    refresh_counts(mut mut_state)
+                    need_render = true
+                }
             }
 
             let now_wait = h.now()

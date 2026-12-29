@@ -231,6 +231,8 @@ pub fn serve(p: evotop_paths.Paths, config: evotop_config.AppConfig) -> u8 needs
     }
     let cmd_queues = std.sync.Mutex.new(move init_queues)
     let stop_flag = std.sync.Atomic.new(false)
+    let has_subs_flag = std.sync.Atomic.new(false)
+    let prev_has_subs = false
     let srv = Server.new(config)
     let conns = ConnPool.new()
 
@@ -240,7 +242,7 @@ pub fn serve(p: evotop_paths.Paths, config: evotop_config.AppConfig) -> u8 needs
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for wi in 0u64..config.hosts.len() {
             let t = fork {
-                evotop_collector.run_worker_from_boot(boot_ch, cmd_queues, stop_flag, evt_ch, wake_sig)
+                evotop_collector.run_worker_from_boot(boot_ch, cmd_queues, stop_flag, has_subs_flag, evt_ch, wake_sig)
             }
             workers.push_linear(move t)
         }
@@ -278,6 +280,13 @@ pub fn serve(p: evotop_paths.Paths, config: evotop_config.AppConfig) -> u8 needs
                     let slot_idx = ev.token.raw - CLIENT_TOKEN_BASE
                     on_client(mut srv, mut conns, mut poll, slot_idx, ev.writable, ev.hangup, ev.error)
                 }
+            }
+
+            // Keep collector workers synced with whether any TUI subscriber is active
+            let cur_subs = conns.has_subscribers()
+            if cur_subs != prev_has_subs {
+                has_subs_flag.store(cur_subs, std.sync.Ordering.Release)
+                prev_has_subs = cur_subs
             }
 
             // Drain all collector events and broadcast to subscribers
@@ -325,6 +334,7 @@ pub fn serve(p: evotop_paths.Paths, config: evotop_config.AppConfig) -> u8 needs
     std.sys.Fs.close_quiet(move lock_fd)
     let _ = std.sync.Mutex.into_inner(move cmd_queues)
     let _ = std.sync.Atomic.into_inner(move stop_flag)
+    let _ = std.sync.Atomic.into_inner(move has_subs_flag)
     std.sync.Channel.release(move boot_ch)
     std.sync.Channel.release(move evt_ch)
     0u8

@@ -16,6 +16,15 @@ static void on_sig(int sig) {
     g_stop = 1;
 }
 
+static int setup_signalfd(void) {
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGINT);
+    sigaddset(&mask, SIGTERM);
+    if (sigprocmask(SIG_BLOCK, &mask, NULL) != 0) return -1;
+    return signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
+}
+
 /* ---- Wayland ext_data_control_source_v1 (selection ownership) ---- */
 
 static void on_source_send(void *data, struct ext_data_control_source_v1 *src, const char *mime, int32_t fd) {
@@ -105,12 +114,70 @@ static const struct ext_data_control_offer_v1_listener g_offer_listener = {
     .offer = on_offer_mime,
 };
 
+static void offer_destroy(ClipCtx *ctx, OfferState *os) {
+    if (!os) return;
+    if (ctx) {
+        if (os->prev) os->prev->next = os->next;
+        else if (ctx->offers_head == os) ctx->offers_head = os->next;
+        if (os->next) os->next->prev = os->prev;
+    }
+    os->prev = NULL;
+    os->next = NULL;
+    if (os->offer) {
+        ext_data_control_offer_v1_destroy(os->offer);
+        os->offer = NULL;
+    }
+    free(os);
+}
+
+static void offer_prune_older(ClipCtx *ctx, uint64_t seq) {
+    if (!ctx) return;
+    OfferState *cur = ctx->offers_head;
+    while (cur) {
+        OfferState *next = cur->next;
+        if (cur->seq < seq) {
+            offer_destroy(ctx, cur);
+        }
+        cur = next;
+    }
+}
+
+static void offer_destroy_all(ClipCtx *ctx) {
+    if (!ctx) return;
+    while (ctx->offers_head) {
+        offer_destroy(ctx, ctx->offers_head);
+    }
+}
+
 static void on_dev_data_offer(void *data, struct ext_data_control_device_v1 *dev, struct ext_data_control_offer_v1 *id) {
-    (void)data; (void)dev;
+    (void)dev;
+    ClipCtx *ctx = (ClipCtx *)data;
     if (!id) return;
     OfferState *os = calloc(1, sizeof(OfferState));
-    if (!os) return;
+    if (!os) {
+        ext_data_control_offer_v1_destroy(id);
+        return;
+    }
     os->offer = id;
+    if (ctx) {
+        os->seq = ++ctx->next_offer_seq;
+        os->next = ctx->offers_head;
+        if (ctx->offers_head) ctx->offers_head->prev = os;
+        ctx->offers_head = os;
+        /* Bound pending unmatched offers in case compositor drops orphaned offers */
+        size_t n = 0;
+        OfferState *tail = ctx->offers_head;
+        while (tail) {
+            n++;
+            if (n > 8) {
+                OfferState *drop = tail;
+                tail = tail->next;
+                offer_destroy(ctx, drop);
+                continue;
+            }
+            tail = tail->next;
+        }
+    }
     ext_data_control_offer_v1_add_listener(id, &g_offer_listener, os);
 }
 
@@ -189,9 +256,10 @@ static void on_dev_selection(void *data, struct ext_data_control_device_v1 *dev,
     ClipCtx *ctx = (ClipCtx *)data;
     if (!id) return;
     OfferState *os = ext_data_control_offer_v1_get_user_data(id);
+    uint64_t seq = os ? os->seq : 0;
     if (os && os->is_self) {
-        ext_data_control_offer_v1_destroy(id);
-        free(os);
+        offer_destroy(ctx, os);
+        if (seq > 0) offer_prune_older(ctx, seq);
         return;
     }
     if (ctx && os && !os->is_sensitive) {
@@ -212,16 +280,26 @@ static void on_dev_selection(void *data, struct ext_data_control_device_v1 *dev,
             free(bytes);
         }
     }
-    ext_data_control_offer_v1_destroy(id);
-    free(os);
+    if (os) {
+        offer_destroy(ctx, os);
+    } else {
+        ext_data_control_offer_v1_destroy(id);
+    }
+    if (seq > 0) offer_prune_older(ctx, seq);
 }
 
 static void on_dev_primary_selection(void *data, struct ext_data_control_device_v1 *dev, struct ext_data_control_offer_v1 *id) {
-    (void)data; (void)dev;
+    (void)dev;
+    ClipCtx *ctx = (ClipCtx *)data;
     if (!id) return;
     OfferState *os = ext_data_control_offer_v1_get_user_data(id);
-    ext_data_control_offer_v1_destroy(id);
-    free(os);
+    uint64_t seq = os ? os->seq : 0;
+    if (os) {
+        offer_destroy(ctx, os);
+    } else {
+        ext_data_control_offer_v1_destroy(id);
+    }
+    if (seq > 0) offer_prune_older(ctx, seq);
 }
 
 static void on_dev_finished(void *data, struct ext_data_control_device_v1 *dev) {
@@ -277,7 +355,8 @@ static bool read_exact_fd(int fd, uint8_t *dst, size_t len) {
     return true;
 }
 
-static void handle_client(ClipCtx *ctx, int cfd) {
+static void handle_client(ClipCtx *ctx, int *cfd_p) {
+    int cfd = *cfd_p;
     char header[512];
     size_t hlen = 0;
     while (hlen + 1 < sizeof(header)) {
@@ -321,15 +400,18 @@ static void handle_client(ClipCtx *ctx, int cfd) {
             (void)clip_write_all_fd(cfd, (const uint8_t *)err, strlen(err));
             return;
         }
-        uint64_t id = 0;
         if (blen > 0) {
             (void)set_wayland_selection(ctx, mime, buf, (size_t)blen);
-            id = clip_store_entry(ctx, mime, buf, (size_t)blen);
+        }
+        /* Unblock client immediately once Wayland selection is published, before disk persistence */
+        const char *ok = "OK\n";
+        (void)clip_write_all_fd(cfd, (const uint8_t *)ok, strlen(ok));
+        close(cfd);
+        *cfd_p = -1;
+        if (blen > 0) {
+            (void)clip_store_entry(ctx, mime, buf, (size_t)blen);
         }
         free(buf);
-        char resp[64];
-        int rn = snprintf(resp, sizeof(resp), "OK %llu\n", (unsigned long long)id);
-        (void)clip_write_all_fd(cfd, (const uint8_t *)resp, (size_t)rn);
         return;
     }
 
@@ -343,15 +425,17 @@ static void handle_client(ClipCtx *ctx, int cfd) {
                 uint8_t *bytes = clip_read_file_all(fpath, &len);
                 if (bytes && len > 0) {
                     (void)set_wayland_selection(ctx, ctx->entries[i].mime, bytes, len);
+                    free(bytes);
+                    const char *ok = "OK\n";
+                    (void)clip_write_all_fd(cfd, (const uint8_t *)ok, strlen(ok));
+                    close(cfd);
+                    *cfd_p = -1;
                     if (i > 0) {
                         ClipEntry found = ctx->entries[i];
                         memmove(&ctx->entries[1], &ctx->entries[0], i * sizeof(ClipEntry));
                         ctx->entries[0] = found;
                         clip_save_index(ctx);
                     }
-                    free(bytes);
-                    const char *ok = "OK\n";
-                    (void)clip_write_all_fd(cfd, (const uint8_t *)ok, strlen(ok));
                     return;
                 }
                 free(bytes);
@@ -476,10 +560,13 @@ static int open_listen_socket(const char *path) {
 }
 
 int main(void) {
-    signal(SIGINT, on_sig);
-    signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
     prctl(PR_SET_PDEATHSIG, SIGTERM);
+    int sig_fd = setup_signalfd();
+    if (sig_fd < 0) {
+        signal(SIGINT, on_sig);
+        signal(SIGTERM, on_sig);
+    }
 
     const char *home = getenv("HOME");
     if (!home || !home[0]) {
@@ -557,11 +644,21 @@ int main(void) {
             wl_display_cancel_read(ctx.dpy);
             break;
         }
-        struct pollfd pfds[2] = {
+        struct pollfd pfds[3] = {
             { .fd = wl_fd, .events = POLLIN },
             { .fd = ctx.sock_fd, .events = POLLIN },
+            { .fd = sig_fd, .events = POLLIN },
         };
-        int r = poll(pfds, 2, 500);
+        nfds_t nfds = sig_fd >= 0 ? 3 : 2;
+        int timeout_ms = sig_fd >= 0 ? -1 : 500;
+        int r = poll(pfds, nfds, timeout_ms);
+        if (sig_fd >= 0 && r > 0 && (pfds[2].revents & POLLIN)) {
+            struct signalfd_siginfo si;
+            (void)read(sig_fd, &si, sizeof(si));
+            wl_display_cancel_read(ctx.dpy);
+            g_stop = 1;
+            break;
+        }
         if (r > 0 && (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))) {
             wl_display_cancel_read(ctx.dpy);
             break;
@@ -577,13 +674,15 @@ int main(void) {
             for (;;) {
                 int cfd = accept4(ctx.sock_fd, NULL, NULL, SOCK_CLOEXEC);
                 if (cfd < 0) break;
-                handle_client(&ctx, cfd);
-                close(cfd);
+                handle_client(&ctx, &cfd);
+                if (cfd >= 0) close(cfd);
             }
         }
     }
 
 done:
+    if (sig_fd >= 0) close(sig_fd);
+    offer_destroy_all(&ctx);
     if (ctx.sock_fd >= 0) {
         close(ctx.sock_fd);
         unlink(ctx.sock_path);

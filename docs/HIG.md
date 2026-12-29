@@ -105,6 +105,7 @@ Use a 3-line vertical rhythm:
 
 ### Bar, Overlays, Controls & Motion
 - Use canonical GPU primitives (`theme.open_fieldset_hue`, `theme.close_fieldset_tui`, `theme.progress_bar`, `theme.bar_pill_style`, `theme.bar_tray_btn_style`, `theme.hypr_border_color`) and TUI primitives (`evotui.paint_top_notch`, `evotui.paint_right_notch`, `evotui.solid_bar`, `evotui.draw_meter_bar`).
+- Format inline TUI action buttons in lowercase square brackets (`[commit]`, `[push]`, `[check]`) on a tinted chip (`chip_bg` / `chip_hover_bg`) with bold semantic-hue text, and leave a 1-row vertical gap above section-footer action buttons below a list.
 - Keep `evobar` and `evodesk` notifications/OSD **100% opaque (`pal.bg`)** with 13pt `TYPE_TERM` typography. `evobar` uses a `2px` (`BORDER_FOCUS`) always-inactive Hyprland window border (`hypr_border_color(pal, false)`) on its window-facing edge, flat `.None` idle item backgrounds with identical horizontal padding active vs. inactive (zero jitter), and 1-cell (`SPACE_MD` = `10px`) inner spacing between BTC/SPCX symbol, price, and delta.
 - Dragging `evobar` shows a live click-through `.Overlay` snap preview strip (`"Snap bar to <monitor> · Top|Bottom"`) on the hovered edge/monitor. Pulse bar icons **only** during active background transfers (`evosync` syncing, `evotorrent` downloading).
 - Omit redundant utility buttons ("Copy IP", "Refresh") on readout panels and omit verbose keybinding help footers on edit/auth modals where `[Cancel]` / `[Save]` / `[Authorize]` already communicate the actions.

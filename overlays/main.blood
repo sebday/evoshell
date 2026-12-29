@@ -10,6 +10,21 @@ priv struct OverlayDirs {
     theme_dir: str,
 }
 
+priv fn cached_wl_output_index(mut cache: Map<str, i32>, name: str) -> Option<u32> needs { sys.Host } {
+    if name.len() == 0u64 { return .None }
+    let hit: Option<i32> = try { .Some(cache.get_str(name)?) } catch { std.NotFound { .. } => .None }
+    if hit is .Some(cached) {
+        return if cached < 0 { .None } else { .Some(cached.to_u32()) }
+    }
+    let idx = sys.wl_output_index(name)
+    let raw: i32 = match idx {
+        .Some(u) => u.to_i32(),
+        .None => -1,
+    }
+    cache.insert(name.clone(), raw)
+    idx
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost, ui.WaylandHost, sys.Host, WpHost } {
         std.sys.Process.ignore_sigpipe()
@@ -152,6 +167,7 @@ pub fn main() -> u8 {
         }
 
         let last_wp_rev: u64 = 0u64
+        let wl_out_cache: Map<str, i32> = Map.new<str, i32>()
 
         let toast_win = ui.Window.headless(.Dark)
         let toast_scene = ui.Scene.open<Msg>(512u64, TOAST_WIDTH, OSD_CARD_H + theme.SPACE_XS)
@@ -162,6 +178,8 @@ pub fn main() -> u8 {
         let toast_open_pos = ""
         let toast_open_align = ""
         let toast_open_ignores_mouse = false
+        let toast_ptr_x: f32 = 0.0
+        let toast_ptr_y: f32 = 0.0
         let last_toast_rev: u64 = 0u64
         let notif_evs: Vec<ui.engine.HostEvent> = []
         let nk: u64 = 0u64
@@ -220,8 +238,14 @@ pub fn main() -> u8 {
                 toast_open_h = 0.0
             } else if need_reopen_toast {
                 if toast_open && toast_win.is_open() { toast_win.close() }
-                let t_out = sys.wl_output_index(target_mon)
+                let had_cached = wl_out_cache.contains_str(target_mon)
+                let t_out = cached_wl_output_index(mut wl_out_cache, target_mon)
                 toast_win = open_placed_overlay(tw, th, 44, 16, s.notif_pos, s.notif_align, "evo-notifications", want_ignores_mouse, t_out)
+                if !toast_win.is_open() && had_cached {
+                    wl_out_cache.clear()
+                    let t_out2 = cached_wl_output_index(mut wl_out_cache, target_mon)
+                    toast_win = open_placed_overlay(tw, th, 44, 16, s.notif_pos, s.notif_align, "evo-notifications", want_ignores_mouse, t_out2)
+                }
                 toast_scene = ui.Scene.open<Msg>(512u64, tw, th)
                 toast_open = toast_win.is_open()
                 toast_open_w = tw
@@ -230,6 +254,8 @@ pub fn main() -> u8 {
                 toast_open_pos = s.notif_pos.clone()
                 toast_open_align = s.notif_align.clone()
                 toast_open_ignores_mouse = want_ignores_mouse
+                toast_ptr_x = 0.0
+                toast_ptr_y = 0.0
                 last_toast_rev = 0u64
             } else if want_toast && toast_open && (tw != toast_open_w || th != toast_open_h) {
                 toast_win.set_logical_size(tw.to_u32(), th.to_u32())
@@ -249,40 +275,75 @@ pub fn main() -> u8 {
                     let _ = ui.Window.present(mut toast_win, mut toast_scene, tk_f, false)
                 }
                 if !toast_open_ignores_mouse {
+                    let notif_rev_before = s.notifs.rev
+                    let osd_rev_before = s.osd_rev
                     let nn = toast_win.poll(0u64, mut notif_evs)
                     for ni in 0u64..nn {
                         let ev = notif_evs[ni]
+                        let ev_y = toast_ptr_y
+                        if toast_win.event_input(ev, toast_ptr_x, toast_ptr_y) is .Some(inp) {
+                            match inp {
+                                .Move { x, y } => { toast_ptr_x = x; toast_ptr_y = y; ev_y = y },
+                                .Down { x, y } => { toast_ptr_x = x; toast_ptr_y = y; ev_y = y },
+                                .Up { x, y } => { toast_ptr_x = x; toast_ptr_y = y; ev_y = y },
+                                _ => {},
+                            }
+                        } else if ev.b > 0 {
+                            ev_y = ev.b.to_f32()
+                        }
+                        if is_notif_right_down(ev) {
+                            let hit_id: Option<i64> = match hit_test_notif_y_with_osd(s.notifs, s.ctrl.osd_visible, toast_open_h, ev_y) {
+                                .Some(hid) => .Some(hid),
+                                .None => if ev.kind == ui.engine.EV_MENU && s.notifs.items.len() > 0u64 {
+                                    .Some(s.notifs.items[s.notifs.items.len() - 1u64].id)
+                                } else {
+                                    .None
+                                },
+                            }
+                            if hit_id is .Some(hid) {
+                                apply_notif_msg(mut s, Msg.NotifRightClick { id: hid })
+                            }
+                            continue
+                        }
+                        if is_notif_right_up(ev) {
+                            continue
+                        }
                         let _ = ui.engine.dispatch_host_event_with(ev, mut toast_scene, mut s, { st, mut v =>
                             draw_notifications(st, mut v)
                         }, { mut st, move msg, move cmds =>
                             st.pending_msgs.push(move msg)
                             move cmds
                         })
-                        if ev.kind == ui.engine.EV_MENU && s.pending_msgs.len() == 0u64 {
-                            if hit_test_notif_y_with_osd(s.notifs, s.ctrl.osd_visible, toast_open_h, ev.b.to_f32()) is .Some(hid) {
-                                s.pending_msgs.push(Msg.NotifRightClick { id: hid })
-                            }
-                        }
                         let qm = move s.pending_msgs
                         s.pending_msgs = []
                         for m in qm {
                             apply_notif_msg(mut s, m)
                         }
                     }
+                    if nn > 0u64 || s.notifs.rev != notif_rev_before || s.osd_rev != osd_rev_before {
+                        continue
+                    }
                 }
             }
 
-            let wait_ms = compute_idle_wait_ms(now_ns, toast_open && s.ctrl.osd_visible, s.osd.deadline_ns, toast_open && s.notifs.items.len() > 0u64, s.notifs)
+            let wait_opt: Option<u64> = match compute_idle_wait_ms(now_ns, toast_open && s.ctrl.osd_visible, s.osd.deadline_ns, toast_open && s.notifs.items.len() > 0u64, s.notifs) {
+                .Some(ms) => .Some(ms * 1_000_000u64),
+                .None => .None,
+            }
             poll_evs.clear()
-            let _ = try { std.sys.Poll.wait(mut poller, mut poll_evs, .Some(wait_ms * 1_000_000u64))? } catch { std.sys.IoError { .. } => 0u64 }
+            let _ = try { std.sys.Poll.wait(mut poller, mut poll_evs, wait_opt)? } catch { std.sys.IoError { .. } => 0u64 }
             for pi in 0u64..poll_evs.len() {
                 let tok = poll_evs[pi].token.raw
                 if tok == 901u64 {
+                    wl_out_cache.clear()
                     reload_on_inotify(theme_watcher, mut cur_theme_target, mut cur_theme_wd, mut s, dirs)
                 } else if tok == 903u64 && wp_ok {
                     let wrc = WpHost.dispatch()
                     if wrc == 1 {
+                        wl_out_cache.clear()
                         s.wallpaper_rev = s.wallpaper_rev.wrapping_add(1u64)
+                    } else if wrc == 2 {
+                        wl_out_cache.clear()
                     } else if wrc < 0 {
                         s.quit = true
                     }

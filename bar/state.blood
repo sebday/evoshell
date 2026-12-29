@@ -1,5 +1,41 @@
 namespace bar
 
+@derive(Copy, Eq)
+pub struct FileStamp {
+    pub ok: bool,
+    pub mtime: i64,
+    pub size: u64,
+}
+
+pub struct FileStamps {
+    pub torrent: FileStamp,
+    pub evosync: FileStamp,
+    pub btc: FileStamp,
+    pub spcx: FileStamp,
+    pub gh: FileStamp,
+    pub gh_dirty: FileStamp,
+    pub secmon: FileStamp,
+    pub wx_loc: FileStamp,
+    pub wx_cur: FileStamp,
+}
+
+priv fn stat_stamp(path: str) -> FileStamp needs { Feed } {
+    let (ok, mtime, size) = Feed.stat_file(path)
+    FileStamp { ok, mtime, size }
+}
+
+priv fn evosync_status_path(p: config.Paths) -> str {
+    let base_opt: Option<str> = try { Option.Some(std.path.parent(p.state_dir)?) } catch { std.NotFound { .. } => .None }
+    match base_opt {
+        .Some(base) => if base.len() > 0u64 && base != "/" && base != "." {
+            "${base}/evosync/status.json"
+        } else {
+            "${p.home}/.local/state/evosync/status.json"
+        },
+        .None => "${p.home}/.local/state/evosync/status.json",
+    }
+}
+
 pub struct State {
     pub ctrl: Ctrl,
     pub paths: config.Paths,
@@ -20,6 +56,10 @@ pub struct State {
     pub taskbar_pins: Vec<TaskbarPin>,
     pub taskbar_windows: Vec<TaskbarWindow>,
     pub taskbar_tex_map: Map<str, ui.ImageId>,
+    pub taskbar_failed_icons: Set<str>,
+    pub taskbar_tex_dirty: bool,
+    pub last_cursor: Option<ui.PointerCursor>,
+    pub file_stamps: FileStamps,
     pub taskbar_drag_addr: str,
     pub taskbar_drag_origin: u64,
     pub taskbar_drag_moved: bool,
@@ -53,21 +93,43 @@ pub struct State {
 
 pub fn load_bar_state(p: config.Paths) -> State needs { Feed } {
     let pal = Feed.load_palette(p.theme_dir, p.state_dir, p.config_dir)
-    let btc = parse_stock_quote(Feed.read_optional("${p.cache_dir}/bar-history/btc-history.json") ?? "", "BTC")
-    let spcx = parse_stock_quote(Feed.read_optional("${p.cache_dir}/bar-history/spcx-history.json") ?? "", "SPCX")
+    let btc_p = "${p.cache_dir}/bar-history/btc-history.json"
+    let spcx_p = "${p.cache_dir}/bar-history/spcx-history.json"
+    let gh_p = "${p.cache_dir}/github/github.json"
+    let gh_dirty_p = "${p.cache_dir}/github/repo-dirty.json"
+    let sec_p = "${p.cache_dir}/secmon/status.json"
+    let wx_loc_p = "${p.state_dir}/weather/location.json"
+    let wx_cur_p = "${p.cache_dir}/weather/current.json"
+    let tor_p = "${p.cache_dir}/evotorrent/status.json"
+    let es_p = evosync_status_path(p)
+
+    let stamps = FileStamps {
+        torrent: stat_stamp(tor_p),
+        evosync: stat_stamp(es_p),
+        btc: stat_stamp(btc_p),
+        spcx: stat_stamp(spcx_p),
+        gh: stat_stamp(gh_p),
+        gh_dirty: stat_stamp(gh_dirty_p),
+        secmon: stat_stamp(sec_p),
+        wx_loc: stat_stamp(wx_loc_p),
+        wx_cur: stat_stamp(wx_cur_p),
+    }
+
+    let btc = parse_stock_quote(Feed.read_optional(btc_p) ?? "", "BTC")
+    let spcx = parse_stock_quote(Feed.read_optional(spcx_p) ?? "", "SPCX")
     let gh = parse_github_snapshot(
-        Feed.read_optional("${p.cache_dir}/github/github.json") ?? "",
-        Feed.read_optional("${p.cache_dir}/github/repo-dirty.json") ?? "",
+        Feed.read_optional(gh_p) ?? "",
+        Feed.read_optional(gh_dirty_p) ?? "",
     )
-    let secmon = parse_secmon_snapshot(Feed.read_optional("${p.cache_dir}/secmon/status.json") ?? "")
+    let secmon = parse_secmon_snapshot(Feed.read_optional(sec_p) ?? "")
     let vol = parse_wpctl_volume(Feed.query_wpctl_volume())
     let (act_j, list_j) = Feed.query_hypr_ws()
     let mons = parse_hypr_monitors(Feed.query_hypr_monitors(), list_j)
     let (ws, mask) = parse_hypr_workspaces(act_j, list_j)
     let ctrl = Ctrl.new()
     let _ = ctrl.set_workspace(ws, mask)
-    let wloc = parse_weather_location(Feed.read_optional("${p.state_dir}/weather/location.json") ?? "")
-    let cached_wx = Feed.read_optional("${p.cache_dir}/weather/current.json") ?? ""
+    let wloc = parse_weather_location(Feed.read_optional(wx_loc_p) ?? "")
+    let cached_wx = Feed.read_optional(wx_cur_p) ?? ""
     let weather = parse_open_meteo_weather(cached_wx, wloc)
     let wall = Feed.wall_ns()
     let off = Feed.zone_offset_sec(wall)
@@ -105,7 +167,11 @@ pub fn load_bar_state(p: config.Paths) -> State needs { Feed } {
     let window_mode = parse_window_mode(Feed.read_optional("${p.config_dir}/hypr-looks.json") ?? "")
     let battery = Feed.query_battery(false)
     let wifi = Feed.query_wifi(false)
-    let (tb_apps, tb_pins, tb_icon_map) = Feed.load_taskbar_assets(p.home, p.config_dir, p.evoshell_root)
+    let (tb_apps, tb_pins, tb_icon_map): (Vec<DesktopEntryLite>, Vec<TaskbarPin>, Map<str, str>) = if window_mode {
+        Feed.load_taskbar_assets(p.home, p.config_dir, p.evoshell_root)
+    } else {
+        ([], [], Map.new<str, str>())
+    }
     let tb_windows = if window_mode {
         if tb_icon_map.len() == 0u64 {
             parse_hypr_taskbar_windows(
@@ -127,15 +193,20 @@ pub fn load_bar_state(p: config.Paths) -> State needs { Feed } {
     } else {
         []
     }
+    let init_evosync = if stamps.evosync.ok {
+        parse_evosync_snapshot(Feed.read_optional(es_p) ?? "")
+    } else {
+        EvoSyncSnapshot { ok: false, status: "Idle", paused: false, error_count: 0, synced_files: 0, syncing_count: 0, synced_bytes: 0, accounts: [] }
+    }
     State {
         ctrl,
         paths: p.clone(),
         pal,
         btc,
         spcx,
-        evosync: EvoSyncSnapshot { ok: false, status: "Idle", paused: false, error_count: 0, synced_files: 0, syncing_count: 0, synced_bytes: 0, accounts: [] },
+        evosync: init_evosync,
         evosync_pulse: 0.0,
-        torrent_active: parse_torrent_active(Feed.read_optional("${p.cache_dir}/evotorrent/status.json") ?? ""),
+        torrent_active: parse_torrent_active(Feed.read_optional(tor_p) ?? ""),
         network_pulse: 0.0,
         github: gh,
         secmon,
@@ -147,6 +218,10 @@ pub fn load_bar_state(p: config.Paths) -> State needs { Feed } {
         taskbar_pins: tb_pins,
         taskbar_windows: tb_windows,
         taskbar_tex_map: Map.new<str, ui.ImageId>(),
+        taskbar_failed_icons: Set.new<str>(),
+        taskbar_tex_dirty: window_mode,
+        last_cursor: .None,
+        file_stamps: stamps,
         taskbar_drag_addr: "",
         taskbar_drag_origin: 0u64,
         taskbar_drag_moved: false,
@@ -325,6 +400,7 @@ pub fn refresh_taskbar_windows(mut s: State) needs { Feed } {
     let merged = reconcile_taskbar_windows(s.taskbar_windows, parsed)
     if !taskbar_windows_eq(s.taskbar_windows, merged) {
         s.taskbar_windows = merged
+        s.taskbar_tex_dirty = true
         s.bar_rev = s.bar_rev.wrapping_add(1u64)
     }
 }
@@ -333,8 +409,6 @@ pub fn refresh_bar(mut s: State) needs { Feed } {
     s.tick_count = s.tick_count.wrapping_add(1u64)
 
     let prev_clock = s.clock_text.clone()
-    let prev_ws = s.ctrl.active_ws
-    let prev_mask = s.ctrl.occupied_mask
     let prev_pop = s.ctrl.active_popout
     let prev_btc_ok = s.btc.ok
     let prev_btc_px = s.btc.price_text.clone()
@@ -365,32 +439,66 @@ pub fn refresh_bar(mut s: State) needs { Feed } {
     let off = Feed.zone_offset_sec(wall)
     s.clock_text = format_bar_clock(wall, off)
 
-    let (act_j, list_j) = Feed.query_hypr_ws()
-    if act_j.len() > 0u64 {
-        let (ws, mask) = parse_hypr_workspaces(act_j, list_j)
-        if ws != s.ctrl.active_ws || mask != s.ctrl.occupied_mask {
-            let ws_before = s.ctrl.active_ws
-            let pop_before = s.ctrl.active_popout
-            let _ = s.ctrl.set_workspace(ws, mask)
-            if ws == ws_before {
-                s.ctrl.active_popout = pop_before
+    let tor_p = "${s.paths.cache_dir}/evotorrent/status.json"
+    let tor_st = stat_stamp(tor_p)
+    if tor_st != s.file_stamps.torrent {
+        s.file_stamps.torrent = tor_st
+        s.torrent_active = if tor_st.ok { parse_torrent_active(Feed.read_optional(tor_p) ?? "") } else { false }
+    }
+
+    let es_poll_mod: u64 = if evosync_is_active(s.evosync) { 3u64 } else { 5u64 }
+    if s.tick_count == 1u64 || s.tick_count % es_poll_mod == 0u64 {
+        let es_p = evosync_status_path(s.paths)
+        let es_st = stat_stamp(es_p)
+        if es_st.ok {
+            if es_st != s.file_stamps.evosync || !s.evosync.ok {
+                s.file_stamps.evosync = es_st
+                s.evosync = parse_evosync_snapshot(Feed.read_optional(es_p) ?? "")
+            }
+        } else {
+            if s.file_stamps.evosync.ok {
+                s.file_stamps.evosync = es_st
+            }
+            if s.tick_count == 1u64 || s.tick_count % 30u64 == 0u64 {
+                s.evosync = parse_evosync_snapshot(Feed.query_evosync(s.paths.evoshell_root))
             }
         }
     }
-
-    s.torrent_active = parse_torrent_active(Feed.read_optional("${s.paths.cache_dir}/evotorrent/status.json") ?? "")
-    let es_poll_mod: u64 = if evosync_is_active(s.evosync) { 3u64 } else { 5u64 }
-    if s.tick_count == 1u64 || s.tick_count % es_poll_mod == 0u64 {
-        s.evosync = parse_evosync_snapshot(Feed.query_evosync(s.paths.evoshell_root))
-    }
     if s.tick_count % 5u64 == 0u64 {
-        s.btc = parse_stock_quote(Feed.read_optional("${s.paths.cache_dir}/bar-history/btc-history.json") ?? "", "BTC")
-        s.spcx = parse_stock_quote(Feed.read_optional("${s.paths.cache_dir}/bar-history/spcx-history.json") ?? "", "SPCX")
-        s.github = parse_github_snapshot(
-            Feed.read_optional("${s.paths.cache_dir}/github/github.json") ?? "",
-            Feed.read_optional("${s.paths.cache_dir}/github/repo-dirty.json") ?? "",
-        )
-        s.secmon = parse_secmon_snapshot(Feed.read_optional("${s.paths.cache_dir}/secmon/status.json") ?? "")
+        let btc_p = "${s.paths.cache_dir}/bar-history/btc-history.json"
+        let btc_st = stat_stamp(btc_p)
+        if btc_st != s.file_stamps.btc {
+            s.file_stamps.btc = btc_st
+            s.btc = parse_stock_quote(if btc_st.ok { Feed.read_optional(btc_p) ?? "" } else { "" }, "BTC")
+        }
+
+        let spcx_p = "${s.paths.cache_dir}/bar-history/spcx-history.json"
+        let spcx_st = stat_stamp(spcx_p)
+        if spcx_st != s.file_stamps.spcx {
+            s.file_stamps.spcx = spcx_st
+            s.spcx = parse_stock_quote(if spcx_st.ok { Feed.read_optional(spcx_p) ?? "" } else { "" }, "SPCX")
+        }
+
+        let gh_p = "${s.paths.cache_dir}/github/github.json"
+        let gh_dirty_p = "${s.paths.cache_dir}/github/repo-dirty.json"
+        let gh_st = stat_stamp(gh_p)
+        let gh_dirty_st = stat_stamp(gh_dirty_p)
+        if gh_st != s.file_stamps.gh || gh_dirty_st != s.file_stamps.gh_dirty {
+            s.file_stamps.gh = gh_st
+            s.file_stamps.gh_dirty = gh_dirty_st
+            s.github = parse_github_snapshot(
+                if gh_st.ok { Feed.read_optional(gh_p) ?? "" } else { "" },
+                if gh_dirty_st.ok { Feed.read_optional(gh_dirty_p) ?? "" } else { "" },
+            )
+        }
+
+        let sec_p = "${s.paths.cache_dir}/secmon/status.json"
+        let sec_st = stat_stamp(sec_p)
+        if sec_st != s.file_stamps.secmon {
+            s.file_stamps.secmon = sec_st
+            s.secmon = parse_secmon_snapshot(if sec_st.ok { Feed.read_optional(sec_p) ?? "" } else { "" })
+        }
+
         if s.tick_count == 5u64 || s.tick_count % 60u64 == 0u64 {
             Feed.trigger_secmon_refresh(s.paths.home)
         }
@@ -405,11 +513,20 @@ pub fn refresh_bar(mut s: State) needs { Feed } {
             }
             s.wifi = next_w
         }
-        let wloc = parse_weather_location(Feed.read_optional("${s.paths.state_dir}/weather/location.json") ?? "")
-        let cached_wx = Feed.read_optional("${s.paths.cache_dir}/weather/current.json") ?? ""
-        if cached_wx.len() > 0u64 {
-            let w = parse_open_meteo_weather(cached_wx, wloc)
-            if w.ok { s.weather = w }
+
+        let wx_loc_p = "${s.paths.state_dir}/weather/location.json"
+        let wx_cur_p = "${s.paths.cache_dir}/weather/current.json"
+        let wx_loc_st = stat_stamp(wx_loc_p)
+        let wx_cur_st = stat_stamp(wx_cur_p)
+        if wx_loc_st != s.file_stamps.wx_loc || wx_cur_st != s.file_stamps.wx_cur {
+            s.file_stamps.wx_loc = wx_loc_st
+            s.file_stamps.wx_cur = wx_cur_st
+            let wloc = parse_weather_location(if wx_loc_st.ok { Feed.read_optional(wx_loc_p) ?? "" } else { "" })
+            let cached_wx = if wx_cur_st.ok { Feed.read_optional(wx_cur_p) ?? "" } else { "" }
+            if cached_wx.len() > 0u64 {
+                let w = parse_open_meteo_weather(cached_wx, wloc)
+                if w.ok { s.weather = w }
+            }
         }
     }
     if (!s.weather.ok && s.tick_count == 3u64) || (s.tick_count > 0u64 && s.tick_count % 900u64 == 0u64) {
@@ -418,8 +535,6 @@ pub fn refresh_bar(mut s: State) needs { Feed } {
     }
 
     let bar_changed = s.clock_text != prev_clock
-        || s.ctrl.active_ws != prev_ws
-        || s.ctrl.occupied_mask != prev_mask
         || s.ctrl.active_popout != prev_pop
         || s.btc.ok != prev_btc_ok
         || s.btc.price_text != prev_btc_px

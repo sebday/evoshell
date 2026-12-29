@@ -26,22 +26,30 @@ priv fn handle_bar_scroll_event(sc: ui.Scene<Msg>, mut s: State, ev: ui.engine.H
     }
 }
 
+@derive(Copy)
+priv struct PumpResult {
+    theme_dirty: bool,
+    shot_dirty: bool,
+    hypr_dirty: bool,
+}
+
 priv fn pump_bar(
     mut win: ui.Window,
     mut sc: ui.Scene<Msg>,
     mut s: State,
     mut evs: Vec<ui.engine.HostEvent>,
     wait_ms: u64,
-) -> (bool, bool, bool) needs { ui.WindowHost, Feed } {
+) -> PumpResult needs { ui.WindowHost, Feed } {
     let n = win.poll(wait_ms, mut evs)
     let theme_dirty = false
     let shot_dirty = false
+    let hypr_dirty = false
     let i: u64 = 0u64
     while i < n {
         let ev = evs[i]
         if ev.kind == ui.engine.EV_QUIT {
             s.quit = true
-            return (false, theme_dirty, shot_dirty)
+            return PumpResult { theme_dirty, shot_dirty, hypr_dirty }
         }
         if ev.kind == 901u32 {
             theme_dirty = true
@@ -50,6 +58,11 @@ priv fn pump_bar(
         }
         if ev.kind == 902u32 {
             shot_dirty = true
+            i += 1u64
+            continue
+        }
+        if ev.kind == 903u32 {
+            hypr_dirty = true
             i += 1u64
             continue
         }
@@ -79,12 +92,19 @@ priv fn pump_bar(
     } else {
         ui.PointerCursor.Default
     }
-    let _ = win.set_cursor(cur)
-    (true, theme_dirty, shot_dirty)
+    let need_cursor = match s.last_cursor {
+        .Some(prev_c) => prev_c != cur,
+        .None => true,
+    }
+    if need_cursor {
+        let _ = win.set_cursor(cur)
+        s.last_cursor = .Some(cur)
+    }
+    PumpResult { theme_dirty, shot_dirty, hypr_dirty }
 }
 
 priv fn sync_taskbar_textures(mut win: ui.Window, mut s: State) needs { ui.WindowHost, Feed } {
-    if !win.is_open() || !s.window_mode { return }
+    if !win.is_open() || !s.window_mode || !s.taskbar_tex_dirty { return }
     let want: Vec<str> = []
     let want_set: Set<str> = Set.new<str>()
     for pi in 0u64..s.taskbar_pins.len() {
@@ -118,21 +138,28 @@ priv fn sync_taskbar_textures(mut win: ui.Window, mut s: State) needs { ui.Windo
     let i: u64 = 0u64
     while i < want.len() && uploaded < 6u64 {
         let ap = want[i].clone()
-        if !s.taskbar_tex_map.contains_str(ap) {
-            match Feed.read_bytes_optional(ap) {
+        if !s.taskbar_tex_map.contains_str(ap) && !s.taskbar_failed_icons.contains_str(ap) {
+            let loaded = match Feed.read_bytes_optional(ap) {
                 .Some(raw) => match decode_icon_rgba(raw.view_of(), 32u32) {
                     .Some(px) => {
                         let tid = win.upload_image(px.view_of(), 32u64, 32u64)
-                        s.taskbar_tex_map.insert(ap, tid)
+                        s.taskbar_tex_map.insert(ap.clone(), tid)
                         uploaded += 1u64
                         changed = true
+                        true
                     },
-                    .None => {},
+                    .None => false,
                 },
-                .None => {},
+                .None => false,
+            }
+            if !loaded {
+                let _ = s.taskbar_failed_icons.insert(ap)
             }
         }
         i += 1u64
+    }
+    if i >= want.len() {
+        s.taskbar_tex_dirty = false
     }
     if changed {
         s.bar_rev = s.bar_rev.wrapping_add(1u64)

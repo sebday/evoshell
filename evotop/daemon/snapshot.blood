@@ -1,0 +1,101 @@
+namespace evotop_daemon
+
+priv fn push_j_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str(mut out, s)
+}
+
+priv fn push_host_cfg_json(mut out: std.bytes.Bytes, hc: evotop_config.HostConfig) {
+    out.push_str("{\"id\":")
+    push_j_str(mut out, hc.id)
+    out.push_str(",\"label\":")
+    push_j_str(mut out, hc.label)
+    out.push_str(",\"kind\":")
+    push_j_str(mut out, if hc.kind == evotop_config.HostKind.Local { "local" } else { "ssh" })
+    out.push_str(",\"target\":")
+    push_j_str(mut out, hc.target)
+    out.push_str(",\"allow_signals\":")
+    out.push_str(if hc.allow_signals { "true" } else { "false" })
+    out.push_byte(125u8)
+}
+
+priv fn push_host_history_json(mut out: std.bytes.Bytes, h: evotop_model.HostHistory) {
+    out.push_str("{\"cap\":")
+    out.push_u64(h.cap)
+    out.push_str(",\"cpu_total\":")
+    evotop_collector.push_ring_json(mut out, h.cpu_total)
+    out.push_str(",\"cpu_lower\":")
+    evotop_collector.push_ring_json(mut out, h.cpu_lower)
+    out.push_str(",\"mem_pct\":")
+    evotop_collector.push_ring_json(mut out, h.mem_pct)
+    out.push_str(",\"net_rx\":")
+    evotop_collector.push_ring_json(mut out, h.net_rx)
+    out.push_str(",\"net_tx\":")
+    evotop_collector.push_ring_json(mut out, h.net_tx)
+    out.push_str(",\"tracked_iface\":")
+    push_j_str(mut out, h.tracked_iface)
+    out.push_str(",\"cores\":[")
+    for i in 0u64..h.cores.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        evotop_collector.push_ring_json(mut out, h.cores[i])
+    }
+    out.push_str("]}")
+}
+
+/// Directly serializes a full multi-host snapshot to JSON without an intermediate
+/// `std.json.Value` parse/re-encode roundtrip.
+pub fn build_snapshot_json_str(s: Server, include_history: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(16384u64)
+    out.push_str("{\"protocol_version\":")
+    out.push_u64(ipc.PROTOCOL_VERSION)
+    out.push_str(",\"interval_ms\":")
+    out.push_u64(s.interval_ms)
+    out.push_str(",\"history_len\":")
+    out.push_u64(s.config.history_len)
+    out.push_str(",\"disk_warn_pct\":")
+    out.push_u64(s.config.disk_warn_pct)
+    out.push_str(",\"show_gpu\":")
+    out.push_str(if s.config.show_gpu { "true" } else { "false" })
+    out.push_str(",\"proc_tree\":")
+    out.push_str(if s.config.proc_tree { "true" } else { "false" })
+    out.push_str(",\"proc_sort\":")
+    push_j_str(mut out, s.config.proc_sort)
+    out.push_str(",\"proc_reverse\":")
+    out.push_str(if s.config.proc_reverse { "true" } else { "false" })
+    out.push_str(",\"proc_per_core\":")
+    out.push_str(if s.config.proc_per_core { "true" } else { "false" })
+    out.push_str(",\"hosts\":[")
+
+    for i in 0u64..s.hosts.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let hs = s.hosts[i]
+        let (st_str, att, err) = status_to_json(hs.status)
+        out.push_str("{\"cfg\":")
+        push_host_cfg_json(mut out, hs.config)
+        out.push_str(",\"status\":")
+        push_j_str(mut out, st_str)
+        out.push_str(",\"attempt\":")
+        out.push_u64(att.to_u64())
+        out.push_str(",\"error\":")
+        push_j_str(mut out, err)
+        out.push_str(",\"sample_count\":")
+        out.push_u64(hs.sample_count)
+        out.push_str(",\"sample\":")
+        out.push_str(std.json.encode(hs.sample))
+        if include_history {
+            out.push_str(",\"history\":")
+            push_host_history_json(mut out, hs.history)
+        }
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn build_snapshot_json(s: Server, include_history: bool) -> std.json.Value {
+    let raw = build_snapshot_json_str(s, include_history)
+    try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+}

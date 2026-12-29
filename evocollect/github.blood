@@ -206,26 +206,33 @@ priv fn repo_detect_roots(home: str) -> Vec<RepoRoot> needs { sys.Host } {
 
 priv fn inspect_git_repo(dir: str, parent: str) -> Option<DirtyRepo> needs { std.sys.Process, sys.Host } {
     if !sys.stat_meta("${dir}/.git", true).ok { return .None }
-    let (pok, por) = capture_cmd("git", ["-C", dir.clone(), "status", "--porcelain"], 65536u64, 4000u64)
+    let (pok, por) = capture_cmd("git", ["-C", dir.clone(), "status", "--porcelain=v2", "--branch"], 65536u64, 4000u64)
+    if !pok { return .None }
     let dirty_count: u64 = 0u64
-    if pok {
-        for line in por.lines() {
-            if line.len() > 0u64 { dirty_count += 1u64 }
+    let unpushed: i64 = 0
+    let branch = ""
+    for line in por.lines() {
+        if line.len() == 0u64 { continue }
+        if line.starts_with("# branch.head ") {
+            let v: view str = line[14u64..line.len()]
+            let b = v.trim_view()
+            if b != "(detached)" { branch = b.to_owned() }
+        } else if line.starts_with("# branch.ab ") {
+            let rest_v: view str = line[12u64..line.len()]
+            let rest = rest_v.trim_view()
+            if rest.starts_with("+") {
+                let sp = try { rest.find(" ")? } catch { std.NotFound { .. } => rest.len() }
+                let num_v: view str = rest[1u64..sp]
+                let n = parse_i64_loose(num_v)
+                if n > 0 { unpushed = n }
+            }
+        } else if !line.starts_with("#") {
+            dirty_count += 1u64
         }
     }
     let unstaged = dirty_count > 0u64
-    let unpushed: i64 = 0
-    let (uok, _) = capture_cmd("git", ["-C", dir.clone(), "rev-parse", "--verify", "@{u}"], 512u64, 2000u64)
-    if uok {
-        let (aok, aout) = capture_cmd("git", ["-C", dir.clone(), "rev-list", "--count", "@{u}..HEAD"], 512u64, 2000u64)
-        if aok {
-            let n = parse_i64_loose(aout)
-            if n > 0 { unpushed = n }
-        }
-    }
     if !unstaged && unpushed <= 0 { return .None }
 
-    let (_, br_raw) = capture_cmd("git", ["-C", dir.clone(), "branch", "--show-current"], 512u64, 2000u64)
     let (_, rem_raw) = capture_cmd("git", ["-C", dir.clone(), "remote", "get-url", "origin"], 1024u64, 2000u64)
     let (_, log_raw) = capture_cmd("git", ["-C", dir.clone(), "log", "-1", "--format=%h · %s"], 1024u64, 2000u64)
     let status = if unpushed > 0 && unstaged {
@@ -239,7 +246,7 @@ priv fn inspect_git_repo(dir: str, parent: str) -> Option<DirtyRepo> needs { std
         name: watch_basename(dir),
         path: dir.clone(),
         parent: parent.clone(),
-        branch: br_raw.trim_view().to_owned(),
+        branch,
         remote: rem_raw.trim_view().to_owned(),
         last_commit: log_raw.trim_view().to_owned(),
         unstaged,
@@ -249,7 +256,7 @@ priv fn inspect_git_repo(dir: str, parent: str) -> Option<DirtyRepo> needs { std
     })
 }
 
-pub fn run_repo_dirty(force_refresh: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, sys.Host } {
+pub fn run_repo_dirty(force_refresh: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, sys.Host } {
     let paths = config.load_paths()
     let cache_path = "${paths.cache_dir}/github/repo-dirty.json"
     let ttl = parse_i64_loose(std.sys.Env.var("REPO_DIRTY_CACHE_TTL") ?? "60")
@@ -288,7 +295,7 @@ pub fn run_repo_dirty(force_refresh: bool) -> u8 needs { std.sys.Env, std.sys.Fs
         roots = repo_detect_roots(paths.home)
     }
 
-    let dirty: Vec<DirtyRepo> = []
+    let cand_dirs: Vec<(str, str)> = []
     for ri in 0u64..roots.len() {
         let r = roots[ri]
         let list: Vec<std.sys.DirEntry> = std.sys.Fs.list(r.path) catch { std.sys.IoError { .. } => continue }
@@ -297,7 +304,18 @@ pub fn run_repo_dirty(force_refresh: bool) -> u8 needs { std.sys.Env, std.sys.Fs
             if nm.len() == 0u64 || nm.starts_with(".") { continue }
             let full = "${r.path}/${nm}"
             if !sys.is_dir(sys.stat_meta(full, true)) { continue }
-            if inspect_git_repo(full, r.label) is .Some(dr) {
+            cand_dirs.push((full, r.label.clone()))
+        }
+    }
+    let dirty: Vec<DirtyRepo> = []
+    scope(max_concurrency = 8) {
+        let tasks: Vec<std.tasks.Task<Option<DirtyRepo>, std.tasks.NoError>> = []
+        for ci in 0u64..cand_dirs.len() {
+            let idx = ci
+            tasks.push(fork { inspect_git_repo(cand_dirs[idx].0, cand_dirs[idx].1) })
+        }
+        std.Vec.drain_with(move tasks) { move task =>
+            if std.tasks.Task.join_ok(move task) is .Some(dr) {
                 dirty.push(dr)
             }
         }

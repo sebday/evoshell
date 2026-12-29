@@ -7,6 +7,7 @@ pub fn run_local_worker(
     initial_interval_ms: u64,
     cmd_queues: std.sync.Mutex<Vec<Vec<HostCmd>>>,
     stop_flag: std.sync.Atomic<bool>,
+    has_subscribers: std.sync.Atomic<bool>,
     evt_ch: std.sync.Channel<CollectorEvent>,
     wake: sys.WakeSignal,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, sys.Host } {
@@ -21,13 +22,22 @@ pub fn run_local_worker(
     let _ = try { std.tasks.sleep(std.time.millis(200))?; true } catch { std.tasks.Cancelled { .. } => false }
 
     let running = true
+    let prev_subs = has_subscribers.load(std.sync.Ordering.Acquire)
     while running && !stop_flag.load(std.sync.Ordering.Acquire) {
-        let sample = lc.sample()
+        let want_procs = has_subscribers.load(std.sync.Ordering.Acquire)
+        prev_subs = want_procs
+        let sample = lc.sample_with_procs(want_procs)
         let _ = evt_ch.try_send(CollectorEvent.Sample { host_idx, sample })
         wake.signal()
 
         let waited: u64 = 0u64
         while running && waited < interval_ms && !stop_flag.load(std.sync.Ordering.Acquire) {
+            let cur_subs = has_subscribers.load(std.sync.Ordering.Acquire)
+            if cur_subs && !prev_subs {
+                prev_subs = true
+                break
+            }
+            prev_subs = cur_subs
             let batch = drain_host_cmds(cmd_queues, host_idx)
             let refresh_now = false
             for bi in 0u64..batch.len() {
@@ -100,6 +110,7 @@ pub fn run_worker_from_boot(
     boot_ch: std.sync.Channel<WorkerBoot>,
     cmd_queues: std.sync.Mutex<Vec<Vec<HostCmd>>>,
     stop_flag: std.sync.Atomic<bool>,
+    has_subscribers: std.sync.Atomic<bool>,
     evt_ch: std.sync.Channel<CollectorEvent>,
     wake: sys.WakeSignal,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, sys.Host } {
@@ -112,7 +123,7 @@ pub fn run_worker_from_boot(
         .Some(b) => {
             std.sys.Stdio.eprintln("evotop: worker started for ${b.host.label} (idx=${b.host_idx})")
             if b.host.kind == evotop_config.HostKind.Local {
-                run_local_worker(b.host_idx, b.host, b.interval_ms, cmd_queues, stop_flag, evt_ch, wake)
+                run_local_worker(b.host_idx, b.host, b.interval_ms, cmd_queues, stop_flag, has_subscribers, evt_ch, wake)
             } else {
                 run_ssh_worker(b.host_idx, b.host, b.interval_ms, cmd_queues, stop_flag, evt_ch, wake)
             }

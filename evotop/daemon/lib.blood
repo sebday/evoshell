@@ -243,32 +243,6 @@ priv fn host_cfg_json(hc: evotop_config.HostConfig) -> std.json.Value {
     o.finish()
 }
 
-priv fn host_history_json(h: evotop_model.HostHistory) -> std.json.Value {
-    let o = std.json.object()
-    o.push("cap", std.json.Value.from_u64(h.cap))
-    o.push("cpu_total", evotop_collector.ring_to_json(h.cpu_total))
-    o.push("cpu_lower", evotop_collector.ring_to_json(h.cpu_lower))
-    o.push("mem_pct", evotop_collector.ring_to_json(h.mem_pct))
-    o.push("net_rx", evotop_collector.ring_to_json(h.net_rx))
-    o.push("net_tx", evotop_collector.ring_to_json(h.net_tx))
-    o.push("tracked_iface", std.json.Value.Str(h.tracked_iface.clone()))
-    let cores_arr: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(h.cores.len())
-    for i in 0u64..h.cores.len() {
-        cores_arr.push(evotop_collector.ring_to_json(h.cores[i]))
-    }
-    o.push("cores", std.json.Value.List { items: cores_arr.items })
-    o.finish()
-}
-
-priv fn sample_to_value(s: evotop_model.HostSample) -> std.json.Value {
-    let enc = std.json.encode(s)
-    try {
-        std.json.Value.parse(enc)?
-    } catch {
-        std.json.Bad { .. } => std.json.Value.Null,
-    }
-}
-
 pub fn build_summary_json(s: Server) -> std.json.Value {
     let o = std.json.object()
     o.push("protocol_version", std.json.Value.from_u64(ipc.PROTOCOL_VERSION))
@@ -298,38 +272,6 @@ pub fn build_summary_json(s: Server) -> std.json.Value {
         sm.push("total_procs", std.json.Value.from_u64(hs.sample.total_procs.to_u64()))
         sm.push("uptime_sec", std.json.Value.from_u64(hs.sample.uptime_sec))
         ho.push("sample", sm.finish())
-        arr.push(ho.finish())
-    }
-    o.push("hosts", std.json.Value.List { items: arr.items })
-    o.finish()
-}
-
-pub fn build_snapshot_json(s: Server, include_history: bool) -> std.json.Value {
-    let o = std.json.object()
-    o.push("protocol_version", std.json.Value.from_u64(ipc.PROTOCOL_VERSION))
-    o.push("interval_ms", std.json.Value.from_u64(s.interval_ms))
-    o.push("history_len", std.json.Value.from_u64(s.config.history_len))
-    o.push("disk_warn_pct", std.json.Value.from_u64(s.config.disk_warn_pct))
-    o.push("show_gpu", std.json.Value.Bool(s.config.show_gpu))
-    o.push("proc_tree", std.json.Value.Bool(s.config.proc_tree))
-    o.push("proc_sort", std.json.Value.Str(s.config.proc_sort.clone()))
-    o.push("proc_reverse", std.json.Value.Bool(s.config.proc_reverse))
-    o.push("proc_per_core", std.json.Value.Bool(s.config.proc_per_core))
-
-    let arr: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(s.hosts.len())
-    for i in 0u64..s.hosts.len() {
-        let hs = s.hosts[i]
-        let (st_str, att, err) = status_to_json(hs.status)
-        let ho = std.json.object()
-        ho.push("cfg", host_cfg_json(hs.config))
-        ho.push("status", std.json.Value.Str(st_str))
-        ho.push("attempt", std.json.Value.from_u64(att.to_u64()))
-        ho.push("error", std.json.Value.Str(err))
-        ho.push("sample_count", std.json.Value.from_u64(hs.sample_count))
-        ho.push("sample", sample_to_value(hs.sample))
-        if include_history {
-            ho.push("history", host_history_json(hs.history))
-        }
         arr.push(ho.finish())
     }
     o.push("hosts", std.json.Value.List { items: arr.items })
@@ -723,23 +665,29 @@ priv fn on_client(
                 .Some(line) => {
                     match ipc.parse_request(line) {
                         .Some(req) => {
-                            let out = handle_rpc(mut s, req)
-                            match out.deferred_req {
-                                .Some((rid, hidx)) => {
-                                    s.pending_waiters.push((rid, slot_idx, req.id, hidx))
-                                },
-                                .None => {
-                                    let resp_line = ipc.encode_response(req.id, out.ok, out.code, out.error, out.data)
-                                    let _ = queue_line(mut c, resp_line)
-                                },
-                            }
-                            if out.subscribed_now {
-                                c.subscribed = true
-                                let snap = build_snapshot_json(s, true)
-                                let _ = queue_line(mut c, ipc.encode_event("snapshot", snap))
-                            }
-                            if out.broadcast_config {
-                                want_cfg_broadcast = true
+                            if req.method == "state.get" {
+                                let with_hist = param_bool(req.params, "history", false)
+                                let snap_raw = build_snapshot_json_str(s, with_hist)
+                                let _ = queue_line(mut c, "{\"id\":${req.id},\"ok\":true,\"data\":${snap_raw}}")
+                            } else {
+                                let out = handle_rpc(mut s, req)
+                                match out.deferred_req {
+                                    .Some((rid, hidx)) => {
+                                        s.pending_waiters.push((rid, slot_idx, req.id, hidx))
+                                    },
+                                    .None => {
+                                        let resp_line = ipc.encode_response(req.id, out.ok, out.code, out.error, out.data)
+                                        let _ = queue_line(mut c, resp_line)
+                                    },
+                                }
+                                if out.subscribed_now {
+                                    c.subscribed = true
+                                    let snap_raw = build_snapshot_json_str(s, true)
+                                    let _ = queue_line(mut c, "{\"event\":\"snapshot\",\"data\":${snap_raw}}")
+                                }
+                                if out.broadcast_config {
+                                    want_cfg_broadcast = true
+                                }
                             }
                         },
                         .None => {},

@@ -190,8 +190,10 @@ priv fn handle_ipc_clients(
             },
             IpcRequest.Summon { panel, payload } => {
                 if panel == "evo.osd" || panel == "osd" {
-                    let (mn, mw, mh) = focused_monitor_info()
-                    s.mon_name = mn; s.mon_w = mw; s.mon_h = mh
+                    if s.notif_output.len() == 0u64 {
+                        let (mn, mw, mh) = focused_monitor_info()
+                        s.mon_name = mn; s.mon_w = mw; s.mon_h = mh
+                    }
                     s.osd = parse_osd_payload(payload, now_ns)
                     let _ = s.ctrl.show_osd()
                     s.osd_rev = s.osd_rev.wrapping_add(1u64)
@@ -210,8 +212,10 @@ priv fn handle_ipc_clients(
                 }
             },
             IpcRequest.Osd { payload } => {
-                let (mn, mw, mh) = focused_monitor_info()
-                s.mon_name = mn; s.mon_w = mw; s.mon_h = mh
+                if s.notif_output.len() == 0u64 {
+                    let (mn, mw, mh) = focused_monitor_info()
+                    s.mon_name = mn; s.mon_w = mw; s.mon_h = mh
+                }
                 s.osd = parse_osd_payload(payload, now_ns)
                 let _ = s.ctrl.show_osd()
                 s.osd_rev = s.osd_rev.wrapping_add(1u64)
@@ -219,8 +223,10 @@ priv fn handle_ipc_clients(
             },
             IpcRequest.Audio { action } => {
                 let (pct, muted) = handle_audio_action(action)
-                let (mn, mw, mh) = focused_monitor_info()
-                s.mon_name = mn; s.mon_w = mw; s.mon_h = mh
+                if s.notif_output.len() == 0u64 {
+                    let (mn, mw, mh) = focused_monitor_info()
+                    s.mon_name = mn; s.mon_w = mw; s.mon_h = mh
+                }
                 s.osd = osd_for_volume(pct, muted, now_ns)
                 let _ = s.ctrl.show_osd()
                 s.osd_rev = s.osd_rev.wrapping_add(1u64)
@@ -377,21 +383,36 @@ priv fn reload_on_inotify(
     s.notifs.rev = s.notifs.rev.wrapping_add(1u64)
 }
 
-priv fn compute_idle_wait_ms(now_ns: u64, osd_open: bool, osd_deadline_ns: u64, notif_open: bool, notifs: NotifQueue) -> u64 {
-    let min_ms: u64 = 2000u64
+priv fn compute_idle_wait_ms(now_ns: u64, osd_open: bool, osd_deadline_ns: u64, notif_open: bool, notifs: NotifQueue) -> Option<u64> {
+    if !osd_open && !notif_open {
+        return .None
+    }
+    let min_ms: Option<u64> = .None
     if osd_open && osd_deadline_ns > 0u64 {
         let rem_ms = if osd_deadline_ns > now_ns { (osd_deadline_ns - now_ns) / 1000000u64 + 1u64 } else { 1u64 }
-        if rem_ms < min_ms { min_ms = rem_ms }
+        min_ms = match min_ms {
+            .Some(cur) => .Some(if rem_ms < cur { rem_ms } else { cur }),
+            .None => .Some(rem_ms),
+        }
     }
     if notif_open {
-        if 80u64 < min_ms { min_ms = 80u64 }
+        min_ms = match min_ms {
+            .Some(cur) => .Some(if 80u64 < cur { 80u64 } else { cur }),
+            .None => .Some(80u64),
+        }
         for i in 0u64..notifs.items.len() {
             let dl = notifs.items[i].deadline_ns
             if dl > 0u64 {
                 let rem_ms = if dl > now_ns { (dl - now_ns) / 1000000u64 + 1u64 } else { 1u64 }
-                if rem_ms < min_ms { min_ms = rem_ms }
+                min_ms = match min_ms {
+                    .Some(cur) => .Some(if rem_ms < cur { rem_ms } else { cur }),
+                    .None => .Some(rem_ms),
+                }
             }
         }
     }
-    if min_ms < 16u64 { 16u64 } else { min_ms }
+    match min_ms {
+        .Some(ms) => .Some(if ms < 16u64 { 16u64 } else { ms }),
+        .None => .None,
+    }
 }

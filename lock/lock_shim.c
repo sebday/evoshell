@@ -337,6 +337,20 @@ int32_t evo_lock_run(
     pthread_mutex_init(&app.mu, NULL);
     int32_t ret = 1;
 
+    int sig_fd = -1;
+    sigset_t old_sigmask;
+    bool sigmask_saved = false;
+    {
+        sigset_t smask;
+        sigemptyset(&smask);
+        sigaddset(&smask, SIGINT);
+        sigaddset(&smask, SIGTERM);
+        if (pthread_sigmask(SIG_BLOCK, &smask, &old_sigmask) == 0) {
+            sigmask_saved = true;
+            sig_fd = signalfd(-1, &smask, SFD_NONBLOCK | SFD_CLOEXEC);
+        }
+    }
+
     /* Pre-convert RGBA wallpaper to Cairo BGRA surface once */
     if (bg_rgba && bg_w > 0 && bg_h > 0 && bg_rgba_len >= (uint64_t)bg_w * (uint64_t)bg_h * 4u) {
         size_t npx = (size_t)bg_w * (size_t)bg_h;
@@ -461,18 +475,26 @@ int32_t evo_lock_run(
             }
         }
 
-        int poll_ms = 250;
+        int poll_ms = sig_fd >= 0 ? -1 : 250;
         if (app.repeat_active && app.repeat_rate > 0) {
             int64_t rem = app.repeat_next_ms - lock_monotonic_ms();
             if (rem < 0) rem = 0;
-            if (rem < poll_ms) poll_ms = (int)rem;
+            if (poll_ms < 0 || rem < poll_ms) poll_ms = (int)rem;
         }
 
-        struct pollfd pfds[2] = {
+        struct pollfd pfds[3] = {
             { .fd = wl_fd, .events = (short)(POLLIN | (flush_again ? POLLOUT : 0)) },
             { .fd = app.wake_pipe[0], .events = POLLIN },
+            { .fd = sig_fd, .events = POLLIN },
         };
-        int r = poll(pfds, 2, poll_ms);
+        nfds_t nfds = sig_fd >= 0 ? 3 : 2;
+        int r = poll(pfds, nfds, poll_ms);
+        if (sig_fd >= 0 && r > 0 && (pfds[2].revents & POLLIN)) {
+            struct signalfd_siginfo si;
+            (void)read(sig_fd, &si, sizeof(si));
+            wl_display_cancel_read(app.dpy);
+            goto cleanup;
+        }
         if (r > 0 && (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))) {
             wl_display_cancel_read(app.dpy);
             goto cleanup;
@@ -487,6 +509,8 @@ int32_t evo_lock_run(
     }
 
 cleanup:
+    if (sig_fd >= 0) close(sig_fd);
+    if (sigmask_saved) (void)pthread_sigmask(SIG_SETMASK, &old_sigmask, NULL);
     explicit_bzero(app.password, sizeof(app.password));
     if (app.unlocked && app.lock) {
         ext_session_lock_v1_unlock_and_destroy(app.lock);

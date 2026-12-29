@@ -16,14 +16,29 @@ priv fn ensure_mode_data(mut s: RunnerState) needs { std.sys.Fs } {
         s.looks = load_looks_live(s.paths.config_dir)
         s.looks_loaded = true
         recompute_state(mut s)
-    } else if (eff == RunnerMode.Search || eff == RunnerMode.Themes || eff == RunnerMode.Wallpapers) && !s.apps_loaded {
-        s.apps = load_desktop_apps(s.paths.home)
-        s.pins = load_pins(s.paths.config_dir, s.paths.evoshell_root)
-        s.runs_json = read_text_opt("${s.paths.state_dir}/runner-runs.json") ?? ""
+    } else if eff == RunnerMode.Themes && !s.themes_loaded {
         s.themes = load_themes(s.paths.home, s.pal)
-        s.wallpapers = load_wallpapers(s.paths.home, s.paths.state_dir)
-        s.apps_loaded = true
+        s.themes_loaded = true
         recompute_state(mut s)
+    } else if eff == RunnerMode.Wallpapers && !s.wallpapers_loaded {
+        s.wallpapers = load_wallpapers(s.paths.home, s.paths.state_dir)
+        s.wallpapers_loaded = true
+        recompute_state(mut s)
+    } else if eff == RunnerMode.Search {
+        let changed = false
+        if !s.apps_loaded {
+            s.apps = load_desktop_apps(s.paths.home)
+            s.pins = load_pins(s.paths.config_dir, s.paths.evoshell_root)
+            s.runs_map = parse_runs_map(read_text_opt("${s.paths.state_dir}/runner-runs.json") ?? "")
+            s.apps_loaded = true
+            changed = true
+        }
+        if s.query.trim().len() >= 2u64 && !s.themes_loaded {
+            s.themes = load_themes(s.paths.home, s.pal)
+            s.themes_loaded = true
+            changed = true
+        }
+        if changed { recompute_state(mut s) }
     }
 }
 
@@ -72,16 +87,21 @@ priv fn load_initial_state(init_mode: RunnerMode) -> RunnerState needs { std.sys
     } else if init_mode == RunnerMode.Looks {
         s.looks = load_looks_live(p.config_dir)
         s.looks_loaded = true
+    } else if init_mode == RunnerMode.Themes {
+        s.themes = load_themes(p.home, s.pal)
+        s.themes_loaded = true
+    } else if init_mode == RunnerMode.Wallpapers {
+        s.wallpapers = load_wallpapers(p.home, p.state_dir)
+        s.wallpapers_loaded = true
     } else {
         s.apps = load_desktop_apps(p.home)
         s.pins = load_pins(p.config_dir, p.evoshell_root)
-        s.runs_json = read_text_opt("${p.state_dir}/runner-runs.json") ?? ""
-        s.themes = load_themes(p.home, s.pal)
-        s.wallpapers = load_wallpapers(p.home, p.state_dir)
+        s.runs_map = parse_runs_map(read_text_opt("${p.state_dir}/runner-runs.json") ?? "")
         s.apps_loaded = true
     }
     s.paths = move p
     recompute_state(mut s)
+    ensure_selected_clip_body(mut s)
     s
 }
 
@@ -175,6 +195,7 @@ priv fn queue_live_theme_swap(
 
 priv fn spawn_evotheme_child(home: str, theme_name: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
     let cmd = std.sys.command("${home}/.local/bin/evotheme")
+    std.sys.arg(mut cmd, "--preview")
     std.sys.arg(mut cmd, theme_name)
     let opts = std.sys.SpawnOptions {
         stdin: .Null,
@@ -311,11 +332,16 @@ priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
     let themes_root = if state.paths.home.len() > 0u64 { "${state.paths.home}/.themes" } else { "" }
     let watcher = evotui.ThemeWatcher.open_dirs(themes_root, state.paths.theme_dir, state.paths.state_dir, [])
     let kp = KittyPreview.new()
+    if state.kitty_ok {
+        let _ = sync_icon_tint(mut kp, state.paths.theme_dir, state.pal)
+    }
 
     let scratch: Vec<u8> = Vec.with_capacity<u8>(4096u64)
     for _ in 0u64..4096u64 { scratch.push(0u8) }
     let events: Vec<terminal.Event> = []
     let painted_once = false
+    let kitty_force_redraw = true
+    let last_kitty_mode = init_mode
     let running = true
     let orig_theme = if init_mode == RunnerMode.Themes {
         select_active_theme(mut state, rows)
@@ -324,6 +350,7 @@ priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
     }
     let last_applied_theme = orig_theme.clone()
     let theme_committed = false
+    let preview_applied = false
     let pending_theme = ""
     let pending_theme_due: u64 = 0u64
     let theme_child: Option<std.sys.IoChild> = .None
@@ -333,18 +360,18 @@ priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
         let (flushed_f, next_tc_f) = flush_live_theme_swap(state, mut last_applied_theme, mut pending_theme, mut pending_theme_due, move theme_child, frame_now)
         theme_child = move next_tc_f
         if flushed_f {
+            preview_applied = true
             rt.mark_dirty()
         }
         if rt.is_dirty() || !painted_once {
             ensure_mode_data(mut state)
+            ensure_selected_clip_body(mut state)
             let (eff, _) = effective_mode_and_filter(state)
+            if eff != last_kitty_mode {
+                kitty_force_redraw = true
+                last_kitty_mode = eff
+            }
             if state.kitty_ok && eff == RunnerMode.Search {
-                if sync_icon_tint(mut kp, state.paths.theme_dir, state.pal) {
-                    for ri in 0u64..state.results.len() {
-                        state.results[ri].icon_png = ""
-                    }
-                    write_raw_host(mut host, kitty_clear_all())
-                }
                 resolve_visible_search_icons(mut kp, mut state, rt.rows)
             }
             let _ = rt.render_with_canvas(frame_now, { mut v =>
@@ -367,9 +394,10 @@ priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
                     }
                 } else {
                     let rect = preview_inner_rect(rt.view.decl, rt.laid)
-                    let seq = render_kitty_preview(mut kp, state.preview_path, state.paths.cache_dir, rect, true)
+                    let seq = render_kitty_preview(mut kp, state.preview_path, state.paths.cache_dir, rect, kitty_force_redraw)
                     write_raw_host(mut host, seq)
                 }
+                kitty_force_redraw = false
             }
             painted_once = true
         }
@@ -388,17 +416,20 @@ priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
         let (flushed_w, next_tc_w) = flush_live_theme_swap(state, mut last_applied_theme, mut pending_theme, mut pending_theme_due, move theme_child, wake_now)
         theme_child = move next_tc_w
         if flushed_w {
+            preview_applied = true
             rt.mark_dirty()
         }
 
         if (ready & terminal.WAIT_RESIZE) != 0 {
             rt.note_host_size(host.size())
+            kitty_force_redraw = true
             rt.mark_dirty()
         }
         if (ready & terminal.WAIT_RESUMED) != 0 {
             rt.note_host_size(host.size())
             rt.enc.note_resume()
             terminal.redraw(mut rt.grid, mut rt.enc)
+            kitty_force_redraw = true
             rt.mark_dirty()
         }
         if (ready & terminal.WAIT_EXTRA) != 0 {
@@ -415,6 +446,7 @@ priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
                     }
                     write_raw_host(mut host, kitty_clear_all())
                 }
+                kitty_force_redraw = true
                 rt.mark_dirty()
             }
         }
@@ -439,6 +471,7 @@ priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
                     .Resize { cols: rc, rows: rr, .. } => {
                         if rc > 0u32 && rr > 0u32 {
                             rt.resize(rc.to_u16(), rr.to_u16())
+                            kitty_force_redraw = true
                             rt.mark_dirty()
                         }
                     },
@@ -469,7 +502,7 @@ priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
                                 pending_theme_due = 0u64
                                 wait_theme_child(move theme_child)
                                 theme_child = .None
-                                if chosen != last_applied_theme {
+                                if chosen != last_applied_theme || preview_applied {
                                     last_applied_theme = chosen.clone()
                                     let _ = activate_selected(mut state)
                                 }
@@ -489,6 +522,7 @@ priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
                             ensure_mode_data(mut state)
                             if state.mode == RunnerMode.Themes {
                                 theme_committed = false
+                                preview_applied = false
                                 let cur = select_active_theme(mut state, rt.rows)
                                 if cur.len() > 0u64 {
                                     orig_theme = cur.clone()
@@ -597,7 +631,7 @@ priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
                                             pending_theme_due = 0u64
                                             wait_theme_child(move theme_child)
                                             theme_child = .None
-                                            if chosen != last_applied_theme {
+                                            if chosen != last_applied_theme || preview_applied {
                                                 last_applied_theme = chosen.clone()
                                                 let _ = activate_selected(mut state)
                                             }

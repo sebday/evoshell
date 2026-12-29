@@ -183,21 +183,15 @@ priv fn load_audio(mut s: PanelState) needs { std.sys.Process } {
     let mic_pct = parse_wpctl_percent(src_raw)
     let has_mic_wpctl = src_raw.trim_view().len() > 0u64
 
-    let def_sink = capture("pactl", ["get-default-sink"], 512u64, 1500u64).trim_view().to_owned()
-    let def_src = capture("pactl", ["get-default-source"], 512u64, 1500u64).trim_view().to_owned()
-    let sinks_raw = capture("pactl", ["-f", "json", "list", "sinks"], 65536u64, 2000u64)
-    let sources_raw = capture("pactl", ["-f", "json", "list", "sources"], 65536u64, 2000u64)
+    let do_struct = !s.loaded || s.sections.len() == 0u64 || (s.struct_poll_tick % 5u64) == 0u64
+    s.struct_poll_tick = s.struct_poll_tick.wrapping_add(1u64)
 
-    clear_panel_slots(mut s)
-    s.chart_primary = []
-    s.chart_secondary = []
     s.extra_i64_a = pct
     s.extra_i64_b = mic_pct
     s.extra_bool_a = mic_muted
     s.extra_bool_b = muted
-    s.extra_str_a = def_sink.clone()
-    s.extra_str_b = def_src.clone()
     s.subview_depth = 0u8
+    s.error = ""
 
     s.meter_show = true
     s.meter_pct = pct.to_f64()
@@ -206,6 +200,49 @@ priv fn load_audio(mut s: PanelState) needs { std.sys.Process } {
     s.meter_label = if muted { "Muted" } else { "${pct}%" }
     s.meter_tone = if muted { TONE_MUTED } else if pct > 100 { TONE_ORANGE } else { TONE_MAGENTA }
     s.subtitle = ""
+
+    if !do_struct {
+        let def_sink = s.extra_str_a.clone()
+        let def_src = s.extra_str_b.clone()
+        let sec = s.sections[0u64].clone()
+        for ri in 0u64..sec.rows.len() {
+            let r = sec.rows[ri].clone()
+            if r.action == "audio-mute" || (def_sink.len() > 0u64 && r.key == def_sink) {
+                r.icon = if r.key == "default-sink" { if muted { "󰖁" } else { "●" } } else { if muted { "󰖁" } else { "󰕾" } }
+                r.badge = if muted { "Muted" } else { "Active" }
+                r.badge_tone = if muted { TONE_URGENT } else { TONE_GREEN }
+                if r.key == "default-sink" {
+                    r.meta = if muted { "" } else { "${pct}%" }
+                    r.active = !muted
+                    r.dim = muted
+                }
+                sec.rows[ri] = r
+            } else if r.action == "audio-mic-mute" || (def_src.len() > 0u64 && r.key == def_src) {
+                r.icon = if mic_muted { "󰍭" } else { "󰍬" }
+                r.badge = if mic_muted { "Off" } else { "Live" }
+                r.badge_tone = if mic_muted { TONE_URGENT } else { TONE_CYAN }
+                r.active = !mic_muted
+                r.dim = mic_muted
+                if r.key == "default-mic" {
+                    r.meta = "${mic_pct}%"
+                }
+                sec.rows[ri] = r
+            }
+        }
+        s.sections[0u64] = sec
+        return
+    }
+
+    let def_sink = capture("pactl", ["get-default-sink"], 512u64, 1500u64).trim_view().to_owned()
+    let def_src = capture("pactl", ["get-default-source"], 512u64, 1500u64).trim_view().to_owned()
+    let sinks_raw = capture("pactl", ["-f", "json", "list", "sinks"], 65536u64, 2000u64)
+    let sources_raw = capture("pactl", ["-f", "json", "list", "sources"], 65536u64, 2000u64)
+
+    clear_panel_slots(mut s)
+    s.chart_primary = []
+    s.chart_secondary = []
+    s.extra_str_a = def_sink.clone()
+    s.extra_str_b = def_src.clone()
 
     let sink_rows: Vec<RowItem> = []
     let st = sinks_raw.trim_view()

@@ -120,7 +120,7 @@ pub fn merge_cf_account_json(base_body: str, extra: Map<str, str>) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => base_body.clone() }
 }
 
-pub fn run_cloudflare(mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, sys.Host } {
+pub fn run_cloudflare(mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, sys.Host } {
     let paths = config.load_paths()
     let cache_path = std.sys.Env.var("CLOUDFLARE_CACHE") ?? "${paths.cache_dir}/cloudflare/status.json"
     if mode == "cache" {
@@ -165,9 +165,24 @@ pub fn run_cloudflare(mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         let day = utc_ymd_str(now_s)
         let since = utc_ymd_str(now_s - 6 * 86400)
 
-        // 1. AI neurons today
         let nq = "{\"query\":\"query{viewer{accounts(filter:{accountTag:\\\"${cf_acc}\\\"}){aiInferenceAdaptiveGroups(limit:50,filter:{date:\\\"${day}\\\"}){sum{totalNeurons}}}}}\"}"
-        let nresp = cf_api_post(cf_tok, "https://api.cloudflare.com/client/v4/graphql", nq)
+        let pol_url = "https://api.cloudflare.com/client/v4/accounts/${cf_acc}/billing/spend-policies"
+        let zones_url = "https://api.cloudflare.com/client/v4/zones?account.id=${cf_acc}&per_page=50"
+
+        // Run independent Cloudflare API queries concurrently (neurons, spend policies, zones).
+        let nresp = sys.HttpResponse { ok: false, status: 0, body: "" }
+        let presp = sys.HttpResponse { ok: false, status: 0, body: "" }
+        let zresp = sys.HttpResponse { ok: false, status: 0, body: "" }
+        scope(max_concurrency = 3) {
+            let t_n = fork { cf_api_post(cf_tok, "https://api.cloudflare.com/client/v4/graphql", nq) }
+            let t_p = fork { cf_api_get(cf_tok, pol_url) }
+            let t_z = fork { cf_api_get(cf_tok, zones_url) }
+            nresp = std.tasks.Task.join_ok(move t_n)
+            presp = std.tasks.Task.join_ok(move t_p)
+            zresp = std.tasks.Task.join_ok(move t_z)
+        }
+
+        // 1. AI neurons today
         if nresp.ok {
             let nd: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(nresp.body)?) } catch { std.json.Bad { .. } => .None }
             if nd is .Some(doc) {
@@ -193,7 +208,6 @@ pub fn run_cloudflare(mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
 
         // 2. Spend policies + billing period start
         let from_date = day.clone()
-        let presp = cf_api_get(cf_tok, "https://api.cloudflare.com/client/v4/accounts/${cf_acc}/billing/spend-policies")
         if presp.ok {
             let pd: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(presp.body)?) } catch { std.json.Bad { .. } => .None }
             if pd is .Some(doc) {
@@ -228,27 +242,8 @@ pub fn run_cloudflare(mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             }
         }
 
-        // 3. Billable usage spend
-        let uresp = cf_api_get(cf_tok, "https://api.cloudflare.com/client/v4/accounts/${cf_acc}/billable-usage?from=${from_date}&to=${day}")
-        if uresp.ok {
-            let ud: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(uresp.body)?) } catch { std.json.Bad { .. } => .None }
-            if ud is .Some(doc) {
-                let ur = doc.root()
-                if j_bool(ur, "success") {
-                    if ur.get("result") is .Some(rarr) {
-                        if rarr.is_array() {
-                            let spend: f64 = 0.0
-                            let rit = rarr.elems()
-                            while rit.next(rarr) is .Some(it_u) { spend += j_f64(it_u, "BilledCost") }
-                            acc_extra.insert("spendUsd", fmt_f64_fixed(spend, 4u8))
-                        }
-                    }
-                }
-            }
-        }
-
-        // 4. Daily zone requests across 7 days
-        let zresp = cf_api_get(cf_tok, "https://api.cloudflare.com/client/v4/zones?account.id=${cf_acc}&per_page=50")
+        // Extract zone IDs for daily requests query, then run billable usage & zone GraphQL concurrently.
+        let z_str = ""
         if zresp.ok {
             let zd: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(zresp.body)?) } catch { std.json.Bad { .. } => .None }
             if zd is .Some(doc) {
@@ -268,65 +263,104 @@ pub fn run_cloudflare(mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
                 }
                 zids.push_byte(93u8)
                 if zcount > 0u64 {
-                    let z_str = try { zids.to_str()? } catch { std.Malformed { .. } => "[]" }
-                    let gq = "{\"query\":\"query($$z:[String!],$$s:Date!,$$u:Date!){viewer{zones(filter:{zoneTag_in:$$z}){httpRequests1dGroups(limit:10,orderBy:[date_ASC],filter:{date_geq:$$s,date_leq:$$u}){dimensions{date} sum{requests}}}}}\",\"variables\":{\"z\":${z_str},\"s\":${j_esc(since)},\"u\":${j_esc(day)}}}"
-                    let gresp = cf_api_post(cf_tok, "https://api.cloudflare.com/client/v4/graphql", gq)
-                    if gresp.ok {
-                        let gd: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(gresp.body)?) } catch { std.json.Bad { .. } => .None }
-                        if gd is .Some(gdoc) {
-                            let by_d = Map.new<str, i64>()
-                            if gdoc.root().get("data") is .Some(dn) {
-                                if dn.get("viewer") is .Some(vn) {
-                                    if vn.get("zones") is .Some(zarr) {
-                                        let zit = zarr.elems()
-                                        while zit.next(zarr) is .Some(zn) {
-                                            if zn.get("httpRequests1dGroups") is .Some(grps) {
-                                                let git = grps.elems()
-                                                while git.next(grps) is .Some(gr) {
-                                                    let dt = match gr.get("dimensions") { .Some(dm) => j_str(dm, "date"), .None => "" }
-                                                    let rq = match gr.get("sum") { .Some(sm) => j_i64(sm, "requests"), .None => 0 }
-                                                    if dt.len() > 0u64 {
-                                                        let prev = by_d.lookup(dt.clone()) ?? 0
-                                                        by_d.insert(dt, prev + rq)
-                                                    }
-                                                }
-                                            }
+                    let z_opt: Option<str> = try { Option.Some(zids.to_str()?) } catch { std.Malformed { .. } => .None }
+                    if z_opt is .Some(zs) { z_str = zs }
+                }
+            }
+        }
+
+        let usage_url = "https://api.cloudflare.com/client/v4/accounts/${cf_acc}/billable-usage?from=${from_date}&to=${day}"
+        let gq = if z_str.len() > 0u64 {
+            "{\"query\":\"query($$z:[String!],$$s:Date!,$$u:Date!){viewer{zones(filter:{zoneTag_in:$$z}){httpRequests1dGroups(limit:10,orderBy:[date_ASC],filter:{date_geq:$$s,date_leq:$$u}){dimensions{date} sum{requests}}}}}\",\"variables\":{\"z\":${z_str},\"s\":${j_esc(since)},\"u\":${j_esc(day)}}}"
+        } else { "" }
+
+        let uresp = sys.HttpResponse { ok: false, status: 0, body: "" }
+        let gresp = sys.HttpResponse { ok: false, status: 0, body: "" }
+        scope(max_concurrency = 2) {
+            let t_u = fork { cf_api_get(cf_tok, usage_url) }
+            let t_g = fork {
+                if gq.len() > 0u64 {
+                    cf_api_post(cf_tok, "https://api.cloudflare.com/client/v4/graphql", gq)
+                } else {
+                    sys.HttpResponse { ok: false, status: 0, body: "" }
+                }
+            }
+            uresp = std.tasks.Task.join_ok(move t_u)
+            gresp = std.tasks.Task.join_ok(move t_g)
+        }
+
+        // 3. Billable usage spend
+        if uresp.ok {
+            let ud: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(uresp.body)?) } catch { std.json.Bad { .. } => .None }
+            if ud is .Some(doc) {
+                let ur = doc.root()
+                if j_bool(ur, "success") {
+                    if ur.get("result") is .Some(rarr) {
+                        if rarr.is_array() {
+                            let spend: f64 = 0.0
+                            let rit = rarr.elems()
+                            while rit.next(rarr) is .Some(it_u) { spend += j_f64(it_u, "BilledCost") }
+                            acc_extra.insert("spendUsd", fmt_f64_fixed(spend, 4u8))
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Daily zone requests across 7 days
+        if gresp.ok {
+            let gd: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(gresp.body)?) } catch { std.json.Bad { .. } => .None }
+            if gd is .Some(gdoc) {
+                let by_d = Map.new<str, i64>()
+                if gdoc.root().get("data") is .Some(dn) {
+                    if dn.get("viewer") is .Some(vn) {
+                        if vn.get("zones") is .Some(zarr) {
+                            let zit = zarr.elems()
+                            while zit.next(zarr) is .Some(zn) {
+                                if zn.get("httpRequests1dGroups") is .Some(grps) {
+                                    let git = grps.elems()
+                                    while git.next(grps) is .Some(gr) {
+                                        let dt = match gr.get("dimensions") { .Some(dm) => j_str(dm, "date"), .None => "" }
+                                        let rq = match gr.get("sum") { .Some(sm) => j_i64(sm, "requests"), .None => 0 }
+                                        if dt.len() > 0u64 {
+                                            let prev = by_d.lookup(dt.clone()) ?? 0
+                                            by_d.insert(dt, prev + rq)
                                         }
                                     }
                                 }
                             }
-                            if by_d.len() > 0u64 {
-                                let dkeys: Vec<str> = []
-                                let kv = by_d.keys_view()
-                                for ki in 0u64..kv.len() { dkeys.push(kv[ki].clone()) }
-                                for i in 1u64..dkeys.len() {
-                                    let j = i
-                                    while j > 0u64 && dkeys[j - 1u64] > dkeys[j] {
-                                        let a = dkeys[j - 1u64].clone()
-                                        let b = dkeys[j].clone()
-                                        dkeys[j - 1u64] = b
-                                        dkeys[j] = a
-                                        j -= 1u64
-                                    }
-                                }
-                                let db = std.bytes.Bytes.with_capacity(512u64)
-                                db.push_byte(91u8)
-                                for i in 0u64..dkeys.len() {
-                                    if i > 0u64 { db.push_byte(44u8) }
-                                    let rk = by_d.lookup(dkeys[i]) ?? 0
-                                    db.push_str("{\"date\":")
-                                    db.push_str(j_esc(dkeys[i]))
-                                    db.push_str(",\"requests\":")
-                                    db.push_i64(rk)
-                                    db.push_byte(125u8)
-                                }
-                                db.push_byte(93u8)
-                                let ds_opt: Option<str> = try { Option.Some(db.to_str()?) } catch { std.Malformed { .. } => .None }
-                                if ds_opt is .Some(ds) {
-                                    acc_extra.insert("dailyRequests", ds)
-                                }
-                            }
                         }
+                    }
+                }
+                if by_d.len() > 0u64 {
+                    let dkeys: Vec<str> = []
+                    let kv = by_d.keys_view()
+                    for ki in 0u64..kv.len() { dkeys.push(kv[ki].clone()) }
+                    for i in 1u64..dkeys.len() {
+                        let j = i
+                        while j > 0u64 && dkeys[j - 1u64] > dkeys[j] {
+                            let a = dkeys[j - 1u64].clone()
+                            let b = dkeys[j].clone()
+                            dkeys[j - 1u64] = b
+                            dkeys[j] = a
+                            j -= 1u64
+                        }
+                    }
+                    let db = std.bytes.Bytes.with_capacity(512u64)
+                    db.push_byte(91u8)
+                    for i in 0u64..dkeys.len() {
+                        if i > 0u64 { db.push_byte(44u8) }
+                        let rk = by_d.lookup(dkeys[i]) ?? 0
+                        db.push_str("{\"date\":")
+                        db.push_str(j_esc(dkeys[i]))
+                        db.push_str(",\"requests\":")
+                        db.push_i64(rk)
+                        db.push_byte(125u8)
+                    }
+                    db.push_byte(93u8)
+                    let ds_opt: Option<str> = try { Option.Some(db.to_str()?) } catch { std.Malformed { .. } => .None }
+                    if ds_opt is .Some(ds) {
+                        acc_extra.insert("dailyRequests", ds)
                     }
                 }
             }

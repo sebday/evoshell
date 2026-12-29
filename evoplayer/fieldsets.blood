@@ -189,6 +189,31 @@ priv fn braille_dot_filled(amp: f64, gy: u64, sub_h: u64, mid_sub: u64, mirrored
     }
 }
 
+/// Caches the resampled track waveform profile by `(wave_loaded_path, sub_w)` so 60fps
+/// playback frames skip `wave_dynamic_range` and `pow(norm, 0.90)` recomputation.
+pub fn ensure_wave_profile(mut s: Model, sub_w: u64) {
+    if sub_w == 0u64 || s.wave.len() == 0u64 {
+        if s.wave_prof_cache.len() > 0u64 {
+            s.wave_prof_cache.clear()
+            s.wave_prof_path = ""
+            s.wave_prof_sub_w = 0u64
+            s.wave_prof_wave_len = 0u64
+        }
+        return
+    }
+    if s.wave_prof_sub_w == sub_w
+        && s.wave_prof_wave_len == s.wave.len()
+        && s.wave_prof_path == s.wave_loaded_path
+        && s.wave_prof_cache.len() == sub_w
+    {
+        return
+    }
+    s.wave_prof_cache = sample_wave_profile(s, sub_w)
+    s.wave_prof_path = s.wave_loaded_path.clone()
+    s.wave_prof_sub_w = sub_w
+    s.wave_prof_wave_len = s.wave.len()
+}
+
 /// Paints a unified 2x4 Braille audio waveform illuminated by a liquid beat-reactive light field:
 /// - Always draws strictly the track's own backing waveform Braille dots (`wave_mask`), never
 ///   extending past the waveform silhouette and with zero zebra stripes or disconnected specks.
@@ -216,7 +241,11 @@ pub fn paint_wave_canvas(mut g: terminal.Grid, area: ui.tokens.Area, s: Model) {
     let pal = s.pal
     let sub_w = eff_w * 2u64
     let sub_h = eff_h * 4u64
-    let wave_prof = sample_wave_profile(s, sub_w)
+    let use_cached_wave = s.wave.len() > 0u64
+        && s.wave_prof_cache.len() == sub_w
+        && s.wave_prof_wave_len == s.wave.len()
+        && s.wave_prof_path == s.wave_loaded_path
+    let wave_prof = if use_cached_wave { s.wave_prof_cache } else { sample_wave_profile(s, sub_w) }
     let aura = sample_smooth_aura(s, eff_w)
     let live_viz = s.state == PlayState.Playing && s.viz.len() > 0u64
     let beat = clamp01(s.viz_beat)
@@ -565,6 +594,8 @@ priv fn list_panel_footer(s: Model) -> str {
     }
     let secs = if s.view == ViewTab.Queue && s.open_name.len() == 0u64 && !is_search_active(s) && s.queue_seconds > 0.0 {
         s.queue_seconds
+    } else if s.tracks_total_seconds > 0.0 || s.tracks.len() == 0u64 {
+        s.tracks_total_seconds
     } else {
         sum_track_seconds(s.tracks)
     }

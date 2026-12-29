@@ -9,12 +9,14 @@
 #define _GNU_SOURCE
 #include <dbus/dbus.h>
 #include <errno.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -25,6 +27,15 @@ static uint32_t g_next_id = 1;
 static void on_sig(int sig) {
     (void)sig;
     g_stop = 1;
+}
+
+static int setup_signalfd(void) {
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGINT);
+    sigaddset(&mask, SIGTERM);
+    if (sigprocmask(SIG_BLOCK, &mask, NULL) != 0) return -1;
+    return signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
 }
 
 static void json_append_str(char *dst, size_t cap, size_t *pos, const char *s) {
@@ -301,11 +312,14 @@ static DBusHandlerResult handle_message(DBusConnection *conn, DBusMessage *msg, 
 }
 
 int main(void) {
-    signal(SIGINT, on_sig);
-    signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
     /* Auto-exit when parent evodesk exits */
     prctl(PR_SET_PDEATHSIG, SIGTERM);
+    int sig_fd = setup_signalfd();
+    if (sig_fd < 0) {
+        signal(SIGINT, on_sig);
+        signal(SIGTERM, on_sig);
+    }
 
     DBusError err;
     dbus_error_init(&err);
@@ -313,6 +327,7 @@ int main(void) {
     if (!conn || dbus_error_is_set(&err)) {
         fprintf(stderr, "evo-notify-bridge: dbus connect failed: %s\n", err.message ? err.message : "unknown");
         dbus_error_free(&err);
+        if (sig_fd >= 0) close(sig_fd);
         return 1;
     }
 
@@ -321,6 +336,7 @@ int main(void) {
     if (dbus_error_is_set(&err) || (rc != DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER && rc != DBUS_REQUEST_NAME_REPLY_ALREADY_OWNER)) {
         fprintf(stderr, "evo-notify-bridge: name request failed (rc=%d): %s\n", rc, err.message ? err.message : "busy");
         dbus_error_free(&err);
+        if (sig_fd >= 0) close(sig_fd);
         return 1;
     }
 
@@ -330,10 +346,46 @@ int main(void) {
     };
     dbus_connection_register_object_path(conn, "/org/freedesktop/Notifications", &vtable, NULL);
 
+    int dbus_fd = -1;
+    if (!dbus_connection_get_unix_fd(conn, &dbus_fd) || dbus_fd < 0) {
+        while (!g_stop) {
+            if (!dbus_connection_read_write_dispatch(conn, 250)) break;
+        }
+        if (sig_fd >= 0) close(sig_fd);
+        return 0;
+    }
+
     while (!g_stop) {
-        if (!dbus_connection_read_write_dispatch(conn, 250)) {
+        while (dbus_connection_get_dispatch_status(conn) == DBUS_DISPATCH_DATA_REMAINS) {
+            dbus_connection_dispatch(conn);
+        }
+        dbus_connection_flush(conn);
+        if (!dbus_connection_get_is_connected(conn)) break;
+
+        struct pollfd pfds[2] = {
+            { .fd = dbus_fd, .events = POLLIN },
+            { .fd = sig_fd, .events = POLLIN },
+        };
+        nfds_t nfds = sig_fd >= 0 ? 2 : 1;
+        int timeout_ms = sig_fd >= 0 ? -1 : 250;
+        int r = poll(pfds, nfds, timeout_ms);
+        if (r < 0) {
+            if (errno == EINTR) continue;
             break;
         }
+        if (sig_fd >= 0 && r > 0 && (pfds[1].revents & POLLIN)) {
+            struct signalfd_siginfo si;
+            (void)read(sig_fd, &si, sizeof(si));
+            g_stop = 1;
+            break;
+        }
+        if (r > 0 && (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            break;
+        }
+        if (r > 0 && (pfds[0].revents & POLLIN)) {
+            if (!dbus_connection_read_write(conn, 0)) break;
+        }
     }
+    if (sig_fd >= 0) close(sig_fd);
     return 0;
 }

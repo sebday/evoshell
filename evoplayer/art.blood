@@ -339,6 +339,16 @@ priv fn decode_art_image(bytes: [u8], max_dim: u32) -> Option<image.Image> {
     .Some(move cur)
 }
 
+priv fn png_header_dims(raw: [u8]) -> (u32, u32) {
+    if raw.len() < 24u64 { return (0u32, 0u32) }
+    if raw[0u64] != 137u8 || raw[1u64] != 80u8 || raw[2u64] != 78u8 || raw[3u64] != 71u8 {
+        return (0u32, 0u32)
+    }
+    let w = (raw[16u64].to_u32() << 24u32) | (raw[17u64].to_u32() << 16u32) | (raw[18u64].to_u32() << 8u32) | raw[19u64].to_u32()
+    let h = (raw[20u64].to_u32() << 24u32) | (raw[21u64].to_u32() << 16u32) | (raw[22u64].to_u32() << 8u32) | raw[23u64].to_u32()
+    (w, h)
+}
+
 pub fn ensure_art(mut s: Model, path: str, max_dim: u32) needs { std.sys.Fs } {
     if path.len() == 0u64 {
         return
@@ -350,7 +360,10 @@ pub fn ensure_art(mut s: Model, path: str, max_dim: u32) needs { std.sys.Fs } {
             return
         }
         // Upgrade a lower-res row cache entry when the same path is promoted to main cover
-        let _ = try { s.arts.remove(existing)?; true } catch { std.NotFound { .. } => false }
+        let old_opt: Option<ArtImage> = try { .Some(s.arts.remove(existing)?) } catch { std.NotFound { .. } => .None }
+        if old_opt is .Some(old) && s.kitty && old.sent && old.id != 0u32 {
+            s.evicted_ids.push(old.id)
+        }
     }
     let bytes = std.sys.Fs.read(path) ?? []
     if bytes.len() == 0u64 {
@@ -359,20 +372,22 @@ pub fn ensure_art(mut s: Model, path: str, max_dim: u32) needs { std.sys.Fs } {
     }
     let sig = bytes_content_sig(bytes.view_of())
     if find_art_by_sig(s, sig, cap) is .Some(src_ix) {
+        let reuse_id = s.arts[src_ix].id
         let reuse_w = s.arts[src_ix].w
         let reuse_h = s.arts[src_ix].h
+        let reuse_sent = s.arts[src_ix].sent
         let reuse_rgba = s.arts[src_ix].rgba.clone()
-        let reuse_b64 = s.arts[src_ix].png_b64.clone()
+        let reuse_b64 = if reuse_sent { "" } else { s.arts[src_ix].png_b64.clone() }
         evict_oldest_art(mut s)
         let stamp = next_art_use(mut s)
         s.arts.push(ArtImage {
             path: path.clone(),
-            id: art_id(path),
+            id: reuse_id,
             w: reuse_w,
             h: reuse_h,
             rgba: move reuse_rgba,
             png_b64: reuse_b64,
-            sent: false,
+            sent: reuse_sent,
             failed: false,
             used: stamp,
             content_sig: sig,
@@ -380,6 +395,32 @@ pub fn ensure_art(mut s: Model, path: str, max_dim: u32) needs { std.sys.Fs } {
         })
         s.art_dirty = true
         return
+    }
+    let thumb_dir = if s.cache_dir.len() > 0u64 { "${s.cache_dir}/evoplayer/tui-art" } else { "" }
+    let thumb_path = if thumb_dir.len() > 0u64 { "${thumb_dir}/${sig}_${cap}.png" } else { "" }
+    if s.kitty && thumb_path.len() > 0u64 {
+        let cached_png = std.sys.Fs.read(thumb_path) ?? []
+        let (cw, ch) = png_header_dims(cached_png.view_of())
+        if cw > 0u32 && ch > 0u32 {
+            let b64 = std.enc.base64_str(cached_png.view_of(), std.enc.Base64.Standard)
+            evict_oldest_art(mut s)
+            let stamp = next_art_use(mut s)
+            s.arts.push(ArtImage {
+                path: path.clone(),
+                id: art_id("${path}#${cap}"),
+                w: cw,
+                h: ch,
+                rgba: [],
+                png_b64: b64,
+                sent: false,
+                failed: false,
+                used: stamp,
+                content_sig: sig,
+                max_dim: cap,
+            })
+            s.art_dirty = true
+            return
+        }
     }
     let .Some(src) = decode_art_image(bytes.view_of(), cap) else {
         push_failed_art(mut s, path)
@@ -410,7 +451,16 @@ pub fn ensure_art(mut s: Model, path: str, max_dim: u32) needs { std.sys.Fs } {
             image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
         }
         match png {
-            .Some(raw) => std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard),
+            .Some(raw) => {
+                if thumb_path.len() > 0u64 && raw.len() > 0u64 {
+                    if !s.art_cache_dir_ready {
+                        let _ = try { std.sys.Fs.make_dir_all(thumb_dir)?; true } catch { std.sys.IoError { .. } => false }
+                        s.art_cache_dir_ready = true
+                    }
+                    let _ = try { std.sys.Fs.write_atomic(thumb_path, raw.view_of())?; true } catch { std.sys.IoError { .. } => false }
+                }
+                std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
+            },
             .None => {
                 push_failed_art(mut s, path)
                 return
@@ -423,7 +473,7 @@ pub fn ensure_art(mut s: Model, path: str, max_dim: u32) needs { std.sys.Fs } {
     let stamp = next_art_use(mut s)
     s.arts.push(ArtImage {
         path: path.clone(),
-        id: art_id(path),
+        id: art_id("${path}#${cap}"),
         w: img.w,
         h: img.h,
         rgba: if s.kitty { [] } else { img.pixels },

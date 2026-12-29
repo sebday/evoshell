@@ -24,6 +24,7 @@ pub enum Msg {
 
 pub service Feed {
     fn read_optional(path: str) -> Option<str>
+    fn stat_file(path: str) -> (bool, i64, u64)
     fn read_bytes_optional(path: str) -> Option<Vec<u8>>
     fn load_palette(theme_dir: str, state_dir: str, config_dir: str) -> theme.Palette
     fn wall_ns() -> i64
@@ -107,9 +108,15 @@ pub fn main() -> u8 {
             let _ = shot_watcher.watch_dir(rt_dir)
         }
         let shot_wake = if shot_watcher.is_open() { bar_win.watch_fd(shot_watcher.raw_fd(), 902u32) } else { Option<ui.FdWake>.None }
+        let hypr_ev_fd: i32 = if active_window_mode { open_hypr_event_fd() } else { -1 }
+        let hypr_wake = if hypr_ev_fd >= 0 { bar_win.watch_fd(hypr_ev_fd, 903u32) } else { Option<ui.FdWake>.None }
         defer {
             match move theme_wake { .Some(w) => { let ww = move w; ww.close() }, .None => {} }
             match move shot_wake { .Some(w) => { let ww = move w; ww.close() }, .None => {} }
+            match move hypr_wake { .Some(w) => { let ww = move w; ww.close() }, .None => {} }
+            if hypr_ev_fd >= 0 {
+                std.sys.Net.close_quiet(std.os.from_raw(hypr_ev_fd))
+            }
             theme_watcher.close()
             shot_watcher.close()
         }
@@ -124,6 +131,7 @@ pub fn main() -> u8 {
 
         let last_tick_ns = std.sys.Clock.now()
         let last_taskbar_ns = last_tick_ns
+        let last_pulse_ns: u64 = 0u64
         let last_bar_rev: u64 = 0u64
         let active_font = theme.load_font_family()
 
@@ -142,10 +150,14 @@ pub fn main() -> u8 {
             if active_bar_out != s.bar_output || active_bar_pos != s.bar_pos || active_window_mode != s.window_mode {
                 match move theme_wake { .Some(w) => { let ww = move w; ww.close() }, .None => {} }
                 match move shot_wake { .Some(w) => { let ww = move w; ww.close() }, .None => {} }
+                match move hypr_wake { .Some(w) => { let ww = move w; ww.close() }, .None => {} }
                 theme_wake = Option<ui.FdWake>.None
                 shot_wake = Option<ui.FdWake>.None
+                hypr_wake = Option<ui.FdWake>.None
                 bar_win.close()
                 s.taskbar_tex_map.clear()
+                s.taskbar_failed_icons.clear()
+                s.last_cursor = .None
                 active_bar_out = s.bar_output.clone()
                 active_bar_pos = s.bar_pos.clone()
                 active_window_mode = s.window_mode
@@ -163,31 +175,46 @@ pub fn main() -> u8 {
                 bar_win = open_bar_window(s.bar_mon_w.to_f32(), bar_h, active_bar_pos, out_idx)
                 theme_wake = if theme_watcher.is_open() { bar_win.watch_fd(theme_watcher.raw_fd(), 901u32) } else { Option<ui.FdWake>.None }
                 shot_wake = if shot_watcher.is_open() { bar_win.watch_fd(shot_watcher.raw_fd(), 902u32) } else { Option<ui.FdWake>.None }
+                if active_window_mode {
+                    if hypr_ev_fd < 0 { hypr_ev_fd = open_hypr_event_fd() }
+                    hypr_wake = if hypr_ev_fd >= 0 { bar_win.watch_fd(hypr_ev_fd, 903u32) } else { Option<ui.FdWake>.None }
+                } else if hypr_ev_fd >= 0 {
+                    std.sys.Net.close_quiet(std.os.from_raw(hypr_ev_fd))
+                    hypr_ev_fd = -1
+                }
                 bar_scene = ui.Scene.open<Msg>(1024u64, s.bar_mon_w.to_f32(), bar_h)
+                s.taskbar_tex_dirty = active_window_mode
                 if active_window_mode {
                     refresh_taskbar_windows(mut s)
                 }
                 s.bar_rev = s.bar_rev.wrapping_add(1u64)
             }
 
-            if s.window_mode && bar_win.is_open() {
+            if s.window_mode && s.taskbar_tex_dirty && bar_win.is_open() {
                 sync_taskbar_textures(mut bar_win, mut s)
             }
 
-            // Step & present bar (invalidate only when bar-visible revision advances or an icon pulses!)
+            // Step & present bar (throttle pulse animation strictly to ~10 FPS by timestamp)
             let evosync_pulsing = evosync_is_active(s.evosync) && !evosync_is_alert(s.evosync) && !is_bar_item_hidden(s.bar_hidden, "evosync")
             let network_pulsing = s.torrent_active && !is_bar_item_hidden(s.bar_hidden, "network")
             if evosync_pulsing || network_pulsing {
-                let p_ns = std.sys.Clock.now() % 1600000000u64
-                let phase = (p_ns.to_f64() / 1600000000.0) * 6.283185307179586
-                let pulse = ((1.0 - std.f64.cos(phase)) * 0.5).to_f32()
-                if evosync_pulsing { s.evosync_pulse = pulse } else { s.evosync_pulse = 0.0 }
-                if network_pulsing { s.network_pulse = pulse } else { s.network_pulse = 0.0 }
-                s.bar_rev = s.bar_rev.wrapping_add(1u64)
-            } else if s.evosync_pulse != 0.0 || s.network_pulse != 0.0 {
-                s.evosync_pulse = 0.0
-                s.network_pulse = 0.0
-                s.bar_rev = s.bar_rev.wrapping_add(1u64)
+                let now_p = std.sys.Clock.now()
+                if last_pulse_ns == 0u64 || (now_p >= last_pulse_ns && (now_p - last_pulse_ns) >= 100000000u64) {
+                    last_pulse_ns = now_p
+                    let p_ns = now_p % 1600000000u64
+                    let phase = (p_ns.to_f64() / 1600000000.0) * 6.283185307179586
+                    let pulse = ((1.0 - std.f64.cos(phase)) * 0.5).to_f32()
+                    if evosync_pulsing { s.evosync_pulse = pulse } else { s.evosync_pulse = 0.0 }
+                    if network_pulsing { s.network_pulse = pulse } else { s.network_pulse = 0.0 }
+                    s.bar_rev = s.bar_rev.wrapping_add(1u64)
+                }
+            } else if s.evosync_pulse != 0.0 || s.network_pulse != 0.0 || last_pulse_ns != 0u64 {
+                last_pulse_ns = 0u64
+                if s.evosync_pulse != 0.0 || s.network_pulse != 0.0 {
+                    s.evosync_pulse = 0.0
+                    s.network_pulse = 0.0
+                    s.bar_rev = s.bar_rev.wrapping_add(1u64)
+                }
             }
             if last_bar_rev != s.bar_rev {
                 last_bar_rev = s.bar_rev
@@ -229,15 +256,54 @@ pub fn main() -> u8 {
                 }
             }
 
-            // Poll events (16ms while dragging, 33ms when pulsing, 120ms in window mode, 250ms idle)
-            let wait_ms: u64 = if s.bar_dragging { 16u64 } else if evosync_pulsing || network_pulsing { 33u64 } else if s.window_mode { 120u64 } else { 250u64 }
-            let (_, bar_theme_dirty, bar_shot_dirty) = pump_bar(mut bar_win, mut bar_scene, mut s, mut bar_evs, wait_ms)
-            if bar_shot_dirty {
+            // Compute exact wait timeout until next due timer (16ms drag, 100ms pulse, 500ms fallback taskbar, 1s idle)
+            let now_w = std.sys.Clock.now()
+            let tick_rem_ms: u64 = if now_w >= last_tick_ns && (now_w - last_tick_ns) < 1000000000u64 {
+                (1000000000u64 - (now_w - last_tick_ns)) / 1000000u64 + 1u64
+            } else {
+                1u64
+            }
+            let wait_ms: u64 = if s.bar_dragging {
+                16u64
+            } else if evosync_pulsing || network_pulsing {
+                let p_rem: u64 = if last_pulse_ns > 0u64 && now_w >= last_pulse_ns && (now_w - last_pulse_ns) < 100000000u64 {
+                    (100000000u64 - (now_w - last_pulse_ns)) / 1000000u64 + 1u64
+                } else {
+                    100u64
+                }
+                if p_rem < tick_rem_ms { p_rem } else { tick_rem_ms }
+            } else if s.window_mode && hypr_ev_fd < 0 {
+                let tb_rem: u64 = if now_w >= last_taskbar_ns && (now_w - last_taskbar_ns) < 500000000u64 {
+                    (500000000u64 - (now_w - last_taskbar_ns)) / 1000000u64 + 1u64
+                } else {
+                    1u64
+                }
+                if tb_rem < tick_rem_ms { tb_rem } else { tick_rem_ms }
+            } else {
+                tick_rem_ms
+            }
+
+            let pump = pump_bar(mut bar_win, mut bar_scene, mut s, mut bar_evs, wait_ms)
+            if pump.shot_dirty {
                 let _ = shot_watcher.drain()
                 service_bar_screenshot(mut bar_win, s)
                 match shot_wake { .Some(w) => { let _ = w.rearm() }, .None => {} }
             }
-            if bar_theme_dirty {
+            if pump.hypr_dirty && hypr_ev_fd >= 0 {
+                let (win_ev, alive) = drain_hypr_events(hypr_ev_fd)
+                if !alive {
+                    match move hypr_wake { .Some(w) => { let ww = move w; ww.close() }, .None => {} }
+                    hypr_wake = Option<ui.FdWake>.None
+                    std.sys.Net.close_quiet(std.os.from_raw(hypr_ev_fd))
+                    hypr_ev_fd = -1
+                } else {
+                    match hypr_wake { .Some(w) => { let _ = w.rearm() }, .None => {} }
+                    if win_ev && s.window_mode {
+                        refresh_taskbar_windows(mut s)
+                    }
+                }
+            }
+            if pump.theme_dirty {
                 let _ = theme_watcher.drain()
                 s.pal = Feed.load_palette(s.paths.theme_dir, s.paths.state_dir, s.paths.config_dir)
                 sync_shell_placement(mut s)
@@ -246,6 +312,8 @@ pub fn main() -> u8 {
                     s.taskbar_apps = tb_apps
                     s.taskbar_pins = tb_pins
                     s.taskbar_icon_map = tb_icon_map
+                    s.taskbar_failed_icons.clear()
+                    s.taskbar_tex_dirty = true
                     refresh_taskbar_windows(mut s)
                 }
                 let next_font = theme.load_font_family()
@@ -258,17 +326,22 @@ pub fn main() -> u8 {
                 match theme_wake { .Some(w) => { let _ = w.rearm() }, .None => {} }
             }
 
-            // 500ms taskbar window poll in Windows mode + 1-second live telemetry tick
+            // Fallback 500ms taskbar window poll only when `.socket2.sock` is unavailable + 1s telemetry tick
             let now_ns = std.sys.Clock.now()
-            if s.window_mode && now_ns >= last_taskbar_ns && (now_ns - last_taskbar_ns) >= 500000000u64 {
+            if s.window_mode && hypr_ev_fd < 0 && now_ns >= last_taskbar_ns && (now_ns - last_taskbar_ns) >= 500000000u64 {
                 last_taskbar_ns = now_ns
                 refresh_taskbar_windows(mut s)
             }
             if now_ns >= last_tick_ns && (now_ns - last_tick_ns) >= 1000000000u64 {
                 last_tick_ns = now_ns
                 refresh_bar(mut s)
+                if s.window_mode && hypr_ev_fd < 0 && s.tick_count % 5u64 == 0u64 {
+                    hypr_ev_fd = open_hypr_event_fd()
+                    if hypr_ev_fd >= 0 {
+                        hypr_wake = bar_win.watch_fd(hypr_ev_fd, 903u32)
+                    }
+                }
             }
-            service_bar_screenshot(mut bar_win, s)
         }
         0u8
     }

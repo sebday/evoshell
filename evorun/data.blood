@@ -74,10 +74,12 @@ pub struct RunnerState {
     pub apps: Vec<DesktopApp>,
     pub apps_loaded: bool,
     pub pins: Vec<str>,
-    pub runs_json: str,
+    pub runs_map: Map<str, i64>,
     pub results: Vec<RunnerItem>,
     pub themes: Vec<ThemeEntry>,
+    pub themes_loaded: bool,
     pub wallpapers: Vec<WallpaperEntry>,
+    pub wallpapers_loaded: bool,
     pub theme_idxs: Vec<u64>,
     pub wall_idxs: Vec<u64>,
     pub clip_items: Vec<ClipItem>,
@@ -436,12 +438,31 @@ priv fn fallback_app_glyph(id: str, name: str, terminal: bool) -> str {
     "󰀻"
 }
 
+pub fn parse_runs_map(raw: str) -> Map<str, i64> {
+    let counts = Map.new<str, i64>()
+    let trim = raw.trim_view()
+    if trim.len() == 0u64 { return counts }
+    let doc_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(trim)?) } catch { std.json.Bad { .. } => .None }
+    if doc_opt is .Some(doc) {
+        let root = doc.root()
+        if root.is_object() {
+            let it = root.fields()
+            while it.next(root) is .Some(f) {
+                if f.value.as_i64() is .Some(v) {
+                    counts.insert(f.key_str(), v)
+                }
+            }
+        }
+    }
+    counts
+}
+
 pub fn build_search_results(
     query: str,
     apps: Vec<DesktopApp>,
     themes: Vec<ThemeEntry>,
     home: str,
-    runs_json: str,
+    runs_map: Map<str, i64>,
     pins: Vec<str>,
 ) -> Vec<RunnerItem> {
     let q_trim = query.trim()
@@ -531,25 +552,13 @@ pub fn build_search_results(
         }
     }
 
-    let runs_doc_opt: Option<std.json.Doc> = if runs_json.trim_view().len() > 0u64 {
-        try { .Some(std.json.Doc.parse(runs_json.trim_view())?) } catch { std.json.Bad { .. } => .None }
-    } else { .None }
-
     for ai in 0u64..apps.len() {
         let a = apps[ai]
         let pin_idx = app_pin_index(pins, a.id, a.name)
         let is_pinned = pin_idx >= 0
-        let run_boost: i64 = match runs_doc_opt {
-            .Some(d) => match d.root().get(a.id) {
-                .Some(v) => {
-                    let rc = v.as_i64() ?? 0
-                    let cl = if rc < 0 { 0 } else if rc > 100 { 100 } else { rc }
-                    cl * 15
-                },
-                .None => 0,
-            },
-            .None => 0,
-        }
+        let rc = runs_map.lookup(a.id) ?? 0
+        let cl = if rc < 0 { 0 } else if rc > 100 { 100 } else { rc }
+        let run_boost: i64 = cl * 15
         let sc = if q.len() == 0u64 {
             if is_pinned { 1500 - pin_idx } else { 200 + run_boost }
         } else {
@@ -656,7 +665,7 @@ pub fn recompute_state(mut s: RunnerState) {
     let f_lo = ascii_lower(flt)
     match eff {
         .Search => {
-            s.results = build_search_results(s.query, s.apps, s.themes, s.paths.home, s.runs_json, s.pins)
+            s.results = build_search_results(s.query, s.apps, s.themes, s.paths.home, s.runs_map, s.pins)
             s.preview_path = ""
         },
         .Themes => {
@@ -736,10 +745,12 @@ pub fn empty_state(move pal: evotui.TuiPalette) -> RunnerState {
         apps: [],
         apps_loaded: false,
         pins: [],
-        runs_json: "",
+        runs_map: Map.new<str, i64>(),
         results: [],
         themes: [],
+        themes_loaded: false,
         wallpapers: [],
+        wallpapers_loaded: false,
         theme_idxs: [],
         wall_idxs: [],
         clip_items: [],

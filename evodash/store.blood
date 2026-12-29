@@ -254,7 +254,15 @@ pub fn parse_security_snapshot(raw: str) -> SecuritySnapshot {
     }
 }
 
-pub fn load_cached_state(move p: config.Paths, move shopify: config.ShopifyConfig) -> DashTuiState needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv fn stat_mtime_size(path: str) -> (i64, u64) needs { sys.Host } {
+    if path.len() == 0u64 {
+        return (-1, 0u64)
+    }
+    let st = sys.stat_meta(path, true)
+    if st.ok { (st.mtime, st.size) } else { (-1, 0u64) }
+}
+
+pub fn load_cached_state(move p: config.Paths, move shopify: config.ShopifyConfig) -> DashTuiState needs { std.sys.Fs, std.sys.Env, std.sys.Clock, sys.Host } {
     let pal = evotui.load_live_palette_dirs(p.theme_dir, p.state_dir)
     let now_ns = std.sys.Clock.wall().ns
     let s = empty_state(move pal)
@@ -263,11 +271,23 @@ pub fn load_cached_state(move p: config.Paths, move shopify: config.ShopifyConfi
     s.now_ns = now_ns
 
     let mon_url = config.load_monitor_url()
-    let shop_raw = read_optional(shopify_cache_path(s.paths, s.config.api_url)) ?? ""
-    let mon_raw = read_optional("${s.paths.cache_dir}/shopify/bar/monitor-status.json") ?? ""
-    let cf_raw = read_optional("${s.paths.cache_dir}/cloudflare/status.json") ?? ""
-    let usage_raw = read_optional("${s.paths.cache_dir}/cursor/panel.json") ?? ""
-    let sec_raw = read_optional("${s.paths.cache_dir}/secmon/status.json") ?? ""
+    let shop_p = shopify_cache_path(s.paths, s.config.api_url)
+    let mon_p = "${s.paths.cache_dir}/shopify/bar/monitor-status.json"
+    let cf_p = "${s.paths.cache_dir}/cloudflare/status.json"
+    let usage_p = "${s.paths.cache_dir}/cursor/panel.json"
+    let sec_p = "${s.paths.cache_dir}/secmon/status.json"
+
+    let (sm, ss) = stat_mtime_size(shop_p)
+    let (mm, ms) = stat_mtime_size(mon_p)
+    let (cm, cs) = stat_mtime_size(cf_p)
+    let (um, us) = stat_mtime_size(usage_p)
+    let (xm, xs) = stat_mtime_size(sec_p)
+
+    let shop_raw = if sm >= 0 { read_optional(shop_p) ?? "" } else { "" }
+    let mon_raw = if mm >= 0 { read_optional(mon_p) ?? "" } else { "" }
+    let cf_raw = if cm >= 0 { read_optional(cf_p) ?? "" } else { "" }
+    let usage_raw = if um >= 0 { read_optional(usage_p) ?? "" } else { "" }
+    let sec_raw = if xm >= 0 { read_optional(sec_p) ?? "" } else { "" }
 
     let shop = parse_shopify_snapshot_with_url(shop_raw, mon_url)
     let mon = parse_monitor_snapshot_with_url(mon_raw, mon_url)
@@ -287,6 +307,16 @@ pub fn load_cached_state(move p: config.Paths, move shopify: config.ShopifyConfi
     s.raw_cf = cf_raw
     s.raw_usage = usage_raw
     s.raw_sec = sec_raw
+    s.shop_mtime = sm
+    s.shop_size = ss
+    s.mon_mtime = mm
+    s.mon_size = ms
+    s.cf_mtime = cm
+    s.cf_size = cs
+    s.usage_mtime = um
+    s.usage_size = us
+    s.sec_mtime = xm
+    s.sec_size = xs
     s.status_text = if has_data { "live" } else { "loading…" }
     s
 }
@@ -300,57 +330,87 @@ pub fn reload_theme(mut s: DashTuiState) -> bool needs { std.sys.Fs } {
     false
 }
 
-pub fn reload_caches(mut s: DashTuiState) -> bool needs { std.sys.Fs, std.sys.Clock } {
+pub fn reload_caches(mut s: DashTuiState) -> bool needs { std.sys.Fs, std.sys.Clock, sys.Host } {
     s.now_ns = std.sys.Clock.wall().ns
     let changed = false
 
-    let shop_raw = read_optional(shopify_cache_path(s.paths, s.config.api_url)) ?? ""
-    if shop_raw.len() > 0u64 && shop_raw != s.raw_shop {
-        let parsed = parse_shopify_snapshot_with_url(shop_raw, s.monitor_url)
-        if parsed.stores.len() > 0u64 || (parsed.error.len() > 0u64 && s.shopify.stores.len() == 0u64) {
-            s.shopify = parsed
-            s.raw_shop = shop_raw
-            changed = true
+    let shop_p = shopify_cache_path(s.paths, s.config.api_url)
+    let (sm, ss) = stat_mtime_size(shop_p)
+    if sm >= 0 && (sm != s.shop_mtime || ss != s.shop_size) {
+        s.shop_mtime = sm
+        s.shop_size = ss
+        let shop_raw = read_optional(shop_p) ?? ""
+        if shop_raw.len() > 0u64 && shop_raw != s.raw_shop {
+            let parsed = parse_shopify_snapshot_with_url(shop_raw, s.monitor_url)
+            if parsed.stores.len() > 0u64 || (parsed.error.len() > 0u64 && s.shopify.stores.len() == 0u64) {
+                s.shopify = parsed
+                s.raw_shop = shop_raw
+                changed = true
+            }
         }
     }
 
-    let mon_raw = read_optional("${s.paths.cache_dir}/shopify/bar/monitor-status.json") ?? ""
-    if mon_raw.len() > 0u64 && mon_raw != s.raw_mon {
-        let parsed = parse_monitor_snapshot_with_url(mon_raw, s.monitor_url)
-        if parsed.ok {
-            s.monitor = parsed
-            s.raw_mon = mon_raw
-            changed = true
+    let mon_p = "${s.paths.cache_dir}/shopify/bar/monitor-status.json"
+    let (mm, ms) = stat_mtime_size(mon_p)
+    if mm >= 0 && (mm != s.mon_mtime || ms != s.mon_size) {
+        s.mon_mtime = mm
+        s.mon_size = ms
+        let mon_raw = read_optional(mon_p) ?? ""
+        if mon_raw.len() > 0u64 && mon_raw != s.raw_mon {
+            let parsed = parse_monitor_snapshot_with_url(mon_raw, s.monitor_url)
+            if parsed.ok {
+                s.monitor = parsed
+                s.raw_mon = mon_raw
+                changed = true
+            }
         }
     }
 
-    let cf_raw = read_optional("${s.paths.cache_dir}/cloudflare/status.json") ?? ""
-    if cf_raw.len() > 0u64 && cf_raw != s.raw_cf {
-        let parsed = parse_cloudflare_snapshot(cf_raw)
-        if parsed.ok {
-            s.cloudflare = parsed
-            s.raw_cf = cf_raw
-            changed = true
+    let cf_p = "${s.paths.cache_dir}/cloudflare/status.json"
+    let (cm, cs) = stat_mtime_size(cf_p)
+    if cm >= 0 && (cm != s.cf_mtime || cs != s.cf_size) {
+        s.cf_mtime = cm
+        s.cf_size = cs
+        let cf_raw = read_optional(cf_p) ?? ""
+        if cf_raw.len() > 0u64 && cf_raw != s.raw_cf {
+            let parsed = parse_cloudflare_snapshot(cf_raw)
+            if parsed.ok {
+                s.cloudflare = parsed
+                s.raw_cf = cf_raw
+                changed = true
+            }
         }
     }
 
-    let usage_raw = read_optional("${s.paths.cache_dir}/cursor/panel.json") ?? ""
-    if usage_raw.len() > 0u64 && usage_raw != s.raw_usage {
-        let parsed = parse_usage_snapshot(usage_raw)
-        if parsed.ok {
-            s.usage = parsed
-            s.raw_usage = usage_raw
-            changed = true
+    let usage_p = "${s.paths.cache_dir}/cursor/panel.json"
+    let (um, us) = stat_mtime_size(usage_p)
+    if um >= 0 && (um != s.usage_mtime || us != s.usage_size) {
+        s.usage_mtime = um
+        s.usage_size = us
+        let usage_raw = read_optional(usage_p) ?? ""
+        if usage_raw.len() > 0u64 && usage_raw != s.raw_usage {
+            let parsed = parse_usage_snapshot(usage_raw)
+            if parsed.ok {
+                s.usage = parsed
+                s.raw_usage = usage_raw
+                changed = true
+            }
         }
     }
 
-    let sec_raw = read_optional("${s.paths.cache_dir}/secmon/status.json") ?? ""
-    if sec_raw.len() > 0u64 && sec_raw != s.raw_sec {
-        let parsed = parse_security_snapshot(sec_raw)
-        if parsed.ok {
-            s.security = parsed
-            s.raw_sec = sec_raw
-            changed = true
+    let sec_p = "${s.paths.cache_dir}/secmon/status.json"
+    let (xm, xs) = stat_mtime_size(sec_p)
+    if xm >= 0 && (xm != s.sec_mtime || xs != s.sec_size) {
+        s.sec_mtime = xm
+        s.sec_size = xs
+        let sec_raw = read_optional(sec_p) ?? ""
+        if sec_raw.len() > 0u64 && sec_raw != s.raw_sec {
+            let parsed = parse_security_snapshot(sec_raw)
+            if parsed.ok {
+                s.security = parsed
+                s.raw_sec = sec_raw
+                changed = true
+            }
         }
     }
 
@@ -405,17 +465,6 @@ pub fn open_url_brave(url: str) needs { std.sys.Process } {
         return
     }
     proc.spawn_detached("/usr/bin/brave", ["--app=${url}"])
-}
-
-pub fn spawn_secmon_agent(evoshell_root: str) needs { std.sys.Process } {
-    let script = "${evoshell_root}/modules/secmon/bin/secmon-baseline-agent"
-    proc.spawn_detached("/usr/bin/ghostty", [
-        "--gtk-single-instance=false",
-        "--class=TUI.float",
-        "-e",
-        "/usr/bin/bash",
-        script,
-    ])
 }
 
 pub fn sec_report_url(s: DashTuiState) -> str {

@@ -19,6 +19,7 @@ pub struct KittyEntry {
 
 pub struct KittyPreview {
     pub entries: Vec<KittyEntry>,
+    pub pending_deletes: Vec<u32>,
     pub active_id: u32,
     pub last_placement_key: str,
     pub dock_index: Map<str, str>,
@@ -33,6 +34,7 @@ pub struct KittyPreview {
 pub fn KittyPreview.new() -> KittyPreview {
     KittyPreview {
         entries: [],
+        pending_deletes: [],
         active_id: 0u32,
         last_placement_key: "",
         dock_index: Map.new<str, str>(),
@@ -96,6 +98,7 @@ pub fn sync_icon_tint(mut kp: KittyPreview, theme_dir: str, pal: evotui.TuiPalet
     kp.tint_mid = mid
     kp.tint_fg = fg
     kp.entries.clear()
+    kp.pending_deletes.clear()
     kp.icon_paths.clear()
     kp.dock_index.clear()
     kp.dock_loaded = false
@@ -384,6 +387,25 @@ pub fn kitty_clear_all() -> str {
     "\u{1b}_Ga=d,d=A,q=2\u{1b}\\"
 }
 
+priv fn evict_oldest_kitty_entry(mut kp: KittyPreview) {
+    if kp.entries.len() < MAX_KITTY_CACHE { return }
+    let old = kp.entries[0u64]
+    if old.sent && old.id != 0u32 {
+        kp.pending_deletes.push(old.id)
+    }
+    let _ = try { let _ = kp.entries.remove(0u64)?; true } catch { std.NotFound { .. } => false }
+}
+
+priv fn drain_pending_deletes(mut kp: KittyPreview, mut out: str) {
+    if kp.pending_deletes.len() == 0u64 { return }
+    for i in 0u64..kp.pending_deletes.len() {
+        out.push("\u{1b}_Ga=d,d=I,i=")
+        std.text.push_u64(mut out, kp.pending_deletes[i].to_u64())
+        out.push(",q=2\u{1b}\\")
+    }
+    kp.pending_deletes.clear()
+}
+
 priv fn find_kitty_entry(kp: KittyPreview, path: str) -> Option<u64> {
     for i in 0u64..kp.entries.len() {
         if kp.entries[i].path == path { return .Some(i) }
@@ -443,9 +465,7 @@ pub fn render_kitty_preview(
     let ix: u64 = match ix_opt {
         .Some(i) => i,
         .None => {
-            if kp.entries.len() >= MAX_KITTY_CACHE {
-                let _ = try { let _ = kp.entries.remove(0u64)?; true } catch { std.NotFound { .. } => false }
-            }
+            evict_oldest_kitty_entry(mut kp)
             match load_or_build_thumb_png(path, cache_dir) {
                 .Some((w, h, png)) => {
                     let b64 = std.enc.base64_str(png.view_of(), std.enc.Base64.Standard)
@@ -485,8 +505,10 @@ pub fn render_kitty_preview(
     }
 
     let out = kitty_clear_placements()
+    drain_pending_deletes(mut kp, mut out)
     if !kp.entries[ix].sent {
         out.push(kitty_transmit_b64(kp.entries[ix].id, kp.entries[ix].png_b64))
+        kp.entries[ix].png_b64 = ""
         kp.entries[ix].sent = true
     }
     let (cx, cy, dc, dr) = fit_preview_cells(kp.entries[ix].w, kp.entries[ix].h, col, row, cols, rows)
@@ -633,9 +655,7 @@ priv fn ensure_icon_entry(mut kp: KittyPreview, png_path: str, cache_dir: str) -
     if find_kitty_entry(kp, png_path) is .Some(ix) {
         return if kp.entries[ix].failed || kp.entries[ix].id == 0u32 { .None } else { .Some(ix) }
     }
-    if kp.entries.len() >= MAX_KITTY_CACHE {
-        let _ = try { let _ = kp.entries.remove(0u64)?; true } catch { std.NotFound { .. } => false }
-    }
+    evict_oldest_kitty_entry(mut kp)
     let dir = "${cache_dir}/evorun-icons"
     let st = sys.stat_meta(png_path, true)
     let already_tinted = png_path.contains("/evo-icons/dock/")
@@ -725,6 +745,7 @@ pub fn render_search_row_icons(
     list_rect: Option<(u16, u16, u16, u16)>,
 ) -> str needs { std.sys.Fs, sys.Host } {
     let out = kitty_clear_placements()
+    drain_pending_deletes(mut kp, mut out)
     kp.active_id = 0u32
     kp.last_placement_key = ""
     let .Some((lx, ly, _lw, lh)) = list_rect else { return out }
@@ -736,8 +757,10 @@ pub fn render_search_row_icons(
         let it = s.results[i]
         if it.icon_png.len() == 0u64 { continue }
         if ensure_icon_entry(mut kp, it.icon_png, s.paths.cache_dir) is .Some(ix) {
+            drain_pending_deletes(mut kp, mut out)
             if !kp.entries[ix].sent {
                 out.push(kitty_transmit_b64(kp.entries[ix].id, kp.entries[ix].png_b64))
+                kp.entries[ix].png_b64 = ""
                 kp.entries[ix].sent = true
             }
             let row_y = ly + (i - s.scroll).to_u16()

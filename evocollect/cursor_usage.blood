@@ -1,6 +1,106 @@
 namespace evocollect
 
 
+priv struct TranscriptDaySum {
+    date: str,
+    gem_tok: i64,
+    gem_req: i64,
+    claude_tok: i64,
+}
+
+priv struct TranscriptCacheEntry {
+    mtime: i64,
+    size: u64,
+    cycle_ts: i64,
+    fam_gem: i64,
+    fam_claude: i64,
+    days: Vec<TranscriptDaySum>,
+}
+
+priv fn load_transcript_cache(path: str) -> Map<str, TranscriptCacheEntry> needs { std.sys.Fs } {
+    let out = Map.new<str, TranscriptCacheEntry>()
+    let .Some(raw) = read_text_opt(path) else { return out }
+    let d_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(raw)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = d_opt else { return out }
+    let root = doc.root()
+    if !root.is_object() { return out }
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        if !f.value.is_object() { continue }
+        let mtime = j_i64(f.value, "m")
+        let size = j_i64(f.value, "s")
+        let cycle_ts = j_i64(f.value, "c")
+        let fam_gem = j_i64(f.value, "fg")
+        let fam_claude = j_i64(f.value, "fc")
+        let days: Vec<TranscriptDaySum> = []
+        if f.value.get("d") is .Some(darr) && darr.is_array() {
+            let dit = darr.elems()
+            while dit.next(darr) is .Some(de) {
+                let dt = j_str(de, "k")
+                if dt.len() > 0u64 {
+                    days.push(TranscriptDaySum {
+                        date: dt,
+                        gem_tok: j_i64(de, "gt"),
+                        gem_req: j_i64(de, "gr"),
+                        claude_tok: j_i64(de, "ct"),
+                    })
+                }
+            }
+        }
+        if size >= 0 {
+            out.insert(f.key_str(), TranscriptCacheEntry {
+                mtime,
+                size: size.to_u64(),
+                cycle_ts,
+                fam_gem,
+                fam_claude,
+                days,
+            })
+        }
+    }
+    out
+}
+
+priv fn save_transcript_cache(path: str, cache: Map<str, TranscriptCacheEntry>) needs { std.sys.Fs, sys.Host } {
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    b.push_byte(123u8)
+    let ks = cache.keys_view()
+    for i in 0u64..ks.len() {
+        let k = ks[i]
+        let .Some(e) = cache.lookup(k) else { continue }
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str(j_esc(k))
+        b.push_str(":{\"m\":")
+        b.push_i64(e.mtime)
+        b.push_str(",\"s\":")
+        b.push_u64(e.size)
+        b.push_str(",\"c\":")
+        b.push_i64(e.cycle_ts)
+        b.push_str(",\"fg\":")
+        b.push_i64(e.fam_gem)
+        b.push_str(",\"fc\":")
+        b.push_i64(e.fam_claude)
+        b.push_str(",\"d\":[")
+        for di in 0u64..e.days.len() {
+            if di > 0u64 { b.push_byte(44u8) }
+            b.push_str("{\"k\":")
+            b.push_str(j_esc(e.days[di].date))
+            b.push_str(",\"gt\":")
+            b.push_i64(e.days[di].gem_tok)
+            b.push_str(",\"gr\":")
+            b.push_i64(e.days[di].gem_req)
+            b.push_str(",\"ct\":")
+            b.push_i64(e.days[di].claude_tok)
+            b.push_byte(125u8)
+        }
+        b.push_str("]}")
+    }
+    b.push_str("}\n")
+    if (try { Option.Some(b.to_str()?) } catch { std.Malformed { .. } => .None }) is .Some(s) {
+        let _ = atomic_write_text(path, s, 384u32)
+    }
+}
+
 pub fn run_cursor_usage(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, sys.Host, CollectHost } {
     let paths = config.load_paths()
     let sub = if args.len() > 0u64 { args[0u64] } else { "" }
@@ -139,7 +239,14 @@ pub fn run_cursor_usage(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, s
     }
 
     // 2. Scan ~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl
+    //    Cached per (path, mtime, size, cycle_ts) so unchanged historical transcripts skip I/O & JSON parsing.
     let brain_root = "${paths.home}/.gemini/antigravity-cli/brain"
+    let tr_cache_path = "${paths.cache_dir}/cursor/transcript-usage-cache.json"
+    let tr_cache = load_transcript_cache(tr_cache_path)
+    let next_tr_cache = Map.new<str, TranscriptCacheEntry>()
+    let tr_cache_dirty = false
+    let cur_cycle_ts = cycle_ts_opt ?? 0
+    let min_day_str = local_ymd_str(start_day_sec - 86400)
     let tr_cut = match cycle_ts_opt {
         .Some(cs) => (if cs < start_day_sec { cs } else { start_day_sec }) - 60,
         .None => start_day_sec - 60,
@@ -149,6 +256,41 @@ pub fn run_cursor_usage(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, s
         let tp = "${brain_root}/${b_dirs[bi].name}/.system_generated/logs/transcript.jsonl"
         let st = sys.stat_meta(tp, false)
         if !sys.is_regular_file(st) || st.mtime < tr_cut { continue }
+        let cached_opt = tr_cache.lookup(tp)
+        let hit = match cached_opt {
+            .Some(ce) => ce.mtime == st.mtime && ce.size == st.size && ce.cycle_ts == cur_cycle_ts,
+            .None => false,
+        }
+        if hit {
+            if cached_opt is .Some(ce) {
+                fam_gem += ce.fam_gem
+                fam_claude += ce.fam_claude
+                for di in 0u64..ce.days.len() {
+                    let dd = ce.days[di]
+                    if dd.date >= min_day_str {
+                        if dd.gem_tok > 0 || dd.gem_req > 0 {
+                            let pt = gem_day_tok.lookup(dd.date.clone()) ?? 0
+                            let pr = gem_day_req.lookup(dd.date.clone()) ?? 0
+                            gem_day_tok.insert(dd.date.clone(), pt + dd.gem_tok)
+                            gem_day_req.insert(dd.date.clone(), pr + dd.gem_req)
+                        }
+                        if dd.claude_tok > 0 {
+                            let pt = claude_day_tok.lookup(dd.date.clone()) ?? 0
+                            claude_day_tok.insert(dd.date.clone(), pt + dd.claude_tok)
+                        }
+                    }
+                }
+                next_tr_cache.insert(tp.clone(), ce)
+            }
+            continue
+        }
+
+        tr_cache_dirty = true
+        let f_gem: i64 = 0
+        let f_cl: i64 = 0
+        let f_gt = Map.new<str, i64>()
+        let f_gr = Map.new<str, i64>()
+        let f_ct = Map.new<str, i64>()
         if read_text_opt(tp) is .Some(txt) {
             for line in txt.lines() {
                 if !line.contains("input_tokens") { continue }
@@ -165,23 +307,56 @@ pub fn run_cursor_usage(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, s
                 let amt = j_i64(lr, "input_tokens") + j_i64(lr, "output_tokens") + j_i64(lr, "cache_read_tokens") + j_i64(lr, "cache_write_tokens")
                 if cycle_ts_opt is .Some(cs) {
                     if cts >= cs {
-                        if is_gem { fam_gem += amt } else { fam_claude += amt }
+                        if is_gem { f_gem += amt } else { f_cl += amt }
                     }
                 }
                 if cts >= start_day_sec - 86400 {
                     let dk = local_ymd_str(cts)
                     if is_gem {
-                        let pt = gem_day_tok.lookup(dk.clone()) ?? 0
-                        let pr = gem_day_req.lookup(dk.clone()) ?? 0
-                        gem_day_tok.insert(dk.clone(), pt + amt)
-                        gem_day_req.insert(dk, pr + 1)
+                        let pt = f_gt.lookup(dk.clone()) ?? 0
+                        let pr = f_gr.lookup(dk.clone()) ?? 0
+                        f_gt.insert(dk.clone(), pt + amt)
+                        f_gr.insert(dk, pr + 1)
                     } else {
-                        let pt = claude_day_tok.lookup(dk.clone()) ?? 0
-                        claude_day_tok.insert(dk, pt + amt)
+                        let pt = f_ct.lookup(dk.clone()) ?? 0
+                        f_ct.insert(dk, pt + amt)
                     }
                 }
             }
         }
+        fam_gem += f_gem
+        fam_claude += f_cl
+        let day_list: Vec<TranscriptDaySum> = []
+        let dk_gt = f_gt.keys_view()
+        for ki in 0u64..dk_gt.len() {
+            let dk = dk_gt[ki]
+            let gt = f_gt.lookup(dk) ?? 0
+            let gr = f_gr.lookup(dk) ?? 0
+            let ct = f_ct.lookup(dk) ?? 0
+            day_list.push(TranscriptDaySum { date: dk.clone(), gem_tok: gt, gem_req: gr, claude_tok: ct })
+            gem_day_tok.insert(dk.clone(), (gem_day_tok.lookup(dk.clone()) ?? 0) + gt)
+            gem_day_req.insert(dk.clone(), (gem_day_req.lookup(dk.clone()) ?? 0) + gr)
+            if ct > 0 { claude_day_tok.insert(dk.clone(), (claude_day_tok.lookup(dk.clone()) ?? 0) + ct) }
+        }
+        let dk_ct = f_ct.keys_view()
+        for ki in 0u64..dk_ct.len() {
+            let dk = dk_ct[ki]
+            if f_gt.contains(dk) { continue }
+            let ct = f_ct.lookup(dk) ?? 0
+            day_list.push(TranscriptDaySum { date: dk.clone(), gem_tok: 0, gem_req: 0, claude_tok: ct })
+            claude_day_tok.insert(dk.clone(), (claude_day_tok.lookup(dk.clone()) ?? 0) + ct)
+        }
+        next_tr_cache.insert(tp.clone(), TranscriptCacheEntry {
+            mtime: st.mtime,
+            size: st.size,
+            cycle_ts: cur_cycle_ts,
+            fam_gem: f_gem,
+            fam_claude: f_cl,
+            days: day_list,
+        })
+    }
+    if tr_cache_dirty || next_tr_cache.len() != tr_cache.len() {
+        save_transcript_cache(tr_cache_path, next_tr_cache)
     }
 
     // Model totals & top 6

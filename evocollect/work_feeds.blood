@@ -290,15 +290,13 @@ priv fn push_site_payload(mut out: std.bytes.Bytes, site: std.json.DocNode, toda
     out.push_byte(125u8)
 }
 
-priv fn shop_api_headers(token: str, post: bool) -> Vec<str> needs { std.sys.Env, std.sys.Process } {
+priv fn shop_api_headers(token: str, cf_id: str, cf_sec: str, post: bool) -> Vec<str> {
     let headers: Vec<str> = ["Authorization: Bearer ${token}"]
     if post {
         headers.push("Content-Type: application/json")
     } else {
         headers.push("Accept: application/json")
     }
-    let cf_id = secret_get("ECOMMERCE_ACCESS_CLIENT_ID")
-    let cf_sec = secret_get("ECOMMERCE_ACCESS_CLIENT_SECRET")
     if cf_id.len() > 0u64 && cf_sec.len() > 0u64 {
         headers.push("CF-Access-Client-Id: ${cf_id}")
         headers.push("CF-Access-Client-Secret: ${cf_sec}")
@@ -308,16 +306,16 @@ priv fn shop_api_headers(token: str, post: bool) -> Vec<str> needs { std.sys.Env
 
 priv struct StoreChannelReq {
     api_url: str,
-    token: str,
+    headers: Vec<str>,
     key_lower: str,
     today: str,
     tz_enc: str,
 }
 
-priv fn fetch_store_channels(req: StoreChannelReq) -> str needs { std.sys.Env, std.sys.Process, sys.Host } {
+priv fn fetch_store_channels(req: StoreChannelReq) -> str needs { sys.Host } {
     if req.today.len() == 0u64 { return "" }
     let url = "${req.api_url}/v1/sites/${req.key_lower}/kpi/summary?from=${req.today}&to=${req.today}&tz=${req.tz_enc}"
-    let resp = sys.http_request(false, url, shop_api_headers(req.token, false), "", 15000u64, 0u32, 262144u64)
+    let resp = sys.http_request(false, url, req.headers, "", 15000u64, 0u32, 262144u64)
     if !resp.ok { return "" }
     let d_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(resp.body)?) } catch { std.json.Bad { .. } => .None }
     let .Some(doc) = d_opt else { return "" }
@@ -335,7 +333,7 @@ priv fn fetch_store_channels(req: StoreChannelReq) -> str needs { std.sys.Env, s
     }
 }
 
-pub fn run_shopify(mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, sys.Host } {
+pub fn run_shopify(mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, sys.Host } {
     let paths = config.load_paths()
     let cfg = shop_resolve_config(paths)
     let cdir = std.sys.Env.var("EVO_BAR_CACHE_DIR") ?? "${paths.cache_dir}/shopify/bar"
@@ -362,6 +360,12 @@ pub fn run_shopify(mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pro
         return 0u8
     }
 
+    // Resolve Cloudflare Access secrets once per run instead of re-forking `pass show` per HTTP call.
+    let cf_id = secret_get("ECOMMERCE_ACCESS_CLIENT_ID")
+    let cf_sec = secret_get("ECOMMERCE_ACCESS_CLIENT_SECRET")
+    let get_headers = shop_api_headers(token, cf_id, cf_sec, false)
+    let post_headers = shop_api_headers(token, cf_id, cf_sec, true)
+
     // Throttled POST /v1/sync/today (every 240s)
     let now_s = now_epoch_sec()
     let sync_st = sys.stat_meta(sync_path, false)
@@ -369,7 +373,7 @@ pub fn run_shopify(mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pro
         let sresp = sys.http_request(
             true,
             "${cfg.api_url}/v1/sync/today",
-            shop_api_headers(token, true),
+            post_headers,
             "",
             120000u64,
             0u32,
@@ -384,7 +388,7 @@ pub fn run_shopify(mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pro
     let dresp = sys.http_request(
         false,
         "${cfg.api_url}/v1/dashboard?tz=${tz_enc}&days=30",
-        shop_api_headers(token, false),
+        get_headers,
         "",
         25000u64,
         0u32,
@@ -434,6 +438,32 @@ pub fn run_shopify(mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pro
                     }
 
                     if matched_keys.len() > 0u64 {
+                        let reqs: Vec<StoreChannelReq> = []
+                        for i in 0u64..matched_keys.len() {
+                            let site = matched_nodes[i]
+                            let eff_d = match site.get("today") {
+                                .Some(t) => { let td = j_str(t, "to"); if td.len() > 0u64 { td } else { today.clone() } },
+                                .None => today.clone(),
+                            }
+                            reqs.push(StoreChannelReq {
+                                api_url: cfg.api_url.clone(),
+                                headers: get_headers.clone(),
+                                key_lower: ascii_lower(matched_keys[i]),
+                                today: eff_d,
+                                tz_enc: tz_enc.clone(),
+                            })
+                        }
+                        let ch_results: Vec<str> = []
+                        scope(max_concurrency = 6) {
+                            let ch_tasks: Vec<std.tasks.Task<str, std.tasks.NoError>> = []
+                            for i in 0u64..reqs.len() {
+                                let idx = i
+                                ch_tasks.push(fork { fetch_store_channels(reqs[idx]) })
+                            }
+                            std.Vec.drain_with(move ch_tasks) { move task =>
+                                ch_results.push(std.tasks.Task.join_ok(move task))
+                            }
+                        }
                         let out = std.bytes.Bytes.with_capacity(65536u64)
                         out.push_str("{\"stores\":[")
                         for i in 0u64..matched_keys.len() {
@@ -447,15 +477,10 @@ pub fn run_shopify(mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pro
                         out.push_str("],\"payloads\":{")
                         for i in 0u64..matched_keys.len() {
                             if i > 0u64 { out.push_byte(44u8) }
-                            let site = matched_nodes[i]
-                            let eff_d = match site.get("today") {
-                                .Some(t) => { let td = j_str(t, "to"); if td.len() > 0u64 { td } else { today } },
-                                .None => today,
-                            }
-                            let ch_j = fetch_store_channels(StoreChannelReq { api_url: cfg.api_url.clone(), token: token.clone(), key_lower: ascii_lower(matched_keys[i]), today: eff_d.clone(), tz_enc: tz_enc.clone() })
+                            let ch_j = if i < ch_results.len() { ch_results[i].clone() } else { "" }
                             out.push_str(j_esc(matched_keys[i]))
                             out.push_byte(58u8)
-                            push_site_payload(mut out, site, today, ch_j)
+                            push_site_payload(mut out, matched_nodes[i], today, ch_j)
                         }
                         out.push_str("},\"cached\":false}")
                         let snap_opt: Option<str> = try { Option.Some(out.to_str()?) } catch { std.Malformed { .. } => .None }

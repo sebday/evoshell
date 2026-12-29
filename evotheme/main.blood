@@ -49,13 +49,11 @@ priv fn compute_build_stamp(theme_name: str, theme_dir: str) -> str needs { std.
         }
         sha256_hex(wb.view_of())
     } else { "none" }
-    "v2|${toml_h}|${gtk_h}|${tmpl_h}|${wall_h}"
+    "v3|${toml_h}|${gtk_h}|${tmpl_h}|${wall_h}"
 }
 
-priv fn expand_all_templates(stage_dir: str, theme_dir: str) needs { std.sys.Fs, sys.Host } {
-    let toml_txt = read_text_opt("${stage_dir}/colors.toml") ?? ""
-    if toml_txt.len() == 0u64 { return }
-    let colors = parse_colors_toml(toml_txt)
+priv fn expand_all_templates(stage_dir: str, theme_dir: str, colors: Map<str, str>) needs { std.sys.Fs, sys.Host } {
+    if colors.len() == 0u64 { return }
     let tpl_dir = "${theme_dir}/shared/templates"
     let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(tpl_dir) catch { std.sys.IoError { .. } => return }
     for i in 0u64..entries.len() {
@@ -75,62 +73,67 @@ priv fn expand_all_templates(stage_dir: str, theme_dir: str) needs { std.sys.Fs,
     }
 }
 
-priv fn build_theme_staging(theme_name: str, theme_dir: str, next_path: str) needs { std.sys.Fs, sys.Host } {
-    rm_rf(next_path)
-    let stamp = compute_build_stamp(theme_name, theme_dir)
-    let cache_dir = "${theme_dir}/.build-cache/${theme_name}"
-    let cached_stamp = (read_text_opt("${cache_dir}/.stamp") ?? "").trim_view().to_owned()
-    if stamp.len() > 0u64 && cached_stamp == stamp && sys.is_regular_file(sys.stat_meta("${cache_dir}/.theme-name", true)) {
-        copy_tree(cache_dir, next_path, true)
-        return
-    }
-    copy_tree("${theme_dir}/${theme_name}", next_path, false)
-    let _ = atomic_write_text("${next_path}/.theme-name", "${theme_name}\n", 420u32)
-    expand_all_templates(next_path, theme_dir)
-    build_gtk_theme(next_path, theme_dir)
-    if stamp.len() > 0u64 {
-        rm_rf(cache_dir)
-        copy_tree(next_path, cache_dir, true)
-        let _ = atomic_write_text("${cache_dir}/.stamp", stamp, 420u32)
-    }
-}
-
-priv fn promote_theme_atomic(theme_dir: str, next_path: str) needs { std.sys.Fs, std.sys.Process, sys.Host } {
+priv fn ensure_and_promote_theme(theme_name: str, theme_dir: str, next_path: str) needs { std.sys.Fs, std.sys.Process, sys.Host } {
     let cur_path = "${theme_dir}/current"
     let live_root = "${theme_dir}/.live"
-    let pid = sys.getpid()
-    let rev_dir = "${live_root}/rev.${pid}"
-    let slot = "${rev_dir}/current"
+    let cache_root = "${theme_dir}/.build-cache"
+    let cache_dir = "${cache_root}/${theme_name}"
+    let stamp = compute_build_stamp(theme_name, theme_dir)
+    let cached_stamp = (read_text_opt("${cache_dir}/.stamp") ?? "").trim_view().to_owned()
+    let cache_hit = stamp.len() > 0u64
+        && cached_stamp == stamp
+        && sys.is_regular_file(sys.stat_meta("${cache_dir}/.theme-name", true))
 
     let old_target = if sys.is_symlink(sys.stat_meta(cur_path, false)) {
         sys.realpath(cur_path) ?? ""
     } else { "" }
 
-    let _ = try { std.sys.Fs.make_dir_all(rev_dir)?; true } catch { std.sys.IoError { .. } => false }
-    let moved = try { std.sys.Fs.rename(next_path, slot)?; true } catch { std.sys.IoError { .. } => false }
-    if !moved { return }
+    if !cache_hit {
+        rm_rf(next_path)
+        copy_tree("${theme_dir}/${theme_name}", next_path, false)
+        let _ = atomic_write_text("${next_path}/.theme-name", "${theme_name}\n", 420u32)
+        let toml_txt = read_text_opt("${next_path}/colors.toml") ?? ""
+        let colors = parse_colors_toml(toml_txt)
+        expand_all_templates(next_path, theme_dir, colors)
+        build_gtk_theme(next_path, theme_dir)
+        if stamp.len() > 0u64 {
+            let _ = atomic_write_text("${next_path}/.stamp", stamp, 420u32)
+        }
+        let _ = try { std.sys.Fs.make_dir_all(cache_root)?; true } catch { std.sys.IoError { .. } => false }
+        let old_cache = "${cache_root}/.${theme_name}.old.${sys.getpid()}"
+        let had_cache = sys.stat_meta(cache_dir, false).ok
+        if had_cache {
+            rm_rf(old_cache)
+            let _ = try { std.sys.Fs.rename(cache_dir, old_cache)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let moved = try { std.sys.Fs.rename(next_path, cache_dir)?; true } catch { std.sys.IoError { .. } => false }
+        if !moved {
+            copy_tree(next_path, cache_dir, true)
+            rm_rf(next_path)
+        }
+        if had_cache && sys.stat_meta(old_cache, false).ok {
+            proc.spawn_detached("rm", ["-rf", old_cache])
+        }
+    }
 
-    // If current is a legacy real directory, move it aside first
+    // Point `current` directly to `.build-cache/<theme_name>` with a single atomic symlink swap.
     let cur_st = sys.stat_meta(cur_path, false)
     if sys.is_dir(cur_st) && !sys.is_symlink(cur_st) {
         let legacy = "${cur_path}.prev"
         rm_rf(legacy)
         let _ = try { std.sys.Fs.rename(cur_path, legacy)?; true } catch { std.sys.IoError { .. } => false }
-        let _ = sys.symlink_atomic(".live/rev.${pid}/current", cur_path)
+        let _ = sys.symlink_atomic(".build-cache/${theme_name}", cur_path)
         proc.spawn_detached("rm", ["-rf", legacy])
     } else {
-        let _ = sys.symlink_atomic(".live/rev.${pid}/current", cur_path)
+        let _ = sys.symlink_atomic(".build-cache/${theme_name}", cur_path)
     }
 
-    if old_target.len() > 0u64 && old_target.starts_with("${live_root}/") && old_target.ends_with("/current") && old_target != slot {
-        let old_rev = parent_dir(old_target)
-        if old_rev != rev_dir {
-            proc.spawn_detached("rm", ["-rf", old_rev])
-        }
+    if old_target.len() > 0u64 && old_target.starts_with("${live_root}/") && old_target.ends_with("/current") {
+        proc.spawn_detached("rm", ["-rf", parent_dir(old_target)])
     }
 }
 
-priv fn activate_theme(theme_name: str, wp_override: str, theme_dir: str, paths: config.Paths) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, sys.Host } {
+priv fn activate_theme(theme_name: str, wp_override: str, theme_dir: str, paths: config.Paths, preview_only: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, sys.Host } {
     let cur_path = "${theme_dir}/current"
     let wp = if wp_override.len() > 0u64 {
         wp_override
@@ -148,13 +151,19 @@ priv fn activate_theme(theme_name: str, wp_override: str, theme_dir: str, paths:
         }
     }
 
-    install_manifest_and_hypr(cur_path, paths)
-    sync_theme_json(cur_path, paths)
-    apply_brave_chrome(cur_path)
+    let toml_txt = read_text_opt("${cur_path}/colors.toml") ?? ""
+    let colors = parse_colors_toml(toml_txt)
+
+    install_manifest_and_hypr_with_colors(cur_path, paths, colors)
+    sync_theme_json_with_colors(paths, colors)
+    if preview_only {
+        return
+    }
+    apply_brave_chrome_with_colors(cur_path, colors)
     sync_obsidian_modular(cur_path, theme_dir, paths.home)
-    apply_cursor_ide(cur_path, paths.home)
-    apply_photocraft_theme(cur_path, theme_name, paths.home)
-    activate_gtk_and_icons(theme_name, theme_dir, paths)
+    apply_cursor_ide_with_colors(paths.home, colors)
+    apply_photocraft_theme_with_colors(cur_path, theme_name, paths.home, colors)
+    activate_gtk_and_icons_with_colors(theme_name, theme_dir, paths, colors)
 
     let webthemes = std.sys.Env.var("WEBTHEMES_SETUP") ?? "${paths.home}/Projects/webthemes/setup"
     if sys.is_regular_file(sys.stat_meta(webthemes, true)) {
@@ -259,10 +268,10 @@ pub fn queue_and_apply_theme(req: ThemeApplyReq, theme_dir: str, paths: config.P
             if after_seq != cur_seq { continue }
         }
         let live_now = current_theme_name(theme_dir)
+        let is_preview = cur_mode == "preview"
         if cur_theme != live_now || cur_wp.len() > 0u64 || cur_mode == "direct" {
-            build_theme_staging(cur_theme, theme_dir, next_path)
-            promote_theme_atomic(theme_dir, next_path)
-            activate_theme(cur_theme, cur_wp, theme_dir, paths)
+            ensure_and_promote_theme(cur_theme, theme_dir, next_path)
+            activate_theme(cur_theme, cur_wp, theme_dir, paths, is_preview)
         }
         let done_all = false
         if sys.FileLock.acquire(queue_lock_p, false) is .Some(q4) {
@@ -356,6 +365,14 @@ pub fn main() -> u8 {
                 return 1u8
             }
             return queue_and_apply_theme(ThemeApplyReq { mode: "direct", arg1: cur.clone(), arg2: "" }, theme_dir, paths)
+        }
+        if cmd == "--preview" {
+            let target = if rest.len() > 0u64 { rest[0u64] } else { "" }
+            if target.len() == 0u64 {
+                std.sys.Stdio.eprintln("usage: evotheme --preview <name>")
+                return 1u8
+            }
+            return queue_and_apply_theme(ThemeApplyReq { mode: "preview", arg1: target.clone(), arg2: "" }, theme_dir, paths)
         }
         let wp = if rest.len() > 0u64 { rest[0u64] } else { "" }
         queue_and_apply_theme(ThemeApplyReq { mode: "direct", arg1: cmd.clone(), arg2: wp.clone() }, theme_dir, paths)

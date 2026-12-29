@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -39,8 +40,12 @@ typedef struct {
     size_t byte_len;
 } ClipEntry;
 
-typedef struct {
+typedef struct OfferState OfferState;
+struct OfferState {
     struct ext_data_control_offer_v1 *offer;
+    OfferState *prev;
+    OfferState *next;
+    uint64_t seq;
     bool has_png;
     bool has_jpeg;
     bool has_utf8;
@@ -48,7 +53,7 @@ typedef struct {
     bool has_text;
     bool is_sensitive;
     bool is_self;
-} OfferState;
+};
 
 typedef struct {
     struct wl_display *dpy;
@@ -61,6 +66,9 @@ typedef struct {
     uint8_t *owned_data;
     size_t owned_len;
     char owned_mime[64];
+
+    OfferState *offers_head;
+    uint64_t next_offer_seq;
 
     char state_dir[512];
     char items_dir[560];

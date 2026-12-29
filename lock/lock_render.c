@@ -269,8 +269,12 @@ void lock_reset_output_buffers(LockOutput *out, bool force_free) {
     out->bg_cache = NULL;
     out->cache_w = 0;
     out->cache_h = 0;
-    out->cache_stride = 0;
     out->cache_scale = 0;
+    out->patch_x = 0;
+    out->patch_y = 0;
+    out->patch_w = 0;
+    out->patch_h = 0;
+    out->patch_stride = 0;
     out->committed_once = false;
     for (int i = 0; i < 2; i++) {
         LockShmBuf *sb = out->slots[i];
@@ -284,23 +288,9 @@ void lock_reset_output_buffers(LockOutput *out, bool force_free) {
     }
 }
 
-static bool ensure_backdrop_cache(LockOutput *out, uint32_t w, uint32_t h, int32_t scale) {
+static void paint_full_backdrop(const LockOutput *out, cairo_t *cr, uint32_t w, uint32_t h, int32_t scale) {
     LockApp *app = out->app;
-    uint32_t buf_w = w * (uint32_t)scale;
-    uint32_t buf_h = h * (uint32_t)scale;
-    uint32_t stride = buf_w * 4u;
-    if (out->bg_cache && out->cache_w == buf_w && out->cache_h == buf_h && out->cache_scale == scale) {
-        return true;
-    }
-
-    lock_reset_output_buffers(out, false);
-
-    size_t size = (size_t)stride * (size_t)buf_h;
-    uint8_t *cache = malloc(size);
-    if (!cache) return false;
-
-    cairo_surface_t *surf = cairo_image_surface_create_for_data(cache, CAIRO_FORMAT_ARGB32, (int)buf_w, (int)buf_h, (int)stride);
-    cairo_t *cr = cairo_create(surf);
+    cairo_save(cr);
     if (scale > 1) {
         cairo_scale(cr, (double)scale, (double)scale);
     }
@@ -330,16 +320,29 @@ static bool ensure_backdrop_cache(LockOutput *out, uint32_t w, uint32_t h, int32
         cairo_paint(cr);
     }
 
-    cairo_surface_flush(surf);
-    cairo_destroy(cr);
-    cairo_surface_destroy(surf);
+    cairo_restore(cr);
+}
 
-    out->bg_cache = cache;
-    out->cache_w = buf_w;
-    out->cache_h = buf_h;
-    out->cache_stride = stride;
-    out->cache_scale = scale;
-    return true;
+static void capture_backdrop_patch(LockOutput *out, const LockShmBuf *sb,
+                                   int32_t bx, int32_t by, int32_t bw, int32_t bh) {
+    if (bw <= 0 || bh <= 0) return;
+    uint32_t pstride = (uint32_t)bw * 4u;
+    size_t psize = (size_t)pstride * (size_t)bh;
+    uint8_t *patch = malloc(psize);
+    if (!patch) return;
+
+    size_t x_off = (size_t)bx * 4u;
+    for (int32_t row = 0; row < bh; row++) {
+        size_t src_off = (size_t)(by + row) * (size_t)sb->stride + x_off;
+        memcpy(patch + (size_t)row * (size_t)pstride, sb->data + src_off, (size_t)pstride);
+    }
+    free(out->bg_cache);
+    out->bg_cache = patch;
+    out->patch_x = bx;
+    out->patch_y = by;
+    out->patch_w = bw;
+    out->patch_h = bh;
+    out->patch_stride = pstride;
 }
 
 void lock_render_output(LockOutput *out) {
@@ -357,7 +360,12 @@ void lock_render_output(LockOutput *out) {
     uint32_t buf_w = w * (uint32_t)scale;
     uint32_t buf_h = h * (uint32_t)scale;
 
-    if (!ensure_backdrop_cache(out, w, h, scale)) return;
+    if (out->cache_w != buf_w || out->cache_h != buf_h || out->cache_scale != scale) {
+        lock_reset_output_buffers(out, false);
+        out->cache_w = buf_w;
+        out->cache_h = buf_h;
+        out->cache_scale = scale;
+    }
 
     /* Pick a non-busy persistent SHM slot (fall back to a one-shot retired buffer if both are busy) */
     LockShmBuf *sb = NULL;
@@ -410,18 +418,31 @@ void lock_render_output(LockOutput *out) {
 
     bool full_damage = !out->committed_once;
     if (!sb->has_backdrop) {
-        memcpy(sb->data, out->bg_cache, sb->size);
-        cairo_surface_mark_dirty(sb->surf);
+        paint_full_backdrop(out, sb->cr, w, h, scale);
+        cairo_surface_flush(sb->surf);
         sb->has_backdrop = true;
-    } else if (bw > 0 && bh > 0) {
-        /* Restore only the ~400x80 box patch from the cached backdrop (sub-millisecond) */
-        size_t row_bytes = (size_t)bw * 4u;
-        size_t x_off = (size_t)bx * 4u;
-        for (int32_t y = by; y < by + bh; y++) {
-            size_t off = (size_t)y * (size_t)sb->stride + x_off;
-            memcpy(sb->data + off, out->bg_cache + off, row_bytes);
+        if (!out->bg_cache || out->patch_x != bx || out->patch_y != by
+            || out->patch_w != bw || out->patch_h != bh) {
+            capture_backdrop_patch(out, sb, bx, by, bw, bh);
         }
-        cairo_surface_mark_dirty_rectangle(sb->surf, bx, by, bw, bh);
+    } else if (bw > 0 && bh > 0) {
+        if (out->bg_cache && out->patch_x == bx && out->patch_y == by
+            && out->patch_w == bw && out->patch_h == bh) {
+            /* Restore only the ~400x80 box patch from the compact cached patch (sub-millisecond) */
+            size_t row_bytes = (size_t)out->patch_stride;
+            size_t x_off = (size_t)bx * 4u;
+            for (int32_t row = 0; row < bh; row++) {
+                size_t dst_off = (size_t)(by + row) * (size_t)sb->stride + x_off;
+                memcpy(sb->data + dst_off, out->bg_cache + (size_t)row * row_bytes, row_bytes);
+            }
+            cairo_surface_mark_dirty_rectangle(sb->surf, bx, by, bw, bh);
+        } else {
+            cairo_save(sb->cr);
+            cairo_rectangle(sb->cr, (double)bx, (double)by, (double)bw, (double)bh);
+            cairo_clip(sb->cr);
+            paint_full_backdrop(out, sb->cr, w, h, scale);
+            cairo_restore(sb->cr);
+        }
     }
 
     cairo_t *cr = sb->cr;

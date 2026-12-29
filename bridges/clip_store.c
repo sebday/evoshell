@@ -175,11 +175,17 @@ void clip_entry_file_path(const ClipCtx *ctx, const ClipEntry *e, char *out, siz
 }
 
 void clip_save_index(const ClipCtx *ctx) {
-    size_t cap = ctx->count * 320 + 64;
+    size_t cap = ctx->count * 384 + 64;
     char *buf = malloc(cap);
     if (!buf) return;
     size_t off = 0;
     for (size_t i = 0; i < ctx->count; i++) {
+        /* Space-separated metadata line (no tab) is ignored by legacy <id>\t<preview> parsers. */
+        int m = snprintf(buf + off, cap - off, "#m %llu %016llx %zu\n",
+                         (unsigned long long)ctx->entries[i].id,
+                         (unsigned long long)ctx->entries[i].hash,
+                         ctx->entries[i].byte_len);
+        if (m > 0 && (size_t)m < cap - off) off += (size_t)m;
         int n = snprintf(buf + off, cap - off, "%llu\t%s\n",
                          (unsigned long long)ctx->entries[i].id,
                          ctx->entries[i].preview);
@@ -211,10 +217,32 @@ void clip_load_index(ClipCtx *ctx) {
     s[len] = '\0';
     free(raw);
 
+    uint64_t meta_id = 0;
+    uint64_t meta_hash = 0;
+    size_t meta_len = 0;
+    bool have_meta = false;
+    bool need_upgrade = false;
+
     char *p = s;
     while (*p && ctx->count < MAX_HISTORY) {
         char *nl = strchr(p, '\n');
         if (nl) *nl = '\0';
+        if (strncmp(p, "#m ", 3) == 0) {
+            unsigned long long mid = 0;
+            unsigned long long mh = 0;
+            size_t mlen = 0;
+            if (sscanf(p + 3, "%llu %llx %zu", &mid, &mh, &mlen) == 3 && mid > 0) {
+                meta_id = (uint64_t)mid;
+                meta_hash = (uint64_t)mh;
+                meta_len = mlen;
+                have_meta = true;
+            } else {
+                have_meta = false;
+            }
+            if (!nl) break;
+            p = nl + 1;
+            continue;
+        }
         char *tab = strchr(p, '\t');
         if (tab) {
             *tab = '\0';
@@ -237,21 +265,30 @@ void clip_load_index(ClipCtx *ctx) {
                 struct stat st;
                 if (stat(fpath, &st) == 0 && st.st_size > 0) {
                     e.byte_len = (size_t)st.st_size;
-                    size_t flen = 0;
-                    uint8_t *fdata = clip_read_file_all(fpath, &flen);
-                    if (fdata) {
-                        e.hash = fnv1a64(fdata, flen);
-                        free(fdata);
+                    if (have_meta && meta_id == id && meta_len == e.byte_len) {
+                        e.hash = meta_hash;
+                    } else {
+                        size_t flen = 0;
+                        uint8_t *fdata = clip_read_file_all(fpath, &flen);
+                        if (fdata) {
+                            e.hash = fnv1a64(fdata, flen);
+                            free(fdata);
+                        }
+                        need_upgrade = true;
                     }
                     ctx->entries[ctx->count++] = e;
                     if (id >= ctx->next_id) ctx->next_id = id + 1;
                 }
             }
         }
+        have_meta = false;
         if (!nl) break;
         p = nl + 1;
     }
     free(s);
+    if (need_upgrade && ctx->count > 0) {
+        clip_save_index(ctx);
+    }
 }
 
 uint64_t clip_store_entry(ClipCtx *ctx, const char *mime, const uint8_t *data, size_t len) {

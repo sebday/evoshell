@@ -256,9 +256,10 @@ pub fn apply_ui_msg(mut s: PanelState, move msg: Msg) -> tui.Action {
 
 // ---- Live Message Dispatcher ----
 
-pub fn apply_msg(mut s: PanelState, move msg: Msg) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
+pub fn apply_msg(mut s: PanelState, move msg: Msg) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, sys.Host } {
     match msg {
         .Refresh => {
+            s.struct_poll_tick = 0u64
             if s.panel == PanelKind.Weather {
                 run_info_action(mut s, "weather-refresh")
             } else {
@@ -377,7 +378,7 @@ priv fn dispatch_live_msg(
     mut state: PanelState,
     rt: tui.Runtime<Msg>,
     move msg: Msg,
-) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
+) -> tui.Action needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, sys.Host } {
     match msg {
         .Scroll { delta } => apply_scroll_by(mut state, delta, max_scroll_y(rt.view.decl, rt.laid)),
         .Step { delta } => {
@@ -609,12 +610,109 @@ priv fn want_kitty() -> bool needs { std.sys.Env } {
         || (std.sys.Env.var("KITTY_WINDOW_ID") ?? "").len() > 0u64
 }
 
+priv fn fnv_u64(h: u64, v: u64) -> u64 {
+    (h ^ v).wrapping_mul(1099511628211u64)
+}
+
+priv fn fnv_str(h: u64, s: str) -> u64 {
+    let acc = fnv_u64(h, s.len())
+    for i in 0u64..s.len() {
+        acc = (acc ^ s.byte(i).to_u64()).wrapping_mul(1099511628211u64)
+    }
+    acc
+}
+
+priv fn fnv_rows(h: u64, rows: Vec<RowItem>) -> u64 {
+    let acc = fnv_u64(h, rows.len())
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        acc = fnv_str(acc, r.key)
+        acc = fnv_str(acc, r.icon)
+        acc = fnv_str(acc, r.label)
+        acc = fnv_str(acc, r.meta)
+        acc = fnv_str(acc, r.sub)
+        acc = fnv_u64(acc, r.progress.to_u64())
+        acc = fnv_str(acc, r.badge)
+        acc = fnv_u64(acc, r.badge_tone.to_u64())
+        acc = fnv_str(acc, r.action)
+        acc = fnv_u64(acc, (if r.active { 1u64 } else { 0u64 }) | (if r.dim { 2u64 } else { 0u64 }))
+    }
+    acc
+}
+
+pub fn panel_render_digest(s: PanelState) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    h = fnv_str(h, s.title)
+    h = fnv_str(h, s.subtitle)
+    h = fnv_str(h, s.status)
+    h = fnv_str(h, s.error)
+    h = fnv_u64(h, s.accent_hint.to_u64())
+    h = fnv_u64(h, s.selected)
+    h = fnv_u64(h, s.scroll.to_u64())
+    h = fnv_u64(h, s.focused_section.to_u64())
+    h = fnv_u64(h, s.subview_depth.to_u64())
+    h = fnv_u64(h, (if s.loading { 1u64 } else { 0u64 }) | (if s.loaded { 2u64 } else { 0u64 }) | (if s.pinned { 4u64 } else { 0u64 }))
+    h = fnv_u64(h, s.kpis.len())
+    for i in 0u64..s.kpis.len() {
+        h = fnv_str(h, s.kpis[i].label)
+        h = fnv_str(h, s.kpis[i].value)
+        h = fnv_u64(h, s.kpis[i].tone.to_u64())
+    }
+    h = fnv_u64(h, s.actions.len())
+    for i in 0u64..s.actions.len() {
+        h = fnv_str(h, s.actions[i].id)
+        h = fnv_str(h, s.actions[i].label)
+        h = fnv_u64(h, (if s.actions[i].active { 1u64 } else { 0u64 }) | (s.actions[i].tone.to_u64() << 1u64))
+    }
+    h = fnv_u64(h, s.sections.len())
+    for i in 0u64..s.sections.len() {
+        h = fnv_str(h, s.sections[i].title)
+        h = fnv_str(h, s.sections[i].subtitle)
+        h = fnv_u64(h, s.sections[i].hue_tone.to_u64())
+        h = fnv_rows(h, s.sections[i].rows)
+    }
+    h = fnv_rows(h, s.rows)
+    h = fnv_u64(h, s.chart_primary.len())
+    for i in 0u64..s.chart_primary.len() {
+        h = fnv_u64(h, (s.chart_primary[i] * 100.0).to_i64().to_u64())
+    }
+    h = fnv_u64(h, s.chart_secondary.len())
+    for i in 0u64..s.chart_secondary.len() {
+        h = fnv_u64(h, (s.chart_secondary[i] * 100.0).to_i64().to_u64())
+    }
+    h = fnv_str(h, s.chart_label_l)
+    h = fnv_str(h, s.chart_label_r)
+    h = fnv_u64(h, (s.chart_min * 100.0).to_i64().to_u64())
+    h = fnv_u64(h, (s.chart_max * 100.0).to_i64().to_u64())
+    h = fnv_u64(h, s.chart_tone.to_u64())
+    h = fnv_u64(h, (if s.meter_show { 1u64 } else { 0u64 }) | (if s.meter_muted { 2u64 } else { 0u64 }) | (s.meter_tone.to_u64() << 2u64))
+    h = fnv_u64(h, (s.meter_pct * 100.0).to_i64().to_u64())
+    h = fnv_str(h, s.meter_label)
+    h = fnv_str(h, s.clock_text)
+    h = fnv_str(h, s.date_text)
+    h = fnv_u64(h, s.cal_year.to_u64())
+    h = fnv_u64(h, s.cal_month.to_u64())
+    h = fnv_u64(h, s.today_day.to_u64())
+    h = fnv_u64(h, s.radar.time.to_u64())
+    h = fnv_u64(h, s.radar.cells.len())
+    h = fnv_u64(h, s.wx_radar_png_mtime.to_u64())
+    h = fnv_u64(h, s.wx_radar_png_size)
+    h = fnv_str(h, s.extra_str_a)
+    h = fnv_str(h, s.extra_str_b)
+    h = fnv_str(h, s.extra_str_c)
+    h = fnv_u64(h, s.extra_i64_a.to_u64())
+    h = fnv_u64(h, s.extra_i64_b.to_u64())
+    h = fnv_u64(h, (if s.extra_bool_a { 1u64 } else { 0u64 }) | (if s.extra_bool_b { 2u64 } else { 0u64 }))
+    h
+}
+
 priv fn sync_weather_radar_kitty(
     s: PanelState,
     rt: tui.Runtime<Msg>,
     mut host: terminal.Host,
     mut last_sig: str,
     mut placed: bool,
+    mut force_place: bool,
 ) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     if !s.radar_kitty {
         return
@@ -629,10 +727,11 @@ priv fn sync_weather_radar_kitty(
                     placed = false
                     last_sig = ""
                 }
+                force_place = false
                 return
             }
             let bg_rgb = evotui.color_rgb(s.pal.bg)
-            let sig = "${s.radar.time}|${s.radar_png.len()}|${area.x}|${area.y}|${area.w}|${area.h}|${bg_rgb.0}|${bg_rgb.1}|${bg_rgb.2}"
+            let sig = "${s.radar.time}|${s.wx_radar_png_mtime}|${s.radar_png.len()}|${area.x}|${area.y}|${area.w}|${area.h}|${bg_rgb.0}|${bg_rgb.1}|${bg_rgb.2}"
             if sig != last_sig {
                 let b64 = build_radar_kitty_png_b64(s, area.w, area.h)
                 if b64.len() > 0u64 {
@@ -640,10 +739,12 @@ priv fn sync_weather_radar_kitty(
                     let _ = host.write(std.bytes.of_str(seq).view_of())
                     last_sig = sig
                     placed = true
+                    force_place = false
                 }
-            } else if placed {
+            } else if placed && force_place {
                 let seq = "\u{1b}[?2026h\u{1b}7${kitty_place_radar(777u32, area.x, area.y, area.w, area.h)}\u{1b}8\u{1b}[?2026l"
                 let _ = host.write(std.bytes.of_str(seq).view_of())
+                force_place = false
             }
         },
         .None => {
@@ -652,6 +753,7 @@ priv fn sync_weather_radar_kitty(
                 placed = false
                 last_sig = ""
             }
+            force_place = false
         },
     }
 }

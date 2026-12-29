@@ -99,7 +99,96 @@ pub fn parse_radar_json(raw: str, fallback_lat: f64, fallback_lon: f64) -> Radar
 
 // ---- 1. Security (`PanelKind.Secmon`) ----
 
-priv fn load_weather(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
+priv fn stat_mtime_size(path: str) -> (i64, u64) needs { sys.Host } {
+    let st = sys.stat_meta(path, true)
+    if st.ok { (st.mtime, st.size) } else { (-1, 0u64) }
+}
+
+priv fn load_weather(mut s: PanelState) needs { std.sys.Fs, std.sys.Process, sys.Host } {
+    let loc_path = "${s.paths.state_dir}/weather/location.json"
+    let radar_json_path = "${s.paths.cache_dir}/weather/weather-radar.json"
+    let radar_png_path = "${s.paths.cache_dir}/weather/weather-radar.png"
+    let cur_path = "${s.paths.cache_dir}/weather/current.json"
+    let hr_path = "${s.paths.cache_dir}/weather/hourly.json"
+
+    let (loc_m, loc_sz) = stat_mtime_size(loc_path)
+    let (png_m, png_sz) = stat_mtime_size(radar_png_path)
+    let (rjson_m, rjson_sz) = stat_mtime_size(radar_json_path)
+    let (cur_m, cur_sz) = stat_mtime_size(cur_path)
+    let (hr_m, hr_sz) = stat_mtime_size(hr_path)
+
+    let loc_changed = !s.wx_forecast_loaded || loc_m != s.wx_loc_mtime || loc_sz != s.wx_loc_size
+    let loc_name = if !loc_changed && s.extra_str_c.len() > 0u64 { s.extra_str_c.clone() } else { "Derby" }
+    let lat: f64 = if !loc_changed { s.wx_lat } else { 52.92277 }
+    let lon: f64 = if !loc_changed { s.wx_lon } else { -1.47663 }
+    if loc_changed {
+        let loc_raw = if loc_m >= 0 { read_optional(loc_path) } else { "" }
+        let lt = loc_raw.trim_view()
+        if lt.len() > 0u64 {
+            let ld: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(lt)?) } catch { std.json.Bad { .. } => .None }
+            match ld {
+                .Some(d) => {
+                    let root = d.root()
+                    let name = config.plain_text(j_str(root, "name"), 32u64)
+                    if name.len() > 0u64 { loc_name = name }
+                    let la = j_f64(root, "latitude")
+                    let lo = j_f64(root, "longitude")
+                    if la != 0.0 || lo != 0.0 {
+                        lat = la
+                        lon = lo
+                    }
+                },
+                .None => {},
+            }
+        }
+        s.wx_lat = lat
+        s.wx_lon = lon
+        s.wx_loc_mtime = loc_m
+        s.wx_loc_size = loc_sz
+        s.extra_str_c = loc_name.clone()
+    }
+
+    // Load cached RainViewer PNG only when (mtime, size) changes.
+    if !s.wx_radar_png_loaded || png_m != s.wx_radar_png_mtime || png_sz != s.wx_radar_png_size {
+        s.radar_png = if png_m >= 0 { std.sys.Fs.read(radar_png_path) ?? [] } else { [] }
+        s.wx_radar_png_mtime = png_m
+        s.wx_radar_png_size = png_sz
+        s.wx_radar_png_loaded = true
+    }
+
+    // Skip parsing weather-radar.json when Kitty graphics has the native PNG tile.
+    if s.radar_kitty && s.radar_png.len() > 64u64 {
+        s.radar.lat = lat
+        s.radar.lon = lon
+        if s.radar.zoom < 3 || s.radar.zoom > 8 { s.radar.zoom = 7 }
+        if s.wx_radar_png_mtime > 0 { s.radar.time = s.wx_radar_png_mtime }
+    } else if !s.wx_radar_json_loaded || rjson_m != s.wx_radar_json_mtime || rjson_sz != s.wx_radar_json_size || loc_changed {
+        let radar_raw = if rjson_m >= 0 { read_optional(radar_json_path) } else { "" }
+        s.radar = parse_radar_json(radar_raw, lat, lon)
+        s.wx_radar_json_mtime = rjson_m
+        s.wx_radar_json_size = rjson_sz
+        s.wx_radar_json_loaded = true
+    }
+
+    let wx_tick = s.extra_u64_a
+    if !s.loaded || s.radar_png.len() == 0u64 || (wx_tick > 0u64 && wx_tick % 36u64 == 0u64) {
+        spawn_weather_radar_refresh(s.paths.home, lat, lon, false)
+    }
+    if !s.loaded || hr_m < 0 || hr_sz == 0u64 || (wx_tick > 0u64 && wx_tick % 60u64 == 0u64) {
+        spawn_weather_hourly_refresh(s.paths.cache_dir, lat, lon)
+    }
+    s.extra_u64_a = wx_tick.wrapping_add(1u64)
+
+    let forecast_changed = !s.wx_forecast_loaded
+        || loc_changed
+        || hr_m != s.wx_hourly_mtime
+        || hr_sz != s.wx_hourly_size
+        || cur_m != s.wx_cur_mtime
+        || cur_sz != s.wx_cur_size
+    if !forecast_changed {
+        return
+    }
+
     clear_panel_slots(mut s)
     s.chart_primary = []
     s.chart_secondary = []
@@ -108,51 +197,17 @@ priv fn load_weather(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
     s.chart_max = 0.0
     s.extra_str_a = ""
     s.extra_str_b = ""
-
-    let loc_name = "Derby"
-    let lat: f64 = 52.92277
-    let lon: f64 = -1.47663
-    let loc_raw = read_optional("${s.paths.state_dir}/weather/location.json")
-    let lt = loc_raw.trim_view()
-    if lt.len() > 0u64 {
-        let ld: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(lt)?) } catch { std.json.Bad { .. } => .None }
-        match ld {
-            .Some(d) => {
-                let root = d.root()
-                let name = config.plain_text(j_str(root, "name"), 32u64)
-                if name.len() > 0u64 { loc_name = name }
-                let la = j_f64(root, "latitude")
-                let lo = j_f64(root, "longitude")
-                if la != 0.0 || lo != 0.0 {
-                    lat = la
-                    lon = lo
-                }
-            },
-            .None => {},
-        }
-    }
     s.extra_str_c = loc_name.clone()
+    s.wx_hourly_mtime = hr_m
+    s.wx_hourly_size = hr_sz
+    s.wx_cur_mtime = cur_m
+    s.wx_cur_size = cur_sz
+    s.wx_forecast_loaded = true
 
-    // Load cached RainViewer precipitation radar grid + high-res PNG and refresh asynchronously
-    // on open, when missing, or every 36 polls (~3 min while open, matching RainViewer cache TTL).
-    let radar_raw = read_optional("${s.paths.cache_dir}/weather/weather-radar.json")
-    s.radar = parse_radar_json(radar_raw, lat, lon)
-    s.radar_png = std.sys.Fs.read("${s.paths.cache_dir}/weather/weather-radar.png") ?? []
-    let wx_tick = s.extra_u64_a
-    if !s.loaded || s.radar_png.len() == 0u64 || (wx_tick > 0u64 && wx_tick % 36u64 == 0u64) {
-        spawn_weather_radar_refresh(s.paths.home, lat, lon, false)
-    }
-
-    let cur_raw = read_optional("${s.paths.cache_dir}/weather/current.json")
-    let hr_raw = read_optional("${s.paths.cache_dir}/weather/hourly.json")
-
+    let cur_raw = if cur_m >= 0 { read_optional(cur_path) } else { "" }
+    let hr_raw = if hr_m >= 0 { read_optional(hr_path) } else { "" }
     let hr_t = hr_raw.trim_view()
     let cur_t = cur_raw.trim_view()
-    // Refresh hourly Open-Meteo forecast on open, when missing, or every 60 polls (~5 min while open).
-    if !s.loaded || hr_t.len() == 0u64 || (wx_tick > 0u64 && wx_tick % 60u64 == 0u64) {
-        spawn_weather_hourly_refresh(s.paths.cache_dir, lat, lon)
-    }
-    s.extra_u64_a = wx_tick.wrapping_add(1u64)
     let d_opt: Option<std.json.Doc> = if hr_t.len() > 0u64 {
         let parsed_hr: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(hr_t)?) } catch { std.json.Bad { .. } => .None }
         match move parsed_hr {

@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/signalfd.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <wayland-client.h>
@@ -30,6 +31,15 @@ static void on_sig(int sig) {
     g_stop = 1;
 }
 
+static int setup_signalfd(void) {
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGINT);
+    sigaddset(&mask, SIGTERM);
+    if (sigprocmask(SIG_BLOCK, &mask, NULL) != 0) return -1;
+    return signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
+}
+
 typedef struct {
     struct wl_seat *seat;
     struct ext_idle_notifier_v1 *notifier;
@@ -41,6 +51,9 @@ typedef struct {
 static void spawn_lock(const char *evo_path) {
     pid_t pid = fork();
     if (pid == 0) {
+        sigset_t empty;
+        sigemptyset(&empty);
+        (void)sigprocmask(SIG_SETMASK, &empty, NULL);
         setsid();
         execl(evo_path, "evo", "system", "lock", (char *)NULL);
         _exit(127);
@@ -88,10 +101,13 @@ static const struct wl_registry_listener g_reg_listener = {
 };
 
 int main(int argc, char **argv) {
-    signal(SIGINT, on_sig);
-    signal(SIGTERM, on_sig);
     signal(SIGCHLD, SIG_IGN);
     prctl(PR_SET_PDEATHSIG, SIGTERM);
+    int sig_fd = setup_signalfd();
+    if (sig_fd < 0) {
+        signal(SIGINT, on_sig);
+        signal(SIGTERM, on_sig);
+    }
 
     uint32_t secs = 1200;
     if (argc >= 2) {
@@ -144,9 +160,25 @@ int main(int argc, char **argv) {
             wl_display_cancel_read(dpy);
             break;
         }
-        struct pollfd pfd = { .fd = wl_fd, .events = POLLIN };
-        int r = poll(&pfd, 1, 500);
-        if (r > 0) {
+        struct pollfd pfds[2] = {
+            { .fd = wl_fd, .events = POLLIN },
+            { .fd = sig_fd, .events = POLLIN },
+        };
+        nfds_t nfds = sig_fd >= 0 ? 2 : 1;
+        int timeout_ms = sig_fd >= 0 ? -1 : 500;
+        int r = poll(pfds, nfds, timeout_ms);
+        if (sig_fd >= 0 && r > 0 && (pfds[1].revents & POLLIN)) {
+            struct signalfd_siginfo si;
+            (void)read(sig_fd, &si, sizeof(si));
+            wl_display_cancel_read(dpy);
+            g_stop = 1;
+            break;
+        }
+        if (r > 0 && (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            wl_display_cancel_read(dpy);
+            break;
+        }
+        if (r > 0 && (pfds[0].revents & POLLIN)) {
             if (wl_display_read_events(dpy) < 0) break;
             if (wl_display_dispatch_pending(dpy) < 0) break;
         } else {
@@ -156,6 +188,7 @@ int main(int argc, char **argv) {
     }
 
 done:
+    if (sig_fd >= 0) close(sig_fd);
     if (ctx.notif) ext_idle_notification_v1_destroy(ctx.notif);
     if (ctx.notifier) ext_idle_notifier_v1_destroy(ctx.notifier);
     if (ctx.seat) wl_seat_destroy(ctx.seat);

@@ -318,50 +318,76 @@ pub fn replace_icase(haystack: str, needle: str, repl: str) -> str {
 
 // ---- INI Helper (gtk-3.0 / gtk-4.0 settings.ini) ----
 
-pub fn ini_set(path: str, key: str, value: str) needs { std.sys.Fs, sys.Host } {
-    let prefix = "${key}="
+pub fn ini_set_many(path: str, updates: Vec<(str, str)>) needs { std.sys.Fs, sys.Host } {
+    if updates.len() == 0u64 { return }
     let existing = read_text_opt(path) ?? ""
     if existing.len() == 0u64 {
-        let _ = atomic_write_text(path, "[Settings]\n${key}=${value}\n", 420u32)
+        let nb = std.bytes.Bytes.with_capacity(128u64)
+        nb.push_str("[Settings]\n")
+        for i in 0u64..updates.len() {
+            nb.push_str("${updates[i].0}=${updates[i].1}\n")
+        }
+        if (try { Option.Some(nb.to_str()?) } catch { std.Malformed { .. } => .None }) is .Some(s) {
+            let _ = atomic_write_text(path, s, 420u32)
+        }
         return
     }
-    let out = std.bytes.Bytes.with_capacity(existing.len() + 64u64)
-    let replaced = false
+    let written = Set.new<str>()
+    let out = std.bytes.Bytes.with_capacity(existing.len() + 128u64)
     let has_sec = false
     for line in existing.lines() {
-        if line.starts_with(prefix) {
-            out.push_str("${key}=${value}\n")
-            replaced = true
+        let matched = for i in 0u64..updates.len() {
+            if line.starts_with("${updates[i].0}=") {
+                out.push_str("${updates[i].0}=${updates[i].1}\n")
+                let _ = written.insert(updates[i].0.clone())
+                break true
+            }
         } else {
+            false
+        }
+        if !matched {
             out.push_str(line)
             out.push_byte(10u8)
             if line.trim_view() == "[Settings]" { has_sec = true }
         }
     }
-    if !replaced {
-        if has_sec {
-            let out2 = std.bytes.Bytes.with_capacity(existing.len() + 64u64)
-            let inserted = false
-            for line in existing.lines() {
-                out2.push_str(line)
-                out2.push_byte(10u8)
-                if !inserted && line.trim_view() == "[Settings]" {
-                    out2.push_str("${key}=${value}\n")
-                    inserted = true
-                }
-            }
-            let s2_opt: Option<str> = try { Option.Some(out2.to_str()?) } catch { std.Malformed { .. } => .None }
-            if s2_opt is .Some(s2) {
-                let _ = atomic_write_text(path, s2, 420u32)
-            }
-            return
+    let missing: Vec<(str, str)> = []
+    for i in 0u64..updates.len() {
+        if !written.contains(updates[i].0.clone()) {
+            missing.push((updates[i].0.clone(), updates[i].1.clone()))
         }
-        out.push_str("\n[Settings]\n${key}=${value}\n")
     }
-    let s_opt: Option<str> = try { Option.Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
-    if s_opt is .Some(s) {
+    let final_s: Option<str> = if missing.len() == 0u64 {
+        try { Option.Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+    } else if has_sec {
+        let cur_s = (try { Option.Some(out.to_str()?) } catch { std.Malformed { .. } => .None }) ?? ""
+        let out2 = std.bytes.Bytes.with_capacity(cur_s.len() + 128u64)
+        let inserted = false
+        for line in cur_s.lines() {
+            out2.push_str(line)
+            out2.push_byte(10u8)
+            if !inserted && line.trim_view() == "[Settings]" {
+                for mi in 0u64..missing.len() {
+                    out2.push_str("${missing[mi].0}=${missing[mi].1}\n")
+                }
+                inserted = true
+            }
+        }
+        try { Option.Some(out2.to_str()?) } catch { std.Malformed { .. } => .None }
+    } else {
+        out.push_str("\n[Settings]\n")
+        for mi in 0u64..missing.len() {
+            out.push_str("${missing[mi].0}=${missing[mi].1}\n")
+        }
+        try { Option.Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+    }
+    if final_s is .Some(s) && s != existing {
         let _ = atomic_write_text(path, s, 420u32)
     }
+}
+
+pub fn ini_set(path: str, key: str, value: str) needs { std.sys.Fs, sys.Host } {
+    ini_set_many(path, [(key.clone(), value.clone())])
 }
 
 // ---- Recursive Dir Helpers (copy, hardlink-copy, remove) ----
@@ -440,30 +466,26 @@ pub fn sort_strings_icase(mut list: Vec<str>) {
 }
 
 pub fn hash_dir_tree(dir: str) -> str needs { std.sys.Fs, sys.Host } {
-    let files: Vec<str> = []
-    collect_files_rec(dir, mut files)
-    sort_strings(mut files)
-    let acc = std.bytes.Bytes.with_capacity(files.len() * 72u64)
-    for i in 0u64..files.len() {
-        if read_bytes_opt(files[i]) is .Some(raw) {
-            acc.push_str(sha256_hex(raw.view_of()))
-            acc.push_str("  ")
-            acc.push_str(files[i])
-            acc.push_byte(10u8)
-        }
+    let entries: Vec<str> = []
+    collect_file_stamps_rec(dir, mut entries)
+    sort_strings(mut entries)
+    let acc = std.bytes.Bytes.with_capacity(entries.len() * 64u64)
+    for i in 0u64..entries.len() {
+        acc.push_str(entries[i])
+        acc.push_byte(10u8)
     }
     sha256_hex(acc.view_of())
 }
 
-priv fn collect_files_rec(dir: str, mut out: Vec<str>) needs { std.sys.Fs, sys.Host } {
+priv fn collect_file_stamps_rec(dir: str, mut out: Vec<str>) needs { std.sys.Fs, sys.Host } {
     let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
     for i in 0u64..entries.len() {
         let full = "${dir}/${entries[i].name}"
         let st = sys.stat_meta(full, true)
         if sys.is_dir(st) {
-            collect_files_rec(full, mut out)
+            collect_file_stamps_rec(full, mut out)
         } else if sys.is_regular_file(st) {
-            out.push(full)
+            out.push("${full}|${st.mtime}|${st.size}")
         }
     }
 }

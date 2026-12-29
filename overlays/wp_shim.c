@@ -170,6 +170,7 @@ struct WpApp {
     WpOutput outputs[MAX_WP_OUTPUTS];
     WpBuffer *retired_head;
     bool needs_redraw;
+    bool outputs_changed;
 };
 
 static WpApp g_wp;
@@ -324,6 +325,7 @@ static void on_reg_global(void *data, struct wl_registry *reg, uint32_t name,
                 o->in_use = true;
                 uint32_t bind_v = ver < 3 ? ver : 3;
                 o->wl_out = wl_registry_bind(reg, name, &wl_output_interface, bind_v);
+                app->outputs_changed = true;
                 attach_surface_for_output(o);
                 break;
             }
@@ -337,6 +339,7 @@ static void on_reg_remove(void *data, struct wl_registry *reg, uint32_t name) {
     for (int i = 0; i < MAX_WP_OUTPUTS; i++) {
         if (app->outputs[i].in_use && app->outputs[i].reg_name == name) {
             teardown_output(&app->outputs[i]);
+            app->outputs_changed = true;
             break;
         }
     }
@@ -539,7 +542,12 @@ int32_t evo_wp_dispatch(void) {
 
     if (g_wp.needs_redraw) {
         g_wp.needs_redraw = false;
+        g_wp.outputs_changed = false;
         return 1;
+    }
+    if (g_wp.outputs_changed) {
+        g_wp.outputs_changed = false;
+        return 2;
     }
     return 0;
 }

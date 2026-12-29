@@ -195,8 +195,34 @@ priv fn query_net_interfaces(default_dev: str) -> Vec<NetIfaceInfo> needs { std.
 
 priv fn load_network(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
     let (rx, tx) = read_net_bytes()
-    let (def_dev, _) = read_default_route()
-    let ifaces = query_net_interfaces(def_dev)
+    let do_struct = !s.loaded || (s.struct_poll_tick % 5u64) == 0u64
+    s.struct_poll_tick = s.struct_poll_tick.wrapping_add(1u64)
+
+    let active_ip = s.extra_str_a.clone()
+    let active_dev = s.extra_str_b.clone()
+    if do_struct {
+        let (def_dev, _) = read_default_route()
+        let ifaces = query_net_interfaces(def_dev)
+        active_dev = def_dev.clone()
+        active_ip = ""
+        for i in 0u64..ifaces.len() {
+            let f = ifaces[i]
+            if active_dev.len() == 0u64 && f.is_up {
+                active_dev = f.name.clone()
+            }
+            if f.name == active_dev {
+                if f.ipv4.len() > 0u64 { active_ip = f.ipv4.clone() }
+            }
+        }
+        if active_ip.len() == 0u64 {
+            for i in 0u64..ifaces.len() {
+                if ifaces[i].ipv4.len() > 0u64 {
+                    active_ip = ifaces[i].ipv4.clone()
+                    break
+                }
+            }
+        }
+    }
 
     let drx: u64 = 0u64
     let dtx: u64 = 0u64
@@ -223,26 +249,6 @@ priv fn load_network(mut s: PanelState) needs { std.sys.Fs, std.sys.Process } {
     s.chart_label_l = "▼ Down ${rate_label(drx)}/s"
     s.chart_label_r = "▲ Up ${rate_label(dtx)}/s"
 
-    let active_dev = def_dev.clone()
-    let active_ip = ""
-    for i in 0u64..ifaces.len() {
-        let f = ifaces[i]
-        if active_dev.len() == 0u64 && f.is_up {
-            active_dev = f.name.clone()
-        }
-        if f.name == active_dev {
-            if f.ipv4.len() > 0u64 { active_ip = f.ipv4.clone() }
-        }
-    }
-    if active_ip.len() == 0u64 {
-        for i in 0u64..ifaces.len() {
-            if ifaces[i].ipv4.len() > 0u64 {
-                active_ip = ifaces[i].ipv4.clone()
-                break
-            }
-        }
-    }
-
     s.extra_str_a = active_ip.clone()
     s.extra_str_b = active_dev.clone()
     s.extra_str_c = ""
@@ -258,6 +264,7 @@ priv fn toggle_net_interface(mut s: PanelState, ifname: str, is_up: bool) needs 
     if nm_ok && nm_out.len() > 0u64 {
         let verb = if is_up { "disconnect" } else { "connect" }
         let (ok, _, _) = capture_status("nmcli", ["device", verb.clone(), ifname.clone()], 512u64, 2500u64)
+        s.struct_poll_tick = 0u64
         load_network(mut s)
         s.status = if ok {
             if is_up { "Disconnected ${ifname}" } else { "Connected ${ifname}" }
@@ -268,6 +275,7 @@ priv fn toggle_net_interface(mut s: PanelState, ifname: str, is_up: bool) needs 
     }
     let arg = if is_up { "down" } else { "up" }
     let (ok, _, _) = capture_status("ip", ["link", "set", ifname.clone(), arg.clone()], 512u64, 1500u64)
+    s.struct_poll_tick = 0u64
     load_network(mut s)
     s.status = if ok {
         "Set ${ifname} ${arg}"

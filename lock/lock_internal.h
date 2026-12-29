@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/signalfd.h>
 #include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
@@ -71,12 +72,16 @@ typedef struct {
     bool dirty;
     bool committed_once;
 
-    /* Pre-rendered full-screen backdrop + persistent double-buffered wl_shm slots */
+    /* Cached ~400x80 password-box backdrop patch + persistent double-buffered wl_shm slots */
     uint8_t *bg_cache;
     uint32_t cache_w;
     uint32_t cache_h;
-    uint32_t cache_stride;
     int32_t cache_scale;
+    int32_t patch_x;
+    int32_t patch_y;
+    int32_t patch_w;
+    int32_t patch_h;
+    uint32_t patch_stride;
     LockShmBuf *slots[2];
 } LockOutput;
 

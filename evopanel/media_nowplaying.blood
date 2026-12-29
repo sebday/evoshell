@@ -199,49 +199,96 @@ priv fn format_history_when(raw: str) -> str {
     t.to_owned()
 }
 
-priv fn append_history_section(s: PanelState, mut rows_target: Vec<RowItem>, max_rows: u64) -> i64 needs { std.sys.Process } {
-    let hist = capture("${s.paths.home}/.local/bin/evocollect", ["history-dash"], 131072u64, 3000u64)
-    let ht = hist.trim_view()
-    let scrobbles: i64 = 0
-    if ht.len() > 0u64 {
-        let hd_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(ht)?) } catch { std.json.Bad { .. } => .None }
-        match hd_opt {
-            .Some(doc_h) => {
-                let root = doc_h.root()
-                match root.get("totals") {
-                    .Some(tot) => { scrobbles = j_i64(tot, "scrobbles") },
-                    .None => {},
+priv fn resolve_scrobble_path(s: PanelState) -> str needs { std.sys.Fs, std.sys.Env, sys.Host } {
+    let xdg_state = std.sys.Env.var("XDG_STATE_HOME") ?? "${s.paths.home}/.local/state"
+    let xdg_cfg = std.sys.Env.var("XDG_CONFIG_HOME") ?? "${s.paths.home}/.config"
+    let music = "${s.paths.home}/music"
+    let cfg_txt = read_optional("${xdg_cfg}/evoplayer/music.toml")
+    if cfg_txt.len() > 0u64 {
+        for line in cfg_txt.lines() {
+            let t = line.trim_view()
+            if t.starts_with("music_dir") || t.starts_with("root") {
+                let eq = try { t.find("=")? } catch { std.NotFound { .. } => continue }
+                let rhs = t[eq + 1u64..t.len()].trim_view()
+                if rhs.len() >= 2u64 && rhs.byte(0u64) == 34u8 && rhs.byte(rhs.len() - 1u64) == 34u8 {
+                    let inner: view str = rhs[1u64..rhs.len() - 1u64]
+                    if inner.starts_with("~/") {
+                        let tail: view str = inner[1u64..inner.len()]
+                        music = "${s.paths.home}${tail}"
+                    } else if inner.len() > 0u64 {
+                        music = inner.to_owned()
+                    }
+                    break
                 }
-                match root.get("recent") {
-                    .Some(arr) => {
-                        if arr.is_array() {
-                            let it = arr.elems()
-                            while it.next(arr) is .Some(r) {
-                                if rows_target.len() >= max_rows { break }
-                                let rt = config.plain_text(j_str(r, "title"), 42u64)
-                                let ra = config.plain_text(j_str(r, "artist"), 28u64)
-                                let ralb = config.plain_text(j_str(r, "album"), 26u64)
-                                let path = j_str(r, "path")
-                                let at_s = j_str(r, "at")
-                                let when_s = if at_s.len() > 0u64 { format_history_when(at_s) } else { j_str(r, "when") }
-                                let meta = if when_s.len() > 0u64 { when_s } else { ralb }
-                                if path.len() > 0u64 && (rt.len() > 0u64 || ra.len() > 0u64) {
-                                    let lbl = if ra.len() > 0u64 && rt.len() > 0u64 { "${ra} — ${rt}" } else if rt.len() > 0u64 { rt } else { ra }
-                                    rows_target.push(new_row(path, "♪", lbl, TONE_MUTED, meta, "", "player-play-hist", RowFlags { active: false, dim: false }))
-                                }
-                            }
-                        }
-                    },
-                    .None => {},
-                }
-            },
-            .None => {},
+            }
         }
     }
-    scrobbles
+    let p1 = "${music}/.evoplayer/scrobble.jsonl"
+    if sys.is_regular_file(sys.stat_meta(p1, true)) { return p1 }
+    let p2 = "${xdg_state}/evoplayer/scrobble.jsonl"
+    if sys.is_regular_file(sys.stat_meta(p2, true)) { return p2 }
+    p1
 }
 
-priv fn load_nowplaying(mut s: PanelState) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env } {
+priv fn append_history_section(mut s: PanelState, track_path: str, mut rows_target: Vec<RowItem>, max_rows: u64) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys.Process, sys.Host } {
+    if s.np_scrobble_path.len() == 0u64 {
+        s.np_scrobble_path = resolve_scrobble_path(s)
+    }
+    let st = sys.stat_meta(s.np_scrobble_path, true)
+    let stamp = if st.ok { "${st.mtime}:${st.size}|${track_path}" } else { "none|${track_path}" }
+    if !s.np_hist_loaded || stamp != s.np_hist_stamp {
+        let hist = capture("${s.paths.home}/.local/bin/evocollect", ["history-dash"], 131072u64, 3000u64)
+        let ht = hist.trim_view()
+        let scrobbles: i64 = 0
+        let cached: Vec<RowItem> = []
+        if ht.len() > 0u64 {
+            let hd_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(ht)?) } catch { std.json.Bad { .. } => .None }
+            match hd_opt {
+                .Some(doc_h) => {
+                    let root = doc_h.root()
+                    match root.get("totals") {
+                        .Some(tot) => { scrobbles = j_i64(tot, "scrobbles") },
+                        .None => {},
+                    }
+                    match root.get("recent") {
+                        .Some(arr) => {
+                            if arr.is_array() {
+                                let it = arr.elems()
+                                while it.next(arr) is .Some(r) {
+                                    if cached.len() >= 12u64 { break }
+                                    let rt = config.plain_text(j_str(r, "title"), 42u64)
+                                    let ra = config.plain_text(j_str(r, "artist"), 28u64)
+                                    let ralb = config.plain_text(j_str(r, "album"), 26u64)
+                                    let path = j_str(r, "path")
+                                    let at_s = j_str(r, "at")
+                                    let when_s = if at_s.len() > 0u64 { format_history_when(at_s) } else { j_str(r, "when") }
+                                    let meta = if when_s.len() > 0u64 { when_s } else { ralb }
+                                    if path.len() > 0u64 && (rt.len() > 0u64 || ra.len() > 0u64) {
+                                        let lbl = if ra.len() > 0u64 && rt.len() > 0u64 { "${ra} — ${rt}" } else if rt.len() > 0u64 { rt } else { ra }
+                                        cached.push(new_row(path, "♪", lbl, TONE_MUTED, meta, "", "player-play-hist", RowFlags { active: false, dim: false }))
+                                    }
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+        s.np_hist_scrobbles = scrobbles
+        s.np_hist_rows = cached
+        s.np_hist_stamp = stamp
+        s.np_hist_loaded = true
+    }
+    for i in 0u64..s.np_hist_rows.len() {
+        if rows_target.len() >= max_rows { break }
+        rows_target.push(s.np_hist_rows[i].clone())
+    }
+    s.np_hist_scrobbles
+}
+
+priv fn load_nowplaying(mut s: PanelState) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, sys.Host } {
     let raw = unix_line_rpc(player_sock(), "{\"id\":1,\"method\":\"state.get\"}\n")
     clear_panel_slots(mut s)
     s.subview_depth = 0u8
@@ -250,8 +297,9 @@ priv fn load_nowplaying(mut s: PanelState) needs { std.sys.Fs, std.sys.Unix, std
 
     if trimmed.len() == 0u64 {
         if load_nowplaying_playerctl_fallback(mut s) {
+            s.np_wave_path = ""
             let hrows: Vec<RowItem> = []
-            let _ = append_history_section(s, mut hrows, 10u64)
+            let _ = append_history_section(mut s, s.extra_str_b.clone(), mut hrows, 10u64)
             if hrows.len() > 0u64 {
                 s.sections.push(new_section("Recent History", "${hrows.len()}", TONE_BLUE, move hrows))
             } else {
@@ -270,13 +318,14 @@ priv fn load_nowplaying(mut s: PanelState) needs { std.sys.Fs, std.sys.Unix, std
         s.extra_str_c = "Evoplayer offline"
         s.meter_show = false
         s.chart_primary = []
+        s.np_wave_path = ""
         s.subtitle = "Offline"
         s.kpis.push(new_kpi("Player", "Offline", TONE_MUTED))
         s.actions.push(new_action("player-open", "Open Player", "o", false, TONE_MAGENTA, "open"))
         let rows_with_h: Vec<RowItem> = [
             new_row("player", "󰎈", "Open Evoplayer", TONE_MAGENTA, "Launch music player", "Launch", "player-open", RowFlags { active: false, dim: false }),
         ]
-        let scrobbles = append_history_section(s, mut rows_with_h, 10u64)
+        let scrobbles = append_history_section(mut s, "", mut rows_with_h, 10u64)
         if scrobbles > 0 {
             s.kpis.push(new_kpi("Scrobbles", format_commas(scrobbles), TONE_CYAN))
         }
@@ -360,8 +409,13 @@ priv fn load_nowplaying(mut s: PanelState) needs { std.sys.Fs, std.sys.Unix, std
     s.meter_label = "${pos_lbl} / ${dur_lbl}"
     s.meter_tone = if playing { TONE_MAGENTA } else { TONE_YELLOW }
 
-    let peaks = load_waveform_peaks(wave_path, path)
-    s.chart_primary = peaks
+    if path.len() == 0u64 {
+        s.chart_primary = []
+        s.np_wave_path = ""
+    } else if path != s.np_wave_path || s.chart_primary.len() == 0u64 {
+        s.chart_primary = load_waveform_peaks(wave_path, path)
+        s.np_wave_path = path.clone()
+    }
     s.chart_min = 0.0
     s.chart_max = 100.0
     s.chart_tone = if playing { TONE_MAGENTA } else { TONE_YELLOW }
@@ -435,7 +489,7 @@ priv fn load_nowplaying(mut s: PanelState) needs { std.sys.Fs, std.sys.Unix, std
     }
 
     let hist_rows: Vec<RowItem> = []
-    let scrobbles = append_history_section(s, mut hist_rows, 8u64)
+    let scrobbles = append_history_section(mut s, path, mut hist_rows, 8u64)
     if scrobbles > 0 && s.kpis.len() < 4u64 {
         s.kpis.push(new_kpi("Scrobbles", format_commas(scrobbles), TONE_CYAN))
     }

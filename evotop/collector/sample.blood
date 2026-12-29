@@ -1,22 +1,128 @@
 namespace evotop_collector
 
 
+priv fn parse_u64_slice(s: str, lo: u64, hi: u64) -> u64 {
+    let acc: u64 = 0u64
+    let i = lo
+    while i < hi {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { break }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        i += 1u64
+    }
+    acc
+}
+
+priv fn parse_i64_slice(s: str, lo: u64, hi: u64) -> i64 {
+    if lo >= hi { return 0 }
+    let i = lo
+    let neg = false
+    if s.byte(i) == 45u8 {
+        neg = true
+        i += 1u64
+    } else if s.byte(i) == 43u8 {
+        i += 1u64
+    }
+    let acc: i64 = 0
+    while i < hi {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { break }
+        acc = acc * 10 + (b - 48u8).to_i64()
+        i += 1u64
+    }
+    if neg { -acc } else { acc }
+}
+
+priv struct ProcStatParsed {
+    pstate: str,
+    ppid: i32,
+    ut: u64,
+    st: u64,
+    nice: i32,
+    threads: i32,
+    start_t: u64,
+    rss_pages: i64,
+}
+
+/// Scans only the first 22 whitespace-separated fields after `") "` in `/proc/<pid>/stat`
+/// without allocating a 50-element `Vec<str>`.
+priv fn parse_proc_stat_fields(s: str, start: u64) -> Option<ProcStatParsed> {
+    let n = s.len()
+    let i = start
+    let tok: u64 = 0u64
+    let pstate = ""
+    let ppid: i32 = 0
+    let ut: u64 = 0u64
+    let st: u64 = 0u64
+    let nice: i32 = 0
+    let threads: i32 = 1
+    let start_t: u64 = 0u64
+    let rss_pages: i64 = 0
+
+    while i < n && tok <= 21u64 {
+        while i < n {
+            let b = s.byte(i)
+            if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 { break }
+            i += 1u64
+        }
+        if i >= n { break }
+        let lo = i
+        while i < n {
+            let b = s.byte(i)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { break }
+            i += 1u64
+        }
+        let hi = i
+        if tok == 0u64 {
+            pstate = sub_str(s, lo, hi)
+        } else if tok == 1u64 {
+            ppid = parse_i64_slice(s, lo, hi).to_i32()
+        } else if tok == 11u64 {
+            ut = parse_u64_slice(s, lo, hi)
+        } else if tok == 12u64 {
+            st = parse_u64_slice(s, lo, hi)
+        } else if tok == 16u64 {
+            nice = parse_i64_slice(s, lo, hi).to_i32()
+        } else if tok == 17u64 {
+            threads = parse_i64_slice(s, lo, hi).to_i32()
+        } else if tok == 19u64 {
+            start_t = parse_u64_slice(s, lo, hi)
+        } else if tok == 21u64 {
+            rss_pages = parse_i64_slice(s, lo, hi)
+        }
+        tok += 1u64
+    }
+    if tok < 22u64 { return .None }
+    .Some(ProcStatParsed { pstate, ppid, ut, st, nice, threads, start_t, rss_pages })
+}
+
+priv fn parse_proc_io_val(line: str, prefix_len: u64) -> u64 {
+    let i = prefix_len
+    let n = line.len()
+    while i < n && (line.byte(i) == 32u8 || line.byte(i) == 9u8) {
+        i += 1u64
+    }
+    parse_u64_slice(line, i, n)
+}
+
 priv fn parse_proc_io(io_txt: str) -> (u64, u64) {
     let r: u64 = 0u64
     let w: u64 = 0u64
     for line in io_txt.lines() {
         if line.starts_with("read_bytes:") {
-            let p = split_ws(line)
-            if p.len() >= 2u64 { r = parse_u64_clean(p[1]) }
+            r = parse_proc_io_val(line, 11u64)
         } else if line.starts_with("write_bytes:") {
-            let p = split_ws(line)
-            if p.len() >= 2u64 { w = parse_u64_clean(p[1]) }
+            w = parse_proc_io_val(line, 12u64)
         }
     }
     (r, w)
 }
 
 pub fn LocalCollector.sample(mut lc: LocalCollector) -> evotop_model.HostSample needs { std.sys.Fs, std.sys.Clock, sys.Host } {
+    lc.sample_with_procs(true)
+}
+
+pub fn LocalCollector.sample_with_procs(mut lc: LocalCollector, include_procs: bool) -> evotop_model.HostSample needs { std.sys.Fs, std.sys.Clock, sys.Host } {
     let now_ns = std.sys.Clock.now().to_i64()
     let dt_sec = if now_ns > lc.prev_ns {
         (now_ns - lc.prev_ns).to_f64() / 1000000000.0
@@ -143,115 +249,122 @@ pub fn LocalCollector.sample(mut lc: LocalCollector) -> evotop_model.HostSample 
     let disks = read_disks_local(mut lc.prev_disks, eff_dt)
     let nets = read_nets_local(mut lc.prev_nets, eff_dt, mut lc.scratch)
 
-    // Processes
-    let cur_procs = Map.new<i32, ProcPrev>()
-    let cur_meta = Map.new<i32, ProcMeta>()
+    // Processes: skip per-PID /proc/<pid>/{stat,cmdline,io} walks when no TUI subscriber is active
     let procs: Vec<evotop_model.ProcRow> = []
     let total_procs: u32 = 0u32
     let proc_entries = std.sys.Fs.list("/proc") ?? []
-    for e in proc_entries {
-        if !is_digits(e.name) { continue }
-        total_procs += 1u32
-        let pid = parse_i64_clean(e.name).to_i32()
-        let base = "/proc/${e.name}"
-        let st_raw = read_into_str_opt("${base}/stat", mut lc.scratch) ?? ""
-        if st_raw.len() == 0u64 { continue }
-        let lp = try { st_raw.find("(")? } catch { std.NotFound { .. } => continue }
-        let rp_i = find_last_byte(st_raw, 41u8)
-        if rp_i < 0 || rp_i.to_u64() <= lp { continue }
-        let rp = rp_i.to_u64()
-        let pname = sub_str(st_raw, lp + 1u64, rp)
-        if rp + 2u64 >= st_raw.len() { continue }
-        let f = split_ws(sub_str(st_raw, rp + 2u64, st_raw.len()))
-        if f.len() < 22u64 { continue }
+    if !include_procs {
+        for e in proc_entries {
+            if is_digits(e.name) {
+                total_procs += 1u32
+            }
+        }
+    } else {
+        let cur_procs = Map.new<i32, ProcPrev>()
+        let cur_meta = Map.new<i32, ProcMeta>()
+        for e in proc_entries {
+            if !is_digits(e.name) { continue }
+            total_procs += 1u32
+            let pid = parse_i64_clean(e.name).to_i32()
+            let base = "/proc/${e.name}"
+            let st_raw = read_into_str_opt("${base}/stat", mut lc.scratch) ?? ""
+            if st_raw.len() == 0u64 { continue }
+            let lp = try { st_raw.find("(")? } catch { std.NotFound { .. } => continue }
+            let rp_i = find_last_byte(st_raw, 41u8)
+            if rp_i < 0 || rp_i.to_u64() <= lp { continue }
+            let rp = rp_i.to_u64()
+            let pname = sub_str(st_raw, lp + 1u64, rp)
+            if rp + 2u64 >= st_raw.len() { continue }
+            let .Some(pf) = parse_proc_stat_fields(st_raw, rp + 2u64) else { continue }
 
-        let pstate = f[0].clone()
-        let ppid = parse_i64_clean(f[1]).to_i32()
-        let ut = parse_u64_clean(f[11])
-        let st = parse_u64_clean(f[12])
-        let nice = parse_i64_clean(f[16]).to_i32()
-        let threads = parse_i64_clean(f[17]).to_i32()
-        let start_t = parse_u64_clean(f[19])
-        let rss_pages = parse_i64_clean(f[21])
-        let rss_bytes = if rss_pages > 0 { rss_pages.to_u64() * lc.page_size } else { 0u64 }
+            let pstate = pf.pstate
+            let ppid = pf.ppid
+            let ut = pf.ut
+            let st = pf.st
+            let nice = pf.nice
+            let threads = pf.threads
+            let start_t = pf.start_t
+            let rss_pages = pf.rss_pages
+            let rss_bytes = if rss_pages > 0 { rss_pages.to_u64() * lc.page_size } else { 0u64 }
 
-        let (uid, user, cmd) = match lc.proc_meta.get_view(pid) {
-            .Some(cached) => if cached.start_t == start_t {
-                (cached.uid, cached.user.clone(), cached.cmd.clone())
+            let (uid, user, cmd) = match lc.proc_meta.get_view(pid) {
+                .Some(cached) => if cached.start_t == start_t {
+                    (cached.uid, cached.user.clone(), cached.cmd.clone())
+                } else {
+                    let u_id = sys.stat_uid(base) ?? 0u64
+                    let u_name = match lc.uid_map.lookup(u_id) {
+                        .Some(u) => u,
+                        .None => "${u_id}",
+                    }
+                    let c_str = read_cmdline_clean("${base}/cmdline", pname, mut lc.scratch)
+                    (u_id, u_name, c_str)
+                },
+                .None => {
+                    let u_id = sys.stat_uid(base) ?? 0u64
+                    let u_name = match lc.uid_map.lookup(u_id) {
+                        .Some(u) => u,
+                        .None => "${u_id}",
+                    }
+                    let c_str = read_cmdline_clean("${base}/cmdline", pname, mut lc.scratch)
+                    (u_id, u_name, c_str)
+                },
+            }
+            cur_meta.insert(pid, ProcMeta { start_t, uid, user: user.clone(), cmd: cmd.clone() })
+            let (io_r, io_w) = if uid == lc.my_uid || lc.my_uid == 0u64 {
+                parse_proc_io(read_into_str_opt("${base}/io", mut lc.scratch) ?? "")
             } else {
-                let u_id = sys.stat_uid(base) ?? 0u64
-                let u_name = match lc.uid_map.lookup(u_id) {
-                    .Some(u) => u,
-                    .None => "${u_id}",
-                }
-                let c_str = read_cmdline_clean("${base}/cmdline", pname, mut lc.scratch)
-                (u_id, u_name, c_str)
-            },
-            .None => {
-                let u_id = sys.stat_uid(base) ?? 0u64
-                let u_name = match lc.uid_map.lookup(u_id) {
-                    .Some(u) => u,
-                    .None => "${u_id}",
-                }
-                let c_str = read_cmdline_clean("${base}/cmdline", pname, mut lc.scratch)
-                (u_id, u_name, c_str)
-            },
-        }
-        cur_meta.insert(pid, ProcMeta { start_t, uid, user: user.clone(), cmd: cmd.clone() })
-        let (io_r, io_w) = if uid == lc.my_uid || lc.my_uid == 0u64 {
-            parse_proc_io(read_into_str_opt("${base}/io", mut lc.scratch) ?? "")
-        } else {
-            (0u64, 0u64)
-        }
+                (0u64, 0u64)
+            }
 
-        let ticks = ut + st
-        let io_tot = io_r + io_w
-        cur_procs.insert(pid, ProcPrev { ticks, io_bytes: io_tot })
+            let ticks = ut + st
+            let io_tot = io_r + io_w
+            cur_procs.insert(pid, ProcPrev { ticks, io_bytes: io_tot })
 
-        let cpu_pct: f64 = 0.0
-        let io_bps: f64 = 0.0
-        match lc.prev_procs.lookup(pid) {
-            .Some(pp) => {
-                if eff_dt > 0.05 {
-                    if ticks >= pp.ticks {
-                        cpu_pct = (((ticks - pp.ticks).to_f64() / lc.clk_tck) / eff_dt) * 100.0
+            let cpu_pct: f64 = 0.0
+            let io_bps: f64 = 0.0
+            match lc.prev_procs.lookup(pid) {
+                .Some(pp) => {
+                    if eff_dt > 0.05 {
+                        if ticks >= pp.ticks {
+                            cpu_pct = (((ticks - pp.ticks).to_f64() / lc.clk_tck) / eff_dt) * 100.0
+                        }
+                        if io_tot >= pp.io_bytes {
+                            io_bps = (io_tot - pp.io_bytes).to_f64() / eff_dt
+                        }
                     }
-                    if io_tot >= pp.io_bytes {
-                        io_bps = (io_tot - pp.io_bytes).to_f64() / eff_dt
-                    }
-                }
-            },
-            .None => {},
-        }
+                },
+                .None => {},
+            }
 
-        let start_sec = start_t.to_f64() / lc.clk_tck
-        let elapsed_sec = if uptime_f > start_sec { (uptime_f - start_sec).to_u64() } else { 0u64 }
-        let mem_pct = if mem.total_bytes > 0u64 {
-            evotop_model.clamp_pct((rss_bytes.to_f64() / mem.total_bytes.to_f64()) * 100.0)
-        } else {
-            0.0
-        }
+            let start_sec = start_t.to_f64() / lc.clk_tck
+            let elapsed_sec = if uptime_f > start_sec { (uptime_f - start_sec).to_u64() } else { 0u64 }
+            let mem_pct = if mem.total_bytes > 0u64 {
+                evotop_model.clamp_pct((rss_bytes.to_f64() / mem.total_bytes.to_f64()) * 100.0)
+            } else {
+                0.0
+            }
 
-        procs.push(evotop_model.ProcRow {
-            pid,
-            ppid,
-            user,
-            name: pname,
-            cmd,
-            state: pstate,
-            cpu_pct,
-            mem_bytes: rss_bytes,
-            mem_pct,
-            threads,
-            nice,
-            elapsed_sec,
-            io_read_bytes: io_r,
-            io_write_bytes: io_w,
-            io_bps,
-        })
+            procs.push(evotop_model.ProcRow {
+                pid,
+                ppid,
+                user,
+                name: pname,
+                cmd,
+                state: pstate,
+                cpu_pct,
+                mem_bytes: rss_bytes,
+                mem_pct,
+                threads,
+                nice,
+                elapsed_sec,
+                io_read_bytes: io_r,
+                io_write_bytes: io_w,
+                io_bps,
+            })
+        }
+        lc.prev_procs = cur_procs
+        lc.proc_meta = cur_meta
     }
-    lc.prev_procs = cur_procs
-    lc.proc_meta = cur_meta
 
     evotop_model.HostSample {
         hostname: lc.hostname.clone(),

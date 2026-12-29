@@ -97,8 +97,7 @@ pub fn shift_theme_blue(c: Rgb, target_hue: f64, sat_scale: f64) -> Option<Rgb> 
     .Some(hls_to_rgb(target_hue, light, new_sat))
 }
 
-priv fn icon_palette_from_toml(toml_txt: str) -> Option<IconPalette> {
-    let colors = parse_colors_toml(toml_txt)
+priv fn icon_palette_from_colors(colors: Map<str, str>) -> Option<IconPalette> {
     let text_raw = colors.lookup("icon_text") ?? ""
     if text_raw.trim_view().len() == 0u64 { return .None }
     let hl_raw = colors.lookup("icon_highlight") ?? ""
@@ -133,6 +132,10 @@ priv fn icon_palette_from_toml(toml_txt: str) -> Option<IconPalette> {
         target_hue,
         sat_scale,
     })
+}
+
+priv fn icon_palette_from_toml(toml_txt: str) -> Option<IconPalette> {
+    icon_palette_from_colors(parse_colors_toml(toml_txt))
 }
 
 priv fn is_hex_byte(c: u8) -> bool {
@@ -302,9 +305,9 @@ priv fn icon_link_dir(paths: config.Paths) -> str needs { std.sys.Env } {
     "${xdg_data}/icons"
 }
 
-priv fn icon_stamp_for(slug: str, pal: IconPalette) -> str needs { std.sys.Process } {
-    let (ok, out) = capture_cmd("pacman", ["-Q", "adwaita-icon-theme"], 256u64, 2000u64)
-    let pkg_ver = if ok && out.trim_view().len() > 0u64 { out.trim_view().to_owned() } else { "unknown" }
+priv fn icon_stamp_for(slug: str, pal: IconPalette) -> str needs { sys.Host } {
+    let st = sys.stat_meta("${ADWAITA_BASE}/index.theme", true)
+    let pkg_ver = if st.ok { "${st.mtime}:${st.size}" } else { "unknown" }
     let raw = "${ICON_RECIPE}|${pal.text_hex}|${pal.highlight_hex}|${pal.bg_hex}|${pal.fg_hex}|${pkg_ver}|${slug}"
     let b: [u8] = raw
     sha256_hex(b)
@@ -390,14 +393,12 @@ pub fn build_theme_icons(slug: str, theme_dir: str, paths: config.Paths) -> bool
     true
 }
 
-pub fn activate_theme_icons(slug: str, theme_dir: str, paths: config.Paths) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sys.Host } {
+pub fn activate_theme_icons_with_colors(slug: str, theme_dir: str, paths: config.Paths, colors: Map<str, str>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sys.Host } {
     if slug.len() == 0u64 {
         std.sys.Stdio.eprintln("evotheme icons: theme slug required")
         return false
     }
-    let toml_path = "${theme_dir}/${slug}/colors.toml"
-    let .Some(toml_txt) = read_text_opt(toml_path) else { return false }
-    let .Some(pal) = icon_palette_from_toml(toml_txt) else { return false }
+    let .Some(pal) = icon_palette_from_colors(colors) else { return false }
 
     let cache_root = icon_cache_root(paths)
     let cache_dir = "${cache_root}/${slug}"
@@ -427,6 +428,16 @@ pub fn activate_theme_icons(slug: str, theme_dir: str, paths: config.Paths) -> b
     let _ = capture_cmd("gsettings", ["set", "org.gnome.desktop.interface", "icon-theme", "Adwaita"], 256u64, 1500u64)
     let _ = capture_cmd("gsettings", ["set", "org.gnome.desktop.interface", "icon-theme", icon_theme], 256u64, 1500u64)
     true
+}
+
+pub fn activate_theme_icons(slug: str, theme_dir: str, paths: config.Paths) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sys.Host } {
+    if slug.len() == 0u64 {
+        std.sys.Stdio.eprintln("evotheme icons: theme slug required")
+        return false
+    }
+    let toml_path = "${theme_dir}/${slug}/colors.toml"
+    let .Some(toml_txt) = read_text_opt(toml_path) else { return false }
+    activate_theme_icons_with_colors(slug, theme_dir, paths, parse_colors_toml(toml_txt))
 }
 
 pub fn run_icons_cmd(args: Vec<str>, theme_dir: str, paths: config.Paths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sys.Host } {
