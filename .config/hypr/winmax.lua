@@ -65,18 +65,23 @@ local POPOUT_TITLES = {
 	["Wi-Fi"] = true, Bluetooth = true,
 	Audio = true, Volume = true, Battery = true, BTC = true, SPCX = true,
 	["Now Playing"] = true, Weather = true, Calendar = true,
+	Runner = true, Power = true, Authenticate = true,
 }
 
 local function is_evoshell_popout(win)
 	if not win then
 		return false
 	end
-	local cls = win.class or ""
-	if cls == "evo.git" or cls == "evogit" or cls == "evo.panel" or cls == "evobar" then
+	local cls = win.class or win.initial_class or win.initialClass or ""
+	if cls == "evo.git" or cls == "evogit" or cls == "evo.panel" or cls == "evo.run" or cls == "evorun" or cls == "evobar" then
 		return true
 	end
-	if cls == "com.mitchellh.ghostty" and POPOUT_TITLES[win.title or ""] then
-		return true
+	if cls == "com.mitchellh.ghostty" then
+		local t = win.title or ""
+		local it = win.initial_title or win.initialTitle or ""
+		if POPOUT_TITLES[t] or POPOUT_TITLES[it] then
+			return true
+		end
 	end
 	return false
 end

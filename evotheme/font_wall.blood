@@ -92,9 +92,10 @@ priv fn font_apply_all(paths: config.Paths, family: str) needs { std.sys.Fs, std
     tj_upd.insert("fontPixelSize", "${FONT_EVO_SIZE}")
     let _ = atomic_write_text(tj_path, json_merge_object_fields(tj_existing, tj_upd, Set.new<str>(), ""), 420u32)
 
-    // Ghostty config
+    // Ghostty config (keep optional `config-file = ?...` local overrides at the end so they win)
     let gconf = "${home}/.config/ghostty/config"
     let kept: Vec<str> = []
+    let opt_includes: Vec<str> = []
     if (std.sys.Fs.exists(gconf) ?? false) && read_text_opt(gconf) is .None {
         return
     }
@@ -102,6 +103,10 @@ priv fn font_apply_all(paths: config.Paths, family: str) needs { std.sys.Fs, std
         for line in graw.lines() {
             let t = line.trim_view()
             if t.starts_with("font-family") || t.starts_with("font-size") { continue }
+            if t.starts_with("config-file") && t.contains("?") {
+                opt_includes.push(line.clone())
+                continue
+            }
             kept.push(line.clone())
         }
     }
@@ -114,12 +119,21 @@ priv fn font_apply_all(paths: config.Paths, family: str) needs { std.sys.Fs, std
         gb.push_byte(10u8)
     }
     if kept.len() > 0u64 { gb.push_byte(10u8) }
-    gb.push_str("font-family = ${term_fam}\nfont-size = ${FONT_EVO_SIZE}\n\n")
+    gb.push_str("font-family = ${term_fam}\nfont-size = ${FONT_EVO_SIZE}\n")
+    for oi in 0u64..opt_includes.len() {
+        gb.push_str(opt_includes[oi])
+        gb.push_byte(10u8)
+    }
+    gb.push_byte(10u8)
     let gs_opt: Option<str> = try { Option.Some(gb.to_str()?) } catch { std.Malformed { .. } => .None }
     if gs_opt is .Some(gs) {
         let _ = atomic_write_text(gconf, gs, 420u32)
     }
     proc.spawn_detached("pkill", ["-SIGUSR2", "ghostty"])
+    if sys.is_regular_file(sys.stat_meta("/usr/local/lib/hyprland/hyprbars.so", true)) {
+        let eval_font = "hl.config({ plugin = { hyprbars = { bar_text_font = ${j_esc(family)} } } })"
+        proc.spawn_detached("hyprctl", ["eval", eval_font])
+    }
 
     // Cursor IDE settings.json
     let cur_dir = "${home}/.config/Cursor/User"

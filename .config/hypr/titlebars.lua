@@ -55,7 +55,24 @@ local function read_theme_colors()
 	return colors
 end
 
+local function read_font_family()
+	local home = os.getenv("HOME") or ""
+	local cfg = os.getenv("EVOSHELL_CONFIG") or (home .. "/.config/evoshell")
+	local file = io.open(cfg .. "/font.json", "r")
+	if not file then
+		return "Sans"
+	end
+	local text = file:read("*a") or ""
+	file:close()
+	local fam = text:match('"family"%s*:%s*"([^"]+)"')
+	if fam and fam ~= "" then
+		return fam
+	end
+	return "Sans"
+end
+
 local colors = read_theme_colors()
+local bar_font = read_font_family()
 local mantle = theme_hex(colors, "mantle", "181825")
 local foreground = theme_hex(colors, "foreground", "cdd6f4")
 local background = theme_hex(colors, "background", "1e1e2e")
@@ -75,7 +92,7 @@ hl.config({
 			bar_title_enabled = true,
 			bar_text_size = 11,
 			bar_text_weight = "medium",
-			bar_text_font = "Sans",
+			bar_text_font = bar_font,
 			bar_text_align = "left",
 			bar_buttons_alignment = "right",
 			bar_part_of_window = true,

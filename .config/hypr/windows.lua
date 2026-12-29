@@ -167,8 +167,17 @@ local EVOPANEL_POPOUT_SPECS = {
 	{ slug = "calendar", title = "Calendar", size = { TUI_POPOUT_W_40, tui_rows_h(19) } },
 }
 
+local has_hyprbars = window_mode and hl.plugin ~= nil and hl.plugin.hyprbars ~= nil
+
+local function popout_window_rule(rule)
+	if has_hyprbars then
+		rule["hyprbars:no_bar"] = true
+	end
+	hl.window_rule(rule)
+end
+
 for _, spec in ipairs(EVOPANEL_POPOUT_SPECS) do
-	hl.window_rule({
+	popout_window_rule({
 		name = "evopanel-tui-popout-" .. spec.slug,
 		match = {
 			class = "^(com\\.mitchellh\\.ghostty|evo\\.panel)$",
@@ -181,7 +190,7 @@ for _, spec in ipairs(EVOPANEL_POPOUT_SPECS) do
 	})
 end
 
-hl.window_rule({
+popout_window_rule({
 	name = "evopanel-polkit-tui",
 	match = {
 		class = "^(com\\.mitchellh\\.ghostty|evo\\.panel)$",
@@ -194,7 +203,7 @@ hl.window_rule({
 	size = { TUI_POPOUT_W_40, tui_rows_h(8) },
 })
 
-hl.window_rule({
+popout_window_rule({
 	name = "evopanel-power-tui",
 	match = {
 		class = "^(com\\.mitchellh\\.ghostty|evo\\.panel)$",
@@ -207,7 +216,7 @@ hl.window_rule({
 	size = { tui_cols_w(32), tui_rows_h(7) },
 })
 
-hl.window_rule({
+popout_window_rule({
 	name = "evorun-tui",
 	match = {
 		class = "^(com\\.mitchellh\\.ghostty|evo\\.run)$",
@@ -400,6 +409,7 @@ local TUI_POPOUT_TITLES = {
 	["Wi-Fi"] = "wifi",
 	Bluetooth = "bluetooth",
 	Volume = "audio",
+	["Now Playing"] = "nowplaying",
 	Battery = "battery",
 	BTC = "btc",
 	SPCX = "spcx",
@@ -599,6 +609,13 @@ local function track_evogit_open(win)
 		local prev_win = hl.get_window("address:" .. prev_addr)
 		if prev_win and prev_win.mapped and prev_win.floating then
 			hl.dispatch(hl.dsp.window.close({ window = prev_win }))
+		end
+	end
+	-- Close any other mapped floating popout so panel switches never stack or stick.
+	for _, other in ipairs(hl.get_windows() or {}) do
+		local oaddr = window_addr(other)
+		if other and other.mapped and other.floating and oaddr and oaddr ~= addr and oaddr ~= prev_addr and is_evogit_window(other) then
+			hl.dispatch(hl.dsp.window.close({ window = other }))
 		end
 	end
 	clear_evogit_dismiss()

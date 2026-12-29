@@ -27,6 +27,7 @@ local host_monitor = nil
 local reflow_pending = false
 local covering = nil
 local open_generation = 0
+local suppress_autospawn = false
 
 hl.config({
 	decoration = {
@@ -68,13 +69,39 @@ local function focus_qconsole()
 	hl.dispatch(hl.dsp.focus({ workspace = SPECIAL_WS }))
 end
 
+local function is_grok_window(win)
+	if not win then
+		return false
+	end
+	local cls = win.class or win.initial_class or win.initialClass or ""
+	if cls == "evo.secmon" then
+		return true
+	end
+	local title = (win.title or win.initial_title or win.initialTitle or ""):lower()
+	return title:find("grok", 1, true) ~= nil
+end
+
 local function dedupe_qconsole_windows()
 	local wins = qconsole_windows()
 	if #wins <= 1 then
 		return
 	end
-	for index = 2, #wins do
-		hl.dispatch(hl.dsp.window.close({ window = wins[index] }))
+	local seen_grok = false
+	local seen_shell = false
+	for _, win in ipairs(wins) do
+		if is_grok_window(win) then
+			if seen_grok then
+				hl.dispatch(hl.dsp.window.close({ window = win }))
+			else
+				seen_grok = true
+			end
+		else
+			if seen_shell then
+				hl.dispatch(hl.dsp.window.close({ window = win }))
+			else
+				seen_shell = true
+			end
+		end
 	end
 end
 
@@ -121,7 +148,7 @@ local function cover(bottom)
 end
 
 hl.on("workspace.created", function(ws)
-	if not ws or ws.name ~= SPECIAL_WS or not ws.is_empty then
+	if not ws or ws.name ~= SPECIAL_WS or not ws.is_empty or suppress_autospawn then
 		return
 	end
 	hl.dispatch(hl.dsp.exec_cmd(terminal, { workspace = SPECIAL_WS .. " silent" }))
@@ -252,8 +279,50 @@ hl.animation({
 	style = "slide bottom",
 })
 
+local function shell_single_quote(s)
+	return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
+end
+
+local function open_secmon(script)
+	host_monitor = hl.get_active_monitor()
+	fit()
+
+	local grok_win = nil
+	for _, win in ipairs(qconsole_windows()) do
+		if is_grok_window(win) then
+			grok_win = win
+			break
+		end
+	end
+
+	if not grok_win and type(script) == "string" and script ~= "" then
+		suppress_autospawn = true
+		hl.timer(function()
+			suppress_autospawn = false
+		end, { timeout = 1500, type = "oneshot" })
+		local cmd = terminal
+			.. " --gtk-single-instance=false --class=evo.secmon --title=Grok -e /usr/bin/bash "
+			.. shell_single_quote(script)
+		hl.dispatch(hl.dsp.exec_cmd(cmd, { workspace = SPECIAL_WS .. " silent" }))
+	end
+
+	if not special_visible_on_active_monitor() then
+		hl.dispatch(hl.dsp.workspace.toggle_special("qconsole"))
+	else
+		attach_to_host_monitor()
+		reflow_qconsole()
+	end
+
+	if grok_win then
+		hl.dispatch(hl.dsp.focus({ window = grok_win }))
+	end
+end
+
+hl_qconsole_open_secmon = open_secmon
+
 return {
 	special_workspace = SPECIAL_WS,
 	layout = LAYOUT,
 	toggle = toggle,
+	open_secmon = open_secmon,
 }
