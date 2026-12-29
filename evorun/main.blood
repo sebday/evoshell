@@ -554,7 +554,7 @@ priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
                             rt.mark_dirty()
                         }
                     },
-                    .Mouse { kind: mk, .. } => {
+                    .Mouse { kind: mk, col, row, .. } => {
                         let (meff, _) = effective_mode_and_filter(state)
                         let wheel_step = if meff == RunnerMode.Emoji { emoji_grid_cols(rt.cols).to_i32() } else { 1i32 }
                         if mk == terminal.MOUSE_SCROLL_DOWN {
@@ -565,6 +565,22 @@ priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
                         } else if mk == terminal.MOUSE_SCROLL_UP {
                             if apply_ui_msg(mut state, Msg.ScrollBy { delta: -wheel_step }, rt.rows) is tui.Action.Redraw {
                                 queue_live_theme_swap(state, last_applied_theme, mut pending_theme, mut pending_theme_due, wake_now)
+                                rt.mark_dirty()
+                            }
+                        } else if mk == terminal.MOUSE_PRESS && hit_test_mode_tab(rt.view.decl, rt.laid, state, col.to_u16(), row.to_u16()) is .Some(target_mode) {
+                            if target_mode != meff {
+                                revert_preview_theme(state, orig_theme, mut last_applied_theme, mut pending_theme, mut pending_theme_due, move theme_child, theme_committed)
+                                theme_child = .None
+                                let _ = apply_ui_msg(mut state, Msg.SetMode { mode: target_mode }, rt.rows)
+                                ensure_mode_data(mut state)
+                                if state.mode == RunnerMode.Themes {
+                                    theme_committed = false
+                                    let cur = select_active_theme(mut state, rt.rows)
+                                    if cur.len() > 0u64 {
+                                        orig_theme = cur.clone()
+                                        last_applied_theme = cur
+                                    }
+                                }
                                 rt.mark_dirty()
                             }
                         } else if rt.route_event(ev) is .Some(ix) {
@@ -680,38 +696,12 @@ priv fn run_launcher(args: Vec<str>) -> u8 needs {
 
     let home = std.sys.Env.var("HOME") ?? ""
     let bin = self_evorun_bin()
-    let g_args: Vec<str> = [
-        "+new-window",
-        "--working-directory=${home}",
-        "--title=Runner",
-        "-e",
-        bin.clone(),
-    ]
+    let argv: Vec<str> = [bin]
     if view_arg.len() > 0u64 {
-        g_args.push("--view")
-        g_args.push(view_arg.clone())
+        argv.push("--view")
+        argv.push(view_arg)
     }
-    let (ok, _, _) = try {
-        proc.capture_output("/usr/bin/ghostty", g_args, 256u64, 3_000_000_000u64)?
-    } catch {
-        std.sys.IoError { .. } => (false, "", ""),
-    }
-    if ok { return 0u8 }
-
-    let fb_args: Vec<str> = [
-        "--gtk-single-instance=false",
-        "--class=evo.run",
-        "--title=Runner",
-        "--window-width=76",
-        "--window-height=20",
-        "-e",
-        bin,
-    ]
-    if view_arg.len() > 0u64 {
-        fb_args.push("--view")
-        fb_args.push(view_arg)
-    }
-    proc.spawn_detached("/usr/bin/ghostty", fb_args)
+    proc.open_ghostty_window(home, "Runner", argv)
     0u8
 }
 

@@ -15,8 +15,16 @@ if [[ ! -x "$DAEMON_BIN" ]] && [[ -x "$EVOTOP_BIN" ]]; then
 	DAEMON_BIN="$(readlink -f "$EVOTOP_BIN")"
 fi
 
-tui_pids() {
-	pgrep -f '^(/usr/bin/)?ghostty([[:space:]].*)?[[:space:]]--class=(evo\.top|evotop)([[:space:]]|$)' 2>/dev/null || true
+tui_addrs() {
+	hyprctl clients -j 2>/dev/null | jq -r '
+		.[]
+		| select(
+			((.class == "com.mitchellh.ghostty") and (.title == "Evotop" or .initialTitle == "Evotop"))
+			or .class == "evo.top"
+			or .class == "evotop"
+		)
+		| .address
+	' 2>/dev/null || true
 }
 
 daemon_ready() {
@@ -60,26 +68,22 @@ start_daemon() {
 }
 
 close_panel() {
-	local pid
+	local addr
 	local found=0
-	while IFS= read -r pid; do
-		[[ -n "$pid" ]] || continue
+	while IFS= read -r addr; do
+		[[ -n "$addr" ]] || continue
 		found=1
-		kill "$pid" 2>/dev/null || true
-	done < <(tui_pids)
+		hyprctl dispatch "hl.dsp.window.close({ window = \"address:${addr}\" })" >/dev/null 2>&1 || true
+	done < <(tui_addrs)
 	if [[ "$found" -eq 0 ]]; then
 		return 1
 	fi
-	# Wait for Ghostty to exit so an immediate `evotop close && evotop open` never races.
+	# Wait for the window to close so an immediate `evotop close && evotop open` never races.
 	local i
 	for i in $(seq 40); do
-		[[ -z "$(tui_pids)" ]] && return 0
+		[[ -z "$(tui_addrs)" ]] && return 0
 		sleep 0.05
 	done
-	while IFS= read -r pid; do
-		[[ -n "$pid" ]] || continue
-		kill -KILL "$pid" 2>/dev/null || true
-	done < <(tui_pids)
 	return 0
 }
 
@@ -89,12 +93,18 @@ open_panel() {
 		return 1
 	fi
 	start_daemon
+	if busctl --user call --timeout=1s -- \
+		com.mitchellh.ghostty /com/mitchellh/ghostty \
+		org.gtk.Actions Activate \
+		'sava{sv}' new-window-command \
+		1 as 7 "--working-directory=${ROOT}" "--title=Evotop" -e /usr/bin/env "EVOTOP_SOCKET=${SOCKET}" "$DAEMON_BIN" tui \
+		0 >/dev/null 2>&1 </dev/null; then
+		return 0
+	fi
 	(
 		cd "$ROOT" 2>/dev/null || true
 		EVOTOP_SOCKET="$SOCKET" \
 			setsid /usr/bin/ghostty \
-			--gtk-single-instance=false \
-			--class=evo.top \
 			--title=Evotop \
 			-e "$DAEMON_BIN" tui >/dev/null 2>&1 </dev/null &
 	)
@@ -102,7 +112,7 @@ open_panel() {
 
 case "${1:-toggle}" in
 open)
-	if [[ -n "$(tui_pids)" ]]; then
+	if [[ -n "$(tui_addrs)" ]]; then
 		exit 0
 	fi
 	open_panel

@@ -215,17 +215,10 @@ priv fn run_tui(panel: PanelKind) -> u8 needs {
                             let act = dispatch_live_msg(mut state, rt, Msg.Scroll { delta: -2i32 })
                             if act is tui.Action.Redraw { rt.mark_dirty() }
                         }
-                        if mk == terminal.MOUSE_PRESS && btn == 2u8 && state.panel == PanelKind.Watch {
-                            if hit_scroll_row_index(rt.view.decl, rt.laid, state, mc.to_i16(), mr.to_i16()) is .Some(row_idx) {
-                                state.selected = row_idx
-                                let act = dispatch_live_msg(mut state, rt, Msg.RunAction { id: "watch-open-sel" })
-                                sync_panel_window_height(state, rt.cols, rt.rows, mut last_evosync_rows)
-                                match act {
-                                    .Quit => { running = false },
-                                    .Redraw => { rt.mark_dirty() },
-                                    .None => { rt.mark_dirty() },
-                                }
-                            }
+                        if mk == terminal.MOUSE_PRESS && btn == 2u8 {
+                            state.pinned = !state.pinned
+                            sync_pin_stamp(panel_slug(state.panel), state.pinned)
+                            rt.mark_dirty()
                         } else if rt.route_event(ev) is .Some(ix) {
                             if rt.msg_at(ix) is .Some(m) {
                                 let act = dispatch_live_msg(mut state, rt, move m)
@@ -289,6 +282,9 @@ priv fn run_tui(panel: PanelKind) -> u8 needs {
         }
     }
 
+    if state.pinned {
+        sync_pin_stamp(panel_slug(state.panel), false)
+    }
     if radar_placed {
         let _ = host.write(std.bytes.of_str(kitty_clear_radar()).view_of())
     }
@@ -298,7 +294,7 @@ priv fn run_tui(panel: PanelKind) -> u8 needs {
     0u8
 }
 
-priv fn normalize_launch_slug(raw: str) -> str {
+pub fn normalize_launch_slug(raw: str) -> str {
     if raw == "auth" || raw == "authenticate" { return "polkit" }
     if raw == "volume" { return "audio" }
     if raw == "clock" { return "calendar" }
@@ -348,6 +344,24 @@ priv fn launch_close_addrs(addrs: Vec<str>) -> bool needs { std.sys.Env, std.sys
     closed
 }
 
+pub fn sync_pin_stamp(slug: str, pinned: bool) needs { std.sys.Env, std.sys.Fs } {
+    let rt = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
+    let path = "${rt}/evopanel-pinned"
+    if pinned {
+        let bs: [u8] = "${slug}\n"
+        let _ = try { std.sys.Fs.write_atomic(path, bs)?; true } catch { std.sys.IoError { .. } => false }
+    } else {
+        let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+priv fn str_in_list(list: Vec<str>, needle: str) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == needle { return true }
+    }
+    false
+}
+
 priv fn run_launcher(a1: str, a2: str) -> u8 needs {
     std.sys.Fs,
     std.sys.Env,
@@ -374,62 +388,50 @@ priv fn run_launcher(a1: str, a2: str) -> u8 needs {
     let stamp = "${rt}/evopanel-dismissed"
     let deb_s = std.sys.Env.var("EVOPANEL_DISMISS_DEBOUNCE_MS") ?? "350"
     let deb_ms = (try { Option.Some(deb_s.parse_i64()?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }) ?? 350
-    let classes: Vec<str> = ["com.mitchellh.ghostty", "evo.panel"]
+
+    // Single Hyprland `j/clients` roundtrip to classify same-panel vs other-panel floating popouts.
+    let clients = sys.hypr_parse_clients(sys.hypr_roundtrip("j/clients", 262144u64))
+    let all_titles = all_panel_titles()
+    let same_addrs: Vec<str> = []
+    let other_addrs: Vec<str> = []
+    for i in 0u64..clients.len() {
+        let c = clients[i]
+        if !c.floating || c.address.len() == 0u64 { continue }
+        let is_panel_cls = c.class_name == "com.mitchellh.ghostty" || c.class_name == "evo.panel"
+            || c.initial_class == "com.mitchellh.ghostty" || c.initial_class == "evo.panel"
+        if !is_panel_cls { continue }
+        if c.title == title || c.initial_title == title {
+            same_addrs.push(c.address.clone())
+        } else if slug != "polkit" && (str_in_list(all_titles, c.title) || str_in_list(all_titles, c.initial_title)) {
+            other_addrs.push(c.address.clone())
+        }
+    }
 
     if cmd == "close" {
-        let addrs = sys.hypr_find_panel_addrs([title], classes, [], "")
-        if launch_close_addrs(addrs) {
+        if launch_close_addrs(same_addrs) {
             let _ = try { std.sys.Fs.remove(stamp)?; true } catch { std.sys.IoError { .. } => false }
         }
         return 0u8
     }
     if cmd == "toggle" {
-        let addrs = sys.hypr_find_panel_addrs([title.clone()], classes, [], "")
-        if launch_close_addrs(addrs) {
+        if launch_close_addrs(same_addrs) {
             let _ = try { std.sys.Fs.remove(stamp)?; true } catch { std.sys.IoError { .. } => false }
             return 0u8
         }
         if sys.hypr_recently_dismissed(stamp, slug, deb_ms) {
             return 0u8
         }
+    } else if same_addrs.len() > 0u64 {
+        return 0u8
     }
 
     let _ = try { std.sys.Fs.remove(stamp)?; true } catch { std.sys.IoError { .. } => false }
-    let existing = sys.hypr_find_panel_addrs([title.clone()], classes, [], "")
-    if existing.len() > 0u64 {
-        return 0u8
-    }
-    if slug != "polkit" {
-        let others = sys.hypr_find_panel_addrs(all_panel_titles(), classes, [], title)
-        let _ = launch_close_addrs(others)
-    }
+    let _ = launch_close_addrs(other_addrs)
 
     let home = std.sys.Env.var("HOME") ?? ""
     let root = std.sys.Env.var("EVOSHELL_REPO") ?? "${home}/Projects/evoshell"
     let bin = self_panel_bin()
-    let (ok, _, _) = try {
-        proc.capture_output("/usr/bin/ghostty", [
-            "+new-window",
-            "--working-directory=${root}",
-            "--title=${title}",
-            "-e",
-            bin.clone(),
-            slug.clone(),
-        ], 256u64, 3000000000u64)?
-    } catch {
-        std.sys.IoError { .. } => (false, "", ""),
-    }
-    if ok {
-        return 0u8
-    }
-    proc.spawn_detached("/usr/bin/ghostty", [
-        "--gtk-single-instance=false",
-        "--class=evo.panel",
-        "--title=${title}",
-        "-e",
-        bin,
-        slug,
-    ])
+    proc.open_ghostty_window(root, title, [bin, slug])
     0u8
 }
 
@@ -458,7 +460,7 @@ pub fn main() -> u8 {
             return run_power_tui()
         }
         let .Some(panel) = parse_panel(a0) else {
-            std.sys.Stdio.eprintln("usage: evopanel <github|polkit|power|evosync|watch|secmon|network|wifi|bluetooth|display|audio|battery|btc|spcx|nowplaying|weather|calendar>")
+            std.sys.Stdio.eprintln("usage: evopanel <github|polkit|power|evosync|watch|secmon|network|wifi|bluetooth|audio|battery|btc|spcx|nowplaying|weather|calendar>")
             return 1u8
         }
         run_tui(panel)

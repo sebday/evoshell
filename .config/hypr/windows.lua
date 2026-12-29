@@ -220,7 +220,7 @@ hl.window_rule({
 hl.window_rule({
 	name = "dashboard-no-initial-focus",
 	match = {
-		class = "^(evo\\.player|evo\\.dash|evo\\.dashw|evo\\.top)$",
+		class = "^(com\\.mitchellh\\.ghostty|evo\\.player|evo\\.dash|evo\\.dashw|evo\\.top)$",
 		title = "^(Dashboard|Work|Evoplayer|Evotop)$",
 	},
 	no_initial_focus = true,
@@ -230,7 +230,8 @@ if not window_mode then
 	hl.window_rule({
 		name = "dashboard-workspace-10",
 		match = {
-			class = "^(evo\\.top|evo\\.dash|evo\\.dashw|evo\\.player)$",
+			class = "^(com\\.mitchellh\\.ghostty|evo\\.top|evo\\.dash|evo\\.dashw|evo\\.player)$",
+			title = "^(Dashboard|Work|Evoplayer|Evotop)$",
 		},
 		workspace = "10 silent",
 		no_initial_focus = true,
@@ -321,6 +322,9 @@ local function is_pinned_dashboard(win)
 	end
 	local class = win.class or win.initial_class or ""
 	local title = win.title or win.initial_title or ""
+	if class == "com.mitchellh.ghostty" then
+		return title == "Evoplayer" or title == "Work" or title == "Dashboard" or title == "Evotop"
+	end
 	if class == "evo.player" and title == "Evoplayer" then
 		return true
 	end
@@ -442,6 +446,28 @@ local evopanel_dismiss_path = (function()
 	return "/tmp/evopanel-dismissed"
 end)()
 
+local evopanel_pinned_path = (function()
+	local runtime = os.getenv("XDG_RUNTIME_DIR")
+	if runtime and runtime ~= "" then
+		return runtime .. "/evopanel-pinned"
+	end
+	return "/tmp/evopanel-pinned"
+end)()
+
+local function is_evopanel_pinned(win)
+	local f = io.open(evopanel_pinned_path, "r")
+	if not f then
+		return false
+	end
+	local content = (f:read("*l") or ""):gsub("%s+$", "")
+	f:close()
+	if content == "" then
+		return false
+	end
+	local slug = tui_popout_slug(win)
+	return slug ~= nil and content == slug
+end
+
 local function record_evogit_dismiss(win)
 	local now_ms = monotonic_ms()
 	if not now_ms then
@@ -466,6 +492,7 @@ end
 local function clear_evogit_dismiss()
 	os.remove(evogit_dismiss_path)
 	os.remove(evopanel_dismiss_path)
+	os.remove(evopanel_pinned_path)
 end
 
 local function window_addr(win)
@@ -598,7 +625,7 @@ local function dismiss_evogit_if_blurred(active_win)
 		clear_evogit_popout()
 		return
 	end
-	if is_evogit_drag_moved(win) then
+	if is_evopanel_pinned(win) or is_evogit_drag_moved(win) then
 		return
 	end
 	clear_evogit_popout()
@@ -611,6 +638,7 @@ local function on_evogit_closed(win)
 		return
 	end
 	if window_addr(win) == evogit_popout_addr then
+		os.remove(evopanel_pinned_path)
 		clear_evogit_popout()
 	end
 end
@@ -659,7 +687,7 @@ hl.on("workspace.active", function(ws)
 		clear_evogit_popout()
 		return
 	end
-	if win.pinned or is_evogit_drag_moved(win) then
+	if win.pinned or is_evopanel_pinned(win) or is_evogit_drag_moved(win) then
 		return
 	end
 	if ws and win.workspace and win.workspace.id ~= ws.id then

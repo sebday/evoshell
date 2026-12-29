@@ -9,30 +9,36 @@ if [[ ! -x "$BIN" ]] && [[ -x "${HOME}/.local/bin/evodash" ]]; then
 	BIN="$(readlink -f "${HOME}/.local/bin/evodash")"
 fi
 
-dashw_pids() {
-	pgrep -f '^(/usr/bin/)?ghostty([[:space:]].*)?[[:space:]]--class=(evo\.dashw|evo\.dash|evodashw|evodash)([[:space:]]|$)' 2>/dev/null || true
+dashw_addrs() {
+	hyprctl clients -j 2>/dev/null | jq -r '
+		.[]
+		| select(
+			((.class == "com.mitchellh.ghostty") and (.title == "Work" or .title == "Dashboard" or .initialTitle == "Work" or .initialTitle == "Dashboard"))
+			or .class == "evo.dashw"
+			or .class == "evo.dash"
+			or .class == "evodashw"
+			or .class == "evodash"
+		)
+		| .address
+	' 2>/dev/null || true
 }
 
 close_dashboard() {
-	local pid
+	local addr
 	local found=0
-	while IFS= read -r pid; do
-		[[ -n "$pid" ]] || continue
+	while IFS= read -r addr; do
+		[[ -n "$addr" ]] || continue
 		found=1
-		kill "$pid" 2>/dev/null || true
-	done < <(dashw_pids)
+		hyprctl dispatch "hl.dsp.window.close({ window = \"address:${addr}\" })" >/dev/null 2>&1 || true
+	done < <(dashw_addrs)
 	if [[ "$found" -eq 0 ]]; then
 		return 1
 	fi
 	local i
 	for i in $(seq 40); do
-		[[ -z "$(dashw_pids)" ]] && return 0
+		[[ -z "$(dashw_addrs)" ]] && return 0
 		sleep 0.05
 	done
-	while IFS= read -r pid; do
-		[[ -n "$pid" ]] || continue
-		kill -KILL "$pid" 2>/dev/null || true
-	done < <(dashw_pids)
 	return 0
 }
 
@@ -41,14 +47,20 @@ open_dashboard() {
 		echo "evodashw: missing ${BIN}" >&2
 		return 1
 	fi
-	if [[ -n "$(dashw_pids)" ]]; then
+	if [[ -n "$(dashw_addrs)" ]]; then
+		return 0
+	fi
+	if busctl --user call --timeout=1s -- \
+		com.mitchellh.ghostty /com/mitchellh/ghostty \
+		org.gtk.Actions Activate \
+		'sava{sv}' new-window-command \
+		1 as 5 "--working-directory=${ROOT}" "--title=Work" -e "$BIN" --work \
+		0 >/dev/null 2>&1 </dev/null; then
 		return 0
 	fi
 	(
 		cd "$ROOT" 2>/dev/null || true
 		setsid /usr/bin/ghostty \
-			--gtk-single-instance=false \
-			--class=evo.dashw \
 			--title=Work \
 			-e "$BIN" --work >/dev/null 2>&1 </dev/null &
 	)
