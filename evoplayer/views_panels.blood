@@ -371,13 +371,75 @@ priv fn draw_track_row(mut v: tui.View<Msg>, s: Model, index: i64, inner_w: u16)
     }
 }
 
+priv fn index_count_label(count: i64) -> str {
+    if count <= 0 {
+        ""
+    } else if count == 1 {
+        "1 track"
+    } else {
+        "${count} tracks"
+    }
+}
+
+priv fn wrap_two_lines(raw: str, max_cols: u64) -> (str, str) {
+    let clean = sanitize_inline(raw).trim()
+    if max_cols == 0u64 || clean.len() == 0u64 {
+        return ("", "")
+    }
+    if display_width(clean) <= max_cols {
+        return (clean, "")
+    }
+    let chars: Vec<std.text.Char> = []
+    let spaces: Vec<bool> = []
+    for cp in clean.chars() {
+        if std.text.Char.check(cp) is .Some(ch) {
+            chars.push(ch)
+            spaces.push(cp == 32u32)
+        }
+    }
+    let used: u64 = 0u64
+    let cut: u64 = 0u64
+    let last_space: i64 = -1
+    loop (i: u64 = 0u64) {
+        if i >= chars.len() {
+            break
+        }
+        let cw = std.text.char_width(chars[i])
+        if used + cw > max_cols {
+            break
+        }
+        if spaces[i] && i > 0u64 {
+            last_space = i.to_i64()
+        }
+        used += cw
+        cut = i + 1u64
+        continue(i + 1u64)
+    }
+    let l1_end = if last_space > 0 { last_space.to_u64() } else { cut }
+    let l2_start = if last_space > 0 { last_space.to_u64() + 1u64 } else { cut }
+    if l1_end == 0u64 {
+        return (truncate_utf8(clean, max_cols), "")
+    }
+    let b1 = std.text.Builder.with_capacity(clean.len())
+    for i in 0u64..l1_end {
+        b1.push_char(chars[i])
+    }
+    let b2 = std.text.Builder.with_capacity(clean.len())
+    for i in l2_start..chars.len() {
+        b2.push_char(chars[i])
+    }
+    let l1 = b1.finish().trim()
+    let l2 = truncate_utf8(b2.finish().trim(), max_cols)
+    (l1, l2)
+}
+
 priv fn draw_index_card(
     mut v: tui.View<Msg>,
     s: Model,
     index: i64,
     art_cols: u16,
     art_rows: u16,
-    card_h: u16,
+    text_w: u64,
 ) {
     if index < 0 || index.to_u64() >= s.index_rows.len() {
         return
@@ -387,15 +449,26 @@ priv fn draw_index_card(
     let selected = index == s.sel
     let key = "ix_${index}"
     let art_key = "ix_art_${index}"
+    let row_bg = if selected { pal.selection_bg } else { pal.bg }
+    let hover_bg = if selected { pal.selection_bg } else { evotui.hover_bg(pal) }
+    let cell_bg = ui.tokens.PackedColor.default()
     let has_art = s.index_rows[ix].thumb.len() > 0u64
-    let art_bg = if has_art { pal.bg } else { pal.surface }
+    let art_bg = if has_art && has_usable_art(s, s.index_rows[ix].thumb) {
+        if s.kitty { cell_bg } else { pal.bg }
+    } else {
+        pal.surface
+    }
     let name_fg = if selected { view_accent(s.view, pal) } else { pal.fg }
+    let (name_l1, name_l2) = wrap_two_lines(s.index_rows[ix].name, text_w)
+    let count_lbl = truncate_utf8(index_count_label(s.index_rows[ix].count), text_w)
 
-    v.col_keyed(key, tui.Box {
-        background: pal.bg,
-        padding: tui.Insets.x(1u8),
+    v.row_keyed(key, tui.Box {
+        background: row_bg,
+        hover_background: hover_bg,
+        padding: tui.Insets { top: 0u8, right: 1u8, bottom: 0u8, left: 0u8 },
         width: tui.Sizing.FillWeight { weight: 1u8 },
-        height: tui.Sizing.Fixed { cells: card_h },
+        height: tui.Sizing.Fixed { cells: art_rows },
+        gap: 2u8,
         align: tui.Align.Center,
     }) { mut v =>
         v.on_click(Msg.OpenIndex { index: index })
@@ -412,14 +485,37 @@ priv fn draw_index_card(
                 v.text("♪", tui.TextOptions { foreground: pal.faint, background: art_bg })
             }
         }
-        v.text_untrusted(s.index_rows[ix].name.clone(), tui.TextOptions {
-            foreground: name_fg,
-            background: pal.bg,
-            bold: selected,
+        v.col(tui.Box {
+            background: cell_bg,
             width: tui.Sizing.Fill,
-            height: tui.Sizing.Fixed { cells: 1u16 },
-            align: ui.tokens.TextAlign.Center,
-        })
+            height: tui.Sizing.Fixed { cells: art_rows },
+            justify: tui.Justify.Center,
+        }) { mut v =>
+            v.text_untrusted(name_l1, tui.TextOptions {
+                foreground: name_fg,
+                background: cell_bg,
+                bold: selected,
+                width: tui.Sizing.Fill,
+                height: tui.Sizing.Fixed { cells: 1u16 },
+            })
+            if name_l2.len() > 0u64 {
+                v.text_untrusted(name_l2, tui.TextOptions {
+                    foreground: name_fg,
+                    background: cell_bg,
+                    bold: selected,
+                    width: tui.Sizing.Fill,
+                    height: tui.Sizing.Fixed { cells: 1u16 },
+                })
+            }
+            if count_lbl.len() > 0u64 {
+                v.text_untrusted(count_lbl, tui.TextOptions {
+                    foreground: pal.muted,
+                    background: cell_bg,
+                    width: tui.Sizing.Fill,
+                    height: tui.Sizing.Fixed { cells: 1u16 },
+                })
+            }
+        }
     }
 }
 
@@ -429,8 +525,12 @@ priv fn draw_index_grid(mut v: tui.View<Msg>, s: Model, cols: u16) {
     let grows = index_grid_rows(s)
     let art_rows = index_card_art_rows(s)
     let art_cols = art_rows * 2u16
-    let card_h = art_rows + 1u16
     let total = s.index_rows.len().to_i64()
+    let grid_inner: u64 = if cols > 4u16 { cols.to_u64() - 4u64 } else { 16u64 }
+    let gaps: u64 = if gcols > 1 { (gcols - 1).to_u64() * 2u64 } else { 0u64 }
+    let card_w: u64 = if grid_inner > gaps { (grid_inner - gaps) / gcols.to_u64() } else { 16u64 }
+    let overhead: u64 = art_cols.to_u64() + 3u64
+    let text_w: u64 = if card_w > overhead + 4u64 { card_w - overhead } else { 4u64 }
 
     v.col(tui.Box {
         background: pal.bg,
@@ -450,8 +550,8 @@ priv fn draw_index_grid(mut v: tui.View<Msg>, s: Model, cols: u16) {
             v.row(tui.Box {
                 background: pal.bg,
                 width: tui.Sizing.Fill,
-                height: tui.Sizing.Fixed { cells: card_h },
-                gap: 1u8,
+                height: tui.Sizing.Fixed { cells: art_rows },
+                gap: 2u8,
             }) { mut v =>
                 loop (c: i64 = 0) {
                     if c >= gcols {
@@ -459,9 +559,9 @@ priv fn draw_index_grid(mut v: tui.View<Msg>, s: Model, cols: u16) {
                     }
                     let idx = row_start + c
                     if idx < total {
-                        draw_index_card(mut v, s, idx, art_cols, art_rows, card_h)
+                        draw_index_card(mut v, s, idx, art_cols, art_rows, text_w)
                     } else {
-                        v.spacer(tui.Sizing.FillWeight { weight: 1u8 }, tui.Sizing.Fixed { cells: card_h })
+                        v.spacer(tui.Sizing.FillWeight { weight: 1u8 }, tui.Sizing.Fixed { cells: art_rows })
                     }
                     continue(c + 1)
                 }

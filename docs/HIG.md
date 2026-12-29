@@ -86,7 +86,7 @@ Never hardcode RGB or hex color literals in UI views. Map semantic roles through
 ### Fieldset Framing (`theme/fieldset.blood`, `evotui/fieldset.blood`)
 - Frame logical sections with a rounded FieldsetBox (`theme.open_fieldset_hue` / `theme.close_fieldset_tui` on GPU, `evotui.paint_top_notch` on TUI) with bold top-left legend (plus superscript hotkey `¹`–`⁹` on numbered sections).
 - For multi-mode surfaces (`evorun`), place the **active tab in the first (left) fieldset slot** highlighted in its mode hue, and right-align the remaining cycle tabs in `muted` as clickable top-border notches (`┐ Looks ┌──────┐ Search ┌─┐ Themes ┌─┐ Wallpapers ┌`).
-- For `evoplayer`'s Now Playing panel, keep transport (`⏮ [▶] ⏭`) + track title in the top-left border, volume/shuffle/repeat/EQ/like controls right-aligned in the top-right border, and `1` row of vertical breathing room (`Insets.y(1)`) above and below the Braille waveform when height allows (`inner_h >= 4`).
+- For `evoplayer`'s Now Playing panel, keep transport (`⏮ [▶] ⏭`), heart (`♡`/`♥`), track title, and a `+`/`×` toggle for inline settings/shuffle/repeat/volume controls in the top border, with `1` row of vertical breathing room (`Insets.y(1)`) above and below the Braille waveform when height allows (`inner_h >= 4`).
 - Place concise section-level metadata in the **top-right border notch** (e.g. IP address, username, item count, active transfer rate, or `󰐃` when pinned) instead of burning an extra summary row inside the box.
 - Size floating TUI popouts tightly to their content via `sys/hypr.blood` (`hypr_resize_floating_panel` re-pins the bar-adjacent edge on both top and bottom bar placements, zero dead vertical padding).
 - Do not nest FieldsetBoxes inside FieldsetBoxes.
