@@ -140,7 +140,7 @@ local function shell_bar_is_top()
 end
 
 local POPOUT_MOVE_X = "min(max(cursor_x - window_w * 0.5, 12), monitor_w - window_w - 12)"
-local POPOUT_MOVE_Y = shell_bar_is_top() and "40" or "monitor_h - window_h - 40"
+local POPOUT_MOVE_Y = shell_bar_is_top() and "44" or "monitor_h - window_h - 44"
 
 local EVOPANEL_POPOUT_SPECS = {
 	{ slug = "github", title = "GitHub", size = { TUI_POPOUT_W_40, 212 } },

@@ -127,6 +127,16 @@ pub fn main() -> u8 {
         let last_bar_rev: u64 = 0u64
         let active_font = theme.load_font_family()
 
+        let preview_win = ui.Window.headless(.Dark)
+        let preview_scene = ui.Scene.open<Msg>(64u64, s.bar_mon_w.to_f32(), bar_h)
+        let preview_open = false
+        let preview_out = ""
+        let preview_pos = ""
+        let preview_painted = false
+        defer {
+            if preview_open && preview_win.is_open() { preview_win.close() }
+        }
+
         while bar_win.is_open() && !s.quit {
             // Reconcile bar monitor / top-vs-bottom placement / windowMode height live
             if active_bar_out != s.bar_output || active_bar_pos != s.bar_pos || active_window_mode != s.window_mode {
@@ -188,8 +198,39 @@ pub fn main() -> u8 {
                 let _ = ui.Window.present(mut bar_win, mut bar_scene, bar_kind, false)
             }
 
-            // Poll events (33ms when pulsing, 120ms in window mode, 250ms idle)
-            let wait_ms: u64 = if evosync_pulsing || network_pulsing { 33u64 } else if s.window_mode { 120u64 } else { 250u64 }
+            // Live snap-target preview overlay while dragging the bar to another edge or monitor
+            let want_preview = s.bar_dragging
+                && s.bar_drag_preview_out.len() > 0u64
+                && s.bar_drag_preview_pos.len() > 0u64
+                && (s.bar_drag_preview_out != s.bar_output || s.bar_drag_preview_pos != s.bar_pos)
+            if !want_preview && preview_open {
+                if preview_win.is_open() { preview_win.close() }
+                preview_open = false
+                preview_out = ""
+                preview_pos = ""
+                preview_painted = false
+            } else if want_preview && (!preview_open || preview_out != s.bar_drag_preview_out || preview_pos != s.bar_drag_preview_pos) {
+                if preview_open && preview_win.is_open() { preview_win.close() }
+                let pw: f32 = if s.bar_drag_preview_w > 0 { s.bar_drag_preview_w.to_f32() } else { s.bar_mon_w.to_f32() }
+                let p_out_idx = sys.wl_output_index(s.bar_drag_preview_out)
+                preview_win = open_bar_preview_window(pw, bar_h, s.bar_drag_preview_pos, p_out_idx)
+                preview_scene = ui.Scene.open<Msg>(64u64, pw, bar_h)
+                preview_open = preview_win.is_open()
+                preview_out = s.bar_drag_preview_out.clone()
+                preview_pos = s.bar_drag_preview_pos.clone()
+                preview_painted = false
+            }
+            if preview_open && preview_win.is_open() && !preview_painted {
+                preview_scene.invalidate()
+                let pk = preview_scene.step_host_with(s, mut preview_win, draw_bar_preview)
+                if !(pk is ui.engine.FrameKind.Idle) {
+                    let _ = ui.Window.present(mut preview_win, mut preview_scene, pk, false)
+                    preview_painted = true
+                }
+            }
+
+            // Poll events (16ms while dragging, 33ms when pulsing, 120ms in window mode, 250ms idle)
+            let wait_ms: u64 = if s.bar_dragging { 16u64 } else if evosync_pulsing || network_pulsing { 33u64 } else if s.window_mode { 120u64 } else { 250u64 }
             let (_, bar_theme_dirty, bar_shot_dirty) = pump_bar(mut bar_win, mut bar_scene, mut s, mut bar_evs, wait_ms)
             if bar_shot_dirty {
                 let _ = shot_watcher.drain()

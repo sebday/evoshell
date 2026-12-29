@@ -441,12 +441,42 @@ pub fn run_watch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             std.sys.Stdio.eprintln("invalid watch folder")
             return 1u8
         }
-        if !sys.is_dir(sys.stat_meta(local_d, true)) {
-            std.sys.Stdio.eprintln("folder not found: ${local_d}")
-            return 1u8
-        }
         let items: Vec<WatchFile> = []
-        watch_walk_videos(local_d, "", local_d, mut items)
+        let title = watch_basename(local_d)
+        if sys.is_dir(sys.stat_meta(local_d, true)) {
+            watch_walk_videos(local_d, "", local_d, mut items)
+        } else {
+            // Virtual season path (e.g. `Videos/TV/Archer/Season 1`): walk parent show dir and filter by season number.
+            let base = watch_basename(local_d)
+            let virt_season: Option<i64> = if base.starts_with("Season ") && base.len() > 7u64 {
+                let sv: view str = base[7u64..base.len()]
+                try { .Some(sv.parse_i64()?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+            } else {
+                .None
+            }
+            let parent_opt: Option<str> = try { .Some(std.path.parent(local_d)?) } catch { std.NotFound { .. } => .None }
+            match (virt_season, parent_opt) {
+                (.Some(want_sn), .Some(parent_d)) => {
+                    if parent_d.len() > 0u64 && sys.is_dir(sys.stat_meta(parent_d, true)) {
+                        let all_items: Vec<WatchFile> = []
+                        watch_walk_videos(parent_d, "", parent_d, mut all_items)
+                        for i in 0u64..all_items.len() {
+                            if watch_detect_season(all_items[i].name) == .Some(want_sn) {
+                                items.push(all_items[i].clone())
+                            }
+                        }
+                        title = "${watch_basename(parent_d)} - ${base}"
+                    } else {
+                        std.sys.Stdio.eprintln("folder not found: ${local_d}")
+                        return 1u8
+                    }
+                },
+                _ => {
+                    std.sys.Stdio.eprintln("folder not found: ${local_d}")
+                    return 1u8
+                },
+            }
+        }
         if items.len() == 0u64 { return 1u8 }
         // Natural sort by full path
         for i in 1u64..items.len() {
@@ -466,7 +496,6 @@ pub fn run_watch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         }
         let playlist = "${state_dir}/playlist.m3u"
         let _ = atomic_write_bytes(playlist, pl_b.view_of(), 384u32)
-        let title = watch_basename(local_d)
         proc.spawn_detached("mpv", ["--force-window=yes", "--title=${title}", "--playlist=${playlist}"])
         return 0u8
     }
