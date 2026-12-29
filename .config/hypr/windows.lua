@@ -119,9 +119,17 @@ hl.window_rule({
 	size = { 1600, 900 },
 })
 
--- Terminal popout widths in Ghostty at 13pt CaskaydiaMono (10px/cell + 32px horizontal padding).
-local TUI_POPOUT_W = 532      -- 50 cols
-local TUI_POPOUT_W_40 = 432   -- 40 cols
+-- Terminal popout geometry in Ghostty at 13pt CaskaydiaMono (10px/col, 20px/row + 32px frame padding = 0px slack).
+local function tui_cols_w(cols)
+	return cols * 10 + 32
+end
+
+local function tui_rows_h(rows)
+	return rows * 20 + 32
+end
+
+local TUI_POPOUT_W = tui_cols_w(50)      -- 50 cols (532px)
+local TUI_POPOUT_W_40 = tui_cols_w(40)   -- 40 cols (432px)
 
 local function shell_bar_is_top()
 	local home = os.getenv("HOME") or ""
@@ -143,20 +151,20 @@ local POPOUT_MOVE_X = "min(max(cursor_x - window_w * 0.5, 12), monitor_w - windo
 local POPOUT_MOVE_Y = shell_bar_is_top() and "44" or "monitor_h - window_h - 44"
 
 local EVOPANEL_POPOUT_SPECS = {
-	{ slug = "github", title = "GitHub", size = { TUI_POPOUT_W_40, 212 } },
-	{ slug = "evosync", title = "EvoSync", size = { TUI_POPOUT_W_40, 192 } },
-	{ slug = "watch", title = "Watch", size = { TUI_POPOUT_W_40, 352 } },
-	{ slug = "secmon", title = "Security", size = { TUI_POPOUT_W, 620 } },
-	{ slug = "network", title = "Network", size = { TUI_POPOUT_W_40, 212 } },
-	{ slug = "wifi", title = "Wi-Fi", size = { TUI_POPOUT_W_40, 480 } },
-	{ slug = "bluetooth", title = "Bluetooth", size = { TUI_POPOUT_W_40, 112 } },
-	{ slug = "audio", title = "Volume", size = { TUI_POPOUT_W_40, 172 } },
-	{ slug = "nowplaying", title = "Now Playing", size = { TUI_POPOUT_W_40, 480 } },
-	{ slug = "battery", title = "Battery", size = { TUI_POPOUT_W_40, 380 } },
-	{ slug = "btc", title = "BTC", size = { TUI_POPOUT_W_40, 440 } },
-	{ slug = "spcx", title = "SPCX", size = { TUI_POPOUT_W_40, 440 } },
-	{ slug = "weather", title = "Weather", size = { TUI_POPOUT_W_40, 620 } },
-	{ slug = "calendar", title = "Calendar", size = { TUI_POPOUT_W_40, 440 } },
+	{ slug = "github", title = "GitHub", size = { TUI_POPOUT_W_40, tui_rows_h(9) } },
+	{ slug = "evosync", title = "EvoSync", size = { TUI_POPOUT_W_40, tui_rows_h(8) } },
+	{ slug = "watch", title = "Watch", size = { TUI_POPOUT_W_40, tui_rows_h(16) } },
+	{ slug = "secmon", title = "Security", size = { TUI_POPOUT_W, tui_rows_h(20) } },
+	{ slug = "network", title = "Network", size = { TUI_POPOUT_W_40, tui_rows_h(9) } },
+	{ slug = "wifi", title = "Wi-Fi", size = { TUI_POPOUT_W_40, tui_rows_h(18) } },
+	{ slug = "bluetooth", title = "Bluetooth", size = { TUI_POPOUT_W_40, tui_rows_h(4) } },
+	{ slug = "audio", title = "Volume", size = { TUI_POPOUT_W_40, tui_rows_h(7) } },
+	{ slug = "nowplaying", title = "Now Playing", size = { TUI_POPOUT_W_40, tui_rows_h(20) } },
+	{ slug = "battery", title = "Battery", size = { TUI_POPOUT_W_40, tui_rows_h(17) } },
+	{ slug = "btc", title = "BTC", size = { TUI_POPOUT_W_40, tui_rows_h(20) } },
+	{ slug = "spcx", title = "SPCX", size = { TUI_POPOUT_W_40, tui_rows_h(20) } },
+	{ slug = "weather", title = "Weather", size = { TUI_POPOUT_W_40, tui_rows_h(28) } },
+	{ slug = "calendar", title = "Calendar", size = { TUI_POPOUT_W_40, tui_rows_h(19) } },
 }
 
 for _, spec in ipairs(EVOPANEL_POPOUT_SPECS) do
@@ -183,7 +191,7 @@ hl.window_rule({
 	center = true,
 	pin = true,
 	no_anim = true,
-	size = { TUI_POPOUT_W_40, 192 },
+	size = { TUI_POPOUT_W_40, tui_rows_h(8) },
 })
 
 hl.window_rule({
@@ -196,7 +204,7 @@ hl.window_rule({
 	center = true,
 	pin = true,
 	no_anim = true,
-	size = { 352, 172 },
+	size = { tui_cols_w(32), tui_rows_h(7) },
 })
 
 hl.window_rule({
@@ -208,7 +216,7 @@ hl.window_rule({
 	float = true,
 	center = true,
 	no_anim = true,
-	size = { 792, 440 },
+	size = { tui_cols_w(76), tui_rows_h(20) },
 })
 
 hl.window_rule({
