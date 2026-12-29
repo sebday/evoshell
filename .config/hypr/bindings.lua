@@ -75,8 +75,9 @@ if window_mode then
 		end
 	end
 
-	bindd("SUPER + Super_L", "Start Menu", hl.dsp.exec_cmd(evorun .. " --launch toggle"), { release = true })
-	bindd("SUPER + R", "Start Menu / Run", hl.dsp.exec_cmd(evorun .. " --launch toggle"))
+	local win_start_toggle = "bash -c 'mkdir -p \"${XDG_RUNTIME_DIR:-/tmp}/evoshell\" && touch \"${XDG_RUNTIME_DIR:-/tmp}/evoshell/start-toggle\"'"
+	bindd("SUPER + Super_L", "Start Menu", hl.dsp.exec_cmd(win_start_toggle), { release = true })
+	bindd("SUPER + R", "Start Menu / Run", hl.dsp.exec_cmd(win_start_toggle))
 	bindd("SUPER + Escape", "Power", hl.dsp.exec_cmd(lib .. "/evopanel toggle power"))
 	bindd("SUPER + L", "Lock Screen", hl.dsp.exec_cmd(evo .. " system lock"))
 	bindd("SUPER + F5", "Restart evoshell", hl.dsp.exec_cmd(evo .. " system restart"))

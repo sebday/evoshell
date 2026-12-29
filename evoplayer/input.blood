@@ -463,6 +463,7 @@ pub fn apply_ui_msg(mut s: Model, move msg: Msg) -> Option<tui.Action> {
         },
         .StepSel { delta } => {
             s.wheel_rem = 0
+            s.wheel_burst = 0
             let prev = s.sel
             s.sel += delta
             ensure_visible(mut s)
@@ -478,31 +479,28 @@ pub fn apply_ui_msg(mut s: Model, move msg: Msg) -> Option<tui.Action> {
                 return .Some(tui.Action.None)
             }
             let sign: i64 = if dir > 0 { 1 } else { -1 }
-            let delta: i64 = if showing_index(s) {
-                // Ghostty emits 3 wheel events per physical notch -> step 1 item left-to-right per notch
-                if (sign > 0 && s.wheel_rem < 0) || (sign < 0 && s.wheel_rem > 0) {
-                    s.wheel_rem = 0
-                }
-                s.wheel_rem += sign
-                let abs_rem = if s.wheel_rem > 0 { s.wheel_rem } else { -s.wheel_rem }
-                if abs_rem >= 3 {
-                    s.wheel_rem = 0
-                    sign
-                } else {
-                    0
-                }
-            } else {
-                // Bresenham 5/3 rows per wheel event -> exactly 5 rows per Ghostty 3-event notch (1+2+2)
-                if (sign > 0 && s.wheel_rem < 0) || (sign < 0 && s.wheel_rem > 0) {
-                    s.wheel_rem = 0
-                }
-                let abs_acc = (if s.wheel_rem > 0 { s.wheel_rem } else { -s.wheel_rem }) + 5
-                let step = abs_acc / 3
-                s.wheel_rem = sign * (abs_acc % 3)
-                sign * step
+            // Reset partial notch accumulator on direction reversal
+            if (sign > 0 && s.wheel_rem < 0) || (sign < 0 && s.wheel_rem > 0) {
+                s.wheel_rem = 0
             }
-            if delta == 0 {
+            // Ghostty emits 3 wheel events per physical click/notch
+            s.wheel_rem += sign
+            let abs_rem = if s.wheel_rem > 0 { s.wheel_rem } else { -s.wheel_rem }
+            if abs_rem < 3 {
                 return .Some(tui.Action.None)
+            }
+            s.wheel_rem = 0
+            let delta: i64 = if showing_index(s) {
+                sign
+            } else {
+                // Slow 1-2 wheel clicks scroll 1 row for precision; rapid wheel bursts (>2 notches within 220ms) scroll 5 rows
+                let fast_ns: u64 = 220000000u64
+                let same_dir = (sign > 0 && s.wheel_burst > 0) || (sign < 0 && s.wheel_burst < 0)
+                let in_burst = same_dir && s.now_ns >= s.wheel_last_ns && (s.now_ns - s.wheel_last_ns) <= fast_ns
+                s.wheel_burst = if in_burst { s.wheel_burst + sign } else { sign }
+                s.wheel_last_ns = s.now_ns
+                let abs_burst = if s.wheel_burst > 0 { s.wheel_burst } else { -s.wheel_burst }
+                if abs_burst >= 3 { sign * 5 } else { sign }
             }
             let prev = s.sel
             s.sel += delta
@@ -514,7 +512,18 @@ pub fn apply_ui_msg(mut s: Model, move msg: Msg) -> Option<tui.Action> {
                 .Some(tui.Action.None)
             }
         },
+        .JumpToNowPlaying => {
+            if s.view == ViewTab.Queue && s.open_name.len() == 0u64 && !is_search_active(s) && !s.search_focus {
+                follow_now_playing(mut s)
+                s.art_dirty = true
+                .Some(tui.Action.Redraw)
+            } else {
+                .None
+            }
+        },
         .SelectFirst => {
+            s.wheel_rem = 0
+            s.wheel_burst = 0
             let prev = s.sel
             s.sel = 0
             ensure_visible(mut s)
@@ -526,6 +535,8 @@ pub fn apply_ui_msg(mut s: Model, move msg: Msg) -> Option<tui.Action> {
             }
         },
         .SelectLast => {
+            s.wheel_rem = 0
+            s.wheel_burst = 0
             let prev = s.sel
             let n = list_len(s)
             s.sel = if n > 0 { n - 1 } else { 0 }

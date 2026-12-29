@@ -19,6 +19,25 @@ pub enum Msg {
     BarItemDragMove { group: u8, slug: str, dx: f32 }
     BarItemDragEnd { group: u8, slug: str, dx: f32 }
     BarItemDragCancel
+    DismissWinPopout
+    StartLaunchPin { idx: u64 }
+    StartLaunchApp { id: str, exec_cmd: str, terminal: bool }
+    StartAction { action: str }
+    AudioToggleMute
+    AudioSelectSink { id: str }
+    WifiToggleRadio
+    WifiScan
+    WifiConnect { ssid: str, secured: bool, saved: bool }
+    WifiDisconnect
+    WifiSubmitPw
+    WifiCancelPw
+    BtTogglePower
+    BtToggleDevice { mac: str, connected: bool }
+    BatSetProfile { profile: str }
+    EvoSyncAction { action: str }
+    WeatherRefreshNow
+    CalStep { delta: i64 }
+    CalToday
     Quit
 }
 
@@ -50,6 +69,11 @@ pub service Feed {
     fn trigger_secmon_refresh(home: str)
     fn toggle_github_tui()
     fn toggle_panel_tui(slug: str)
+    fn query_audio_sinks() -> Vec<AudioSinkItem>
+    fn toggle_audio_mute()
+    fn select_audio_sink(id: str)
+    fn query_bluetooth() -> (bool, Vec<BtDeviceItem>)
+    fn run_win_action(kind: str, arg1: str, arg2: str) -> str
 }
 
 pub fn main() -> u8 {
@@ -141,8 +165,19 @@ pub fn main() -> u8 {
         let preview_out = ""
         let preview_pos = ""
         let preview_painted = false
+
+        let pop_scrim = ui.Window.headless(.Dark)
+        let pop_win = ui.Window.headless(.Dark)
+        let pop_scene = ui.Scene.open<Msg>(512u64, 320.0, 200.0)
+        let pop_open = false
+        let pop_kind = Panel.None
+        let pop_w: f32 = 0.0
+        let pop_h: f32 = 0.0
+        let last_pop_rev: u64 = 0u64
         defer {
             if preview_open && preview_win.is_open() { preview_win.close() }
+            if pop_open && pop_win.is_open() { pop_win.close() }
+            if pop_open && pop_scrim.is_open() { pop_scrim.close() }
         }
 
         while bar_win.is_open() && !s.quit {
@@ -256,14 +291,60 @@ pub fn main() -> u8 {
                 }
             }
 
-            // Compute exact wait timeout until next due timer (16ms drag, 100ms pulse, 500ms fallback taskbar, 1s idle)
+            // Reconcile window-mode simplified GUI popout + click-outside dismiss scrim (0 VRAM when closed)
+            let want_pop = s.window_mode && is_win_gui_popout(s.ctrl.active_popout)
+            if !want_pop && pop_open {
+                if pop_win.is_open() { pop_win.close() }
+                if pop_scrim.is_open() { pop_scrim.close() }
+                s.pop_tex_map.clear()
+                s.pop_failed_icons.clear()
+                s.pop_tex_dirty = false
+                pop_open = false
+                pop_kind = .None
+                pop_w = 0.0
+                pop_h = 0.0
+            } else if want_pop {
+                let (nw, nh) = win_popout_size(s)
+                let need_reopen = !pop_open || pop_kind != s.ctrl.active_popout || pop_w != nw || pop_h != nh
+                if need_reopen {
+                    if pop_open && pop_win.is_open() { pop_win.close() }
+                    if !pop_open || !pop_scrim.is_open() {
+                        pop_scrim = open_win_dismiss_scrim(s.bar_mon_w.to_f32(), s.bar_mon_h.to_f32(), active_bar_pos, bar_h, out_idx)
+                    }
+                    s.pop_tex_map.clear()
+                    s.pop_failed_icons.clear()
+                    s.pop_tex_dirty = s.ctrl.active_popout == .Start
+                    pop_win = open_win_popout_window(nw, nh, s.ctrl.active_popout, active_bar_pos, bar_h, out_idx)
+                    pop_scene = ui.Scene.open<Msg>(512u64, nw, nh)
+                    pop_open = pop_win.is_open()
+                    pop_kind = s.ctrl.active_popout
+                    pop_w = nw
+                    pop_h = nh
+                    last_pop_rev = 0u64
+                }
+                if pop_open && pop_win.is_open() {
+                    if s.pop_tex_dirty {
+                        sync_popout_textures(mut pop_win, mut s)
+                    }
+                    if last_pop_rev != s.pop_rev {
+                        last_pop_rev = s.pop_rev
+                        pop_scene.invalidate()
+                    }
+                    let pk2 = pop_scene.step_host_with(s, mut pop_win, draw_win_popout)
+                    if !(pk2 is ui.engine.FrameKind.Idle) {
+                        let _ = ui.Window.present(mut pop_win, mut pop_scene, pk2, false)
+                    }
+                }
+            }
+
+            // Compute exact wait timeout until next due timer (16ms drag/popout, 100ms pulse, 500ms fallback taskbar, 1s idle)
             let now_w = std.sys.Clock.now()
             let tick_rem_ms: u64 = if now_w >= last_tick_ns && (now_w - last_tick_ns) < 1000000000u64 {
                 (1000000000u64 - (now_w - last_tick_ns)) / 1000000u64 + 1u64
             } else {
                 1u64
             }
-            let wait_ms: u64 = if s.bar_dragging {
+            let wait_ms: u64 = if s.bar_dragging || pop_open {
                 16u64
             } else if evosync_pulsing || network_pulsing {
                 let p_rem: u64 = if last_pulse_ns > 0u64 && now_w >= last_pulse_ns && (now_w - last_pulse_ns) < 100000000u64 {
@@ -284,8 +365,21 @@ pub fn main() -> u8 {
             }
 
             let pump = pump_bar(mut bar_win, mut bar_scene, mut s, mut bar_evs, wait_ms)
+            if pop_open {
+                pump_win_scrim(mut pop_scrim, mut s, mut bar_evs)
+                if s.ctrl.active_popout != .None {
+                    pump_win_popout(mut pop_win, mut pop_scene, mut s, mut bar_evs)
+                }
+            }
             if pump.shot_dirty {
                 let _ = shot_watcher.drain()
+                if s.window_mode && rt_dir.len() > 0u64 {
+                    let trig = "${rt_dir}/start-toggle"
+                    if std.sys.Fs.exists(trig) ?? false {
+                        let _ = try { std.sys.Fs.remove(trig)?; true } catch { std.sys.IoError { .. } => false }
+                        apply_msg(mut s, Msg.TaskbarToggleStart)
+                    }
+                }
                 service_bar_screenshot(mut bar_win, s)
                 match shot_wake { .Some(w) => { let _ = w.rearm() }, .None => {} }
             }
@@ -314,15 +408,23 @@ pub fn main() -> u8 {
                     s.taskbar_icon_map = tb_icon_map
                     s.taskbar_failed_icons.clear()
                     s.taskbar_tex_dirty = true
+                    s.pop_tex_map.clear()
+                    s.pop_failed_icons.clear()
+                    s.pop_tex_dirty = pop_open && s.ctrl.active_popout == .Start
                     refresh_taskbar_windows(mut s)
                 }
                 let next_font = theme.load_font_family()
                 if next_font != active_font {
                     active_font = next_font.clone()
                     theme.register_window_fonts_family(mut bar_win, next_font)
+                    if pop_open && pop_win.is_open() {
+                        theme.register_window_fonts_family(mut pop_win, next_font)
+                    }
                 }
                 s.bar_rev = s.bar_rev.wrapping_add(1u64)
+                s.pop_rev = s.pop_rev.wrapping_add(1u64)
                 bar_scene.invalidate()
+                if pop_open { pop_scene.invalidate() }
                 match theme_wake { .Some(w) => { let _ = w.rearm() }, .None => {} }
             }
 

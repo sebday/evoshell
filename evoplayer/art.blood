@@ -72,7 +72,7 @@ priv fn is_art_path_visible(s: Model, path: str) -> bool {
             if idx >= 0 && idx.to_u64() < s.index_rows.len() && s.index_rows[idx.to_u64()].thumb == path {
                 return true
             }
-        } else if idx >= 0 && idx.to_u64() < s.tracks.len() && s.tracks[idx.to_u64()].thumb == path {
+        } else if idx >= 0 && idx.to_u64() < s.tracks.len() && (s.tracks[idx.to_u64()].thumb == path || s.tracks[idx.to_u64()].art == path) {
             return true
         }
         continue(i + 1)
@@ -505,9 +505,20 @@ priv fn sample_rgb_at(s: Model, ix: u64, x: u32, y: u32) -> (u8, u8, u8) {
     (s.arts[ix].rgba[i], s.arts[ix].rgba[i + 1u64], s.arts[ix].rgba[i + 2u64])
 }
 
-priv fn draw_art_halfblocks<M>(mut v: tui.View<M>, s: Model, ix: u64, cols: u16, rows: u16, bg: ui.tokens.PackedColor) {
+priv fn draw_art_halfblocks<M>(
+    mut v: tui.View<M>,
+    s: Model,
+    ix: u64,
+    cols: u16,
+    rows: u16,
+    full_rows: u16,
+    crop_from_bottom: bool,
+    bg: ui.tokens.PackedColor,
+) {
     let aw = s.arts[ix].w
     let ah = s.arts[ix].h
+    let total_r = if full_rows > rows { full_rows } else { rows }
+    let row_off: u32 = if crop_from_bottom && total_r > rows { (total_r - rows).to_u32() } else { 0u32 }
     v.col(tui.Box {
         width: tui.Sizing.Fixed { cells: cols },
         height: tui.Sizing.Fixed { cells: rows },
@@ -517,6 +528,7 @@ priv fn draw_art_halfblocks<M>(mut v: tui.View<M>, s: Model, ix: u64, cols: u16,
             if row >= rows {
                 break
             }
+            let src_row = row.to_u32() + row_off
             v.rich(tui.TextOptions {
                 width: tui.Sizing.Fixed { cells: cols },
                 height: tui.Sizing.Fixed { cells: 1u16 },
@@ -527,8 +539,8 @@ priv fn draw_art_halfblocks<M>(mut v: tui.View<M>, s: Model, ix: u64, cols: u16,
                         break
                     }
                     let px = (col.to_u32() * aw) / cols.to_u32()
-                    let top_y = (row.to_u32() * 2u32 * ah) / (rows.to_u32() * 2u32)
-                    let bot_y = ((row.to_u32() * 2u32 + 1u32) * ah) / (rows.to_u32() * 2u32)
+                    let top_y = (src_row * 2u32 * ah) / (total_r.to_u32() * 2u32)
+                    let bot_y = ((src_row * 2u32 + 1u32) * ah) / (total_r.to_u32() * 2u32)
                     let top = sample_rgb_at(s, ix, px, top_y)
                     let bot = sample_rgb_at(s, ix, px, bot_y)
                     v.span("▀", tui.Style {
@@ -543,7 +555,16 @@ priv fn draw_art_halfblocks<M>(mut v: tui.View<M>, s: Model, ix: u64, cols: u16,
     }
 }
 
-pub fn draw_art<M>(mut v: tui.View<M>, s: Model, path: str, cols: u16, rows: u16, bg: ui.tokens.PackedColor) {
+pub fn draw_art_cropped<M>(
+    mut v: tui.View<M>,
+    s: Model,
+    path: str,
+    cols: u16,
+    rows: u16,
+    full_rows: u16,
+    crop_from_bottom: bool,
+    bg: ui.tokens.PackedColor,
+) {
     if cols == 0u16 || rows == 0u16 {
         return
     }
@@ -564,7 +585,7 @@ pub fn draw_art<M>(mut v: tui.View<M>, s: Model, path: str, cols: u16, rows: u16
                     background: bg,
                 }) { _ => {} }
             } else {
-                draw_art_halfblocks(mut v, s, ix, cols, rows, bg)
+                draw_art_halfblocks(mut v, s, ix, cols, rows, full_rows, crop_from_bottom, bg)
             }
         },
         .None => v.col(tui.Box {
@@ -573,6 +594,10 @@ pub fn draw_art<M>(mut v: tui.View<M>, s: Model, path: str, cols: u16, rows: u16
             background: bg,
         }) { _ => {} },
     }
+}
+
+pub fn draw_art<M>(mut v: tui.View<M>, s: Model, path: str, cols: u16, rows: u16, bg: ui.tokens.PackedColor) {
+    draw_art_cropped(mut v, s, path, cols, rows, rows, false, bg)
 }
 
 priv fn push_kitty_chunk(mut out: str, id: u32, chunk: str, more: bool, first: bool) {
@@ -690,7 +715,17 @@ pub fn new_play_overlay_b64(paused: bool, col: ui.tokens.PackedColor) -> str {
     }
 }
 
-pub fn kitty_place_id(id: u32, placement_id: u32, col: u16, row: u16, cols: u16, rows: u16) -> str {
+pub fn kitty_place_crop(
+    id: u32,
+    placement_id: u32,
+    col: u16,
+    row: u16,
+    cols: u16,
+    rows: u16,
+    src_y: u32,
+    src_w: u32,
+    src_h: u32,
+) -> str {
     let out = "\u{1b}["
     std.text.push_u64(mut out, row.to_u64() + 1u64)
     out.push(";")
@@ -701,12 +736,24 @@ pub fn kitty_place_id(id: u32, placement_id: u32, col: u16, row: u16, cols: u16,
         out.push(",p=")
         std.text.push_u64(mut out, placement_id.to_u64())
     }
+    if src_w > 0u32 && src_h > 0u32 {
+        out.push(",x=0,y=")
+        std.text.push_u64(mut out, src_y.to_u64())
+        out.push(",w=")
+        std.text.push_u64(mut out, src_w.to_u64())
+        out.push(",h=")
+        std.text.push_u64(mut out, src_h.to_u64())
+    }
     out.push(",c=")
     std.text.push_u64(mut out, cols.to_u64())
     out.push(",r=")
     std.text.push_u64(mut out, rows.to_u64())
     out.push(",q=2,C=1\u{1b}\\")
     out
+}
+
+pub fn kitty_place_id(id: u32, placement_id: u32, col: u16, row: u16, cols: u16, rows: u16) -> str {
+    kitty_place_crop(id, placement_id, col, row, cols, rows, 0u32, 0u32, 0u32)
 }
 
 priv fn kitty_place(id: u32, col: u16, row: u16, cols: u16, rows: u16) -> str {

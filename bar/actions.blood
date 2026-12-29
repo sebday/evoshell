@@ -6,9 +6,19 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { Feed } {
             refresh_bar(mut s)
         },
         Msg.TogglePopout { id } => {
+            if s.window_mode && is_win_gui_popout(id) {
+                if s.ctrl.active_popout == id {
+                    s.ctrl.active_popout = .None
+                } else {
+                    open_win_popout_state(mut s, id)
+                }
+                s.pop_rev = s.pop_rev.wrapping_add(1u64)
+                s.bar_rev = s.bar_rev.wrapping_add(1u64)
+                return
+            }
             match id {
                 .Github => Feed.toggle_github_tui(),
-                .None => {},
+                .None | .Start => {},
                 other => {
                     let slug = popout_slug(other)
                     if slug.len() > 0 {
@@ -29,6 +39,7 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { Feed } {
             if up { s.volume.muted = false }
             Feed.step_volume(up)
             if up && was_muted { s.bar_rev = s.bar_rev.wrapping_add(1u64) }
+            if s.ctrl.active_popout == .Audio { s.pop_rev = s.pop_rev.wrapping_add(1u64) }
         },
         Msg.ToggleGithubTui => {
             Feed.toggle_github_tui()
@@ -36,7 +47,17 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { Feed } {
             s.bar_rev = s.bar_rev.wrapping_add(1u64)
         },
         Msg.TaskbarToggleStart => {
-            Feed.taskbar_toggle_start(s.paths.home)
+            if s.window_mode {
+                if s.ctrl.active_popout == .Start {
+                    s.ctrl.active_popout = .None
+                } else {
+                    open_win_popout_state(mut s, .Start)
+                }
+                s.pop_rev = s.pop_rev.wrapping_add(1u64)
+                s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            } else {
+                Feed.taskbar_toggle_start(s.paths.home)
+            }
         },
         Msg.TaskbarClickPin { idx } => {
             if idx < s.taskbar_pins.len() {
@@ -253,9 +274,193 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { Feed } {
                 s.bar_rev = s.bar_rev.wrapping_add(1u64)
             }
         },
+        Msg.DismissWinPopout => {
+            dismiss_win_popout_state(mut s)
+        },
+        Msg.StartLaunchPin { idx } => {
+            let pins = start_grid_pins(s)
+            if idx < pins.len() {
+                let pin = pins[idx]
+                Feed.taskbar_launch_pin(pin.id, pin.exec_cmd, pin.terminal)
+            }
+            dismiss_win_popout_state(mut s)
+        },
+        Msg.StartLaunchApp { id, exec_cmd, terminal } => {
+            Feed.taskbar_launch_pin(id, exec_cmd, terminal)
+            dismiss_win_popout_state(mut s)
+        },
+        Msg.StartAction { action } => {
+            if action == "power-toggle" {
+                s.start_power_open = !s.start_power_open
+                s.pop_rev = s.pop_rev.wrapping_add(1u64)
+            } else {
+                let _ = Feed.run_win_action("start-action", action, "")
+                dismiss_win_popout_state(mut s)
+            }
+        },
+        Msg.AudioToggleMute => {
+            s.volume.muted = !s.volume.muted
+            Feed.toggle_audio_mute()
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.pop_rev = s.pop_rev.wrapping_add(1u64)
+        },
+        Msg.AudioSelectSink { id } => {
+            Feed.select_audio_sink(id)
+            s.audio_sinks = Feed.query_audio_sinks()
+            s.volume = parse_wpctl_volume(Feed.query_wpctl_volume())
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.pop_rev = s.pop_rev.wrapping_add(1u64)
+        },
+        Msg.WifiToggleRadio => {
+            let next_on = if s.wifi.radio_on { "off" } else { "on" }
+            let _ = Feed.run_win_action("wifi-radio", next_on, s.wifi.device.clone())
+            s.wifi_pw_ssid = ""
+            s.wifi_pw_text = ""
+            s.wifi_status = ""
+            s.wifi = Feed.query_wifi(true)
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.pop_rev = s.pop_rev.wrapping_add(1u64)
+        },
+        Msg.WifiScan => {
+            s.wifi_status = ""
+            let _ = Feed.run_win_action("wifi-scan", s.wifi.device.clone(), "")
+            s.wifi = Feed.query_wifi(true)
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.pop_rev = s.pop_rev.wrapping_add(1u64)
+        },
+        Msg.WifiConnect { ssid, secured, saved } => {
+            s.wifi_status = ""
+            if secured && !saved {
+                s.wifi_pw_ssid = ssid.clone()
+                s.wifi_pw_text = ""
+                s.pop_rev = s.pop_rev.wrapping_add(1u64)
+            } else {
+                let err = Feed.run_win_action("wifi-connect", ssid, "")
+                s.wifi_status = err
+                s.wifi = Feed.query_wifi(true)
+                s.bar_rev = s.bar_rev.wrapping_add(1u64)
+                s.pop_rev = s.pop_rev.wrapping_add(1u64)
+            }
+        },
+        Msg.WifiDisconnect => {
+            let _ = Feed.run_win_action("wifi-disconnect", s.wifi.device.clone(), "")
+            s.wifi = Feed.query_wifi(true)
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.pop_rev = s.pop_rev.wrapping_add(1u64)
+        },
+        Msg.WifiSubmitPw => {
+            if s.wifi_pw_ssid.len() > 0u64 {
+                let ssid = s.wifi_pw_ssid.clone()
+                let pw = s.wifi_pw_text.clone()
+                s.wifi_pw_ssid = ""
+                s.wifi_pw_text = ""
+                let err = Feed.run_win_action("wifi-connect", ssid, pw)
+                s.wifi_status = err
+                s.wifi = Feed.query_wifi(true)
+                s.bar_rev = s.bar_rev.wrapping_add(1u64)
+                s.pop_rev = s.pop_rev.wrapping_add(1u64)
+            }
+        },
+        Msg.WifiCancelPw => {
+            s.wifi_pw_ssid = ""
+            s.wifi_pw_text = ""
+            s.pop_rev = s.pop_rev.wrapping_add(1u64)
+        },
+        Msg.BtTogglePower => {
+            let next_on = if s.bt_powered { "off" } else { "on" }
+            let _ = Feed.run_win_action("bt-power", next_on, "")
+            let (pw, devs) = Feed.query_bluetooth()
+            s.bt_powered = pw
+            s.bt_devices = devs
+            s.pop_rev = s.pop_rev.wrapping_add(1u64)
+        },
+        Msg.BtToggleDevice { mac, connected } => {
+            let _ = Feed.run_win_action("bt-device", mac, if connected { "disconnect" } else { "connect" })
+            let (pw, devs) = Feed.query_bluetooth()
+            s.bt_powered = pw
+            s.bt_devices = devs
+            s.pop_rev = s.pop_rev.wrapping_add(1u64)
+        },
+        Msg.BatSetProfile { profile } => {
+            let _ = Feed.run_win_action("bat-profile", profile, "")
+            s.battery = Feed.query_battery(true)
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.pop_rev = s.pop_rev.wrapping_add(1u64)
+        },
+        Msg.EvoSyncAction { action } => {
+            let _ = Feed.run_win_action("evosync", action, "")
+            s.pop_rev = s.pop_rev.wrapping_add(1u64)
+        },
+        Msg.WeatherRefreshNow => {
+            Feed.trigger_weather_refresh(s.paths.home, s.weather.lat, s.weather.lon)
+            s.pop_rev = s.pop_rev.wrapping_add(1u64)
+        },
+        Msg.CalStep { delta } => {
+            let m = s.cal_month + delta
+            let y = s.cal_year
+            if m < 1 {
+                s.cal_month = 12
+                s.cal_year = y - 1
+            } else if m > 12 {
+                s.cal_month = 1
+                s.cal_year = y + 1
+            } else {
+                s.cal_month = m
+            }
+            s.pop_rev = s.pop_rev.wrapping_add(1u64)
+        },
+        Msg.CalToday => {
+            s.cal_year = s.cal_today_y
+            s.cal_month = s.cal_today_m
+            s.pop_rev = s.pop_rev.wrapping_add(1u64)
+        },
         Msg.Quit => {
             s.quit = true
         },
+    }
+}
+
+priv fn dismiss_win_popout_state(mut s: State) {
+    if s.ctrl.dismiss_popout() {
+        s.start_power_open = false
+        s.wifi_pw_ssid = ""
+        s.wifi_pw_text = ""
+        s.wifi_status = ""
+        s.pop_rev = s.pop_rev.wrapping_add(1u64)
+        s.bar_rev = s.bar_rev.wrapping_add(1u64)
+    }
+}
+
+priv fn open_win_popout_state(mut s: State, id: Panel) needs { Feed } {
+    s.ctrl.active_popout = id
+    s.start_power_open = false
+    s.wifi_pw_ssid = ""
+    s.wifi_pw_text = ""
+    s.wifi_status = ""
+    if id == .Start {
+        s.start_query = ""
+        s.start_sel = 0u64
+        s.pop_tex_dirty = true
+    } else if id == .Audio {
+        s.volume = parse_wpctl_volume(Feed.query_wpctl_volume())
+        s.audio_sinks = Feed.query_audio_sinks()
+    } else if id == .Wifi {
+        s.wifi = Feed.query_wifi(true)
+    } else if id == .Bluetooth {
+        let (pw, devs) = Feed.query_bluetooth()
+        s.bt_powered = pw
+        s.bt_devices = devs
+    } else if id == .Battery {
+        s.battery = Feed.query_battery(true)
+    } else if id == .Calendar {
+        let wall = Feed.wall_ns()
+        let off = Feed.zone_offset_sec(wall)
+        let (y, m, d) = civil_date_from_ns(wall, off)
+        s.cal_today_y = y
+        s.cal_today_m = m
+        s.cal_today_d = d
+        s.cal_year = y
+        s.cal_month = m
     }
 }
 

@@ -1,0 +1,547 @@
+namespace evoplayer
+
+// ---- Automatic Album Run Grouping (foobar2000 / MusicBee style) ----
+//
+// Consecutive runs of >= 2 tracks sharing a non-empty album name collapse into a single
+// album header (Album · [Shared Artist] · Label · Year + track count) with one larger cover
+// art box (8x4, 2x normal 4x2) in the left gutter and crisp 1-row tracks beside it.
+// Standalone singles (runs of length 1 or tracks with no album) keep the full 2-row card.
+// Queue, Playlist, and Genre views also hoist multi-track albums to the top before singles.
+
+/// Reorders a track list so all multi-track albums (>= 2 tracks sharing a non-empty album name)
+/// appear grouped contiguously at the top in first-appearance order (preserving track order within
+/// each album), followed by all standalone singles in their original relative order.
+pub fn group_albums_first(tracks: Vec<TrackRow>) -> Vec<TrackRow> {
+    if tracks.len() < 2u64 {
+        return tracks.clone()
+    }
+    let counts = Map.new<str, i64>()
+    let order: Vec<str> = []
+    for i in 0u64..tracks.len() {
+        let alb = tracks[i].album.trim()
+        if alb.len() == 0u64 {
+            continue
+        }
+        let prev = counts.get(alb) ?? 0
+        if prev == 0 {
+            order.push(alb.clone())
+        }
+        counts.insert(alb, prev + 1)
+    }
+    let multi_albums: Vec<str> = []
+    for i in 0u64..order.len() {
+        if (counts.get(order[i]) ?? 0) >= 2 {
+            multi_albums.push(order[i].clone())
+        }
+    }
+    if multi_albums.len() == 0u64 {
+        return tracks.clone()
+    }
+    let buckets: Vec<Vec<TrackRow>> = Vec.with_capacity<Vec<TrackRow>>(multi_albums.len())
+    let album_slot = Map.new<str, u64>()
+    for i in 0u64..multi_albums.len() {
+        album_slot.insert(multi_albums[i].clone(), i)
+        buckets.push([])
+    }
+    let singles: Vec<TrackRow> = []
+    for i in 0u64..tracks.len() {
+        let alb = tracks[i].album.trim()
+        if alb.len() > 0u64 {
+            let slot_opt: Option<u64> = try { .Some(album_slot.get(alb)?) } catch { std.NotFound { .. } => .None }
+            if slot_opt is .Some(slot) {
+                buckets[slot].push(tracks[i].clone())
+                continue
+            }
+        }
+        singles.push(tracks[i].clone())
+    }
+    let out: Vec<TrackRow> = Vec.with_capacity<TrackRow>(tracks.len())
+    for b in 0u64..buckets.len() {
+        for j in 0u64..buckets[b].len() {
+            out.push(buckets[b][j].clone())
+        }
+    }
+    for j in 0u64..singles.len() {
+        out.push(singles[j].clone())
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub struct AlbumRun {
+    pub start: i64,
+    pub end: i64,
+}
+
+priv fn trimmed_album_at(tracks: Vec<TrackRow>, idx: i64) -> str {
+    if idx < 0 || idx.to_u64() >= tracks.len() {
+        return ""
+    }
+    tracks[idx.to_u64()].album.trim()
+}
+
+/// Returns the contiguous album run `[start, end)` containing `idx` when at least 2 consecutive
+/// tracks share a non-empty album name; otherwise returns `.None` (standalone single).
+pub fn album_run_at(tracks: Vec<TrackRow>, idx: i64) -> Option<AlbumRun> {
+    let alb = trimmed_album_at(tracks, idx)
+    if alb.len() == 0u64 {
+        return .None
+    }
+    let n = tracks.len().to_i64()
+    let start = idx
+    while start > 0 && trimmed_album_at(tracks, start - 1) == alb {
+        start -= 1
+    }
+    let end = idx + 1
+    while end < n && trimmed_album_at(tracks, end) == alb {
+        end += 1
+    }
+    if end - start >= 2 {
+        .Some(AlbumRun { start, end })
+    } else {
+        .None
+    }
+}
+
+pub fn is_grouped_track(s: Model, idx: i64) -> bool {
+    !s.compact_rows && album_run_at(s.tracks, idx) is .Some(_)
+}
+
+/// Returns the best art path for an album run (preferring full `art` for crisp 6x3 Kitty covers).
+pub fn album_run_art_path(tracks: Vec<TrackRow>, run: AlbumRun) -> str {
+    let fallback = ""
+    let i = run.start
+    while i < run.end {
+        let u = i.to_u64()
+        if u < tracks.len() {
+            if tracks[u].art.len() > 0u64 {
+                return tracks[u].art.clone()
+            }
+            if fallback.len() == 0u64 && tracks[u].thumb.len() > 0u64 {
+                fallback = tracks[u].thumb.clone()
+            }
+        }
+        i += 1
+    }
+    fallback
+}
+
+priv fn album_run_shared_artist(tracks: Vec<TrackRow>, run: AlbumRun) -> str {
+    let first = ""
+    let i = run.start
+    while i < run.end {
+        let u = i.to_u64()
+        if u < tracks.len() {
+            let a = tracks[u].artist.trim()
+            if a.len() == 0u64 {
+                return ""
+            }
+            if first.len() == 0u64 {
+                first = a
+            } else if a != first {
+                return ""
+            }
+        }
+        i += 1
+    }
+    first
+}
+
+priv fn album_run_first_label(tracks: Vec<TrackRow>, run: AlbumRun) -> str {
+    let i = run.start
+    while i < run.end {
+        let u = i.to_u64()
+        if u < tracks.len() {
+            let l = tracks[u].label.trim()
+            if l.len() > 0u64 {
+                return l
+            }
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn album_run_first_year(tracks: Vec<TrackRow>, run: AlbumRun) -> str {
+    let i = run.start
+    while i < run.end {
+        let u = i.to_u64()
+        if u < tracks.len() {
+            let y = tracks[u].year.trim()
+            if y.len() > 0u64 {
+                return y
+            }
+        }
+        i += 1
+    }
+    ""
+}
+
+/// Computes the exact number of track rows that fit inside the list viewport starting at `start`,
+/// accounting for 1-row album headers, 1-row inter-block gaps, 1-row grouped tracks, and 2-row singles.
+pub fn visible_track_count_from(s: Model, start: i64) -> i64 {
+    let avail = if s.page_size > 0 { s.page_size } else { compute_page_size(s.cols, s.rows) }
+    if avail <= 1 {
+        return 1
+    }
+    if s.compact_rows {
+        return avail
+    }
+    let total = s.tracks.len().to_i64()
+    if total <= 0 || start >= total {
+        let cap = avail / 2
+        return if cap < 1 { 1 } else { cap }
+    }
+    let st = if start < 0 { 0 } else { start }
+
+    let used: i64 = 0
+    let count: i64 = 0
+    let idx = st
+    let prev_was_group = false
+    let allow_big_art = s.cols >= 60u16
+    while idx < total && used < avail {
+        match album_run_at(s.tracks, idx) {
+            .Some(run) => {
+                let gap: i64 = if used > 0 { 1 } else { 0 }
+                if count > 0 && used + gap + 2 > avail {
+                    break
+                }
+                let slice_start = idx
+                used += gap + 1
+                let avail_body = avail - used
+                let added_in_run: i64 = 0
+                while idx < run.end && used < avail {
+                    used += 1
+                    count += 1
+                    added_in_run += 1
+                    idx += 1
+                }
+                if allow_big_art && slice_start == run.start && idx == run.end && added_in_run < 4 && avail_body >= 4 {
+                    used += 4 - added_in_run
+                }
+                if added_in_run == 0 && count == 0 {
+                    count = 1
+                    break
+                }
+                prev_was_group = true
+            },
+            .None => {
+                let gap: i64 = if prev_was_group && used > 0 { 1 } else { 0 }
+                if count > 0 && used + gap + 2 > avail {
+                    break
+                }
+                used += gap + 2
+                count += 1
+                idx += 1
+                prev_was_group = false
+            },
+        }
+    }
+    if idx >= total && used < avail {
+        count += (avail - used) / 2
+    }
+    if count < 1 { 1 } else { count }
+}
+
+/// Computes the maximum scroll index so the bottom of the list never leaves dead blank slack.
+pub fn max_track_scroll(s: Model) -> i64 {
+    let total = s.tracks.len().to_i64()
+    if total <= 1 {
+        return 0
+    }
+    if s.compact_rows {
+        let vis = visible_track_count_from(s, 0)
+        return if total > vis { total - vis } else { 0 }
+    }
+    let avail = if s.page_size > 0 { s.page_size } else { compute_page_size(s.cols, s.rows) }
+    let best = total - 1
+    let probe = total - 2
+    let steps: i64 = 0
+    let max_steps = avail + 4
+    while probe >= 0 && steps < max_steps {
+        if probe + visible_track_count_from(s, probe) >= total {
+            best = probe
+        } else {
+            break
+        }
+        probe -= 1
+        steps += 1
+    }
+    best
+}
+
+priv fn format_album_track_num(pos1: i64, width3: bool) -> str {
+    if width3 {
+        if pos1 < 10 {
+            "00${pos1}"
+        } else if pos1 < 100 {
+            "0${pos1}"
+        } else {
+            "${pos1}"
+        }
+    } else if pos1 < 10 {
+        "0${pos1}"
+    } else {
+        "${pos1}"
+    }
+}
+
+priv fn repeat_hline(n: u64) -> str {
+    if n == 0u64 {
+        return ""
+    }
+    let b = std.text.Builder.with_capacity(n * 3u64)
+    for _ in 0u64..n {
+        b.push_str("─")
+    }
+    b.finish()
+}
+
+/// Renders one visible album run slice `[slice_start, slice_end)` with a 1-row album header,
+/// a single cover art box in the left gutter (`8x4` = 2x normal `4x2`), and crisp 1-row tracks.
+pub fn draw_album_group(
+    mut v: tui.View<Msg>,
+    s: Model,
+    run: AlbumRun,
+    slice_start: i64,
+    slice_end: i64,
+    inner_w: u16,
+    avail_body: i64,
+) -> i64 {
+    if slice_start >= slice_end || slice_start < 0 || slice_end.to_u64() > s.tracks.len() {
+        return 0
+    }
+    let pal = s.pal
+    let div_fg = evotui.subtle_divider(pal)
+    let run_len = run.end - run.start
+    let slice_len = slice_end - slice_start
+    let album_name = sanitize_inline(trimmed_album_at(s.tracks, run.start))
+    let shared_artist = sanitize_inline(album_run_shared_artist(s.tracks, run))
+    let label = sanitize_inline(album_run_first_label(s.tracks, run))
+    let year = sanitize_inline(album_run_first_year(s.tracks, run))
+
+    let group_playing = false
+    let gi = run.start
+    while gi < run.end {
+        let gu = gi.to_u64()
+        if gu < s.tracks.len() && s.tracks[gu].path.len() > 0u64 && s.tracks[gu].path == s.path {
+            group_playing = true
+            break
+        }
+        gi += 1
+    }
+    let hdr_fg = if group_playing {
+        if s.state == PlayState.Playing { pal.green } else { pal.accent }
+    } else {
+        pal.fg
+    }
+
+    // Build header metadata segments (Album · [Shared Artist] · [Label] · [Year]   ───   N tracks ──)
+    let right_lbl = " ${run_len} tracks ──"
+    let right_w = display_width(right_lbl)
+    let total_hdr_w = inner_w.to_u64()
+    let left_budget: u64 = if total_hdr_w > right_w + 10u64 { total_hdr_w - right_w - 6u64 } else { 12u64 }
+
+    let meta_str = ""
+    if shared_artist.len() > 0u64 {
+        meta_str.push(" · ")
+        meta_str.push(shared_artist)
+    }
+    if label.len() > 0u64 {
+        meta_str.push(" · ")
+        meta_str.push(label)
+    }
+    let yr_seg = if year.len() > 0u64 { " · ${year}" } else { "" }
+
+    let prefix_w: u64 = 3u64 // "── "
+    let alb_cap: u64 = if left_budget > prefix_w + 8u64 { left_budget - prefix_w } else { 8u64 }
+    let alb_vis = truncate_utf8(album_name, alb_cap)
+    let used_left: u64 = prefix_w + display_width(alb_vis)
+
+    let meta_vis = ""
+    if meta_str.len() > 0u64 && left_budget > used_left + 4u64 {
+        meta_vis = truncate_utf8(meta_str, left_budget - used_left)
+        used_left += display_width(meta_vis)
+    }
+    let yr_vis = ""
+    if yr_seg.len() > 0u64 && left_budget >= used_left + display_width(yr_seg) {
+        yr_vis = yr_seg
+        used_left += display_width(yr_vis)
+    }
+
+    // 1 space after left label before rule fill
+    let rule_w: u64 = if total_hdr_w > used_left + 1u64 + right_w {
+        total_hdr_w - used_left - 1u64 - right_w
+    } else {
+        1u64
+    }
+    let rule_str = repeat_hline(rule_w)
+
+    v.row_keyed("alb_hdr_${slice_start}", tui.Box {
+        background: pal.bg,
+        padding: tui.Insets.x(1u8),
+        width: tui.Sizing.Fill,
+        height: tui.Sizing.Fixed { cells: 1u16 },
+    }) { mut v =>
+        v.rich(tui.TextOptions { background: pal.bg, width: tui.Sizing.Fill }) { mut v =>
+            v.span("── ", tui.Style { foreground: div_fg, background: pal.bg, bold: false })
+            v.span(alb_vis, tui.Style { foreground: hdr_fg, background: pal.bg, bold: true })
+            if meta_vis.len() > 0u64 {
+                v.span(meta_vis, tui.Style { foreground: pal.muted, background: pal.bg, bold: false })
+            }
+            if yr_vis.len() > 0u64 {
+                v.span(yr_vis, tui.Style { foreground: pal.faint, background: pal.bg, bold: false })
+            }
+            v.span(" ", tui.Style { foreground: div_fg, background: pal.bg, bold: false })
+            v.span(rule_str, tui.Style { foreground: div_fg, background: pal.bg, bold: false })
+            v.span(right_lbl, tui.Style { foreground: pal.faint, background: pal.bg, bold: false })
+        }
+    }
+
+    // Body: single 2x album cover (8x4) in left gutter + crisp 1-row tracks on the right.
+    // Width stays locked to gutter_w (8 cols) so art never shrinks/expands while scrolling;
+    // partial slices (< 4 rows at viewport edges) crop the cover vertically at 1:1 scale.
+    let art_path = album_run_art_path(s.tracks, run)
+    let gutter_w: u16 = if inner_w >= 56u16 { 8u16 } else { 4u16 }
+    let body_rows: i64 = if gutter_w >= 8u16 && slice_start == run.start && slice_end == run.end && slice_len < 4 && avail_body >= 4 {
+        4
+    } else {
+        slice_len
+    }
+    let full_art_rows: u16 = gutter_w / 2u16
+    let art_rows: u16 = if body_rows >= full_art_rows.to_i64() {
+        full_art_rows
+    } else if body_rows >= 1 {
+        body_rows.to_u16()
+    } else {
+        1u16
+    }
+    let art_cols: u16 = gutter_w
+    let crop_from_bottom = slice_start > run.start
+    let art_key = "tr_art_${slice_start}"
+    let art_bg = if has_usable_art(s, art_path) { pal.bg } else { pal.surface }
+    let num_w: u16 = if run_len >= 100 { 3u16 } else { 2u16 }
+    let show_time = inner_w >= 52u16
+    let show_artist_col = shared_artist.len() == 0u64
+
+    v.row(tui.Box {
+        background: pal.bg,
+        padding: tui.Insets.x(1u8),
+        width: tui.Sizing.Fill,
+        height: tui.Sizing.Fixed { cells: body_rows.to_u16() },
+        gap: 2u8,
+    }) { mut v =>
+        // Left cover art gutter (aligned cleanly with track list)
+        v.col(tui.Box {
+            background: pal.bg,
+            width: tui.Sizing.Fixed { cells: gutter_w },
+            height: tui.Sizing.Fixed { cells: body_rows.to_u16() },
+        }) { mut v =>
+            v.col_keyed(art_key, tui.Box {
+                background: art_bg,
+                width: tui.Sizing.Fixed { cells: art_cols },
+                height: tui.Sizing.Fixed { cells: art_rows },
+            }) { mut v =>
+                draw_art_cropped(mut v, s, art_path, art_cols, art_rows, full_art_rows, crop_from_bottom, art_bg)
+            }
+        }
+
+        // Right column: 1-row tracks inside the album run
+        let tracks_w: u64 = if inner_w.to_u64() > gutter_w.to_u64() + 2u64 {
+            inner_w.to_u64() - gutter_w.to_u64() - 2u64
+        } else {
+            16u64
+        }
+        let right_fixed: u64 = num_w.to_u64() + 1u64 + 6u64 + (if show_time { 9u64 } else { 0u64 })
+        let text_w: u64 = if tracks_w > right_fixed + 8u64 { tracks_w - right_fixed } else { 8u64 }
+
+        v.col(tui.Box {
+            background: pal.bg,
+            width: tui.Sizing.Fill,
+            height: tui.Sizing.Fixed { cells: body_rows.to_u16() },
+        }) { mut v =>
+            let idx = slice_start
+            while idx < slice_end {
+                let ix = idx.to_u64()
+                let playing = s.tracks[ix].path.len() > 0u64 && s.tracks[ix].path == s.path
+                let selected = idx == s.sel
+                let row_bg = if selected { pal.selection_bg } else { pal.bg }
+                let hover_bg = if selected { pal.selection_bg } else { evotui.hover_bg(pal) }
+                let cell_bg = ui.tokens.PackedColor.default()
+                let title_fg = if playing {
+                    if s.state == PlayState.Playing { pal.green } else { pal.accent }
+                } else if selected {
+                    pal.selection_fg
+                } else {
+                    pal.fg
+                }
+                let meta_fg = if selected { pal.fg } else { pal.muted }
+
+                let pos1 = idx - run.start + 1
+                let num_txt = if playing {
+                    if s.state == PlayState.Playing { "▶ " } else { "❚❚" }
+                } else {
+                    format_album_track_num(pos1, num_w == 3u16)
+                }
+                let num_fg = if playing { title_fg } else if selected { pal.accent } else { pal.faint }
+
+                let title_clean = sanitize_inline(s.tracks[ix].title)
+                let art_inline = if show_artist_col { sanitize_inline(s.tracks[ix].artist) } else { "" }
+                let title_cap: u64 = if art_inline.len() > 0u64 && text_w > 24u64 { text_w - 14u64 } else { text_w }
+                let title_vis = truncate_utf8(title_clean, title_cap)
+                let title_w = display_width(title_vis)
+                let artist_rem: u64 = if art_inline.len() > 0u64 && text_w > title_w + 2u64 { text_w - title_w - 2u64 } else { 0u64 }
+                let artist_vis = if artist_rem > 0u64 { truncate_utf8(art_inline, artist_rem) } else { "" }
+
+                v.row_keyed("tr_${idx}", tui.Box {
+                    background: row_bg,
+                    hover_background: hover_bg,
+                    width: tui.Sizing.Fill,
+                    height: tui.Sizing.Fixed { cells: 1u16 },
+                    gap: 1u8,
+                }) { mut v =>
+                    v.on_click(Msg.ClickTrack { index: idx })
+                    v.text(num_txt, tui.TextOptions {
+                        foreground: num_fg,
+                        background: cell_bg,
+                        bold: playing || selected,
+                        width: tui.Sizing.Fixed { cells: num_w },
+                    })
+                    let title_st = tui.Style { foreground: title_fg, background: cell_bg, bold: playing || selected }
+                    let artist_st = tui.Style { foreground: pal.muted, background: cell_bg, bold: false }
+                    v.rich(tui.TextOptions { background: cell_bg, width: tui.Sizing.Fill }) { mut v =>
+                        v.span(title_vis, title_st)
+                        if artist_vis.len() > 0u64 {
+                            v.span("  ", artist_st)
+                            v.span(artist_vis, artist_st)
+                        }
+                    }
+                    if show_time {
+                        v.text_untrusted("${s.tracks[ix].duration}  ", tui.TextOptions {
+                            foreground: if playing { title_fg } else { meta_fg },
+                            background: cell_bg,
+                            width: tui.Sizing.Fixed { cells: 8u16 },
+                            align: ui.tokens.TextAlign.End,
+                        })
+                    }
+                    let liked = s.tracks[ix].liked
+                    let heart = if liked { "  \u{f004}  " } else { "  \u{f08a}  " }
+                    let heart_fg = if liked { pal.urgent } else { pal.faint }
+                    v.box_keyed("tr_${idx}_like", tui.Box {
+                        background: cell_bg,
+                        width: tui.Sizing.Fixed { cells: 5u16 },
+                        height: tui.Sizing.Fixed { cells: 1u16 },
+                    }) { mut v =>
+                        v.on_click(Msg.LikeIndex { index: idx })
+                        v.text(heart, tui.TextOptions {
+                            foreground: heart_fg,
+                            background: cell_bg,
+                        })
+                    }
+                }
+                idx += 1
+            }
+        }
+    }
+    body_rows
+}

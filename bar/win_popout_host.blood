@@ -1,0 +1,512 @@
+namespace bar
+
+// ---- Window-Mode Simplified GUI Popout Host Helpers, Parsers & Input ----
+
+pub fn parse_wpctl_sinks(raw: str) -> Vec<AudioSinkItem> {
+    let out: Vec<AudioSinkItem> = []
+    let in_audio = false
+    let in_sinks = false
+    for line_v in raw.lines() {
+        let t = line_v.trim_view()
+        if t == "Audio" {
+            in_audio = true
+            in_sinks = false
+            continue
+        }
+        if t == "Video" || t == "Settings" {
+            in_audio = false
+            in_sinks = false
+            continue
+        }
+        if !in_audio { continue }
+        if t.contains("Sinks:") {
+            in_sinks = true
+            continue
+        }
+        if in_sinks && (t.contains("Sources:") || t.contains("Filters:") || t.contains("Streams:") || t.len() <= 2u64) {
+            in_sinks = false
+            continue
+        }
+        if !in_sinks { continue }
+        let is_def = t.contains("*")
+        let i: u64 = 0u64
+        while i < t.len() && !(t.byte(i) >= 48u8 && t.byte(i) <= 57u8) {
+            i += 1u64
+        }
+        let id_start = i
+        while i < t.len() && t.byte(i) >= 48u8 && t.byte(i) <= 57u8 {
+            i += 1u64
+        }
+        if i <= id_start || i >= t.len() || t.byte(i) != 46u8 { continue }
+        let id_s: view str = t[id_start..i]
+        let rest: view str = t[(i + 1u64)..t.len()]
+        let rtrim = rest.trim_view()
+        let end_idx = try { rtrim.find("[vol:")? } catch { std.NotFound { .. } => rtrim.len() }
+        let name_v: view str = rtrim[0u64..end_idx]
+        let name = config.plain_text(name_v.trim_view().to_owned(), 44u64)
+        if name.len() > 0u64 && out.len() < 6u64 {
+            out.push(AudioSinkItem { id: id_s.to_owned(), name, is_default: is_def })
+        }
+    }
+    out
+}
+
+pub fn parse_bt_status(show_raw: str, devs_raw: str, conn_raw: str) -> (bool, Vec<BtDeviceItem>) {
+    let powered = show_raw.contains("Powered: yes")
+    let conn_macs: Set<str> = Set.new<str>()
+    for line_v in conn_raw.lines() {
+        let t = line_v.trim_view()
+        if t.starts_with("Device ") && t.len() >= 24u64 {
+            let mac_v: view str = t[7u64..24u64]
+            let _ = conn_macs.insert(mac_v.to_owned())
+        }
+    }
+    let out: Vec<BtDeviceItem> = []
+    for line_v in devs_raw.lines() {
+        let t = line_v.trim_view()
+        if t.starts_with("Device ") && t.len() >= 24u64 {
+            let mac_v: view str = t[7u64..24u64]
+            let mac = mac_v.to_owned()
+            let nm_v: view str = if t.len() > 25u64 { t[25u64..t.len()] } else { mac_v }
+            let name = config.plain_text(nm_v.trim_view().to_owned(), 36u64)
+            if out.len() < 8u64 {
+                out.push(BtDeviceItem {
+                    mac: mac.clone(),
+                    name: if name.len() > 0u64 { name } else { mac.clone() },
+                    connected: conn_macs.contains_str(mac),
+                })
+            }
+        }
+    }
+    (powered, out)
+}
+
+pub fn civil_date_from_ns(wall_ns: i64, offset_sec: i64) -> (i64, i64, i64) {
+    let total_sec = (wall_ns / 1000000000) + offset_sec
+    let day_sec: i64 = 86400
+    let days = total_sec / day_sec
+    let rem = total_sec % day_sec
+    if rem < 0 { days -= 1 }
+    let z = days + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yr = if m <= 2 { y + 1 } else { y }
+    (yr, m, d)
+}
+
+pub fn cal_days_in_month(y: i64, m: i64) -> i64 {
+    if m == 2 {
+        let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+        if leap { 29 } else { 28 }
+    } else if m == 4 || m == 6 || m == 9 || m == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+/// Returns Monday-first weekday index (`0 = Mon .. 6 = Sun`) for `y-m-1`.
+pub fn cal_first_weekday_mon(y: i64, m: i64) -> i64 {
+    let yy = if m < 3 { y - 1 } else { y }
+    let off = match m {
+        1 => 0, 2 => 3, 3 => 2, 4 => 5, 5 => 0, 6 => 3,
+        7 => 5, 8 => 1, 9 => 4, 10 => 6, 11 => 2, _ => 4,
+    }
+    let sun0 = ((yy + yy / 4 - yy / 100 + yy / 400 + off + 1) % 7 + 7) % 7
+    (sun0 + 6) % 7
+}
+
+pub fn cal_month_name(m: i64) -> str {
+    match m {
+        1 => "January", 2 => "February", 3 => "March", 4 => "April",
+        5 => "May", 6 => "June", 7 => "July", 8 => "August",
+        9 => "September", 10 => "October", 11 => "November", _ => "December",
+    }
+}
+
+pub fn start_grid_pins(s: State) -> Vec<TaskbarPin> {
+    let out: Vec<TaskbarPin> = []
+    let seen: Set<str> = Set.new<str>()
+    for pi in 0u64..s.taskbar_pins.len() {
+        let p = s.taskbar_pins[pi]
+        let k = ascii_lower_str(strip_desktop_ext(p.id))
+        if k.len() > 0u64 && seen.insert(k) {
+            out.push(TaskbarPin {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                app_class: p.app_class.clone(),
+                exec_cmd: p.exec_cmd.clone(),
+                icon_name: p.icon_name.clone(),
+                icon_path: p.icon_path.clone(),
+                terminal: p.terminal,
+            })
+        }
+    }
+    // Fill up to 12 tiles with top desktop apps if fewer than 12 pins exist
+    for ai in 0u64..s.taskbar_apps.len() {
+        if out.len() >= 12u64 { break }
+        let a = s.taskbar_apps[ai]
+        let k = ascii_lower_str(strip_desktop_ext(a.id))
+        if k.len() == 0u64 || !seen.insert(k) { continue }
+        let ip = if a.icon_path.len() > 0u64 {
+            a.icon_path.clone()
+        } else {
+            find_icon_for_class_cached(a.id, s.taskbar_icon_map, s.taskbar_apps)
+        }
+        out.push(TaskbarPin {
+            id: a.id.clone(),
+            name: a.name.clone(),
+            app_class: if a.wm_class.len() > 0u64 { a.wm_class.clone() } else { a.id.clone() },
+            exec_cmd: a.exec_cmd.clone(),
+            icon_name: a.icon.clone(),
+            icon_path: ip,
+            terminal: a.terminal,
+        })
+    }
+    out
+}
+
+pub fn start_search_results(s: State) -> Vec<DesktopEntryLite> {
+    let q = ascii_lower_str(s.start_query.trim_view())
+    let out: Vec<DesktopEntryLite> = []
+    if q.len() == 0u64 { return out }
+    for ai in 0u64..s.taskbar_apps.len() {
+        let a = s.taskbar_apps[ai]
+        if ascii_lower_str(a.name).contains(q) || ascii_lower_str(a.id).contains(q) {
+            out.push(DesktopEntryLite {
+                id: a.id.clone(),
+                name: a.name.clone(),
+                wm_class: a.wm_class.clone(),
+                exec_cmd: a.exec_cmd.clone(),
+                icon: a.icon.clone(),
+                icon_path: a.icon_path.clone(),
+                terminal: a.terminal,
+            })
+            if out.len() >= 8u64 { break }
+        }
+    }
+    out
+}
+
+priv fn pop_last_utf8_char(s: str) -> str {
+    if s.len() == 0u64 { return "" }
+    let i = s.len() - 1u64
+    while i > 0u64 && (s.byte(i) & 0xC0u8) == 0x80u8 {
+        i -= 1u64
+    }
+    let v: view str = s[0u64..i]
+    v.to_owned()
+}
+
+priv fn push_codepoint_str(mut out: str, cp: i32) {
+    if cp < 32 || cp > 0x10FFFF { return }
+    match std.text.Char.check(cp.to_u32()) {
+        .Some(ch) => {
+            let b = std.text.Builder.with_capacity(4u64)
+            b.push_char(ch)
+            out.push(b.finish())
+        },
+        .None => {},
+    }
+}
+
+priv fn open_win_dismiss_scrim(mw: f32, mh: f32, pos: str, bar_h: f32, out_idx: Option<u32>) -> ui.Window needs { ui.WindowHost, ui.WaylandHost } {
+    let sh = if mh > bar_h { mh - bar_h } else { mh }
+    let opts = ui.WaylandOptions {
+        layer: .Some(.Overlay),
+        top: .Some(if pos == "top" { bar_h.to_i32() } else { 0 }),
+        bottom: .Some(if pos == "top" { 0 } else { bar_h.to_i32() }),
+        left: .Some(0),
+        right: .Some(0),
+        exclusive_zone: -1,
+        keyboard: .None,
+        output: out_idx,
+    }
+    ui.Window.open_layer(mw, sh, "evo-popout-scrim", .Dark, .OverlayHud { ignores_mouse: false }, opts)
+}
+
+priv fn open_win_popout_window(
+    w: f32,
+    h: f32,
+    id: Panel,
+    pos: str,
+    bar_h: f32,
+    out_idx: Option<u32>,
+) -> ui.Window needs { ui.WindowHost, ui.WaylandHost, std.sys.Env, std.sys.Fs } {
+    let margin_v = bar_h.to_i32() + 10
+    let margin_h = 10
+    let is_left = id == .Start
+    let opts = ui.WaylandOptions {
+        layer: .Some(.Overlay),
+        top: if pos == "top" { .Some(margin_v) } else { .None },
+        bottom: if pos == "top" { .None } else { .Some(margin_v) },
+        left: if is_left { .Some(margin_h) } else { .None },
+        right: if is_left { .None } else { .Some(margin_h) },
+        exclusive_zone: -1,
+        keyboard: .Exclusive,
+        output: out_idx,
+    }
+    let win = ui.Window.open_layer(w, h, "evo-win-popout", .Dark, .FloatingPanel { focus: ui.PanelFocus.Activating }, opts)
+    if win.is_open() {
+        theme.register_window_fonts(mut win)
+    }
+    win
+}
+
+priv fn append_popout_text(mut s: State, txt: str) {
+    if txt.len() == 0u64 { return }
+    if s.ctrl.active_popout == .Start {
+        if s.start_query.len() < 48u64 {
+            s.start_query.push(txt)
+            s.start_sel = 0u64
+            s.pop_tex_dirty = true
+            s.pop_rev = s.pop_rev.wrapping_add(1u64)
+        }
+    } else if s.ctrl.active_popout == .Wifi && s.wifi_pw_ssid.len() > 0u64 {
+        if s.wifi_pw_text.len() < 64u64 {
+            s.wifi_pw_text.push(txt)
+            s.pop_rev = s.pop_rev.wrapping_add(1u64)
+        }
+    }
+}
+
+priv fn pump_win_scrim(
+    mut scrim: ui.Window,
+    mut s: State,
+    mut evs: Vec<ui.engine.HostEvent>,
+) needs { ui.WindowHost, Feed } {
+    if !scrim.is_open() { return }
+    let n = scrim.poll(0u64, mut evs)
+    for i in 0u64..n {
+        let ev = evs[i]
+        if ev.kind == ui.engine.EV_QUIT || ev.kind == ui.engine.EV_DOWN {
+            apply_msg(mut s, Msg.DismissWinPopout)
+            return
+        }
+    }
+}
+
+priv fn pump_win_popout(
+    mut win: ui.Window,
+    mut sc: ui.Scene<Msg>,
+    mut s: State,
+    mut evs: Vec<ui.engine.HostEvent>,
+) needs { ui.WindowHost, Feed } {
+    if !win.is_open() { return }
+    let n = win.poll(0u64, mut evs)
+    for i in 0u64..n {
+        let ev = evs[i]
+        if ev.kind == ui.engine.EV_QUIT {
+            apply_msg(mut s, Msg.DismissWinPopout)
+            return
+        }
+        if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_COMMIT || ev.kind == ui.engine.EV_TEXT {
+            match win.event_input(ev, 0.0, 0.0) {
+                .Some(inp) => match inp {
+                    ui.Input.Commit { text, .. } => {
+                        append_popout_text(mut s, text)
+                        continue
+                    },
+                    ui.Input.Key { key, mods } => match key {
+                        ui.KeyIn.Escape => {
+                            if s.ctrl.active_popout == .Wifi && s.wifi_pw_ssid.len() > 0u64 {
+                                apply_msg(mut s, Msg.WifiCancelPw)
+                            } else {
+                                apply_msg(mut s, Msg.DismissWinPopout)
+                            }
+                            return
+                        },
+                        ui.KeyIn.Backspace => {
+                            if s.ctrl.active_popout == .Start && s.start_query.len() > 0u64 {
+                                s.start_query = pop_last_utf8_char(s.start_query)
+                                s.start_sel = 0u64
+                                s.pop_tex_dirty = true
+                                s.pop_rev = s.pop_rev.wrapping_add(1u64)
+                            } else if s.ctrl.active_popout == .Wifi && s.wifi_pw_ssid.len() > 0u64 && s.wifi_pw_text.len() > 0u64 {
+                                s.wifi_pw_text = pop_last_utf8_char(s.wifi_pw_text)
+                                s.pop_rev = s.pop_rev.wrapping_add(1u64)
+                            }
+                            continue
+                        },
+                        ui.KeyIn.Enter => {
+                            if s.ctrl.active_popout == .Wifi && s.wifi_pw_ssid.len() > 0u64 {
+                                apply_msg(mut s, Msg.WifiSubmitPw)
+                            } else if s.ctrl.active_popout == .Start {
+                                if s.start_query.trim_view().len() > 0u64 {
+                                    let res = start_search_results(s)
+                                    if s.start_sel < res.len() {
+                                        let a = res[s.start_sel]
+                                        apply_msg(mut s, Msg.StartLaunchApp { id: a.id.clone(), exec_cmd: a.exec_cmd.clone(), terminal: a.terminal })
+                                    }
+                                } else {
+                                    let pins = start_grid_pins(s)
+                                    if s.start_sel < pins.len() {
+                                        apply_msg(mut s, Msg.StartLaunchPin { idx: s.start_sel })
+                                    }
+                                }
+                            }
+                            continue
+                        },
+                        ui.KeyIn.Space => {
+                            if !mods.ctrl && !mods.cmd && !mods.opt {
+                                append_popout_text(mut s, " ")
+                            }
+                            continue
+                        },
+                        ui.KeyIn.Down => {
+                            if s.ctrl.active_popout == .Start && s.start_query.trim_view().len() > 0u64 {
+                                let res = start_search_results(s)
+                                if res.len() > 0u64 && s.start_sel + 1u64 < res.len() {
+                                    s.start_sel += 1u64
+                                    s.pop_rev = s.pop_rev.wrapping_add(1u64)
+                                }
+                            }
+                            continue
+                        },
+                        ui.KeyIn.Up => {
+                            if s.ctrl.active_popout == .Start && s.start_sel > 0u64 {
+                                s.start_sel -= 1u64
+                                s.pop_rev = s.pop_rev.wrapping_add(1u64)
+                            }
+                            continue
+                        },
+                        ui.KeyIn.Char { ch } => {
+                            if !mods.ctrl && !mods.cmd && !mods.opt && ch >= 32u32 && ch < 0x110000u32 {
+                                let buf = ""
+                                push_codepoint_str(mut buf, ch.to_i32())
+                                append_popout_text(mut s, buf)
+                            }
+                            continue
+                        },
+                        _ => {},
+                    },
+                    _ => {},
+                },
+                .None => {},
+            }
+        }
+        let _ = ui.engine.dispatch_host_event_with(ev, mut sc, mut s, { st, mut v =>
+            draw_win_popout(st, mut v)
+        }, { mut st, move msg, move cmds =>
+            st.pending_msgs.push(move msg)
+            move cmds
+        })
+    }
+    let prev_rev = s.pop_rev
+    drain_pending_msgs(mut s)
+    if s.pop_rev != prev_rev {
+        sc.invalidate()
+    }
+}
+
+priv fn linear_to_srgb_f32(v: f32) -> f32 {
+    let x = if v <= 0.0 { 0.0 } else if v >= 1.0 { 1.0 } else { v }
+    let s = if x <= 0.0031308 {
+        x * 12.92
+    } else {
+        1.055 * std.f64.pow(x.to_f64(), 1.0 / 2.4).to_f32() - 0.055
+    }
+    if s < 0.0 { 0.0 } else if s > 1.0 { 255.0 } else { s * 255.0 }
+}
+
+priv fn clamp_u8_f32(v: f32) -> u8 {
+    let iv = (v + 0.5).to_i64()
+    if iv < 0 { 0u8 } else if iv > 255 { 255u8 } else { iv.to_u8() }
+}
+
+/// Applies a crisp duotone theme tint onto an RGBA icon bitmap using the active palette.
+pub fn tint_icon_rgba(mut px: Vec<u8>, p: theme.Palette) {
+    let is_light = theme.color_luma(p.bg) >= 0.45
+    let sh_c = if is_light {
+        ui.Color.mix_srgb(p.fg, p.accent, 0.45)
+    } else {
+        ui.Color.mix_srgb(p.bg, p.accent, 0.42)
+    }
+    let md_c = p.accent
+    let hi_c = if is_light {
+        ui.Color.mix_srgb(p.accent, p.bg, 0.55)
+    } else {
+        ui.Color.mix_srgb(p.accent, p.fg, 0.65)
+    }
+    let sr = linear_to_srgb_f32(sh_c.r)
+    let sg = linear_to_srgb_f32(sh_c.g)
+    let sb = linear_to_srgb_f32(sh_c.b)
+    let mr = linear_to_srgb_f32(md_c.r)
+    let mg = linear_to_srgb_f32(md_c.g)
+    let mb = linear_to_srgb_f32(md_c.b)
+    let hr = linear_to_srgb_f32(hi_c.r)
+    let hg = linear_to_srgb_f32(hi_c.g)
+    let hb = linear_to_srgb_f32(hi_c.b)
+
+    let i: u64 = 0u64
+    let n = px.len()
+    while i + 3u64 < n {
+        if px[i + 3u64] > 0u8 {
+            let r = px[i].to_f32()
+            let g = px[i + 1u64].to_f32()
+            let b = px[i + 2u64].to_f32()
+            let lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+            if lum < 0.55 {
+                let t = lum / 0.55
+                px[i] = clamp_u8_f32(sr + (mr - sr) * t)
+                px[i + 1u64] = clamp_u8_f32(sg + (mg - sg) * t)
+                px[i + 2u64] = clamp_u8_f32(sb + (mb - sb) * t)
+            } else {
+                let t = (lum - 0.55) / 0.45
+                px[i] = clamp_u8_f32(mr + (hr - mr) * t)
+                px[i + 1u64] = clamp_u8_f32(mg + (hg - mg) * t)
+                px[i + 2u64] = clamp_u8_f32(mb + (hb - mb) * t)
+            }
+        }
+        i += 4u64
+    }
+}
+
+priv fn sync_popout_textures(mut win: ui.Window, mut s: State) needs { ui.WindowHost, Feed } {
+    if !win.is_open() || !s.pop_tex_dirty || s.ctrl.active_popout != .Start { return }
+    let want: Vec<str> = []
+    let seen: Set<str> = Set.new<str>()
+    let pins = start_grid_pins(s)
+    for pi in 0u64..pins.len() {
+        let ip = pins[pi].icon_path.clone()
+        if ip.len() > 0u64 && seen.insert(ip.clone()) { want.push(ip) }
+    }
+    let res = start_search_results(s)
+    for ri in 0u64..res.len() {
+        let ip = res[ri].icon_path.clone()
+        if ip.len() > 0u64 && seen.insert(ip.clone()) { want.push(ip) }
+    }
+    let uploaded: u64 = 0u64
+    let changed = false
+    let i: u64 = 0u64
+    while i < want.len() && uploaded < 12u64 {
+        let ap = want[i].clone()
+        if !s.pop_tex_map.contains_str(ap) && !s.pop_failed_icons.contains_str(ap) {
+            let ok = match Feed.read_bytes_optional(ap) {
+                .Some(raw) => match decode_icon_rgba(raw.view_of(), 44u32) {
+                    .Some(px) => {
+                        let tinted = move px
+                        tint_icon_rgba(mut tinted, s.pal)
+                        let tid = win.upload_image(tinted.view_of(), 44u64, 44u64)
+                        s.pop_tex_map.insert(ap.clone(), tid)
+                        uploaded += 1u64
+                        changed = true
+                        true
+                    },
+                    .None => false,
+                },
+                .None => false,
+            }
+            if !ok { let _ = s.pop_failed_icons.insert(ap) }
+        }
+        i += 1u64
+    }
+    if i >= want.len() { s.pop_tex_dirty = false }
+    if changed { s.pop_rev = s.pop_rev.wrapping_add(1u64) }
+}

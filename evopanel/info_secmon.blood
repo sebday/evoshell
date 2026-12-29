@@ -155,11 +155,13 @@ priv fn spawn_secmon_agent(evoshell_root: str) needs { std.sys.Env, std.sys.Unix
 pub const DEFAULT_SECMON_URL: str = "https://monitor.day.technology/security"
 
 priv fn load_secmon(mut s: PanelState) needs { std.sys.Fs } {
+    let drill_target = s.extra_str_b.clone()
     clear_panel_slots(mut s)
     s.chart_primary = []
     s.chart_secondary = []
     s.extra_str_a = DEFAULT_SECMON_URL
-    s.extra_str_b = ""
+    s.extra_str_b = drill_target.clone()
+    s.subview_depth = if drill_target.len() > 0u64 { 1u8 } else { 0u8 }
 
     let raw = read_optional("${s.paths.cache_dir}/secmon/status.json")
     let trimmed = raw.trim_view()
@@ -200,6 +202,13 @@ priv fn load_secmon(mut s: PanelState) needs { std.sys.Fs } {
     let net_on: i64 = 0
     let net_tot: i64 = 0
     let net_rad: i64 = 0
+    let net_mesh_on: i64 = 0
+    let net_mesh_tot: i64 = 0
+    let net_wired_on: i64 = 0
+    let net_wired_tot: i64 = 0
+    let net_wifi_on: i64 = 0
+    let net_wifi_tot: i64 = 0
+    let net_unknown: i64 = 0
     match doc.get("network") {
         .Some(net) => match net.get("summary") {
             .Some(sm) => {
@@ -207,8 +216,33 @@ priv fn load_secmon(mut s: PanelState) needs { std.sys.Fs } {
                 net_on = j_i64(sm, "online")
                 net_tot = j_i64(sm, "total")
                 net_rad = j_i64(sm, "radioCount")
+                net_mesh_on = j_i64(sm, "meshOnline")
+                net_mesh_tot = j_i64(sm, "meshTotal")
+                net_wired_on = j_i64(sm, "wiredOnline")
+                net_wired_tot = j_i64(sm, "wiredTotal")
+                net_wifi_on = j_i64(sm, "wifiOnline")
+                net_wifi_tot = j_i64(sm, "wifiTotal")
+                net_unknown = j_i64(sm, "unknown")
             },
             .None => {},
+        },
+        .None => {},
+    }
+
+    let has_btc = false
+    let btc_wallet = ""
+    let btc_blocks: i64 = 0
+    let btc_headers: i64 = 0
+    let btc_loaded = false
+    let btc_ibd = false
+    match doc.get("bitcoin") {
+        .Some(bt) => {
+            has_btc = true
+            btc_wallet = config.plain_text(j_str(bt, "wallet"), 32u64)
+            btc_blocks = j_i64(bt, "blocks")
+            btc_headers = j_i64(bt, "headers")
+            btc_loaded = j_bool(bt, "loaded")
+            btc_ibd = j_bool(bt, "ibd")
         },
         .None => {},
     }
@@ -247,15 +281,14 @@ priv fn load_secmon(mut s: PanelState) needs { std.sys.Fs } {
                     } else {
                         "clean"
                     }
-                    let target_url = if report_url.len() > 0u64 { "${report_url}#${name}" } else { "" }
                     target_rows.push(new_row(
-                        target_url,
+                        name.clone(),
                         ic,
                         name,
                         btone,
                         meta,
                         bdg,
-                        if target_url.len() > 0u64 { "url" } else { "none" },
+                        "secmon-open-target",
                         RowFlags { active: open_n > 0 && (worst == "critical" || worst == "high"), dim: false },
                     ))
                 }
@@ -302,6 +335,11 @@ priv fn load_secmon(mut s: PanelState) needs { std.sys.Fs } {
     let open_med: Vec<RowItem> = []
     let open_low: Vec<RowItem> = []
     let open_info: Vec<RowItem> = []
+    let drill_crit: Vec<RowItem> = []
+    let drill_high: Vec<RowItem> = []
+    let drill_med: Vec<RowItem> = []
+    let drill_low: Vec<RowItem> = []
+    let drill_info: Vec<RowItem> = []
     let target_open_nonbase = Map.new<str, i64>()
     let target_worst_nonbase = Map.new<str, str>()
     let has_findings_arr = false
@@ -351,7 +389,7 @@ priv fn load_secmon(mut s: PanelState) needs { std.sys.Fs } {
                             key = "${ct}\t${facet}"
                         }
                     }
-                    let meta = if target.len() > 0u64 { target } else { sev }
+                    let meta = if target.len() > 0u64 { target.clone() } else { sev.clone() }
                     let row = new_row(
                         key,
                         ic,
@@ -362,6 +400,16 @@ priv fn load_secmon(mut s: PanelState) needs { std.sys.Fs } {
                         action,
                         RowFlags { active: sev == "critical" || sev == "high" || changed, dim: false },
                     )
+                    if drill_target.len() > 0u64 && target == drill_target {
+                        let drow = row.clone()
+                        drow.meta = if is_base_diff { "baseline" } else { sev.clone() }
+                        let dr = secmon_sev_rank(sev)
+                        if dr == 4 { drill_crit.push(move drow) }
+                        else if dr == 3 { drill_high.push(move drow) }
+                        else if dr == 2 { drill_med.push(move drow) }
+                        else if dr == 1 { drill_low.push(move drow) }
+                        else { drill_info.push(move drow) }
+                    }
                     if changed {
                         changed_rows.push(move row)
                     } else {
@@ -411,7 +459,6 @@ priv fn load_secmon(mut s: PanelState) needs { std.sys.Fs } {
     let hosts_scanned = target_rows.len() + app_rows.len()
     s.accent_hint = if sev_c > 0 { TONE_URGENT } else if warn_c > 0 { TONE_YELLOW } else { TONE_GREEN }
     s.subtitle = ""
-    s.extra_str_b = ""
 
     // 2x4 Cloudflare-style summary grid (Severe/Warn, Low/Attacks, Hosts/Net, Audit/Checked)
     s.kpis.push(new_kpi("Severe", "${sev_c}", if sev_c > 0 { TONE_URGENT } else { TONE_GREEN }))
@@ -449,7 +496,76 @@ priv fn load_secmon(mut s: PanelState) needs { std.sys.Fs } {
 
     let c_hue = if changed_rows.len() > 0u64 { TONE_YELLOW } else { TONE_GREEN }
     s.sections.push(new_section("Changed", "${changed_rows.len()}", c_hue, move changed_rows))
-    s.sections.push(new_section("Fleet Targets", "${target_rows.len()}", TONE_CYAN, move target_rows))
+    if drill_target.len() > 0u64 {
+        let drill_rows: Vec<RowItem> = []
+        drill_rows.push(new_row(
+            "",
+            "󰁍",
+            "Back to Fleet Targets",
+            TONE_MUTED,
+            "",
+            "",
+            "secmon-target-back",
+            RowFlags { active: false, dim: true },
+        ))
+        for i in 0u64..drill_crit.len() { drill_rows.push(drill_crit[i].clone()) }
+        for i in 0u64..drill_high.len() { drill_rows.push(drill_high[i].clone()) }
+        for i in 0u64..drill_med.len() { drill_rows.push(drill_med[i].clone()) }
+        for i in 0u64..drill_low.len() { drill_rows.push(drill_low[i].clone()) }
+        for i in 0u64..drill_info.len() { drill_rows.push(drill_info[i].clone()) }
+        if drill_target == "network" && has_net {
+            drill_rows.push(new_row(
+                "",
+                if net_unknown > 0 { "󰀦" } else { "󰄬" },
+                "${net_on}/${net_tot} online · ${net_rad} radios",
+                if net_unknown > 0 { TONE_YELLOW } else { TONE_GREEN },
+                "${net_wired_on}/${net_wired_tot} wired · ${net_wifi_on}/${net_wifi_tot} wifi",
+                if net_unknown > 0 { "${net_unknown} NEW" } else { "OK" },
+                "none",
+                RowFlags { active: net_unknown > 0, dim: false },
+            ))
+            if net_mesh_tot > 0 {
+                drill_rows.push(new_row(
+                    "",
+                    "󰖩",
+                    "Mesh nodes online",
+                    TONE_CYAN,
+                    "${net_mesh_on}/${net_mesh_tot}",
+                    if net_mesh_on == net_mesh_tot { "OK" } else { "WARN" },
+                    "none",
+                    RowFlags { active: false, dim: false },
+                ))
+            }
+        } else if drill_target == "bitcoin" && has_btc {
+            let sync_ok = btc_loaded && !btc_ibd
+            let w_lbl = if btc_wallet.len() > 0u64 { btc_wallet } else { "bitcoind" }
+            drill_rows.push(new_row(
+                "",
+                if sync_ok { "󰄬" } else { "󰀦" },
+                "${w_lbl} · ${format_commas(btc_blocks)}/${format_commas(btc_headers)} blocks",
+                if sync_ok { TONE_GREEN } else { TONE_YELLOW },
+                if btc_ibd { "syncing" } else { "synced" },
+                if sync_ok { "OK" } else { "SYNC" },
+                "none",
+                RowFlags { active: false, dim: false },
+            ))
+        }
+        if drill_rows.len() == 1u64 {
+            drill_rows.push(new_row(
+                "",
+                "󰄬",
+                "No open findings for ${drill_target}",
+                TONE_GREEN,
+                "",
+                "OK",
+                "none",
+                RowFlags { active: false, dim: true },
+            ))
+        }
+        s.sections.push(new_section("Fleet Targets", "${drill_rows.len()}", TONE_CYAN, move drill_rows))
+    } else {
+        s.sections.push(new_section("Fleet Targets", "${target_rows.len()}", TONE_CYAN, move target_rows))
+    }
     let f_hue = if sev_c > 0 { TONE_URGENT } else if warn_c > 0 { TONE_YELLOW } else { TONE_GREEN }
     let open_sub = if show_all_open {
         "${finding_rows.len()} all"

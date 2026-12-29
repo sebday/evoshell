@@ -112,6 +112,11 @@ priv fn handle_msg(mut s: Model, move msg: Msg) -> tui.Action needs { std.sys.Un
             switch_view_tab(mut s, ViewTab.Queue)
             .Redraw
         },
+        .JumpToNowPlaying => {
+            switch_view_tab(mut s, ViewTab.Queue)
+            follow_now_playing(mut s)
+            .Redraw
+        },
         .ShowPlaylists => {
             switch_view_tab(mut s, ViewTab.Playlists)
             .Redraw
@@ -450,7 +455,20 @@ priv fn warm_visible_art(mut s: Model) needs { std.sys.Fs } {
                 ensure_art(mut s, s.index_rows[idx.to_u64()].thumb.clone(), COVER_ART_PX)
             }
         } else if idx >= 0 && idx.to_u64() < s.tracks.len() {
-            ensure_art(mut s, s.tracks[idx.to_u64()].thumb.clone(), ROW_ART_PX)
+            if !s.compact_rows {
+                match album_run_at(s.tracks, idx) {
+                    .Some(run) => {
+                        if idx == s.scroll || idx == run.start {
+                            ensure_art(mut s, album_run_art_path(s.tracks, run), COVER_ART_PX)
+                        }
+                    },
+                    .None => {
+                        ensure_art(mut s, s.tracks[idx.to_u64()].thumb.clone(), ROW_ART_PX)
+                    },
+                }
+            } else {
+                ensure_art(mut s, s.tracks[idx.to_u64()].thumb.clone(), ROW_ART_PX)
+            }
         }
         continue(i + 1)
     }
@@ -525,7 +543,7 @@ priv fn blocked_by_modal(area: ui.tokens.Area, modal: Option<ui.tokens.Area>) ->
     }
 }
 
-priv fn push_kitty_art(mut s: Model, mut out: str, path: str, area: ui.tokens.Area, placement_id: u32) -> bool {
+priv fn push_kitty_art_crop(mut s: Model, mut out: str, path: str, area: ui.tokens.Area, placement_id: u32, crop_album: bool, crop_from_bottom: bool) -> bool {
     match find_art(s, path) {
         .Some(ix) => {
             if !s.arts[ix].failed && s.arts[ix].id != 0u32 {
@@ -542,13 +560,27 @@ priv fn push_kitty_art(mut s: Model, mut out: str, path: str, area: ui.tokens.Ar
                         }
                     }
                 }
-                out.push(kitty_place_id(img_id, placement_id, area.x, area.y, area.w, area.h))
+                let full_rows = if area.w >= 2u16 { area.w / 2u16 } else { 1u16 }
+                let img_w = s.arts[ix].w
+                let img_h = s.arts[ix].h
+                if crop_album && area.h < full_rows && img_w > 0u32 && img_h > 0u32 {
+                    let sh_raw = (img_h * area.h.to_u32()) / full_rows.to_u32()
+                    let sh = if sh_raw < 1u32 { 1u32 } else if sh_raw > img_h { img_h } else { sh_raw }
+                    let sy = if crop_from_bottom && img_h > sh { img_h - sh } else { 0u32 }
+                    out.push(kitty_place_crop(img_id, placement_id, area.x, area.y, area.w, area.h, sy, img_w, sh))
+                } else {
+                    out.push(kitty_place_id(img_id, placement_id, area.x, area.y, area.w, area.h))
+                }
                 return true
             }
             false
         },
         .None => false,
     }
+}
+
+priv fn push_kitty_art(mut s: Model, mut out: str, path: str, area: ui.tokens.Area, placement_id: u32) -> bool {
+    push_kitty_art_crop(mut s, mut out, path, area, placement_id, false, false)
 }
 
 priv fn art_id_still_live(s: Model, id: u32) -> bool {
@@ -615,14 +647,27 @@ priv fn place_visible_art(mut s: Model, rt: tui.Runtime<Msg>, mut h: terminal.Ho
         }
         let idx = s.scroll + i
         let art_key = if is_idx { "ix_art_${idx}" } else { "tr_art_${idx}" }
+        let grouped = !is_idx && is_grouped_track(s, idx)
+        let crop_from_bottom = false
         let thumb = if is_idx {
             if idx >= 0 && idx.to_u64() < s.index_rows.len() { s.index_rows[idx.to_u64()].thumb.clone() } else { "" }
         } else if idx >= 0 && idx.to_u64() < s.tracks.len() {
-            s.tracks[idx.to_u64()].thumb.clone()
+            if grouped {
+                match album_run_at(s.tracks, idx) {
+                    .Some(run) => {
+                        crop_from_bottom = idx > run.start
+                        album_run_art_path(s.tracks, run)
+                    },
+                    .None => s.tracks[idx.to_u64()].thumb.clone(),
+                }
+            } else {
+                s.tracks[idx.to_u64()].thumb.clone()
+            }
         } else {
             ""
         }
         let is_cur = !is_idx
+            && !grouped
             && idx >= 0
             && idx.to_u64() < s.tracks.len()
             && s.tracks[idx.to_u64()].path.len() > 0u64
@@ -633,7 +678,7 @@ priv fn place_visible_art(mut s: Model, rt: tui.Runtime<Msg>, mut h: terminal.Ho
                 .Some(area) => {
                     if area.h >= 1u16 && area.w >= 2u16 && !blocked_by_modal(area, modal_rect) {
                         let pid = (10u64 + i.to_u64()).to_u32()
-                        if thumb.len() > 0u64 && push_kitty_art(mut s, mut out, thumb, area, pid) {
+                        if thumb.len() > 0u64 && push_kitty_art_crop(mut s, mut out, thumb, area, pid, grouped, crop_from_bottom) {
                             placed_now = true
                         }
                         if is_cur {

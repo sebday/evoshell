@@ -268,4 +268,125 @@ pub layer LiveBarFeed: Feed needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.
         if home.len() == 0u64 || slug.len() == 0u64 { return }
         proc.spawn_detached("${home}/.local/bin/evopanel-tui", ["--launch", "toggle", slug.clone()])
     }
+
+    fn query_audio_sinks() -> Vec<AudioSinkItem> {
+        parse_wpctl_sinks(capture_quick("wpctl", ["status", "-n"], 16384u64, 1500u64))
+    }
+
+    fn toggle_audio_mute() {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home.len() > 0u64 {
+            proc.spawn_detached("${home}/.local/bin/evoctl", ["audio", "toggleMute"])
+            return
+        }
+        proc.spawn_detached("wpctl", ["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+    }
+
+    fn select_audio_sink(id: str) {
+        if id.len() == 0u64 { return }
+        let _ = capture_quick("wpctl", ["set-default", id.clone()], 256u64, 1500u64)
+    }
+
+    fn query_bluetooth() -> (bool, Vec<BtDeviceItem>) {
+        let show = capture_quick("bluetoothctl", ["show"], 4096u64, 1500u64)
+        let devs = capture_quick("bluetoothctl", ["devices", "Paired"], 8192u64, 1500u64)
+        let conn = capture_quick("bluetoothctl", ["devices", "Connected"], 8192u64, 1500u64)
+        parse_bt_status(show, devs, conn)
+    }
+
+    fn run_win_action(kind: str, arg1: str, arg2: str) -> str {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if kind == "wifi-radio" {
+            let has_nm = capture_quick("nmcli", ["-t", "-f", "TYPE", "device"], 4096u64, 1000u64).contains("wifi")
+            if has_nm {
+                let _ = capture_quick("nmcli", ["radio", "wifi", if arg1 == "on" { "on" } else { "off" }], 256u64, 2500u64)
+            } else if arg2.len() > 0u64 {
+                let _ = capture_quick("iwctl", ["device", arg2.clone(), "set-property", "Powered", if arg1 == "on" { "on" } else { "off" }], 256u64, 2500u64)
+            }
+            return ""
+        }
+        if kind == "wifi-scan" {
+            let has_nm = capture_quick("nmcli", ["-t", "-f", "TYPE", "device"], 4096u64, 1000u64).contains("wifi")
+            if has_nm {
+                let _ = capture_quick("nmcli", ["device", "wifi", "rescan"], 256u64, 3000u64)
+            } else if arg1.len() > 0u64 {
+                let _ = capture_quick("iwctl", ["station", arg1.clone(), "scan"], 256u64, 3000u64)
+            }
+            return ""
+        }
+        if kind == "wifi-disconnect" {
+            let has_nm = capture_quick("nmcli", ["-t", "-f", "TYPE", "device"], 4096u64, 1000u64).contains("wifi")
+            if has_nm && arg1.len() > 0u64 {
+                let _ = capture_quick("nmcli", ["device", "disconnect", arg1.clone()], 256u64, 2500u64)
+            } else if arg1.len() > 0u64 {
+                let _ = capture_quick("iwctl", ["station", arg1.clone(), "disconnect"], 256u64, 2500u64)
+            }
+            return ""
+        }
+        if kind == "wifi-connect" {
+            let has_nm = capture_quick("nmcli", ["-t", "-f", "TYPE", "device"], 4096u64, 1000u64).contains("wifi")
+            let (ok, _out, err) = if has_nm {
+                let args: Vec<str> = if arg2.len() > 0u64 {
+                    ["device", "wifi", "connect", arg1.clone(), "password", arg2.clone()]
+                } else {
+                    ["device", "wifi", "connect", arg1.clone()]
+                }
+                try { proc.capture_output("nmcli", args, 1024u64, 12_000_000_000u64)? } catch { std.sys.IoError { .. } => (false, "", "connect failed") }
+            } else {
+                let dev = iwd_wifi_device_from(capture_quick("iwctl", ["device", "list"], 4096u64, 1500u64))
+                if dev.len() == 0u64 {
+                    (false, "", "no wifi device")
+                } else {
+                    let args: Vec<str> = if arg2.len() > 0u64 {
+                        ["--passphrase", arg2.clone(), "station", dev, "connect", arg1.clone()]
+                    } else {
+                        ["station", dev, "connect", arg1.clone()]
+                    }
+                    try { proc.capture_output("iwctl", args, 1024u64, 12_000_000_000u64)? } catch { std.sys.IoError { .. } => (false, "", "connect failed") }
+                }
+            }
+            return if ok { "" } else { config.plain_text(err, 64u64) }
+        }
+        if kind == "bt-power" {
+            let _ = capture_quick("bluetoothctl", ["power", if arg1 == "on" { "on" } else { "off" }], 256u64, 2500u64)
+            return ""
+        }
+        if kind == "bt-device" {
+            let verb = if arg2 == "disconnect" { "disconnect" } else { "connect" }
+            let _ = capture_quick("bluetoothctl", [verb, arg1.clone()], 512u64, 6000u64)
+            return ""
+        }
+        if kind == "bat-profile" {
+            let _ = capture_quick("powerprofilesctl", ["set", arg1.clone()], 256u64, 2000u64)
+            return ""
+        }
+        if kind == "evosync" {
+            let bin = "${home}/.local/bin/evosync"
+            if arg1 == "sync" {
+                proc.spawn_detached(bin, ["sync"])
+            } else if arg1 == "pause" {
+                proc.spawn_detached(bin, ["pause"])
+            } else if arg1 == "resume" {
+                proc.spawn_detached(bin, ["resume"])
+            }
+            return ""
+        }
+        if kind == "start-action" {
+            if arg1 == "files" {
+                proc.spawn_detached("thunar", [])
+            } else if arg1 == "themes" {
+                proc.spawn_detached("${home}/.local/bin/evorun", ["--launch", "open", "--view", "themes"])
+            } else if arg1 == "wallpapers" {
+                proc.spawn_detached("${home}/.local/bin/evorun", ["--launch", "open", "--view", "wallpapers"])
+            } else if arg1 == "lock" {
+                proc.spawn_detached("${home}/.local/bin/evo", ["system", "lock"])
+            } else if arg1 == "reboot" {
+                proc.spawn_detached("systemctl", ["reboot"])
+            } else if arg1 == "poweroff" {
+                proc.spawn_detached("systemctl", ["poweroff"])
+            }
+            return ""
+        }
+        ""
+    }
 }

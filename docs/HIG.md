@@ -94,7 +94,7 @@ Never hardcode RGB or hex color literals in UI views. Map semantic roles through
 ### Lists & Rows
 - Keep resting rows borderless and transparent (no solid colored background slabs on status/queue cards). Apply hover/selection tint only via `selectable_row_style` or subtle TUI focus highlight.
 - Reserve leading `▸` strictly for active cursor selection or expandable tree nodes — never as an idle decoration on inactive rows.
-- In double-width `evoplayer` track rows, stack the release year below the duration in a fainter tone (`pal.faint`) than the duration (`pal.muted`).
+- In `evoplayer` track lists, place the release year before the duration on the top row in a fainter tone (`pal.faint`), hoist multi-track albums (`>= 2` tracks) to the top of Queue, Playlist, and Genre views ahead of standalone singles, and group each album under a single album header (`Album · [Artist] · Label · Year` + track count) with one 2× cover art box (`8×4` vs normal `4×2`) in the left gutter and compact 1-row tracks beside it.
 - Where a directory/folder row supports a direct secondary action (e.g. playing an entire show/season folder in `Watch`), render a compact sibling icon button (`󰐊`) on the trailing edge rather than hiding it behind a right-click gesture.
 
 ### Multi-Line Progress Cards (Torrents, Sync Transfers)
