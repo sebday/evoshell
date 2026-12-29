@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# Scoped root-owned helper for passwordless deploys from seb -> elena on laptop.
+# Install on laptop as root:root 0755 at /usr/local/sbin/evolaptop-deploy-elena
+# Sudoers (/etc/sudoers.d/evolaptop-elena, mode 0440):
+#   seb ALL=(elena) NOPASSWD: /usr/local/sbin/evolaptop-deploy-elena
+# Never grants root; only executes as unprivileged user `elena` on a validated
+# `/tmp/evolaptop-stage.<pid>` directory owned by `seb`.
+set -euo pipefail
+
+if [[ "$(id -un)" != "elena" ]]; then
+  echo "evolaptop-deploy-elena: must run as user elena" >&2
+  exit 1
+fi
+
+if [[ "$#" -eq 1 && "$1" == "--check" ]]; then
+  exit 0
+fi
+
+if [[ "$#" -ne 1 ]]; then
+  echo "usage: evolaptop-deploy-elena <stage-dir>" >&2
+  exit 2
+fi
+
+stage="$1"
+if [[ ! "$stage" =~ ^/tmp/evolaptop-stage\.[0-9]+$ ]]; then
+  echo "evolaptop-deploy-elena: invalid stage path" >&2
+  exit 1
+fi
+if [[ ! -d "$stage" || -L "$stage" ]]; then
+  echo "evolaptop-deploy-elena: missing or symlinked stage dir" >&2
+  exit 1
+fi
+owner="$(stat -c '%U' "$stage" 2>/dev/null || true)"
+if [[ "$owner" != "seb" ]]; then
+  echo "evolaptop-deploy-elena: stage dir must be owned by seb (got ${owner:-unknown})" >&2
+  exit 1
+fi
+
+uhome="/home/elena"
+uid="$(id -u)"
+export HOME="$uhome"
+evoshell_dst="${uhome}/Projects/evoshell"
+
+mkdir -p "${evoshell_dst}"
+
+if [[ -d "${evoshell_dst}/.build" ]]; then
+  rm -rf "${evoshell_dst}/.build.prev"
+  cp -a "${evoshell_dst}/.build" "${evoshell_dst}/.build.prev"
+fi
+
+rsync -a --delete "${stage}/evoshell/.build/" "${evoshell_dst}/.build/"
+rsync -a --delete --exclude='vendor/' --exclude='themes/current' --exclude='themes/.build-cache/' --exclude='themes/.live/' "${stage}/evoshell/evoshell/" "${evoshell_dst}/evoshell/"
+rsync -a --delete "${stage}/evoshell/scripts/" "${evoshell_dst}/scripts/"
+
+if [[ ! -d "${evoshell_dst}/evoshell/themes/current" && -d "${uhome}/.themes/current" ]]; then
+  cp -aL "${uhome}/.themes/current" "${evoshell_dst}/evoshell/themes/current"
+fi
+
+if [[ -d "${stage}/evoshell/.config" ]]; then
+  mkdir -p "${evoshell_dst}/.config"
+  rsync -a --delete --exclude='bash/local' "${stage}/evoshell/.config/" "${evoshell_dst}/.config/"
+fi
+if [[ -f "${stage}/evoshell/.bashrc" ]]; then
+  cp -a "${stage}/evoshell/.bashrc" "${evoshell_dst}/.bashrc"
+fi
+if [[ -d "${stage}/evoshell/hosts/laptop" ]]; then
+  mkdir -p "${evoshell_dst}/hosts"
+  rsync -a --delete "${stage}/evoshell/hosts/laptop/" "${evoshell_dst}/hosts/laptop/"
+fi
+
+for comp in evosync evoplayer evosnap evotorrent; do
+  if [[ -d "${stage}/companions/${comp}" ]]; then
+    mkdir -p "${uhome}/Projects/${comp}"
+    rsync -a "${stage}/companions/${comp}/" "${uhome}/Projects/${comp}/"
+  fi
+done
+
+preserved_files=()
+for rel_keep in .config/gtk-3.0/bookmarks .config/user-dirs.dirs; do
+  kp="${uhome}/${rel_keep}"
+  if [[ -f "$kp" && ! -L "$kp" ]]; then
+    cp -a "$kp" "${kp}.evolaptop-keep"
+    preserved_files+=("$kp")
+  fi
+done
+
+if [[ -x "${evoshell_dst}/scripts/link-dotfiles" ]]; then
+  bash "${evoshell_dst}/scripts/link-dotfiles" || true
+fi
+for kp in "${preserved_files[@]}"; do
+  if [[ -f "${kp}.evolaptop-keep" ]]; then
+    rm -f "$kp" "${kp}.pre-link"
+    mv -f "${kp}.evolaptop-keep" "$kp"
+  fi
+done
+
+if [[ -x "${evoshell_dst}/scripts/apply-host" && -d "${evoshell_dst}/hosts/laptop/elena" ]]; then
+  (cd "$uhome" && bash "${evoshell_dst}/scripts/apply-host" --force laptop elena)
+fi
+
+has_bus=0
+if [[ -S "/run/user/${uid}/bus" ]]; then
+  has_bus=1
+  sysu() {
+    HOME="$uhome" XDG_RUNTIME_DIR="/run/user/${uid}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${uid}/bus" systemctl --user "$@"
+  }
+  if sysu cat evoshell.service 2>/dev/null | grep -qiE 'quickshell|evo system start'; then
+    echo "  stopping legacy quickshell evoshell.service for elena"
+    sysu stop evoshell.service >/dev/null 2>&1 || true
+  fi
+  pkill -u elena -x quickshell >/dev/null 2>&1 || true
+  pkill -u elena -f 'hyprdots/evoshell/modules/lock/bin/sleep-lock' >/dev/null 2>&1 || true
+fi
+
+HOME="$uhome" bash "${evoshell_dst}/scripts/link-runtime"
+
+mkdir -p "${uhome}/.local/bin" "${uhome}/.local/lib/evoplayer" "${uhome}/.config/systemd/user/evosync.service.d"
+if [[ -x "${uhome}/Projects/evosync/bin/evosync" ]]; then
+  ln -sfn "${uhome}/Projects/evosync/bin/evosync" "${uhome}/.local/bin/evosync"
+  if [[ -f "${uhome}/Projects/evosync/share/evosync.service" ]]; then
+    ln -sfn "${uhome}/Projects/evosync/share/evosync.service" "${uhome}/.config/systemd/user/evosync.service"
+    cat >"${uhome}/.config/systemd/user/evosync.service.d/override.conf" <<UNITEOF
+[Service]
+ExecStart=
+ExecStart=${uhome}/Projects/evosync/bin/evosync daemon
+UNITEOF
+  fi
+fi
+if [[ -x "${uhome}/Projects/evoplayer/.build/evoplayer" ]]; then
+  ln -sfn "${uhome}/Projects/evoplayer/.build/evoplayer" "${uhome}/.local/lib/evoplayer/evoplayer"
+  ln -sfn "${uhome}/.local/lib/evoplayer/evoplayer" "${uhome}/.local/bin/evoplayer"
+  if [[ -x "${uhome}/Projects/evoplayer/.build/evoplayer-mpris" ]]; then
+    ln -sfn "${uhome}/Projects/evoplayer/.build/evoplayer-mpris" "${uhome}/.local/lib/evoplayer/evoplayer-mpris"
+  fi
+fi
+if [[ -x "${uhome}/Projects/evosnap/.build/evosnap" ]]; then
+  ln -sfn "${uhome}/Projects/evosnap/.build/evosnap" "${uhome}/.local/bin/evosnap"
+fi
+if [[ -x "${uhome}/Projects/evotorrent/.build/evotorrent" ]]; then
+  ln -sfn "${uhome}/Projects/evotorrent/.build/evotorrent" "${uhome}/.local/bin/evotorrent"
+  if [[ -f "${uhome}/Projects/evotorrent/deploy/evotorrent-magnet.desktop" ]]; then
+    install -Dm644 "${uhome}/Projects/evotorrent/deploy/evotorrent-magnet.desktop" \
+      "${uhome}/.local/share/applications/evotorrent-magnet.desktop"
+  fi
+fi
+if [[ -x "${uhome}/.local/bin/evotheme" ]]; then
+  HOME="$uhome" "${uhome}/.local/bin/evotheme" refresh >/dev/null 2>&1 || true
+fi
+
+if (( has_bus == 1 )); then
+  sysu daemon-reload || true
+  for legacy in quickshell.service hyprdots-shell.service qs.service evo-overlays.service evooverlays.service darkhttpd.service; do
+    sysu stop "$legacy" >/dev/null 2>&1 || true
+    sysu disable --now "$legacy" >/dev/null 2>&1 || true
+  done
+  while IFS= read -r qs_unit; do
+    [[ -n "$qs_unit" ]] || continue
+    sysu disable --now "$qs_unit" >/dev/null 2>&1 || true
+  done < <(sysu list-unit-files '*quickshell*' --no-legend 2>/dev/null | awk '{print $1}' || true)
+
+  rm -f "${uhome}/.config/systemd/user/default.target.wants/evoshell.service" \
+        "${uhome}/.config/systemd/user/default.target.wants/evobar.service" \
+        "${uhome}/.config/systemd/user/default.target.wants/evodesk.service" \
+        "${uhome}/.config/systemd/user/default.target.wants/evotheme.service"
+  sysu daemon-reload || true
+  sysu enable evoshell.service evobar.service evodesk.service evotheme.service >/dev/null 2>&1 || true
+  if sysu show-environment 2>/dev/null | grep -q '^WAYLAND_DISPLAY='; then
+    sysu restart evoshell.service evobar.service evodesk.service evotheme.service || true
+  else
+    sysu stop evobar.service evodesk.service >/dev/null 2>&1 || true
+    sysu restart evotheme.service >/dev/null 2>&1 || true
+    echo "  (no WAYLAND_DISPLAY in systemd --user env for elena; Blood services enabled for next graphical login)"
+  fi
+  if [[ -e "${uhome}/.config/systemd/user/evosync.service" && -d "${uhome}/.config/evosync" ]]; then
+    sysu disable --now cloudsync.service >/dev/null 2>&1 || true
+    sysu enable evosync.service >/dev/null 2>&1 || true
+    sysu restart evosync.service >/dev/null 2>&1 || true
+  fi
+  if sysu is-active --quiet evotorrent.service 2>/dev/null; then
+    sysu restart evotorrent.service || true
+  fi
+else
+  echo "  (no active user systemd bus for elena; services will start on next login)"
+fi
+
+if [[ -d "/run/user/${uid}/hypr" ]]; then
+  sig="$(for d in "/run/user/${uid}/hypr"/*; do [[ -S "${d}/.socket.sock" ]] && { basename "$d"; break; }; done 2>/dev/null || true)"
+  if [[ -n "$sig" ]] && command -v hyprctl >/dev/null 2>&1; then
+    echo "  reloading Hyprland for elena (${sig})"
+    HOME="$uhome" XDG_RUNTIME_DIR="/run/user/${uid}" HYPRLAND_INSTANCE_SIGNATURE="$sig" hyprctl reload >/dev/null 2>&1 || true
+  fi
+fi

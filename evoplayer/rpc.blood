@@ -153,20 +153,75 @@ priv fn parse_peaks_array(data: std.json.Value, key: str) -> Vec<i64> {
     out
 }
 
-/// Fetches canonical waveform peaks from the `evoplayer` daemon (`library.waveform.get`,
-/// warming via `library.warm.waveform` on cache miss) whenever the active track changes.
-pub fn sync_track_waveform(mut s: Model) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn close_wave_warm(mut s: Model) needs { std.sys.Net } {
+    if s.wave_warm_fd >= 0 {
+        std.sys.Net.close_quiet(std.os.from_raw(s.wave_warm_fd))
+        s.wave_warm_fd = -1
+    }
+    s.wave_warm_path = ""
+}
+
+priv fn start_wave_warm_async(mut s: Model) needs { std.sys.Unix, std.sys.Net } {
+    if s.path.len() == 0u64 || s.socket.len() == 0u64 {
+        return
+    }
+    if s.wave_warm_fd >= 0 && s.wave_warm_path == s.path {
+        return
+    }
+    close_wave_warm(mut s)
+    let opened: Option<std.os.Fd> = try {
+        .Some(std.sys.Unix.connect(s.socket)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(conn) = opened else {
+        return
+    }
+    let ok_nb = try {
+        std.sys.Net.set_nonblocking(conn, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok_nb {
+        std.sys.Net.close_quiet(move conn)
+        return
+    }
+    let wp = std.json.object()
+    wp.push("path", std.json.Value.Str(s.path.clone()))
+    let line = ipc.encode_request(1, "library.warm.waveform", wp.finish())
+    let tx = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    tx.push_str(line)
+    tx.push_byte('\n')
+    let at: u64 = 0u64
+    let ok_send = loop {
+        if at >= tx.len() {
+            break true
+        }
+        let sent: i64 = try {
+            let n = std.sys.Net.send_from(conn, tx, at)?
+            if n == 0u64 { -1 } else { n.to_i64() }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind.is_interrupted() { 0 } else { -1 }
+            },
+        }
+        if sent < 0 {
+            break false
+        }
+        at += sent.to_u64()
+    }
+    if !ok_send {
+        std.sys.Net.close_quiet(move conn)
+        return
+    }
+    s.wave_warm_fd = std.os.into_raw(move conn)
+    s.wave_warm_path = s.path.clone()
+}
+
+priv fn fetch_cached_waveform(mut s: Model) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if s.path.len() == 0u64 {
-        s.wave = []
-        s.wave_loaded_path = ""
-        return
-    }
-    if s.path == s.wave_loaded_path {
-        return
-    }
-    s.wave_loaded_path = s.path.clone()
-    if s.wave.len() > 0u64 {
-        return
+        return false
     }
     let p = std.json.object()
     p.push("path", std.json.Value.Str(s.path.clone()))
@@ -178,36 +233,101 @@ pub fn sync_track_waveform(mut s: Model) needs { std.sys.Fs, std.sys.Unix, std.s
         let peaks = parse_peaks_array(r.data, "peaks")
         if peaks.len() > 0u64 {
             s.wave = peaks
-            return
+            return true
         }
     }
-    // Cold track: ask daemon to warm/generate waveform, then load peaks.
-    let wp = std.json.object()
-    wp.push("path", std.json.Value.Str(s.path.clone()))
-    let wr = call_daemon(s.socket, "library.warm.waveform", wp.finish())
-    if wr.ok {
-        let wf = json_str(wr.data, "waveform")
-        if wf.len() > 0u64 {
-            s.wave_path = wf
-            let from_file = load_wave(s.wave_path)
-            if from_file.len() > 0u64 {
-                s.wave = from_file
-                return
-            }
+    false
+}
+
+/// Non-blocking poll of any in-flight background `library.warm.waveform` request.
+/// Returns `true` when freshly warmed waveform peaks were loaded and the UI should redraw.
+pub fn poll_wave_warm(mut s: Model) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if s.wave_warm_fd < 0 {
+        return false
+    }
+    if s.wave_warm_path != s.path {
+        close_wave_warm(mut s)
+        return false
+    }
+    let conn = std.os.from_raw(s.wave_warm_fd)
+    let tmp = std.bytes.Bytes.with_capacity(512u64)
+    let done = false
+    loop {
+        let step: i64 = try {
+            let n = std.sys.Net.recv_upto(conn, mut tmp, 512u64)?
+            if n == 0u64 { -2 } else { n.to_i64() }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind.is_interrupted() {
+                    0
+                } else {
+                    match kind {
+                        std.sys.IoKind.WouldBlock => -1,
+                        _ => -2,
+                    }
+                }
+            },
         }
-        let p2 = std.json.object()
-        p2.push("path", std.json.Value.Str(s.path.clone()))
-        if s.wave_path.len() > 0u64 {
-            p2.push("waveform", std.json.Value.Str(s.wave_path.clone()))
+        if step == 0 {
+            continue
         }
-        let r2 = call_daemon(s.socket, "library.waveform.get", p2.finish())
-        if r2.ok {
-            let peaks2 = parse_peaks_array(r2.data, "peaks")
-            if peaks2.len() > 0u64 {
-                s.wave = peaks2
+        if step == -1 {
+            break
+        }
+        if step == -2 {
+            done = true
+            break
+        }
+        let saw_nl = for bi in 0u64..tmp.len() {
+            if tmp.byte(bi) == 10u8 {
+                break true
             }
+        } else {
+            false
+        }
+        if saw_nl {
+            done = true
+            break
         }
     }
+    if !done {
+        s.wave_warm_fd = std.os.into_raw(move conn)
+        return false
+    }
+    std.sys.Net.close_quiet(move conn)
+    s.wave_warm_fd = -1
+    let warmed_path = s.wave_warm_path.clone()
+    s.wave_warm_path = ""
+    if warmed_path == s.path && s.wave.len() == 0u64 {
+        return fetch_cached_waveform(mut s)
+    }
+    false
+}
+
+/// Fetches canonical waveform peaks from the `evoplayer` daemon (`library.waveform.get`).
+/// On cache miss, starts `library.warm.waveform` asynchronously on a non-blocking socket so
+/// skipping to cold/long tracks never stalls track switches or UI rendering.
+pub fn sync_track_waveform(mut s: Model) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if s.path.len() == 0u64 {
+        s.wave = []
+        s.wave_loaded_path = ""
+        close_wave_warm(mut s)
+        return
+    }
+    if s.path == s.wave_loaded_path {
+        return
+    }
+    s.wave_loaded_path = s.path.clone()
+    if s.wave.len() > 0u64 {
+        close_wave_warm(mut s)
+        return
+    }
+    if fetch_cached_waveform(mut s) {
+        close_wave_warm(mut s)
+        return
+    }
+    // Cold track: warm asynchronously without blocking track switch or rendering.
+    start_wave_warm_async(mut s)
 }
 
 @budget(max_heap_allocs: 0)
@@ -560,11 +680,29 @@ pub fn paths_value(paths: Vec<str>) -> std.json.Value {
     std.json.Value.List { items: items.items }
 }
 
+priv fn view_queue_sig(s: Model) -> str {
+    let tab = match s.view {
+        .Queue => "q",
+        .Playlists => "p",
+        .Genres => "g",
+        .Mixes => "m",
+        .Settings => "s",
+    }
+    let kind = match s.open_kind {
+        .None => "0",
+        .Playlist => "p",
+        .Genre => "g",
+    }
+    "${tab}:${kind}:${s.open_name}:${s.query.trim()}:${s.tracks.len()}"
+}
+
 pub fn play_path(mut s: Model, path: str) -> ipc.Response needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if path.len() == 0u64 {
         return ipc.Response { id: 0, ok: false, code: "invalid", error: "empty track path", data: std.json.Value.Null }
     }
-    if s.view == ViewTab.Queue && !is_search_active(s) && s.open_name.len() == 0u64 {
+    let sig = view_queue_sig(s)
+    let on_queue = s.view == ViewTab.Queue && !is_search_active(s) && s.open_name.len() == 0u64
+    if on_queue || (s.queued_view_sig.len() > 0u64 && s.queued_view_sig == sig) {
         let params = std.json.object()
         params.push("path", std.json.Value.Str(path.clone()))
         let played = call_daemon(s.socket, "queue.play", params.finish())
@@ -591,6 +729,7 @@ pub fn play_path(mut s: Model, path: str) -> ipc.Response needs { std.sys.Unix, 
         s.error = resp.error.clone()
     } else {
         s.error = ""
+        s.queued_view_sig = sig
     }
     resp
 }

@@ -61,12 +61,16 @@ evo system restart
 
 ## Privilege Escalation
 
-Never run `sudo` without a TTY. Use the `evodesk` polkit prompt (`evo-polkit-bridge`), one `pkexec` at a time:
-
+Never run `sudo` without a TTY.
+- **Local (`shed`)**: use the `evodesk` polkit prompt (`evo-polkit-bridge`), one `pkexec` at a time:
 ```bash
 cmd=(/usr/bin/true)
 evo ipc evo.sys.polkit expect "${cmd[*]}" "Reason shown in prompt"
 pkexec --disable-internal-agent "${cmd[@]}"
+```
+- **Remote (`laptop`, `pie`, `zotac`)**: use `evoshell/bin/evo-remote-sudo`, which opens the native `evopanel` `Authenticate` popup on `shed` (showing host, reason, and command) and pipes the password straight to remote `sudo -S` over SSH without exposing it:
+```bash
+evoshell/bin/evo-remote-sudo laptop "Reason shown in prompt" -- bash /tmp/script.sh
 ```
 
 ## Companion Repos (all branch `blood`)

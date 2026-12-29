@@ -2,55 +2,6 @@ namespace bar
 
 // ---- Window-Mode Simplified GUI Popout Host Helpers, Parsers & Input ----
 
-pub fn parse_wpctl_sinks(raw: str) -> Vec<AudioSinkItem> {
-    let out: Vec<AudioSinkItem> = []
-    let in_audio = false
-    let in_sinks = false
-    for line_v in raw.lines() {
-        let t = line_v.trim_view()
-        if t == "Audio" {
-            in_audio = true
-            in_sinks = false
-            continue
-        }
-        if t == "Video" || t == "Settings" {
-            in_audio = false
-            in_sinks = false
-            continue
-        }
-        if !in_audio { continue }
-        if t.contains("Sinks:") {
-            in_sinks = true
-            continue
-        }
-        if in_sinks && (t.contains("Sources:") || t.contains("Filters:") || t.contains("Streams:") || t.len() <= 2u64) {
-            in_sinks = false
-            continue
-        }
-        if !in_sinks { continue }
-        let is_def = t.contains("*")
-        let i: u64 = 0u64
-        while i < t.len() && !(t.byte(i) >= 48u8 && t.byte(i) <= 57u8) {
-            i += 1u64
-        }
-        let id_start = i
-        while i < t.len() && t.byte(i) >= 48u8 && t.byte(i) <= 57u8 {
-            i += 1u64
-        }
-        if i <= id_start || i >= t.len() || t.byte(i) != 46u8 { continue }
-        let id_s: view str = t[id_start..i]
-        let rest: view str = t[(i + 1u64)..t.len()]
-        let rtrim = rest.trim_view()
-        let end_idx = try { rtrim.find("[vol:")? } catch { std.NotFound { .. } => rtrim.len() }
-        let name_v: view str = rtrim[0u64..end_idx]
-        let name = config.plain_text(name_v.trim_view().to_owned(), 44u64)
-        if name.len() > 0u64 && out.len() < 6u64 {
-            out.push(AudioSinkItem { id: id_s.to_owned(), name, is_default: is_def })
-        }
-    }
-    out
-}
-
 pub fn parse_bt_status(show_raw: str, devs_raw: str, conn_raw: str) -> (bool, Vec<BtDeviceItem>) {
     let powered = show_raw.contains("Powered: yes")
     let conn_macs: Set<str> = Set.new<str>()
@@ -148,27 +99,6 @@ pub fn start_grid_pins(s: State) -> Vec<TaskbarPin> {
             })
         }
     }
-    // Fill up to 12 tiles with top desktop apps if fewer than 12 pins exist
-    for ai in 0u64..s.taskbar_apps.len() {
-        if out.len() >= 12u64 { break }
-        let a = s.taskbar_apps[ai]
-        let k = ascii_lower_str(strip_desktop_ext(a.id))
-        if k.len() == 0u64 || !seen.insert(k) { continue }
-        let ip = if a.icon_path.len() > 0u64 {
-            a.icon_path.clone()
-        } else {
-            find_icon_for_class_cached(a.id, s.taskbar_icon_map, s.taskbar_apps)
-        }
-        out.push(TaskbarPin {
-            id: a.id.clone(),
-            name: a.name.clone(),
-            app_class: if a.wm_class.len() > 0u64 { a.wm_class.clone() } else { a.id.clone() },
-            exec_cmd: a.exec_cmd.clone(),
-            icon_name: a.icon.clone(),
-            icon_path: ip,
-            terminal: a.terminal,
-        })
-    }
     out
 }
 
@@ -219,7 +149,7 @@ priv fn push_codepoint_str(mut out: str, cp: i32) {
 priv fn open_win_dismiss_scrim(mw: f32, mh: f32, pos: str, bar_h: f32, out_idx: Option<u32>) -> ui.Window needs { ui.WindowHost, ui.WaylandHost } {
     let sh = if mh > bar_h { mh - bar_h } else { mh }
     let opts = ui.WaylandOptions {
-        layer: .Some(.Overlay),
+        layer: .Some(.Top),
         top: .Some(if pos == "top" { bar_h.to_i32() } else { 0 }),
         bottom: .Some(if pos == "top" { 0 } else { bar_h.to_i32() }),
         left: .Some(0),
@@ -305,6 +235,20 @@ priv fn pump_win_popout(
         if ev.kind == ui.engine.EV_QUIT {
             apply_msg(mut s, Msg.DismissWinPopout)
             return
+        }
+        if ev.kind == ui.engine.EV_SCROLL && s.ctrl.active_popout == .Audio {
+            match ev.input(0.0, 0.0) {
+                .Some(ui.Input.Wheel { dy, .. }) => {
+                    if dy < 0.0 {
+                        s.pending_msgs.push(Msg.AudioStep { delta: 5 })
+                        continue
+                    } else if dy > 0.0 {
+                        s.pending_msgs.push(Msg.AudioStep { delta: -5 })
+                        continue
+                    }
+                },
+                _ => {},
+            }
         }
         if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_COMMIT || ev.kind == ui.engine.EV_TEXT {
             match win.event_input(ev, 0.0, 0.0) {
@@ -405,69 +349,6 @@ priv fn pump_win_popout(
     }
 }
 
-priv fn linear_to_srgb_f32(v: f32) -> f32 {
-    let x = if v <= 0.0 { 0.0 } else if v >= 1.0 { 1.0 } else { v }
-    let s = if x <= 0.0031308 {
-        x * 12.92
-    } else {
-        1.055 * std.f64.pow(x.to_f64(), 1.0 / 2.4).to_f32() - 0.055
-    }
-    if s < 0.0 { 0.0 } else if s > 1.0 { 255.0 } else { s * 255.0 }
-}
-
-priv fn clamp_u8_f32(v: f32) -> u8 {
-    let iv = (v + 0.5).to_i64()
-    if iv < 0 { 0u8 } else if iv > 255 { 255u8 } else { iv.to_u8() }
-}
-
-/// Applies a crisp duotone theme tint onto an RGBA icon bitmap using the active palette.
-pub fn tint_icon_rgba(mut px: Vec<u8>, p: theme.Palette) {
-    let is_light = theme.color_luma(p.bg) >= 0.45
-    let sh_c = if is_light {
-        ui.Color.mix_srgb(p.fg, p.accent, 0.45)
-    } else {
-        ui.Color.mix_srgb(p.bg, p.accent, 0.42)
-    }
-    let md_c = p.accent
-    let hi_c = if is_light {
-        ui.Color.mix_srgb(p.accent, p.bg, 0.55)
-    } else {
-        ui.Color.mix_srgb(p.accent, p.fg, 0.65)
-    }
-    let sr = linear_to_srgb_f32(sh_c.r)
-    let sg = linear_to_srgb_f32(sh_c.g)
-    let sb = linear_to_srgb_f32(sh_c.b)
-    let mr = linear_to_srgb_f32(md_c.r)
-    let mg = linear_to_srgb_f32(md_c.g)
-    let mb = linear_to_srgb_f32(md_c.b)
-    let hr = linear_to_srgb_f32(hi_c.r)
-    let hg = linear_to_srgb_f32(hi_c.g)
-    let hb = linear_to_srgb_f32(hi_c.b)
-
-    let i: u64 = 0u64
-    let n = px.len()
-    while i + 3u64 < n {
-        if px[i + 3u64] > 0u8 {
-            let r = px[i].to_f32()
-            let g = px[i + 1u64].to_f32()
-            let b = px[i + 2u64].to_f32()
-            let lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
-            if lum < 0.55 {
-                let t = lum / 0.55
-                px[i] = clamp_u8_f32(sr + (mr - sr) * t)
-                px[i + 1u64] = clamp_u8_f32(sg + (mg - sg) * t)
-                px[i + 2u64] = clamp_u8_f32(sb + (mb - sb) * t)
-            } else {
-                let t = (lum - 0.55) / 0.45
-                px[i] = clamp_u8_f32(mr + (hr - mr) * t)
-                px[i + 1u64] = clamp_u8_f32(mg + (hg - mg) * t)
-                px[i + 2u64] = clamp_u8_f32(mb + (hb - mb) * t)
-            }
-        }
-        i += 4u64
-    }
-}
-
 priv fn sync_popout_textures(mut win: ui.Window, mut s: State) needs { ui.WindowHost, Feed } {
     if !win.is_open() || !s.pop_tex_dirty || s.ctrl.active_popout != .Start { return }
     let want: Vec<str> = []
@@ -491,9 +372,7 @@ priv fn sync_popout_textures(mut win: ui.Window, mut s: State) needs { ui.Window
             let ok = match Feed.read_bytes_optional(ap) {
                 .Some(raw) => match decode_icon_rgba(raw.view_of(), 44u32) {
                     .Some(px) => {
-                        let tinted = move px
-                        tint_icon_rgba(mut tinted, s.pal)
-                        let tid = win.upload_image(tinted.view_of(), 44u64, 44u64)
+                        let tid = win.upload_image(px.view_of(), 44u64, 44u64)
                         s.pop_tex_map.insert(ap.clone(), tid)
                         uploaded += 1u64
                         changed = true

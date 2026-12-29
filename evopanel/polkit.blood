@@ -94,7 +94,7 @@ priv fn pop_secret_char(mut buf: std.bytes.Bytes) {
 }
 
 priv fn push_secret_char(mut buf: std.bytes.Bytes, code: u32) -> bool {
-    if code < 32u32 || code == 127u32 || buf.len() >= 700u64 { return false }
+    if !is_text_input_code(code) || buf.len() >= 700u64 { return false }
     match std.text.Char.check(code) {
         .Some(ch) => {
             let s = ""
@@ -107,8 +107,7 @@ priv fn push_secret_char(mut buf: std.bytes.Bytes, code: u32) -> bool {
     }
 }
 
-priv fn send_polkit_reply_raw(payload: [u8]) needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
-    let sock = config.polkit_reply_sock_path()
+priv fn send_polkit_reply_raw(sock: str, payload: [u8]) needs { std.sys.Unix, std.sys.Net } {
     if sock.len() == 0u64 { return }
     let fd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Unix.connect(sock)?) } catch { std.sys.IoError { .. } => .None }
     match move fd_opt {
@@ -120,14 +119,14 @@ priv fn send_polkit_reply_raw(payload: [u8]) needs { std.sys.Env, std.sys.Unix, 
     }
 }
 
-priv fn send_polkit_cancel(cookie: str) needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
+priv fn send_polkit_cancel(sock: str, cookie: str) needs { std.sys.Unix, std.sys.Net } {
     if cookie.len() == 0u64 { return }
     let msg = "CANCEL\t${cookie}\n"
     let b: [u8] = msg
-    send_polkit_reply_raw(b)
+    send_polkit_reply_raw(sock, b)
 }
 
-priv fn send_polkit_password(cookie: str, mut secret: std.bytes.Bytes) needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
+priv fn send_polkit_password(sock: str, cookie: str, mut secret: std.bytes.Bytes) needs { std.sys.Unix, std.sys.Net } {
     if cookie.len() == 0u64 {
         wipe_secret_buf(mut secret)
         return
@@ -138,12 +137,12 @@ priv fn send_polkit_password(cookie: str, mut secret: std.bytes.Bytes) needs { s
     reply.push_str("\t")
     reply.push_bytes(secret.view_of())
     reply.push_byte(10u8)
-    send_polkit_reply_raw(reply.view_of())
+    send_polkit_reply_raw(sock, reply.view_of())
     wipe_secret_buf(mut reply)
     wipe_secret_buf(mut secret)
 }
 
-pub fn run_polkit_tui() -> u8 needs {
+pub fn run_polkit_tui(prompt_override: str, sock_override: str) -> u8 needs {
     std.sys.Fs,
     std.sys.Env,
     std.sys.Unix,
@@ -156,7 +155,8 @@ pub fn run_polkit_tui() -> u8 needs {
     sys.Host,
 } {
     std.sys.Process.ignore_sigpipe()
-    let prompt_path = config.polkit_prompt_path()
+    let prompt_path = if prompt_override.len() > 0u64 { prompt_override } else { config.polkit_prompt_path() }
+    let sock_path = if sock_override.len() > 0u64 { sock_override } else { config.polkit_reply_sock_path() }
     let init_opt = read_polkit_prompt(prompt_path)
     let .Some(init_p) = init_opt else {
         return 0u8
@@ -172,7 +172,7 @@ pub fn run_polkit_tui() -> u8 needs {
     }
     let host = tui.open_host(run_cfg)
     if !host.is_tty() {
-        send_polkit_cancel(init_p.cookie)
+        send_polkit_cancel(sock_path, init_p.cookie)
         let _ = host.close()
         return 1u8
     }
@@ -181,9 +181,9 @@ pub fn run_polkit_tui() -> u8 needs {
     let pal = evotui.load_live_palette_dirs(paths.theme_dir, paths.state_dir)
     let wch = terminal.WakeChannel.open()
     let dir_watch = sys.DirWatcher.open()
-    let rt_dir = config.runtime_evoshell_dir()
-    if rt_dir.len() > 0u64 {
-        let _ = dir_watch.watch_dir(rt_dir)
+    let watch_dir = try { std.path.parent(prompt_path)? } catch { std.NotFound { .. } => config.runtime_evoshell_dir() }
+    if watch_dir.len() > 0u64 {
+        let _ = dir_watch.watch_dir(watch_dir)
     }
 
     let ws = host.size()
@@ -312,7 +312,7 @@ pub fn run_polkit_tui() -> u8 needs {
                             if secret.len() > 0u64 {
                                 vs.submitting = true
                                 vs.error = ""
-                                send_polkit_password(cookie, mut secret)
+                                send_polkit_password(sock_path, cookie, mut secret)
                                 rt.mark_dirty()
                             }
                         } else if code == terminal.KEY_BACKSPACE && !vs.submitting {
@@ -342,7 +342,7 @@ pub fn run_polkit_tui() -> u8 needs {
                                         if !vs.submitting && secret.len() > 0u64 {
                                             vs.submitting = true
                                             vs.error = ""
-                                            send_polkit_password(cookie, mut secret)
+                                            send_polkit_password(sock_path, cookie, mut secret)
                                             rt.mark_dirty()
                                         }
                                     },
@@ -402,7 +402,7 @@ pub fn run_polkit_tui() -> u8 needs {
 
     wipe_secret_buf(mut secret)
     if cancelled && !closed_by_bridge {
-        send_polkit_cancel(cookie)
+        send_polkit_cancel(sock_path, cookie)
     }
     dir_watch.close()
     wch.close()

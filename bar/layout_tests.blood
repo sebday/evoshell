@@ -114,11 +114,10 @@ pub layer FakeBarFeed: Feed {
     fn trigger_secmon_refresh(_home: str) {}
     fn toggle_github_tui() {}
     fn toggle_panel_tui(_slug: str) {}
-    fn query_audio_sinks() -> Vec<AudioSinkItem> {
-        [AudioSinkItem { id: "42", name: "Built-in Speakers", is_default: true }]
+    fn step_audio_direct(delta: i64) -> str {
+        if delta > 0 { "Volume: 0.45" } else { "Volume: 0.35" }
     }
-    fn toggle_audio_mute() {}
-    fn select_audio_sink(_id: str) {}
+    fn toggle_audio_mute() -> str { "Volume: 0.40 [MUTED]" }
     fn query_bluetooth() -> (bool, Vec<BtDeviceItem>) {
         (true, [BtDeviceItem { mac: "AA:BB:CC:DD:EE:FF", name: "Headphones", connected: true }])
     }
@@ -356,34 +355,33 @@ test "bar drag-to-relocate resolves monitor/edge and losslessly patches shell.js
 }
 
 test "window-mode simplified GUI popouts and Start menu parse and lay out cleanly" {
-    let sinks = parse_wpctl_sinks("Audio\n ├─ Sinks:\n │  *   45. Built-in Speakers [vol: 0.60]\n │      52. HDMI Audio [vol: 1.00]\n ├─ Sources:\n")
-    assert sinks.len() == 2u64 && sinks[0].id == "45" && sinks[0].is_default && sinks[1].id == "52" && !sinks[1].is_default
     let (bt_on, bt_devs) = parse_bt_status("Powered: yes\n", "Device AA:BB:CC:DD:EE:FF Headphones\n", "Device AA:BB:CC:DD:EE:FF Headphones\n")
     assert bt_on && bt_devs.len() == 1u64 && bt_devs[0].connected
     let (cy, cm, cd) = civil_date_from_ns(1798502400000000000, 0)
     assert cy == 2026 && cm == 12 && cd == 29
 
-    // Verify Start menu icon theme tint preserves transparent alpha and maps luminance to palette accent
-    let pal = theme.default_palette()
-    let px: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 140u8, 140u8, 140u8, 255u8, 255u8, 255u8, 255u8, 255u8]
-    tint_icon_rgba(mut px, pal)
-    assert px[3u64] == 0u8 && px[7u64] == 255u8 && px[11u64] == 255u8
-    assert px[6u64] > px[4u64] // default Catppuccin blue accent tints blue channel above red
-
     provide { FakeBarFeed, ui.WindowHost } {
         let p = config.Paths { home: "/tmp", evoshell_root: "/tmp", config_dir: "/tmp", state_dir: "/tmp", cache_dir: "/tmp", theme_dir: "/tmp" }
         let s = load_bar_state(p)
         s.window_mode = true
-        let panels: Vec<Panel> = [.Start, .Audio, .Wifi, .Bluetooth, .Battery, .EvoSync, .Weather, .Calendar]
+        // Start menu grid shows only pinned apps, never auto-filling extra unpinned apps
+        s.taskbar_apps.push(DesktopEntryLite { id: "btop", name: "btop++", wm_class: "btop", exec_cmd: "btop", icon: "", icon_path: "", terminal: true })
+        assert start_grid_pins(s).len() == s.taskbar_pins.len()
+        let panels: Vec<Panel> = [.Start, .Audio, .Wifi, .Bluetooth, .Battery, .Weather, .Calendar]
         for i in 0u64..panels.len() {
             open_win_popout_state(mut s, panels[i])
             let (pw, ph) = win_popout_size(s)
-            assert pw >= 300.0 && ph >= 100.0
+            assert pw >= 300.0 && ph >= 90.0
             let w = ui.Window.headless(.Dark)
             let sc = ui.Scene.open<Msg>(512u64, pw, ph)
             let _ = sc.step_host_with(s, mut w, draw_win_popout)
             w.close()
         }
+        open_win_popout_state(mut s, .Audio)
+        apply_msg(mut s, Msg.AudioStep { delta: 5 })
+        assert s.volume.percent == 45 && !s.volume.muted
+        apply_msg(mut s, Msg.AudioToggleMute)
+        assert s.volume.muted
         apply_msg(mut s, Msg.DismissWinPopout)
         assert s.ctrl.active_popout == .None
     }

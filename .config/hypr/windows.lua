@@ -377,6 +377,9 @@ local evogit_popout_addr = nil
 local evogit_generation = 0
 local evogit_guard = false
 local evogit_drag_origin = nil
+local evogit_blur_seq = 0
+local evogit_blur_pending = false
+local POPOUT_BLUR_DISMISS_MS = 400
 
 local evogit_dismiss_path = (function()
 	local runtime = os.getenv("XDG_RUNTIME_DIR")
@@ -548,11 +551,17 @@ local function is_evogit_drag_moved(win)
 		or math.abs(ny - evogit_drag_origin.y) > 3
 end
 
+local function cancel_evogit_blur_dismiss()
+	evogit_blur_pending = false
+	evogit_blur_seq = evogit_blur_seq + 1
+end
+
 local function clear_evogit_popout()
 	evogit_popout_addr = nil
 	evogit_guard = false
 	evogit_drag_origin = nil
 	evogit_generation = evogit_generation + 1
+	cancel_evogit_blur_dismiss()
 end
 
 local function position_evogit_popout(win)
@@ -619,6 +628,7 @@ local function track_evogit_open(win)
 		end
 	end
 	clear_evogit_dismiss()
+	cancel_evogit_blur_dismiss()
 	evogit_popout_addr = addr
 	evogit_drag_origin = nil
 	evogit_generation = evogit_generation + 1
@@ -634,28 +644,57 @@ local function track_evogit_open(win)
 end
 
 local function dismiss_evogit_if_blurred(active_win)
-	if not evogit_popout_addr or evogit_guard then
+	if not evogit_popout_addr then
 		return
 	end
 	local active_addr = window_addr(active_win)
 	if active_addr == evogit_popout_addr then
+		cancel_evogit_blur_dismiss()
 		return
 	end
-	local win = hl.get_window("address:" .. evogit_popout_addr)
-	if not win or not win.mapped then
-		clear_evogit_popout()
+	if evogit_guard then
 		return
 	end
-	if not win.floating then
+	local addr = evogit_popout_addr
+	local win = hl.get_window("address:" .. addr)
+	if not win or not win.mapped or not win.floating then
 		clear_evogit_popout()
 		return
 	end
 	if is_evopanel_pinned(win) or is_evogit_drag_moved(win) then
+		cancel_evogit_blur_dismiss()
 		return
 	end
-	clear_evogit_popout()
-	record_evogit_dismiss(win)
-	hl.dispatch(hl.dsp.window.close({ window = win }))
+	if evogit_blur_pending then
+		return
+	end
+	evogit_blur_pending = true
+	evogit_blur_seq = evogit_blur_seq + 1
+	local blur_seq = evogit_blur_seq
+	local generation = evogit_generation
+	hl.timer(function()
+		if blur_seq ~= evogit_blur_seq or generation ~= evogit_generation then
+			return
+		end
+		evogit_blur_pending = false
+		if evogit_popout_addr ~= addr or evogit_guard then
+			return
+		end
+		if window_addr(hl.get_active_window()) == addr then
+			return
+		end
+		local cur = hl.get_window("address:" .. addr)
+		if not cur or not cur.mapped or not cur.floating then
+			clear_evogit_popout()
+			return
+		end
+		if is_evopanel_pinned(cur) or is_evogit_drag_moved(cur) then
+			return
+		end
+		clear_evogit_popout()
+		record_evogit_dismiss(cur)
+		hl.dispatch(hl.dsp.window.close({ window = cur }))
+	end, { timeout = POPOUT_BLUR_DISMISS_MS, type = "oneshot" })
 end
 
 local function on_evogit_closed(win)

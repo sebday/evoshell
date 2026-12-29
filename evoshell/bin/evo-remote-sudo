@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Run a remote sudo command over SSH using the native evopanel Authenticate popup.
+
+Usage:
+  evo-remote-sudo <host> "<reason>" -- <command> [args...]
+
+The password is typed directly into the local `evopanel polkit` modal, passed
+over a private 0600 Unix socket inside $XDG_RUNTIME_DIR, and piped straight to
+`ssh <host> sudo -S -p '' -- <command>` without ever printing the password.
+"""
+
+import json
+import os
+import secrets
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+
+
+def usage() -> int:
+    sys.stderr.write(
+        'usage: evo-remote-sudo <host> "<reason>" -- <command> [args...]\n'
+    )
+    return 2
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if "--" not in args:
+        return usage()
+    sep = args.index("--")
+    head = args[:sep]
+    cmd = args[sep + 1 :]
+    if len(head) < 1 or len(head) > 2 or not cmd:
+        return usage()
+    host = head[0].strip()
+    reason = head[1].strip() if len(head) == 2 and head[1].strip() else f"Remote sudo on {host}"
+    if not host:
+        return usage()
+
+    rt_base = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    evo_rt = os.path.join(rt_base, "evoshell")
+    os.makedirs(evo_rt, mode=0o700, exist_ok=True)
+    work = tempfile.mkdtemp(prefix="rsudo-", dir=evo_rt)
+    os.chmod(work, 0o700)
+
+    prompt_path = os.path.join(work, "prompt.json")
+    sock_path = os.path.join(work, "reply.sock")
+    cookie = secrets.token_hex(16)
+    user = f"{os.environ.get('USER', 'seb')}@{host}"
+    cmd_display = shlex.join(cmd)
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        srv.bind(sock_path)
+        os.chmod(sock_path, 0o600)
+        srv.listen(4)
+        srv.settimeout(120.0)
+
+        def write_prompt(rev: int, err: str = "") -> None:
+            data = {
+                "cookie": cookie,
+                "heading": f"Remote sudo ({host})",
+                "message": reason,
+                "program": f"ssh {host} sudo",
+                "command_line": cmd_display,
+                "user": user,
+                "error": err,
+                "rev": rev,
+            }
+            tmp = prompt_path + ".tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+            os.replace(tmp, prompt_path)
+
+        write_prompt(1)
+
+        panel_bin = os.path.expanduser("~/.local/bin/evopanel-tui")
+        if not os.path.exists(panel_bin):
+            panel_bin = os.path.expanduser("~/Projects/evoshell/.build/evopanel")
+        subprocess.run(
+            [panel_bin, "--launch", "open", "polkit", prompt_path, sock_path],
+            check=True,
+        )
+
+        # Accept password replies, validating with `sudo -S -v` so typos retry in-place.
+        pw: bytes | None = None
+        for attempt in range(1, 4):
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                sys.stderr.write("evo-remote-sudo: authentication timed out\n")
+                return 124
+            raw = bytearray()
+            with conn:
+                conn.settimeout(5.0)
+                while len(raw) < 2048:
+                    chunk = conn.recv(1024)
+                    if not chunk:
+                        break
+                    raw.extend(chunk)
+                    if b"\n" in chunk:
+                        break
+            line = bytes(raw).split(b"\n", 1)[0]
+            parts = line.split(b"\t", 2)
+            if len(parts) < 2 or parts[1].decode("utf-8", "ignore") != cookie:
+                continue
+            if parts[0] == b"CANCEL":
+                sys.stderr.write("evo-remote-sudo: cancelled by user\n")
+                return 126
+            if parts[0] != b"OK" or len(parts) < 3:
+                continue
+            cand = parts[2]
+            # Validate password via sudo -S -v on the remote host before closing modal
+            chk = subprocess.run(
+                ["ssh", "-o", "BatchMode=yes", "--", host, "sudo -S -p '' -v"],
+                input=cand + b"\n",
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            if chk.returncode == 0:
+                pw = cand
+                break
+            err_txt = chk.stderr.decode("utf-8", "replace").lower()
+            if "locked" in err_txt or "faillock" in err_txt:
+                write_prompt(attempt + 1, "Account locked (faillock) — wait 10m")
+                sys.stderr.write(f"evo-remote-sudo: remote account locked on {host} (pam_faillock)\n")
+                break
+            write_prompt(attempt + 1, "Incorrect password — try again")
+
+        # Close the Authenticate popup before streaming command output
+        try:
+            os.remove(prompt_path)
+        except FileNotFoundError:
+            pass
+
+        if pw is None:
+            sys.stderr.write("evo-remote-sudo: authentication failed\n")
+            return 1
+
+        remote_cmd = "sudo -S -p '' -- " + shlex.join(cmd)
+        proc = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "--", host, remote_cmd],
+            input=pw + b"\n",
+        )
+        return proc.returncode
+    finally:
+        try:
+            srv.close()
+        except Exception:
+            pass
+        shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

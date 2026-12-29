@@ -31,6 +31,10 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { Feed } {
         },
         Msg.StepVolume { delta } => {
             if delta == 0 { return }
+            if s.ctrl.active_popout == .Audio {
+                apply_msg(mut s, Msg.AudioStep { delta })
+                return
+            }
             let up = delta > 0
             let next = s.volume.percent + delta
             let clamped = if next < 0 { 0 } else if next > 150 { 150 } else { next }
@@ -39,7 +43,6 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { Feed } {
             if up { s.volume.muted = false }
             Feed.step_volume(up)
             if up && was_muted { s.bar_rev = s.bar_rev.wrapping_add(1u64) }
-            if s.ctrl.active_popout == .Audio { s.pop_rev = s.pop_rev.wrapping_add(1u64) }
         },
         Msg.ToggleGithubTui => {
             Feed.toggle_github_tui()
@@ -60,6 +63,7 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { Feed } {
             }
         },
         Msg.TaskbarClickPin { idx } => {
+            dismiss_win_popout_state(mut s)
             if idx < s.taskbar_pins.len() {
                 let pin = s.taskbar_pins[idx]
                 match find_matching_window_for_pin(s.taskbar_windows, pin) {
@@ -118,6 +122,7 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { Feed } {
             s.taskbar_drag_addr = ""
             s.taskbar_drag_moved = false
             if was_click {
+                dismiss_win_popout_state(mut s)
                 for i in 0u64..s.taskbar_windows.len() {
                     if s.taskbar_windows[i].address == address {
                         let w = s.taskbar_windows[i]
@@ -191,6 +196,8 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { Feed } {
                         }
                     }
                 }
+            } else {
+                dismiss_win_popout_state(mut s)
             }
             if was_dragging || moved {
                 s.bar_rev = s.bar_rev.wrapping_add(1u64)
@@ -298,16 +305,26 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { Feed } {
                 dismiss_win_popout_state(mut s)
             }
         },
-        Msg.AudioToggleMute => {
-            s.volume.muted = !s.volume.muted
-            Feed.toggle_audio_mute()
+        Msg.AudioStep { delta } => {
+            if delta == 0 { return }
+            let raw = Feed.step_audio_direct(delta)
+            if raw.trim_view().len() > 0u64 {
+                s.volume = parse_wpctl_volume(raw)
+            } else {
+                let next = s.volume.percent + delta
+                s.volume.percent = if next < 0 { 0 } else if next > 150 { 150 } else { next }
+                if delta > 0 { s.volume.muted = false }
+            }
             s.bar_rev = s.bar_rev.wrapping_add(1u64)
             s.pop_rev = s.pop_rev.wrapping_add(1u64)
         },
-        Msg.AudioSelectSink { id } => {
-            Feed.select_audio_sink(id)
-            s.audio_sinks = Feed.query_audio_sinks()
-            s.volume = parse_wpctl_volume(Feed.query_wpctl_volume())
+        Msg.AudioToggleMute => {
+            let raw = Feed.toggle_audio_mute()
+            if raw.trim_view().len() > 0u64 {
+                s.volume = parse_wpctl_volume(raw)
+            } else {
+                s.volume.muted = !s.volume.muted
+            }
             s.bar_rev = s.bar_rev.wrapping_add(1u64)
             s.pop_rev = s.pop_rev.wrapping_add(1u64)
         },
@@ -387,10 +404,6 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { Feed } {
             s.bar_rev = s.bar_rev.wrapping_add(1u64)
             s.pop_rev = s.pop_rev.wrapping_add(1u64)
         },
-        Msg.EvoSyncAction { action } => {
-            let _ = Feed.run_win_action("evosync", action, "")
-            s.pop_rev = s.pop_rev.wrapping_add(1u64)
-        },
         Msg.WeatherRefreshNow => {
             Feed.trigger_weather_refresh(s.paths.home, s.weather.lat, s.weather.lon)
             s.pop_rev = s.pop_rev.wrapping_add(1u64)
@@ -443,7 +456,6 @@ priv fn open_win_popout_state(mut s: State, id: Panel) needs { Feed } {
         s.pop_tex_dirty = true
     } else if id == .Audio {
         s.volume = parse_wpctl_volume(Feed.query_wpctl_volume())
-        s.audio_sinks = Feed.query_audio_sinks()
     } else if id == .Wifi {
         s.wifi = Feed.query_wifi(true)
     } else if id == .Bluetooth {
