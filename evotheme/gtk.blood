@@ -1,6 +1,21 @@
 namespace evotheme
 
 
+priv fn sync_craft_theme_library(theme_path: str, theme_name: str, home: str, c: Map<str, str>) needs { std.sys.Fs, sys.Host } {
+    if c.len() == 0u64 { return }
+    let resolved_name = if theme_name.len() > 0u64 {
+        theme_name
+    } else {
+        (read_text_opt("${theme_path}/.theme-name") ?? "").trim_view().to_owned()
+    }
+    let lib_path = "${home}/.config/ArtCraft/themes/library/evoshell.active.json"
+    let theme_json = build_photocraft_theme_json_with_colors(c, resolved_name)
+    let prev_json = read_text_opt(lib_path) ?? ""
+    if prev_json != theme_json {
+        let _ = atomic_write_text(lib_path, theme_json, 420u32)
+    }
+}
+
 pub fn apply_photocraft_theme_with_colors(theme_path: str, theme_name: str, home: str, c: Map<str, str>) needs { std.sys.Fs, sys.Host } {
     let cfg_dir = "${home}/.config/photocraft"
     if !sys.is_regular_file(sys.stat_meta("/usr/bin/photocraft", true)) && !sys.is_dir(sys.stat_meta(cfg_dir, true)) {
@@ -8,19 +23,8 @@ pub fn apply_photocraft_theme_with_colors(theme_path: str, theme_name: str, home
     }
     if c.len() == 0u64 { return }
 
-    let resolved_name = if theme_name.len() > 0u64 {
-        theme_name
-    } else {
-        (read_text_opt("${theme_path}/.theme-name") ?? "").trim_view().to_owned()
-    }
-
     // 1. Write user theme to the Craft suite library (watched live by craft-theme-watch)
-    let lib_path = "${home}/.config/ArtCraft/themes/library/evoshell.active.json"
-    let theme_json = build_photocraft_theme_json_with_colors(c, resolved_name)
-    let prev_json = read_text_opt(lib_path) ?? ""
-    if prev_json != theme_json {
-        let _ = atomic_write_text(lib_path, theme_json, 420u32)
-    }
+    sync_craft_theme_library(theme_path, theme_name, home, c)
 
     // 2. Select evoshell.active for PhotoCraft only via its own config.toml
     //    (leaving ~/.config/ArtCraft/themes/selection.json untouched so WordCraft/VectorCraft stay unaffected)
@@ -44,6 +48,37 @@ pub fn apply_photocraft_theme(theme_path: str, theme_name: str, home: str) needs
     let toml_txt = read_text_opt("${theme_path}/colors.toml") ?? ""
     if toml_txt.len() == 0u64 { return }
     apply_photocraft_theme_with_colors(theme_path, theme_name, home, parse_colors_toml(toml_txt))
+}
+
+pub fn apply_soundcraft_theme_with_colors(theme_path: str, theme_name: str, home: str, c: Map<str, str>) needs { std.sys.Fs, sys.Host } {
+    let cfg_dir = "${home}/.config/soundcraft"
+    let has_bin = sys.is_regular_file(sys.stat_meta("/usr/bin/soundcraft", true))
+        || sys.is_regular_file(sys.stat_meta("${home}/.local/bin/soundcraft", true))
+    if !has_bin && !sys.is_dir(sys.stat_meta(cfg_dir, true)) {
+        return
+    }
+    if c.len() == 0u64 { return }
+
+    // 1. Keep shared Craft suite theme JSON up to date with SoundCraft app overrides.
+    sync_craft_theme_library(theme_path, theme_name, home, c)
+
+    // 2. Point SoundCraft's ThemeMode at "system" so it follows evotheme's XDG portal
+    //    color-scheme (prefer-dark / prefer-light) live without requiring a restart.
+    let ui_path = "${cfg_dir}/ui.json"
+    if read_text_opt(ui_path) is .Some(prev_ui) {
+        let upd = Map.new<str, str>()
+        upd.insert("theme", "\"system\"")
+        let next_ui = json_merge_object_fields(prev_ui, upd, Set.new<str>(), "")
+        if next_ui != prev_ui {
+            let _ = atomic_write_text(ui_path, next_ui, 420u32)
+        }
+    }
+}
+
+pub fn apply_soundcraft_theme(theme_path: str, theme_name: str, home: str) needs { std.sys.Fs, sys.Host } {
+    let toml_txt = read_text_opt("${theme_path}/colors.toml") ?? ""
+    if toml_txt.len() == 0u64 { return }
+    apply_soundcraft_theme_with_colors(theme_path, theme_name, home, parse_colors_toml(toml_txt))
 }
 
 pub fn activate_gtk_and_icons_with_colors(theme_name: str, theme_dir: str, paths: config.Paths, c: Map<str, str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, sys.Host } {
