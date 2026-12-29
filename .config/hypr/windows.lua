@@ -549,8 +549,8 @@ local function position_evogit_popout(win)
 	local mon_h = math.floor((mon.height or 1080) / scale + 0.5)
 	local mon_y = mon.y or 0
 	local res = mon.reserved or {}
-	local r_top = res.top or 0
-	local r_bot = res.bottom or 0
+	local r_top = res.top or res[2] or 0
+	local r_bot = res.bottom or res[4] or 0
 	local is_top
 	if r_top > 0 and r_bot == 0 then
 		is_top = true
@@ -566,9 +566,9 @@ local function position_evogit_popout(win)
 	end
 	local target_y
 	if is_top then
-		target_y = mon_y + (r_top > 0 and (r_top + 10) or 40)
+		target_y = mon_y + (r_top > 0 and (r_top + 10) or 44)
 	else
-		target_y = mon_y + mon_h - win_h - (r_bot > 0 and (r_bot + 10) or 40)
+		target_y = mon_y + mon_h - win_h - (r_bot > 0 and (r_bot + 10) or 44)
 	end
 	if math.abs(cur_y - target_y) > 2 then
 		hl.dispatch(hl.dsp.window.move({ x = cur_x, y = target_y, relative = false, window = win }))
