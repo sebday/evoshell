@@ -94,6 +94,7 @@ pub fn load_theme_picker_cards(home: str, state_dir: str) -> (Vec<ThemeCard>, u6
 priv fn open_theme_picker_state(mut s: OverlayUiState, home: str, state_dir: str) needs { std.sys.Fs } {
     let (cards, sel, widx, active_wp) = load_theme_picker_cards(home, state_dir)
     s.themes.open = true
+    s.themes.pending_confirm = false
     s.themes.cards = cards
     s.themes.sel = sel
     s.themes.wall_idx = widx
@@ -396,9 +397,17 @@ priv fn tick_theme_wipe(mut wipe: ThemeWipeCtrl, now_ns: u64) -> bool needs { Wi
     true
 }
 
+priv fn apply_theme_index(mut wipe: ThemeWipeCtrl, mut s: OverlayUiState, idx: u64, dir: i32, home: str, now_ns: u64) needs { WipeHost, std.sys.Process } {
+    let n = s.themes.cards.len()
+    if n == 0u64 || idx >= n { return }
+    let bin = "${home}/.local/bin/evotheme"
+    let chosen = s.themes.cards[idx].name.clone()
+    let wp = theme_card_wallpaper(s.themes.cards[idx], 0u64)
+    trigger_live_theme_wipe(mut wipe, mut s, idx, 0u64, dir, bin, [chosen], wp, false, now_ns)
+}
+
 priv fn apply_theme_picker_msg(mut wipe: ThemeWipeCtrl, mut s: OverlayUiState, msg: Msg, home: str, state_dir: str, now_ns: u64) needs { WipeHost, std.sys.Process, std.sys.Fs } {
     let n = s.themes.cards.len()
-    let bin = "${home}/.local/bin/evotheme"
     match msg {
         Msg.ThemeStep { delta } => {
             if n <= 1u64 || delta == 0 { return }
@@ -410,17 +419,22 @@ priv fn apply_theme_picker_msg(mut wipe: ThemeWipeCtrl, mut s: OverlayUiState, m
             } else {
                 cur - 1u64
             }
-            let dir: i32 = if delta > 0 { 1 } else { -1 }
-            let chosen = s.themes.cards[next].name.clone()
-            let wp = theme_card_wallpaper(s.themes.cards[next], 0u64)
-            trigger_live_theme_wipe(mut wipe, mut s, next, 0u64, dir, bin, [chosen], wp, false, now_ns)
+            s.themes.sel = next
+            s.themes.last_dir = if delta > 0 { 1 } else { -1 }
+            s.themes.rev = s.themes.rev.wrapping_add(1u64)
         },
         Msg.ThemeJump { idx } => {
             if idx >= n || idx == s.themes.sel { return }
-            let dir: i32 = if idx > s.themes.sel { 1 } else { -1 }
-            let chosen = s.themes.cards[idx].name.clone()
-            let wp = theme_card_wallpaper(s.themes.cards[idx], 0u64)
-            trigger_live_theme_wipe(mut wipe, mut s, idx, 0u64, dir, bin, [chosen], wp, false, now_ns)
+            s.themes.last_dir = if idx > s.themes.sel { 1 } else { -1 }
+            s.themes.sel = idx
+            s.themes.rev = s.themes.rev.wrapping_add(1u64)
+        },
+        Msg.ThemeConfirm => {
+            let cur = if s.themes.sel < n { s.themes.sel } else { 0u64 }
+            if n > 0u64 && !s.themes.cards[cur].active {
+                s.themes.pending_confirm = true
+            }
+            close_theme_picker_state(mut s)
         },
         Msg.ThemeWallStep { delta } => {
             if n == 0u64 || delta == 0 { return }
@@ -458,11 +472,30 @@ priv fn ensure_cards_for_direct_step(mut s: OverlayUiState, wipe: ThemeWipeCtrl,
     }
 }
 
+priv fn confirm_pending_theme(mut wipe: ThemeWipeCtrl, mut s: OverlayUiState, home: str, now_ns: u64) needs { WipeHost, std.sys.Process } {
+    let n = s.themes.cards.len()
+    let cur = if s.themes.sel < n { s.themes.sel } else { 0u64 }
+    let dir = if s.themes.last_dir < 0 { -1 } else { 1 }
+    if n > 0u64 && !s.themes.cards[cur].active {
+        apply_theme_index(mut wipe, mut s, cur, dir, home, now_ns)
+    }
+}
+
 priv fn step_theme_direct(mut wipe: ThemeWipeCtrl, mut s: OverlayUiState, delta: i64, home: str, state_dir: str, now_ns: u64) -> bool needs { WipeHost, std.sys.Process, std.sys.Fs } {
-    if s.ctrl.locked { return false }
+    if s.ctrl.locked || delta == 0 { return false }
     ensure_cards_for_direct_step(mut s, wipe, home, state_dir)
-    if s.themes.cards.len() <= 1u64 { return false }
-    apply_theme_picker_msg(mut wipe, mut s, Msg.ThemeStep { delta }, home, state_dir, now_ns)
+    let n = s.themes.cards.len()
+    if n <= 1u64 { return false }
+    let cur = if s.themes.sel < n { s.themes.sel } else { 0u64 }
+    let next = if delta > 0 {
+        (cur + 1u64) % n
+    } else if cur == 0u64 {
+        n - 1u64
+    } else {
+        cur - 1u64
+    }
+    let dir: i32 = if delta > 0 { 1 } else { -1 }
+    apply_theme_index(mut wipe, mut s, next, dir, home, now_ns)
     true
 }
 
@@ -532,8 +565,12 @@ priv fn pump_theme_picker(
         if ev.kind == ui.engine.EV_KEY {
             match win.event_input(ev, 0.0, 0.0) {
                 .Some(ui.Input.Key { key, .. }) => match key {
-                    ui.KeyIn.Escape | ui.KeyIn.Enter | ui.KeyIn.Space => {
+                    ui.KeyIn.Escape => {
                         close_theme_picker_state(mut s)
+                        return
+                    },
+                    ui.KeyIn.Enter | ui.KeyIn.Space => {
+                        apply_theme_picker_msg(mut wipe, mut s, Msg.ThemeConfirm, home, state_dir, now_ns)
                         return
                     },
                     ui.KeyIn.Left => { apply_theme_picker_msg(mut wipe, mut s, Msg.ThemeStep { delta: -1 }, home, state_dir, now_ns); continue },

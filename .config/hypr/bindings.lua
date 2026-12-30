@@ -139,8 +139,8 @@ bindd("SUPER + F5", "Restart evoshell", hl.dsp.exec_cmd(evo .. " system restart"
 bindd("SUPER + I", "Colour Picker", hl.dsp.exec_cmd("hyprpicker -al"))
 bindd("SUPER + V", "Clipboard", hl.dsp.exec_cmd(evorun .. " --launch toggle --view clipboard"))
 bindd("SUPER + R", "Runner", hl.dsp.exec_cmd(evorun .. " --launch toggle"))
-bindd("SUPER + ALT + H", "Home Dashboard", hl.dsp.exec_cmd(evodash .. " --home --launch toggle"))
-bindd("SUPER + ALT + D", "Work Dashboard", hl.dsp.exec_cmd(evodash .. " --work --launch toggle"))
+bindd("SUPER + ALT + D", "Home Dashboard", hl.dsp.exec_cmd(evodash .. " --home --launch toggle"))
+bindd("SUPER + ALT + W", "Work Dashboard", hl.dsp.exec_cmd(evodash .. " --work --launch toggle"))
 bindd("SUPER + ALT + P", "Evoplayer", hl.dsp.exec_cmd(lib .. "/evoplayer"))
 bindd("SUPER + ALT + T", "Evotop", hl.dsp.exec_cmd(evotop .. " --launch toggle"))
 
