@@ -20,6 +20,13 @@
 #include <unistd.h>
 #include <wayland-client.h>
 
+extern bool evo_wp_load_cached_or_webp(
+    uint32_t *dst_xrgb, uint32_t dst_w, uint32_t dst_h,
+    uint32_t bg_rgb24, const char *img_path, const char *cache_dir);
+extern void evo_wp_store_cache(
+    const uint32_t *src_xrgb, uint32_t dst_w, uint32_t dst_h,
+    uint32_t bg_rgb24, const char *img_path, const char *cache_dir);
+
 #define MAX_WP_OUTPUTS 16
 
 /* ---- Local wlr-layer-shell-unstable-v1 protocol descriptors ----
@@ -552,18 +559,20 @@ int32_t evo_wp_dispatch(void) {
     return 0;
 }
 
-int32_t evo_wp_set_image(
+static void copy_cstr(char *dst, size_t dst_sz, const uint8_t *src, uint64_t len) {
+    if (!dst || dst_sz == 0) return;
+    size_t n = (src && len > 0) ? (size_t)len : 0;
+    if (n >= dst_sz) n = dst_sz - 1;
+    if (n > 0) memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+static int32_t wp_commit_outputs(
     uint32_t bg_rgb24,
-    const uint8_t *rgba, uint64_t rgba_len,
-    uint32_t img_w, uint32_t img_h
+    const uint8_t *src_rgba, uint32_t img_w, uint32_t img_h,
+    const char *img_path, const char *cache_dir, bool use_cache_only
 ) {
     if (!g_wp_inited || !g_wp.dpy || !g_wp.shm) return -1;
-
-    const uint8_t *src = NULL;
-    if (rgba && img_w > 0 && img_h > 0) {
-        uint64_t need = (uint64_t)img_w * (uint64_t)img_h * 4u;
-        if (rgba_len >= need) src = rgba;
-    }
 
     bool done[MAX_WP_OUTPUTS];
     memset(done, 0, sizeof(done));
@@ -582,26 +591,27 @@ int32_t evo_wp_set_image(
         size_t size = (size_t)stride * (size_t)h;
 
         int fd = create_shm_file(size);
-        if (fd < 0) {
-            done[i] = true;
-            continue;
-        }
+        if (fd < 0) { done[i] = true; continue; }
         uint32_t *pixels = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if (pixels == MAP_FAILED) {
-            close(fd);
-            done[i] = true;
-            continue;
-        }
+        if (pixels == MAP_FAILED) { close(fd); done[i] = true; continue; }
 
-        render_pixels_xrgb(pixels, w, h, bg_rgb24, src, img_w, img_h);
+        if (use_cache_only) {
+            if (!evo_wp_load_cached_or_webp(pixels, w, h, bg_rgb24, img_path, cache_dir)) {
+                munmap(pixels, size);
+                close(fd);
+                return 1;
+            }
+        } else {
+            render_pixels_xrgb(pixels, w, h, bg_rgb24, src_rgba, img_w, img_h);
+            if (src_rgba && img_path && *img_path && cache_dir && *cache_dir) {
+                evo_wp_store_cache(pixels, w, h, bg_rgb24, img_path, cache_dir);
+            }
+        }
         munmap(pixels, size);
 
         struct wl_shm_pool *pool = wl_shm_create_pool(g_wp.shm, fd, (int32_t)size);
         close(fd);
-        if (!pool) {
-            done[i] = true;
-            continue;
-        }
+        if (!pool) { done[i] = true; continue; }
 
         for (int j = i; j < MAX_WP_OUTPUTS; j++) {
             if (done[j]) continue;
@@ -614,10 +624,7 @@ int32_t evo_wp_set_image(
             if (!wb) continue;
             wb->buf = wl_shm_pool_create_buffer(pool, 0, (int32_t)w, (int32_t)h,
                                                 (int32_t)stride, WL_SHM_FORMAT_XRGB8888);
-            if (!wb->buf) {
-                free(wb);
-                continue;
-            }
+            if (!wb->buf) { free(wb); continue; }
             wl_buffer_add_listener(wb->buf, &wp_buffer_listener, wb);
             wl_surface_attach(oj->surface, wb->buf, 0, 0);
             if (wl_proxy_get_version((struct wl_proxy *)oj->surface) >= 4) {
@@ -637,6 +644,36 @@ int32_t evo_wp_set_image(
     g_wp.needs_redraw = false;
     (void)wl_display_flush(g_wp.dpy);
     return 0;
+}
+
+int32_t evo_wp_set_file(
+    uint32_t bg_rgb24,
+    const uint8_t *path, uint64_t path_len,
+    const uint8_t *cache_dir, uint64_t cache_dir_len
+) {
+    char pbuf[512], cbuf[512];
+    copy_cstr(pbuf, sizeof(pbuf), path, path_len);
+    copy_cstr(cbuf, sizeof(cbuf), cache_dir, cache_dir_len);
+    if (!pbuf[0]) return 1;
+    return wp_commit_outputs(bg_rgb24, NULL, 0, 0, pbuf, cbuf, true);
+}
+
+int32_t evo_wp_set_image(
+    uint32_t bg_rgb24,
+    const uint8_t *rgba, uint64_t rgba_len,
+    uint32_t img_w, uint32_t img_h,
+    const uint8_t *path, uint64_t path_len,
+    const uint8_t *cache_dir, uint64_t cache_dir_len
+) {
+    const uint8_t *src = NULL;
+    if (rgba && img_w > 0 && img_h > 0) {
+        uint64_t need = (uint64_t)img_w * (uint64_t)img_h * 4u;
+        if (rgba_len >= need) src = rgba;
+    }
+    char pbuf[512], cbuf[512];
+    copy_cstr(pbuf, sizeof(pbuf), path, path_len);
+    copy_cstr(cbuf, sizeof(cbuf), cache_dir, cache_dir_len);
+    return wp_commit_outputs(bg_rgb24, src, img_w, img_h, pbuf, cbuf, false);
 }
 
 void evo_wp_close(void) {
