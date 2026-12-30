@@ -30,13 +30,10 @@ Paths (`EVOSHELL_{ROOT,LIB,BIN,CONFIG,STATE,CACHE}`) resolve in [evoshell/bin/ev
 
 ```bash
 unset BLOOD_CC
-blood check --all-errors
-blood test
-blood lint --no-color          # `--fix` applies safe mechanical fixes
-blood lint --dead --no-color
-scripts/verify-all             # Run all four gates across the unified evoshell monorepo
+scripts/verify-all --fast      # ~4s iteration gate: full check + lint + dead + changed-pkg & HIG/purity tests
+scripts/verify-all             # Full parallel gate across all 509 tests + lint + dead (run before commit)
 
-# Atomic release builds (3 Blood binaries + 1 C bridge):
+# Fast dev build (~3s) or atomic release builds (~7-9s warm; 3 Blood binaries + 1 C bridge):
 blood build --release --lto thin evo.main -o .build/evo.tmp && mv -f .build/evo.tmp .build/evo
 blood build --release --lto thin evod.main -o .build/evod.tmp && mv -f .build/evod.tmp .build/evod
 blood build --release --lto thin lock.main -o .build/evolock.tmp && mv -f .build/evolock.tmp .build/evolock

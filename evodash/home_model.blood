@@ -2,13 +2,12 @@ namespace evodash
 
 // Pure models, date/calendar helpers, formatting, and state transitions for `evodash --home`.
 
-pub const CANVAS_HOME_BTC: u32 = 10u32
-pub const CANVAS_HOME_SPCX: u32 = 11u32
+pub const CANVAS_HOME_MARKET: u32 = 10u32
 pub const CANVAS_HOME_RADAR: u32 = 13u32
 
 pub const HOME_SEC_COUNT: u8 = 5u8
-pub const HOME_SEC_BTC: u8 = 0u8
-pub const HOME_SEC_SPCX: u8 = 1u8
+pub const HOME_SEC_MARKET: u8 = 0u8
+pub const HOME_SEC_AGENTS: u8 = 1u8
 pub const HOME_SEC_CLOCK: u8 = 2u8
 pub const HOME_SEC_CALENDAR: u8 = 3u8
 pub const HOME_SEC_WEATHER: u8 = 4u8
@@ -20,6 +19,13 @@ pub enum HomeMsg {
     FocusNext
     FocusPrev
     FocusSection { idx: u8 }
+    ToggleMarket
+    AgentsStep { delta: i32 }
+    AgentsSelect { idx: u64 }
+    AgentsActivate { idx: u64 }
+    AgentsOpenLog
+    AgentsResume
+    AgentsCancel
     CalStep { delta: i64 }
     CalToday
     ScrollBy { delta: i32 }
@@ -116,6 +122,10 @@ pub struct HomeState {
     pub pal: evotui.TuiPalette,
     pub btc: HomeMarketData,
     pub spcx: HomeMarketData,
+    pub market_is_spcx: bool = true,
+    pub agents: HomeAgentsData = HomeAgentsData {},
+    pub agents_sel: u64 = 0u64,
+    pub agents_scroll: u32 = 0u32,
     pub weather: HomeWeatherData,
     pub clock: HomeClockData,
     pub btc_mtime: i64 = -1,
@@ -138,7 +148,7 @@ pub struct HomeState {
     pub wx_png_size: u64 = 0u64,
     pub radar_png: Vec<u8> = [],
     pub radar_kitty: bool = false,
-    pub focused_section: u8 = HOME_SEC_BTC,
+    pub focused_section: u8 = HOME_SEC_MARKET,
     pub scroll_y: u32 = 0u32,
     pub help_open: bool = false,
     pub last_refresh_ns: i64 = 0,
@@ -219,6 +229,14 @@ pub fn home_wday_short(wd: i64) -> str {
     feeds.wday_short(wd)
 }
 
+pub fn home_active_market(s: HomeState) -> HomeMarketData {
+    if s.market_is_spcx { s.spcx.clone() } else { s.btc.clone() }
+}
+
+pub fn home_other_market(s: HomeState) -> HomeMarketData {
+    if s.market_is_spcx { s.btc.clone() } else { s.spcx.clone() }
+}
+
 pub fn home_market_hue(m: HomeMarketData, pal: evotui.TuiPalette) -> ui.tokens.PackedColor {
     if m.is_btc { pal.orange } else { pal.green }
 }
@@ -260,6 +278,37 @@ pub fn apply_home_ui_msg(mut s: HomeState, move msg: HomeMsg) -> tui.Action {
             let c = if idx >= HOME_SEC_COUNT { HOME_SEC_COUNT - 1u8 } else { idx }
             if s.focused_section != c {
                 s.focused_section = c
+                tui.Action.Redraw
+            } else {
+                tui.Action.None
+            }
+        },
+        HomeMsg.ToggleMarket => {
+            s.market_is_spcx = !s.market_is_spcx
+            tui.Action.Redraw
+        },
+        HomeMsg.AgentsStep { delta } => {
+            let n = home_agents_row_count(s.agents)
+            if n == 0u64 { return tui.Action.None }
+            let next_i = s.agents_sel.to_i64() + delta.to_i64()
+            let clamped: u64 = if next_i < 0 {
+                n - 1u64
+            } else if next_i >= n.to_i64() {
+                0u64
+            } else {
+                next_i.to_u64()
+            }
+            s.agents_sel = clamped
+            s.focused_section = HOME_SEC_AGENTS
+            tui.Action.Redraw
+        },
+        HomeMsg.AgentsSelect { idx } => {
+            let n = home_agents_row_count(s.agents)
+            if n == 0u64 { return tui.Action.None }
+            let clamped = if idx >= n { n - 1u64 } else { idx }
+            if s.agents_sel != clamped || s.focused_section != HOME_SEC_AGENTS {
+                s.agents_sel = clamped
+                s.focused_section = HOME_SEC_AGENTS
                 tui.Action.Redraw
             } else {
                 tui.Action.None
