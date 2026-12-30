@@ -1,0 +1,407 @@
+namespace sec_analytics
+
+priv const HEARTBEAT_MS: i64 = 20 * 3600 * 1000
+priv const ANALYTICS_RESOLVED_RETENTION_MS: i64 = 30 * 86400 * 1000
+priv const BATCH_SIZE: u64 = 50u64
+// Wire app name kept as "secmon" for compatibility with existing analytics endpoints.
+priv const WIRE_APP: str = "secmon"
+
+pub struct Error {
+    pub message: str,
+}
+
+pub struct Config {
+    pub ingest_url: str,
+    pub ingest_secret: str,
+    pub access_client_id: str,
+    pub access_client_secret: str,
+    pub deadman_url: str,
+    pub deadman_token: str,
+}
+
+pub struct PlannedEvent {
+    pub event_json: std.json.Value,
+    pub key: Option<str>,
+    pub mark: Option<sec_model.AnalyticsMark>,
+}
+
+pub fn load_config(env: sec_config.EnvStore) -> Config needs { std.sys.Env } {
+    let raw_url = env.get_trimmed("ANALYTICS_INGEST_URL")
+    let base = if raw_url.is_empty() { "https://monitor.example.com" } else { raw_url }
+    let ingest_url = if base.ends_with("/") { base[0u64..(base.len() - 1u64)].clone() } else { base }
+    let deadman_url = env.get_trimmed("EVOSEC_DEADMAN_URL")
+    if deadman_url.is_empty() { deadman_url = env.get_trimmed("SECMON_DEADMAN_URL") }
+    let deadman_token = env.get_trimmed("EVOSEC_DEADMAN_TOKEN")
+    if deadman_token.is_empty() { deadman_token = env.get_trimmed("SECMON_DEADMAN_TOKEN") }
+    Config {
+        ingest_url,
+        ingest_secret: env.get_trimmed("ANALYTICS_INGEST_SECRET"),
+        access_client_id: env.get_trimmed("ANALYTICS_ACCESS_CLIENT_ID"),
+        access_client_secret: env.get_trimmed("ANALYTICS_ACCESS_CLIENT_SECRET"),
+        deadman_url,
+        deadman_token,
+    }
+}
+
+priv fn level_for(sev: sec_model.Severity) -> str {
+    match sev {
+        .Info => "info",
+        .High => "error",
+        .Critical => "error",
+        _ => "warn",
+    }
+}
+
+priv fn finding_event_json(name: str, rec: sec_model.FindingRecord) -> std.json.Value {
+    let f = rec.finding
+    let props = std.json.object()
+    props.push("fingerprint", sec_model.jstr(sec_model.clip_str(f.fingerprint, 500u64)))
+    props.push("firstSeen", sec_model.jstr(rec.first_seen))
+    props.push("target", sec_model.jstr(f.target))
+    props.push("severity", sec_model.jstr(sec_model.severity_str(f.severity)))
+    props.push("kind", sec_model.jstr(sec_model.kind_str(f.kind)))
+    props.push("detail", sec_model.jstr(sec_model.clip_str(f.detail, 200u64)))
+
+    let ev = std.json.object()
+    ev.push("app", sec_model.jstr(WIRE_APP))
+    ev.push("shop", sec_model.jstr("-"))
+    ev.push("name", sec_model.jstr(name))
+    ev.push("level", sec_model.jstr(level_for(f.severity)))
+    ev.push("message", sec_model.jstr(sec_model.clip_str(f.title, 500u64)))
+    ev.push("props", props.finish())
+    ev.finish()
+}
+
+pub fn prune_analytics_marks(mut marks: Map<str, sec_model.AnalyticsMark>, now_ms: i64) -> bool {
+    let expired: Vec<str> = []
+    let ks = marks.keys_view()
+    for i in 0u64..ks.len() {
+        let k = ks[i]
+        if marks.get_view(k) is .Some(mk) {
+            if mk.status == "resolved" {
+                if sec_model.parse_iso_ms(mk.at) is .Some(at_ms) {
+                    if now_ms - at_ms > ANALYTICS_RESOLVED_RETENTION_MS {
+                        expired.push(k.clone())
+                    }
+                }
+            }
+        }
+    }
+    for k in expired {
+        let _ = marks.remove(k)
+    }
+    !expired.is_empty()
+}
+
+pub fn plan_analytics(
+    records: Map<str, sec_model.FindingRecord>,
+    dismissed: Vec<sec_model.Dismissal>,
+    observations: Vec<sec_model.Observation>,
+    posted: Map<str, sec_model.AnalyticsMark>,
+    now: str,
+) -> Vec<PlannedEvent> {
+    let next = Map.new<str, sec_model.AnalyticsMark>()
+    let pks = posted.keys_view()
+    for i in 0u64..pks.len() {
+        let k = pks[i]
+        if posted.get_view(k) is .Some(mk) {
+            next.insert(k.clone(), mk.to_owned())
+        }
+    }
+    let dismissed_idx = sec_rules.dismissal_set(dismissed)
+    let planned: Vec<PlannedEvent> = []
+    let now_ms = sec_model.parse_iso_ms(now) ?? 0
+
+    let rks = records.keys_view()
+    for i in 0u64..rks.len() {
+        let .Some(rec) = records.get_view(rks[i]) else { continue }
+        let key = "${rec.finding.fingerprint}\n${rec.first_seen}"
+        let prev = next.get_view(key)
+        let hidden = sec_rules.is_dismissed_in(rec.finding.fingerprint, rec.first_seen, dismissed_idx)
+        if hidden || rec.status != "open" || rec.muted {
+            if prev is .Some(pm) {
+                if pm.status == "open" {
+                    let ev = finding_event_json(if hidden { "finding_dismissed" } else { "finding_resolved" }, rec.to_owned())
+                    let mk = sec_model.AnalyticsMark { status: "resolved", at: now.clone() }
+                    planned.push(PlannedEvent { event_json: ev, key: .Some(key.clone()), mark: .Some(mk.clone()) })
+                    next.insert(key, mk)
+                }
+            }
+            continue
+        }
+        if prev is .Some(pm) {
+            let pm_ms = sec_model.parse_iso_ms(pm.at) ?? 0
+            if now_ms - pm_ms >= HEARTBEAT_MS {
+                let ev = finding_event_json("finding_seen", rec.to_owned())
+                let mk = sec_model.AnalyticsMark { status: "open", at: now.clone() }
+                planned.push(PlannedEvent { event_json: ev, key: .Some(key.clone()), mark: .Some(mk.clone()) })
+                next.insert(key, mk)
+            }
+        } else {
+            let ev = finding_event_json("finding_opened", rec.to_owned())
+            let mk = sec_model.AnalyticsMark { status: "open", at: now.clone() }
+            planned.push(PlannedEvent { event_json: ev, key: .Some(key.clone()), mark: .Some(mk.clone()) })
+            next.insert(key, mk)
+        }
+    }
+
+    let day = sec_model.clip_str(now, 10u64)
+    for obs in observations {
+        let no_snap = match obs.error {
+            .Some(e) => e == "no new snapshot",
+            .None => false,
+        }
+        if obs.ok || !no_snap {
+            let props = std.json.object()
+            props.push("target", sec_model.jstr(obs.target))
+            let ev = std.json.object()
+            ev.push("app", sec_model.jstr(WIRE_APP))
+            ev.push("shop", sec_model.jstr("-"))
+            ev.push("name", sec_model.jstr(if obs.ok { "collector_ok" } else { "collector_failed" }))
+            ev.push("level", sec_model.jstr(if obs.ok { "info" } else { "error" }))
+            ev.push("message", sec_model.jstr(sec_model.clip_str(obs.error ?? "ok", 500u64)))
+            ev.push("props", props.finish())
+            planned.push(PlannedEvent { event_json: ev.finish(), key: .None, mark: .None })
+        }
+        if !obs.fresh_events { continue }
+        for f in obs.findings {
+            if f.kind != .Attack || f.severity == .Info { continue }
+            let .Some(cnt) = f.count else { continue }
+            if cnt == 0 { continue }
+            let props = std.json.object()
+            props.push("target", sec_model.jstr(f.target))
+            props.push("severity", sec_model.jstr(sec_model.severity_str(f.severity)))
+            props.push("count", sec_model.ji64(cnt))
+            props.push("day", sec_model.jstr(day))
+            let ev = std.json.object()
+            ev.push("app", sec_model.jstr(WIRE_APP))
+            ev.push("shop", sec_model.jstr("-"))
+            ev.push("name", sec_model.jstr("signal"))
+            ev.push("level", sec_model.jstr(level_for(f.severity)))
+            ev.push("message", sec_model.jstr(sec_model.clip_str(f.title, 500u64)))
+            ev.push("props", props.finish())
+            planned.push(PlannedEvent { event_json: ev.finish(), key: .None, mark: .None })
+        }
+    }
+    planned
+}
+
+priv fn apply_access_headers(move req: http.ClientRequest, acfg: Config) -> http.ClientRequest fails { Error } {
+    if acfg.access_client_id.is_empty() || acfg.access_client_secret.is_empty() {
+        return req
+    }
+    try {
+        req.with_header("cf-access-client-id", acfg.access_client_id)?
+            .with_header("cf-access-client-secret", acfg.access_client_secret)?
+    } catch {
+        err => fail Error { message: "invalid access client headers" },
+    }
+}
+
+priv fn authed_request(method: http.Method, url: str, acfg: Config, is_json: bool) -> http.ClientRequest fails { Error } {
+    let req = http.ClientRequest.new(method, url)
+    let req2 = try {
+        let r = req.with_bearer(acfg.ingest_secret)?
+        if is_json { r.with_header("content-type", "application/json")? } else { r }
+    } catch {
+        err => fail Error { message: "invalid auth header" },
+    }
+    let req3 = apply_access_headers(move req2, acfg)?
+    req3.with_timeout(http.ClientTimeout { connect_ms: 8_000u64, headers_ms: 15_000u64, total_ms: 15_000u64, idle_ms: 15_000u64 })
+}
+
+priv fn dismissals_same(a: Vec<sec_model.Dismissal>, b: Vec<sec_model.Dismissal>) -> bool {
+    if a.len() != b.len() { return false }
+    let idx = sec_rules.dismissal_set(a)
+    for d in b {
+        if !sec_rules.is_dismissed_in(d.fingerprint, d.first_seen, idx) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn pull_dismissals(
+    st: sec_state.State,
+    acfg: Config,
+    records: Map<str, sec_model.FindingRecord>,
+    existing: Vec<sec_model.Dismissal>,
+) -> Vec<sec_model.Dismissal> needs { http.Client, std.sys.Fs, std.sys.Process } fails { Error } {
+    if acfg.ingest_secret.is_empty() { return existing.clone() }
+    let req = authed_request(.Get, "${acfg.ingest_url}/security/dismissals", acfg, false)?
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        err => fail Error { message: "dismissals request failed" },
+    }
+    if !resp.is_ok() {
+        fail Error { message: "evosec dismissals ${resp.status}" }
+    }
+    let txt = resp.text() catch { err => fail Error { message: "evosec dismissals unreadable body" } }
+    let parsed = try {
+        std.json.Value.parse(txt)?
+    } catch {
+        std.json.Bad { .. } => fail Error { message: "evosec dismissals invalid JSON" },
+    }
+    let incoming: Vec<sec_model.Dismissal> = match parsed.get_view("items") {
+        .Some(arr) => sec_model.dismissals_from_json(arr),
+        .None => [],
+    }
+    let merged = sec_rules.merge_dismissals(records, existing, incoming)
+    if !dismissals_same(existing, merged) {
+        try {
+            st.set_dismissals(merged)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail Error { message: "failed writing dismissals: ${kind.message()}" },
+        }
+    }
+    merged
+}
+
+pub fn send_planned(
+    planned: Vec<PlannedEvent>,
+    posted: Map<str, sec_model.AnalyticsMark>,
+    st: sec_state.State,
+    acfg: Config,
+    now_ms: i64,
+) -> Map<str, sec_model.AnalyticsMark> needs { http.Client, std.sys.Fs, std.sys.Process } fails { Error } {
+    let next = Map.new<str, sec_model.AnalyticsMark>()
+    let ks = posted.keys_view()
+    for i in 0u64..ks.len() {
+        let k = ks[i]
+        if posted.get_view(k) is .Some(mk) { next.insert(k.clone(), mk.to_owned()) }
+    }
+    let pruned = prune_analytics_marks(mut next, now_ms)
+    let dirty = false
+    let i: u64 = 0u64
+    while i < planned.len() {
+        let end = if i + BATCH_SIZE < planned.len() { i + BATCH_SIZE } else { planned.len() }
+        let evs: Vec<std.json.Value> = []
+        let j = i
+        while j < end {
+            evs.push(planned[j].event_json.clone())
+            j += 1u64
+        }
+        let body = std.json.object()
+        body.push("events", sec_model.jlist(move evs))
+        let req = authed_request(.Post, "${acfg.ingest_url}/events", acfg, true)?
+            .with_json_body(std.json.Value.encode(body.finish()))
+        let resp = try {
+            http.Client.execute(req)?
+        } catch {
+            err => {
+                if dirty || pruned {
+                    let _ = try { st.set_analytics_posted(next)?; true } catch { std.sys.IoError { .. } => false }
+                }
+                fail Error { message: "evosec analytics transport error" }
+            },
+        }
+        if !resp.is_ok() && resp.status != 204u16 {
+            if dirty || pruned {
+                let _ = try { st.set_analytics_posted(next)?; true } catch { std.sys.IoError { .. } => false }
+            }
+            fail Error { message: "evosec analytics ${resp.status}" }
+        }
+        let k = i
+        while k < end {
+            if planned[k].key is .Some(pk) {
+                if planned[k].mark is .Some(mk) {
+                    next.insert(pk.clone(), mk.clone())
+                    dirty = true
+                }
+            }
+            k += 1u64
+        }
+        i = end
+    }
+    if dirty || pruned {
+        let _ = try { st.set_analytics_posted(next)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    next
+}
+
+pub fn publish_run(
+    st: sec_state.State,
+    acfg: Config,
+    records: Map<str, sec_model.FindingRecord>,
+    dismissed: Vec<sec_model.Dismissal>,
+    observations: Vec<sec_model.Observation>,
+    now: str,
+) needs { http.Client, std.sys.Fs, std.sys.Process } fails { Error } {
+    if acfg.ingest_secret.is_empty() { return }
+    let posted = st.analytics_posted()
+    let planned = plan_analytics(records, dismissed, observations, posted, now)
+    let now_ms = sec_model.parse_iso_ms(now) ?? 0
+    let _ = send_planned(planned, posted, st, acfg, now_ms)?
+}
+
+pub fn publish_network(acfg: Config, snap: sec_model.NetworkSnapshot) needs { http.Client } fails { Error } {
+    if acfg.ingest_secret.is_empty() { return }
+    let req = authed_request(.Post, "${acfg.ingest_url}/api/security/network", acfg, true)?
+        .with_json_body(std.json.Value.encode(sec_model.network_snapshot_to_json(snap)))
+    let resp = try { http.Client.execute(req)? } catch { err => fail Error { message: "evosec network transport error" } }
+    if resp.status != 204u16 { fail Error { message: "evosec network ${resp.status}" } }
+}
+
+pub fn publish_bitcoin(acfg: Config, snap: sec_model.BitcoinNodeSnapshot) needs { http.Client } fails { Error } {
+    if acfg.ingest_secret.is_empty() { return }
+    let req = authed_request(.Post, "${acfg.ingest_url}/api/security/bitcoin", acfg, true)?
+        .with_json_body(std.json.Value.encode(sec_model.bitcoin_snapshot_to_json(snap)))
+    let resp = try { http.Client.execute(req)? } catch { err => fail Error { message: "evosec bitcoin transport error" } }
+    if resp.status != 204u16 { fail Error { message: "evosec bitcoin ${resp.status}" } }
+}
+
+pub fn publish_audit(acfg: Config, snap: sec_model.AuditSnapshot) needs { http.Client } fails { Error } {
+    if acfg.ingest_secret.is_empty() { return }
+    let req = authed_request(.Post, "${acfg.ingest_url}/api/security/audit", acfg, true)?
+        .with_json_body(std.json.Value.encode(sec_model.audit_snapshot_to_json(snap)))
+    let resp = try { http.Client.execute(req)? } catch { err => fail Error { message: "evosec audit transport error" } }
+    if resp.status != 204u16 { fail Error { message: "evosec audit ${resp.status}" } }
+}
+
+pub fn publish_dismissals(st: sec_state.State, acfg: Config, items: Vec<sec_model.Dismissal>, now: str) needs { http.Client, std.sys.Fs, std.sys.Process } fails { Error } {
+    if acfg.ingest_secret.is_empty() || items.is_empty() { return }
+    let posted = st.analytics_posted()
+    let planned: Vec<PlannedEvent> = []
+    for item in items {
+        let props = std.json.object()
+        props.push("fingerprint", sec_model.jstr(item.fingerprint))
+        props.push("firstSeen", sec_model.jstr(item.first_seen))
+        let ev = std.json.object()
+        ev.push("app", sec_model.jstr(WIRE_APP))
+        ev.push("shop", sec_model.jstr("-"))
+        ev.push("name", sec_model.jstr("finding_dismissed"))
+        ev.push("level", sec_model.jstr("info"))
+        ev.push("message", sec_model.jstr("dismissed"))
+        ev.push("props", props.finish())
+        planned.push(PlannedEvent {
+            event_json: ev.finish(),
+            key: .Some("${item.fingerprint}\n${item.first_seen}"),
+            mark: .Some(sec_model.AnalyticsMark { status: "resolved", at: now.clone() }),
+        })
+    }
+    let now_ms = sec_model.parse_iso_ms(now) ?? 0
+    let _ = send_planned(planned, posted, st, acfg, now_ms)?
+}
+
+pub fn ping_deadman(acfg: Config) needs { http.Client, std.sys.Stdio } {
+    if acfg.deadman_url.is_empty() || acfg.deadman_token.is_empty() { return }
+    let req_res: Result<http.ClientRequest, Error> = try {
+        let r = http.ClientRequest.post(acfg.deadman_url)
+            .with_bearer(acfg.deadman_token) catch { err => fail Error { message: "bad deadman token" } }
+        let r2 = apply_access_headers(move r, acfg)?
+        .Ok(r2.with_timeout(http.ClientTimeout { connect_ms: 8_000u64, headers_ms: 15_000u64, total_ms: 15_000u64, idle_ms: 15_000u64 }))
+    } catch {
+        e => .Err(e),
+    }
+    match req_res {
+        .Err(e) => std.sys.Stdio.eprintln("dead-man ping failed: ${e.message}"),
+        .Ok(req) => {
+            match try http.Client.execute(req) {
+                .Err(.Request { .. }) => std.sys.Stdio.eprintln("dead-man ping failed: transport error"),
+                .Err(.Response { status, .. }) => std.sys.Stdio.eprintln("dead-man ping failed: HTTP ${status}"),
+                .Ok(r) => if !r.is_ok() { std.sys.Stdio.eprintln("dead-man ping failed: HTTP ${r.status}") },
+            }
+        },
+    }
+}

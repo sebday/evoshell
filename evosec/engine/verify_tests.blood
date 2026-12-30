@@ -1,0 +1,343 @@
+namespace sec_engine
+
+test "reconcile preserves audit findings during normal host runs and resolves dropped targets" {
+    let cfg = sec_config.Config {
+        state_dir: "/tmp/evosec-test",
+        report_url: .None,
+        hosts: [],
+        cloudflare: .None,
+        network: .None,
+        bitcoin: .None,
+        audit: .None,
+        notify: sec_config.NotifyConfig { immediate_min: .High, attack_renotify_hours: 6 },
+        mute: [],
+        severity_overrides: Map.new(),
+        collector_path: "/usr/local/sbin/evosec-collect",
+        netscan_path: "/usr/local/sbin/evosec-netscan",
+        inbox_dir: "/var/spool/evosec",
+    }
+    let recs = Map.new<str, sec_model.FindingRecord>()
+    let audit_obs = sec_rules.audit_to_observation(
+        sec_rules.ParsedAudit {
+            summary: "ok",
+            findings: [sec_rules.ParsedAuditFinding { slug: "broad-ssh", subject: "hub", severity: .Medium, title: "Broad SSH", detail: "Tighten", evidence: [] }],
+        },
+        "2026-12-21T22:00:00Z",
+    )
+    let _ = reconcile(mut recs, [audit_obs], cfg, "2026-12-21T22:00:00Z", [], .None)
+    assert (recs.lookup("audit:hub:broad-ssh") ?? sec_model.FindingRecord { finding: sec_model.new_finding("", "", .Info, .Posture, "", ""), first_seen: "", last_seen: "", status: "", resolved_at: .None, notified_at: .None, notified_severity: .None, muted: false, resolved_notified: false }).status == "open"
+
+    let mon = Set.new<str>()
+    mon.insert("hub")
+    mon.insert("audit")
+    let host_obs = sec_model.Observation { target: "hub", ok: true, error: .None, collected_at: "2026-12-21T22:15:00Z", findings: [], facts: sec_model.Facts.new(), fresh_events: true }
+    let _ = reconcile(mut recs, [host_obs], cfg, "2026-12-21T22:15:00Z", [], .Some(mon.clone()))
+    assert (recs.lookup("audit:hub:broad-ssh") ?? sec_model.FindingRecord { finding: sec_model.new_finding("", "", .Info, .Posture, "", ""), first_seen: "", last_seen: "", status: "", resolved_at: .None, notified_at: .None, notified_severity: .None, muted: false, resolved_notified: false }).status == "open"
+
+    let empty_audit = sec_rules.audit_to_observation(sec_rules.ParsedAudit { summary: "clean", findings: [] }, "2026-12-21T23:00:00Z")
+    let _ = reconcile(mut recs, [empty_audit], cfg, "2026-12-21T23:00:00Z", [], .Some(mon))
+    assert (recs.lookup("audit:hub:broad-ssh") ?? sec_model.FindingRecord { finding: sec_model.new_finding("", "", .Info, .Posture, "", ""), first_seen: "", last_seen: "", status: "", resolved_at: .None, notified_at: .None, notified_severity: .None, muted: false, resolved_notified: false }).status == "resolved"
+}
+
+test "failed Telegram delivery retains pending resolved notifications across runs and JSON round-trip" {
+    let cfg = sec_config.Config {
+        state_dir: "/tmp/evosec-test",
+        report_url: .None,
+        hosts: [],
+        cloudflare: .None,
+        network: .None,
+        bitcoin: .None,
+        audit: .None,
+        notify: sec_config.NotifyConfig { immediate_min: .High, attack_renotify_hours: 6 },
+        mute: [],
+        severity_overrides: Map.new(),
+        collector_path: "/usr/local/sbin/evosec-collect",
+        netscan_path: "/usr/local/sbin/evosec-netscan",
+        inbox_dir: "/var/spool/evosec",
+    }
+    let mon = Set.new<str>()
+    mon.insert("hub")
+    let recs = Map.new<str, sec_model.FindingRecord>()
+
+    // Run 1: open High finding -> notified
+    let obs1 = sec_model.Observation {
+        target: "hub",
+        ok: true,
+        error: .None,
+        collected_at: "2026-12-21T22:00:00Z",
+        findings: [sec_model.new_finding("hub:fw", "hub", .High, .Posture, "Firewall inactive", "Enable ufw")],
+        facts: sec_model.Facts.new(),
+        fresh_events: true,
+    }
+    let res1 = reconcile(mut recs, [obs1], cfg, "2026-12-21T22:00:00Z", [], .Some(mon.clone()))
+    assert res1.alerts.len() == 1u64
+    assert res1.resolved.is_empty()
+
+    // Run 2: finding resolves, but Telegram delivery fails -> rollback marks resolved_notified = false
+    let obs2 = sec_model.Observation {
+        target: "hub",
+        ok: true,
+        error: .None,
+        collected_at: "2026-12-21T22:15:00Z",
+        findings: [],
+        facts: sec_model.Facts.new(),
+        fresh_events: true,
+    }
+    let res2 = reconcile(mut recs, [obs2], cfg, "2026-12-21T22:15:00Z", [], .Some(mon.clone()))
+    assert res2.resolved.len() == 1u64
+    rollback_delivery(mut recs, res2, Map.new(), Map.new())
+
+    // Persist and reload via JSON
+    let json = sec_model.findings_map_to_json(recs)
+    let reloaded = sec_model.findings_map_from_json(json)
+    let .Some(fw_after_fail) = reloaded.lookup("hub:fw") else { assert false }
+    assert !fw_after_fail.resolved_notified
+
+    // Run 3: next reconcile retries the pending resolved notification
+    let obs3 = sec_model.Observation {
+        target: "hub",
+        ok: true,
+        error: .None,
+        collected_at: "2026-12-21T22:30:00Z",
+        findings: [],
+        facts: sec_model.Facts.new(),
+        fresh_events: true,
+    }
+    let res3 = reconcile(mut reloaded, [obs3], cfg, "2026-12-21T22:30:00Z", [], .Some(mon.clone()))
+    assert res3.resolved.len() == 1u64
+    assert res3.resolved[0u64].finding.fingerprint == "hub:fw"
+    let .Some(fw_after_retry) = reloaded.lookup("hub:fw") else { assert false }
+    assert fw_after_retry.resolved_notified
+
+    // Run 4: once delivered, it is not re-emitted
+    let obs4 = sec_model.Observation {
+        target: "hub",
+        ok: true,
+        error: .None,
+        collected_at: "2026-12-21T22:45:00Z",
+        findings: [],
+        facts: sec_model.Facts.new(),
+        fresh_events: true,
+    }
+    let res4 = reconcile(mut reloaded, [obs4], cfg, "2026-12-21T22:45:00Z", [], .Some(mon))
+    assert res4.resolved.is_empty()
+
+    // Legacy JSON without resolvedNotified defaults resolved records to true
+    let legacy = std.json.Value.parse("{\"finding\":{\"fingerprint\":\"hub:old\",\"target\":\"hub\",\"severity\":\"high\",\"kind\":\"posture\",\"title\":\"Old\",\"detail\":\"d\"},\"firstSeen\":\"2026-12-20T00:00:00Z\",\"lastSeen\":\"2026-12-20T00:00:00Z\",\"status\":\"resolved\",\"resolvedAt\":\"2026-12-20T01:00:00Z\",\"notifiedSeverity\":\"high\"}")?
+    let .Some(leg_rec) = sec_model.finding_record_from_json(legacy) else { assert false }
+    assert leg_rec.resolved_notified
+}
+
+test "bitcoin_observation respects push-mode no_data staleness window" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("evosec-btc-test")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let st = sec_state.State.open(dir)?
+        let host = sec_config.HostTarget {
+            name: "workstation",
+            mode: "push",
+            ssh: .None,
+            stale_after_minutes: .Some(60),
+            failures_before_high: .None,
+            allowed_login_ips: [],
+            exposed_ports: [],
+            expect: sec_config.HostExpect { firewall: true, fail2ban: false, steam: false },
+            cpu_allowlist: [],
+            expected_sudo_users: [],
+            ignore_listeners: [],
+        }
+        let btc_cfg = sec_config.BitcoinTarget { host: "workstation", wallet: "watch" }
+        let empty_coll = sec_collect.HostCollection { docs: [], error: .None, no_data: true, consumed: [] }
+
+        // Recent success (15 min ago): no findings, no failures
+        let cursors = sec_model.Cursors.empty()
+        let ok_ts = sec_model.TargetStatus {
+            last_attempt: .Some("2026-12-21T22:00:00Z"),
+            last_success: .Some("2026-12-21T22:00:00Z"),
+            consecutive_failures: 0,
+            last_error: .None,
+            last_run_id: .None,
+        }
+        cursors.targets.insert(sec_rules.BITCOIN_TARGET.clone(), move ok_ts)
+        let now_fresh = "2026-12-21T22:15:00Z"
+        let obs_fresh = bitcoin_observation(
+            btc_cfg,
+            [host.clone()],
+            [empty_coll.clone()],
+            mut cursors,
+            now_fresh,
+            sec_model.parse_iso_ms(now_fresh) ?? 0,
+            st,
+        )
+        assert !obs_fresh.ok
+        assert obs_fresh.findings.is_empty()
+        let .Some(ts_fresh) = cursors.targets.lookup(sec_rules.BITCOIN_TARGET) else { assert false }
+        assert ts_fresh.consecutive_failures == 0
+
+        // Past staleness window (2 hours later): emits Info stale, NOT High unreachable
+        let now_stale = "2026-12-22T00:05:00Z"
+        let obs_stale = bitcoin_observation(
+            btc_cfg,
+            [host.clone()],
+            [empty_coll],
+            mut cursors,
+            now_stale,
+            sec_model.parse_iso_ms(now_stale) ?? 0,
+            st,
+        )
+        assert !obs_stale.ok
+        assert obs_stale.findings.len() == 1u64
+        assert obs_stale.findings[0u64].fingerprint == "bitcoin:stale"
+        assert obs_stale.findings[0u64].severity == .Info
+        let .Some(ts_stale) = cursors.targets.lookup(sec_rules.BITCOIN_TARGET) else { assert false }
+        assert ts_stale.consecutive_failures == 0
+
+        // Real collection error (no_data: false): emits High unreachable
+        let err_coll = sec_collect.HostCollection { docs: [], error: .Some("ssh failed"), no_data: false, consumed: [] }
+        let obs_err = bitcoin_observation(
+            btc_cfg,
+            [host],
+            [err_coll],
+            mut cursors,
+            now_stale,
+            sec_model.parse_iso_ms(now_stale) ?? 0,
+            st,
+        )
+        assert obs_err.findings.len() == 1u64
+        assert obs_err.findings[0u64].fingerprint == "bitcoin:unreachable"
+        assert obs_err.findings[0u64].severity == .High
+        let .Some(ts_err) = cursors.targets.lookup(sec_rules.BITCOIN_TARGET) else { assert false }
+        assert ts_err.consecutive_failures == 1
+    }
+}
+
+test "reconcile quietly resolves stale push-host :change: baseline diffs while keeping non-change findings open" {
+    let cfg = sec_config.Config {
+        state_dir: "/tmp/evosec-test",
+        report_url: .None,
+        hosts: [],
+        cloudflare: .None,
+        network: .None,
+        bitcoin: .None,
+        audit: .None,
+        notify: sec_config.NotifyConfig { immediate_min: .High, attack_renotify_hours: 6 },
+        mute: [],
+        severity_overrides: Map.new(),
+        collector_path: "/usr/local/sbin/evosec-collect",
+        netscan_path: "/usr/local/sbin/evosec-netscan",
+        inbox_dir: "/var/spool/evosec",
+    }
+    let recs = Map.new<str, sec_model.FindingRecord>()
+    let f_change = sec_model.new_finding("laptop:change:services:foo.service", "laptop", .Medium, .Posture, "Service changed", "baseline diff")
+    let f_other = sec_model.new_finding("laptop:reboot", "laptop", .Medium, .Posture, "Reboot needed", "kernel mismatch")
+    let obs1 = sec_model.Observation {
+        target: "laptop",
+        ok: true,
+        error: .None,
+        collected_at: "2026-12-25T10:00:00Z",
+        findings: [f_change, f_other],
+        facts: sec_model.Facts.new(),
+        fresh_events: true,
+    }
+    let _ = reconcile(mut recs, [obs1], cfg, "2026-12-25T10:00:00Z", [], .None)
+    let st_change1 = match recs.lookup("laptop:change:services:foo.service") { .Some(r) => r.status, .None => "" }
+    let st_other1 = match recs.lookup("laptop:reboot") { .Some(r) => r.status, .None => "" }
+    assert st_change1 == "open" && st_other1 == "open"
+
+    // Next run: laptop has not pushed a new snapshot -> stale finding emitted alongside ok=false ("no new snapshot")
+    let f_stale = sec_model.new_finding("laptop:stale", "laptop", .Low, .Posture, "Host stale", "no push in 72h")
+    let obs2 = sec_model.Observation {
+        target: "laptop",
+        ok: false,
+        error: .Some("no new snapshot"),
+        collected_at: "2026-12-28T16:00:00Z",
+        findings: [f_stale],
+        facts: sec_model.Facts.new(),
+        fresh_events: false,
+    }
+    let _ = reconcile(mut recs, [obs2], cfg, "2026-12-28T16:00:00Z", [], .None)
+    let st_change2 = match recs.lookup("laptop:change:services:foo.service") { .Some(r) => r.status, .None => "" }
+    let st_other2 = match recs.lookup("laptop:reboot") { .Some(r) => r.status, .None => "" }
+    let st_stale2 = match recs.lookup("laptop:stale") { .Some(r) => r.status, .None => "" }
+    assert st_change2 == "resolved"
+    assert st_other2 == "open"
+    assert st_stale2 == "open"
+}
+
+test "state try_load_findings, O_APPEND timeline, compact_timeline, and facts_equal work cleanly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("evosec-state-opt")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let st = sec_state.State.open(dir)?
+
+        // Missing findings.json -> Some(empty)
+        let .Some(empty_f) = st.try_load_findings() else { assert false }
+        assert empty_f.len() == 0u64
+
+        // Valid compact findings.json round-trips cleanly
+        let recs = Map.new<str, sec_model.FindingRecord>()
+        recs.insert("hub:fw", sec_model.FindingRecord {
+            finding: sec_model.new_finding("hub:fw", "hub", .High, .Posture, "fw", "d"),
+            first_seen: "2026-12-20T00:00:00Z",
+            last_seen: "2026-12-20T00:00:00Z",
+            status: "open",
+            resolved_at: .None,
+            notified_at: .None,
+            notified_severity: .None,
+            muted: false,
+            resolved_notified: false,
+        })
+        st.set_findings(recs)?
+        let .Some(loaded_f) = st.try_load_findings() else { assert false }
+        assert loaded_f.contains("hub:fw")
+
+        // Corrupt findings.json -> None
+        std.sys.write_text(std.path.join(dir, "findings.json"), "{broken")?
+        assert st.try_load_findings().is_none()
+
+        // O_APPEND timeline creates file, appends across calls, and compacts old events
+        let f_old = sec_model.Finding {
+            fingerprint: "hub:atk1",
+            target: "hub",
+            severity: .Medium,
+            kind: .Attack,
+            title: "old attack",
+            detail: "d",
+            evidence: [],
+            count: .Some(5),
+            quiet_resolve: false,
+        }
+        let f_new = sec_model.Finding {
+            fingerprint: "hub:atk2",
+            target: "hub",
+            severity: .High,
+            kind: .Attack,
+            title: "new attack",
+            detail: "d",
+            evidence: [],
+            count: .Some(12),
+            quiet_resolve: false,
+        }
+        st.append_timeline([f_old], "2026-10-01T00:00:00Z")?
+        st.append_timeline([f_new], "2026-12-28T00:00:00Z")?
+        let all_tl = st.timeline(0)
+        assert all_tl.len() == 2u64
+        let now_ms = sec_model.parse_iso_ms("2026-12-29T00:00:00Z") ?? 0
+        st.compact_timeline(now_ms)?
+        let kept_tl = st.timeline(0)
+        assert kept_tl.len() == 1u64
+        assert kept_tl[0u64].fingerprint == "hub:atk2"
+        assert kept_tl[0u64].count == 12
+
+        // facts_equal detects identical vs changed facts
+        let a = sec_model.Facts.new()
+        a.set("users", "alice", "1000")
+        a.set("listening", "tcp/22", "listening")
+        let b = a.clone_facts()
+        assert sec_model.facts_equal(a, b)
+        b.set("users", "alice", "1001")
+        assert !sec_model.facts_equal(a, b)
+    }
+}

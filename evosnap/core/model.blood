@@ -1,0 +1,230 @@
+namespace evosnap_core
+
+@derive(Eq, Show)
+pub struct SnapError {
+    pub message: str,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: i64,
+    pub y: i64,
+    pub w: i64,
+    pub h: i64,
+}
+
+pub fn Rect.empty() -> Rect {
+    Rect { x: 0, y: 0, w: 0, h: 0 }
+}
+
+pub fn Rect.contains(r: Rect, px: i64, py: i64) -> bool {
+    r.w > 0 && r.h > 0 && px >= r.x && py >= r.y && px < r.x + r.w && py < r.y + r.h
+}
+
+pub fn Rect.clamp(r: Rect, max_w: i64, max_h: i64) -> Rect {
+    if max_w <= 0 || max_h <= 0 {
+        return Rect.empty()
+    }
+    let x0 = std.num.clamp(r.x, 0, max_w)
+    let y0 = std.num.clamp(r.y, 0, max_h)
+    let x1 = std.num.clamp(r.x + r.w, 0, max_w)
+    let y1 = std.num.clamp(r.y + r.h, 0, max_h)
+    if x1 <= x0 || y1 <= y0 {
+        return Rect.empty()
+    }
+    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+pub fn Rect.from_points(ax: i64, ay: i64, bx: i64, by: i64, max_w: i64, max_h: i64) -> Rect {
+    let x0 = if ax < bx { ax } else { bx }
+    let x1 = if ax < bx { bx } else { ax }
+    let y0 = if ay < by { ay } else { by }
+    let y1 = if ay < by { by } else { ay }
+    Rect.clamp(Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, max_w, max_h)
+}
+
+pub struct Monitor {
+    pub id: i64,
+    pub name: str,
+    pub x: i64,
+    pub y: i64,
+    pub width: i64,
+    pub height: i64,
+    pub scale: f64,
+    pub transform: i64,
+    pub active_workspace_id: i64,
+    pub special_workspace: str,
+    pub focused: bool,
+}
+
+/// Logical dimensions of a monitor after applying scale and 90/270-degree rotation.
+pub fn Monitor.logical_size(m: Monitor) -> (i64, i64) {
+    let s = if m.scale > 0.1 { m.scale } else { 1.0 }
+    let rotated = m.transform == 1 || m.transform == 3 || m.transform == 5 || m.transform == 7
+    let raw_w = if rotated { m.height } else { m.width }
+    let raw_h = if rotated { m.width } else { m.height }
+    let lw = (raw_w.to_f64() / s + 0.5).to_i64()
+    let lh = (raw_h.to_f64() / s + 0.5).to_i64()
+    (if lw > 0 { lw } else { 1 }, if lh > 0 { lh } else { 1 })
+}
+
+pub struct WindowRect {
+    pub rect: Rect,
+    pub title: str,
+    pub class_name: str,
+    pub floating: bool,
+    pub pinned: bool,
+    pub special: bool,
+    pub focus_history_id: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SnapPalette {
+    pub accent: u32,
+    pub bg: u32,
+    pub fg: u32,
+    pub muted: u32,
+    pub border: u32,
+}
+
+pub fn SnapPalette.default_dark() -> SnapPalette {
+    SnapPalette {
+        accent: 0x89b4fa,
+        bg: 0x1e1e2e,
+        fg: 0xcdd6f4,
+        muted: 0xa6adc8,
+        border: 0x45475a,
+    }
+}
+
+pub struct CliOptions {
+    pub full: bool,
+    pub pick_region: bool,
+    pub copy: bool,
+    pub save: bool,
+    pub output: Option<str>,
+    pub monitor: Option<str>,
+    pub keep: Option<str>,
+    pub keep_edit: Option<str>,
+    pub help: bool,
+}
+
+priv fn sanitize_pick_label(label: str) -> str {
+    if label.is_empty() { return "region" }
+    let out = std.bytes.Bytes.with_capacity(label.len())
+    for i in 0u64..label.len() {
+        let b = label.byte(i)
+        out.push_byte(if b < 32u8 { 32u8 } else { b })
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Formats a monitor-local selection into a tab-separated target line for `gpu-screen-recorder`:
+/// `monitor\t<name>\t<name>` or `region\t<WxH+X+Y>\t<label>` (global Hyprland logical coords).
+pub fn format_gsr_target(mon: Monitor, rect: Rect, label: str) -> str {
+    let (mon_w, mon_h) = mon.logical_size()
+    if label == "monitor" || (rect.x == 0 && rect.y == 0 && rect.w >= mon_w && rect.h >= mon_h) {
+        return "monitor\t${mon.name}\t${mon.name}"
+    }
+    let gx = mon.x + rect.x
+    let gy = mon.y + rect.y
+    let ew = if rect.w >= 2 { (rect.w / 2) * 2 } else { 2 }
+    let eh = if rect.h >= 2 { (rect.h / 2) * 2 } else { 2 }
+    "region\t${ew}x${eh}+${gx}+${gy}\t${sanitize_pick_label(label)}"
+}
+
+/// Validates that `path` is a direct `.png` leaf inside `tmp_dir` and returns the filename.
+pub fn validate_temp_snap_name(path: str, tmp_dir: str) -> str fails { SnapError } {
+    let prefix = "${tmp_dir}/"
+    if !path.starts_with(prefix) {
+        fail SnapError { message: "refusing to move screenshot outside ${tmp_dir}" }
+    }
+    let leaf = path[prefix.len()..path.len()].clone()
+    if leaf.is_empty() || leaf.contains("/") || leaf.contains("..") || !leaf.ends_with(".png") {
+        fail SnapError { message: "invalid screenshot filename: ${leaf}" }
+    }
+    leaf
+}
+
+pub fn parse_cli(args: Vec<str>) -> CliOptions fails { SnapError } {
+    let full = false
+    let pick_region = false
+    let copy_only = false
+    let save_only = false
+    let output: Option<str> = .None
+    let monitor: Option<str> = .None
+    let keep: Option<str> = .None
+    let keep_edit: Option<str> = .None
+    let help = false
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            help = true
+        } else if a == "-f" || a == "--full" {
+            full = true
+        } else if a == "-g" || a == "--pick-region" {
+            pick_region = true
+        } else if a == "--copy-only" || a == "-c" {
+            copy_only = true
+        } else if a == "--save-only" || a == "-s" {
+            save_only = true
+        } else if a == "-o" || a == "--output" {
+            if i + 1 >= args.len() {
+                fail SnapError { message: "missing path after ${a}" }
+            }
+            i += 1
+            output = .Some(args[i].clone())
+        } else if a == "-m" || a == "--monitor" {
+            if i + 1 >= args.len() {
+                fail SnapError { message: "missing monitor name after ${a}" }
+            }
+            i += 1
+            monitor = .Some(args[i].clone())
+        } else if a == "--keep" {
+            if i + 1 >= args.len() {
+                fail SnapError { message: "missing path after ${a}" }
+            }
+            i += 1
+            keep = .Some(args[i].clone())
+        } else if a == "--keep-edit" {
+            if i + 1 >= args.len() {
+                fail SnapError { message: "missing path after ${a}" }
+            }
+            i += 1
+            keep_edit = .Some(args[i].clone())
+        } else {
+            fail SnapError { message: "unknown argument: ${a}" }
+        }
+        i += 1
+    }
+
+    if copy_only && save_only {
+        fail SnapError { message: "--copy-only and --save-only cannot be combined" }
+    }
+    if copy_only && output.is_some() {
+        fail SnapError { message: "--copy-only cannot be combined with --output" }
+    }
+    if pick_region && (copy_only || save_only || output.is_some() || keep.is_some() || keep_edit.is_some()) {
+        fail SnapError { message: "--pick-region cannot be combined with output, copy, save, or keep flags" }
+    }
+    if (keep.is_some() || keep_edit.is_some()) && (full || copy_only || save_only || output.is_some() || monitor.is_some()) {
+        fail SnapError { message: "--keep/--keep-edit cannot be combined with capture flags" }
+    }
+    if keep.is_some() && keep_edit.is_some() {
+        fail SnapError { message: "--keep and --keep-edit cannot be combined" }
+    }
+
+    CliOptions {
+        full,
+        pick_region,
+        copy: !save_only,
+        save: !copy_only,
+        output,
+        monitor,
+        keep,
+        keep_edit,
+        help,
+    }
+}

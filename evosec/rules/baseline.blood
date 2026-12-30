@@ -1,0 +1,172 @@
+namespace sec_rules
+
+priv const MAX_BASELINE_VALUE: u64 = 200u64
+
+priv fn clip_baseline(s: str) -> str {
+    if s.len() <= MAX_BASELINE_VALUE {
+        return s.clone()
+    }
+    "${sec_model.clip_str(s, MAX_BASELINE_VALUE)}…"
+}
+
+priv fn effective_baseline_policy(
+    facet: str,
+    key: str,
+    pol: sec_model.FacetPolicy,
+) -> (sec_model.Severity, sec_model.Severity, sec_model.Severity, sec_model.FindingKind) {
+    if facet == "listening" && key.contains(" loopback ") {
+        return (.Low, .Info, .Low, .Posture)
+    }
+    if facet == "autostart" && key.starts_with("/home/") {
+        return (.Low, .Low, .Low, .Posture)
+    }
+    if facet == "services" && (key.contains(" systemd-") || key.ends_with(".socket")) {
+        return (.Info, .Info, .Info, .Posture)
+    }
+    if facet == "shell-rc" && key.starts_with("/home/") {
+        return (.Low, .Low, .Low, .Posture)
+    }
+    (pol.added, pol.removed, pol.changed, pol.kind)
+}
+
+pub fn diff_baseline(
+    target: str,
+    baseline: sec_model.Facts,
+    current: sec_model.Facts,
+    policies: Map<str, sec_model.FacetPolicy>,
+) -> Vec<sec_model.Finding> {
+    let findings: Vec<sec_model.Finding> = []
+    let facet_names = Set.new<str>()
+    let ck = current.facets.keys_view()
+    for i in 0u64..ck.len() {
+        if !ck[i].starts_with("_") { facet_names.insert(ck[i].clone()) }
+    }
+    let bk = baseline.facets.keys_view()
+    for i in 0u64..bk.len() {
+        if !bk[i].starts_with("_") { facet_names.insert(bk[i].clone()) }
+    }
+    let fkeys = facet_names.items_view()
+    for fi in 0u64..fkeys.len() {
+        let facet = fkeys[fi]
+        if current.facets.get_view("_skip_facets") is .Some(skip_map) {
+            if skip_map.get_view(facet).is_some() { continue }
+        }
+        let pol = match policies.get_view(facet) {
+            .Some(p) => p.to_owned(),
+            .None => sec_model.FacetPolicy {
+                title: facet.clone(),
+                added: .Medium,
+                removed: .Low,
+                changed: .Medium,
+                kind: .Posture,
+            },
+        }
+        let before_opt = baseline.facets.get_view(facet)
+        let now_opt = current.facets.get_view(facet)
+
+        if before_opt is .Some(before_map) {
+            let bks = before_map.keys_view()
+            for bi in 0u64..bks.len() {
+                let key = bks[bi]
+                let .Some(av) = before_map.get_view(key) else { continue }
+                let now_val: Option<view str> = match now_opt {
+                    .Some(nm) => nm.get_view(key),
+                    .None => .None,
+                }
+                if now_val is .Some(bv) {
+                    if av == bv { continue }
+                    let (_, _, sev_changed, eff_kind) = effective_baseline_policy(facet, key, pol)
+                    findings.push(sec_model.Finding {
+                        fingerprint: "${target}:change:${facet}:${key}",
+                        target: target.clone(),
+                        severity: sev_changed,
+                        kind: eff_kind,
+                        title: "${pol.title}: changed ${key}",
+                        detail: "Differs from the accepted baseline. If this was you, run `evosec baseline accept ${target} ${facet}`.",
+                        evidence: ["before: ${clip_baseline(av.to_owned())}", "now:    ${clip_baseline(bv.to_owned())}"],
+                        count: .None,
+                        quiet_resolve: true,
+                    })
+                } else {
+                    let (_, sev_removed, _, eff_kind) = effective_baseline_policy(facet, key, pol)
+                    findings.push(sec_model.Finding {
+                        fingerprint: "${target}:change:${facet}:${key}",
+                        target: target.clone(),
+                        severity: sev_removed,
+                        kind: eff_kind,
+                        title: "${pol.title}: removed ${key}",
+                        detail: "Differs from the accepted baseline. If this was you, run `evosec baseline accept ${target} ${facet}`.",
+                        evidence: ["was: ${clip_baseline(av.to_owned())}"],
+                        count: .None,
+                        quiet_resolve: true,
+                    })
+                }
+            }
+        }
+
+        if now_opt is .Some(now_map) {
+            let nks = now_map.keys_view()
+            for ni in 0u64..nks.len() {
+                let key = nks[ni]
+                let in_before = match before_opt {
+                    .Some(bm) => bm.get_view(key).is_some(),
+                    .None => false,
+                }
+                if in_before { continue }
+                let .Some(bv) = now_map.get_view(key) else { continue }
+                let (sev_added, _, _, eff_kind) = effective_baseline_policy(facet, key, pol)
+                findings.push(sec_model.Finding {
+                    fingerprint: "${target}:change:${facet}:${key}",
+                    target: target.clone(),
+                    severity: sev_added,
+                    kind: eff_kind,
+                    title: "${pol.title}: added ${key}",
+                    detail: "Differs from the accepted baseline. If this was you, run `evosec baseline accept ${target} ${facet}`.",
+                    evidence: ["now: ${clip_baseline(bv.to_owned())}"],
+                    count: .None,
+                    quiet_resolve: true,
+                })
+            }
+        }
+    }
+    findings
+}
+
+pub fn accept_baseline(baseline: Option<sec_model.Facts>, current: sec_model.Facts, facets: Vec<str>) -> sec_model.Facts {
+    let .Some(base) = baseline else {
+        return current.clone_facts()
+    }
+    if facets.is_empty() {
+        return current.clone_facts()
+    }
+    let next = base.clone_facts()
+    for f in facets {
+        if current.facets.get_view(f) is .Some(cur_m) {
+            let copied = Map.new<str, str>()
+            let ks = cur_m.keys_view()
+            for i in 0u64..ks.len() {
+                let k = ks[i]
+                if cur_m.get_view(k) is .Some(v) {
+                    copied.insert(k.clone(), v.to_owned())
+                }
+            }
+            next.facets.insert(f.clone(), move copied)
+        } else {
+            let _ = next.facets.remove(f)
+        }
+    }
+    next
+}
+
+pub fn all_facets() -> Map<str, sec_model.FacetPolicy> {
+    let out = host_facets()
+    let cf = cf_facets()
+    let ks = cf.keys_view()
+    for i in 0u64..ks.len() {
+        let k = ks[i]
+        if cf.get_view(k) is .Some(p) {
+            out.insert(k.clone(), p.to_owned())
+        }
+    }
+    out
+}

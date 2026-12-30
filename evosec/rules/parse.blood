@@ -1,0 +1,347 @@
+namespace sec_rules
+
+pub struct Listener {
+    pub proto: str,
+    pub addr: str,
+    pub port: u64,
+    pub process: str,
+    pub exe: str,
+}
+
+pub struct UfwRule {
+    pub to: str,
+    pub action: str,
+    pub from: str,
+}
+
+pub struct UfwStatus {
+    pub active: bool,
+    pub default_incoming: Option<str>,
+    pub rules: Vec<UfwRule>,
+}
+
+pub struct JournalLine {
+    pub time: str,
+    pub ident: str,
+    pub message: str,
+}
+
+pub fn non_empty_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in s.lines() {
+        let t = l.trim()
+        if !t.is_empty() && l != "__timeout__" {
+            out.push(l.clone())
+        }
+    }
+    out
+}
+
+pub fn parse_kv(s: str) -> Map<str, str> {
+    let m = Map.new<str, str>()
+    for l in non_empty_lines(s) {
+        let eq_opt: Option<u64> = try { .Some(l.find("=")?) } catch { NotFound { .. } => .None }
+        if eq_opt is .Some(i) {
+            if i > 0u64 {
+                m.insert(l[0u64..i].clone(), l[(i + 1u64)..l.len()].clone())
+            }
+        }
+    }
+    m
+}
+
+pub fn timed_out(s: str) -> bool {
+    s.contains("__timeout__")
+}
+
+pub fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_ws_byte(s.byte(i)) {
+            i += 1u64
+        }
+        if i >= n { break }
+        let start = i
+        while i < n && !is_ws_byte(s.byte(i)) {
+            i += 1u64
+        }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+pub fn is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+pub fn collapse_ws(s: str) -> str {
+    let parts = split_ws(s)
+    std.text.join(parts, " ")
+}
+
+pub fn split_two_plus_spaces(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n && is_ws_byte(s.byte(i)) {
+        i += 1u64
+    }
+    let seg_start = i
+    while i < n {
+        if s.byte(i) == 32u8 || s.byte(i) == 9u8 {
+            let ws_start = i
+            let count: u64 = 0u64
+            while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8) {
+                count += 1u64
+                i += 1u64
+            }
+            if count >= 2u64 {
+                let seg = s[seg_start..ws_start].trim()
+                if !seg.is_empty() { out.push(seg) }
+                seg_start = i
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    if seg_start < n {
+        let seg = s[seg_start..n].trim()
+        if !seg.is_empty() { out.push(seg) }
+    }
+    out
+}
+
+pub fn parse_u64_opt(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    try {
+        .Some(std.num.parse_u64(t)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+pub fn parse_i64_opt(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    try {
+        .Some(std.num.parse_i64(t)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+pub fn parse_f64_opt(s: str) -> Option<f64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    try {
+        .Some(std.num.parse_f64(t)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn rfind_str(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(std.text.rfind(s, needle)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+pub fn find_str(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(s.find(needle)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+pub fn parse_listeners(s: str) -> Vec<Listener> {
+    let out: Vec<Listener> = []
+    for l in non_empty_lines(s) {
+        let exe = ""
+        let body = l.clone()
+        if rfind_str(l, "\texe=") is .Some(idx) {
+            exe = l[(idx + 5u64)..l.len()].clone()
+            body = l[0u64..idx].clone()
+        }
+        let cols = split_ws(body)
+        if cols.len() < 5u64 { continue }
+        let proto = cols[0u64].clone()
+        let local = cols[4u64].clone()
+        if proto != "tcp" && proto != "udp" { continue }
+        let .Some(colon) = rfind_str(local, ":") else { continue }
+        let .Some(port) = parse_u64_opt(local[(colon + 1u64)..local.len()].clone()) else { continue }
+        let raw_addr = local[0u64..colon].clone()
+        let addr = match find_str(raw_addr, "%") {
+            .Some(pi) => raw_addr[0u64..pi].clone(),
+            .None => raw_addr,
+        }
+        let process = "?"
+        if find_str(body, "users:((\"") is .Some(ui) {
+            let after = body[(ui + 9u64)..body.len()].clone()
+            if find_str(after, "\"") is .Some(qi) {
+                process = after[0u64..qi].clone()
+            }
+        }
+        out.push(Listener { proto, addr, port, process, exe })
+    }
+    out
+}
+
+priv fn strip_hash_comment(l: str) -> str {
+    let n = l.len()
+    let i: u64 = 0u64
+    while i < n {
+        if l.byte(i) == 35u8 && i > 0u64 && is_ws_byte(l.byte(i - 1u64)) {
+            return l[0u64..i].trim()
+        }
+        i += 1u64
+    }
+    l.clone()
+}
+
+pub fn parse_ufw(s: str) -> Option<UfwStatus> {
+    let ls = non_empty_lines(s)
+    let status_line: Option<str> = .None
+    for l in ls {
+        if l.starts_with("Status:") {
+            status_line = .Some(l.clone())
+            break
+        }
+    }
+    let .Some(sl) = status_line else { return .None }
+    let active = sl[7u64..sl.len()].trim().starts_with("active")
+    let default_incoming: Option<str> = .None
+    for l in ls {
+        if l.starts_with("Default:") {
+            if find_str(l, " (incoming)") is .Some(idx) {
+                let before = l[0u64..idx].trim()
+                let toks = split_ws(before)
+                if !toks.is_empty() {
+                    let word = toks[toks.len() - 1u64]
+                    let clean = word.replace(",", "")
+                    if !clean.is_empty() {
+                        default_incoming = .Some(clean)
+                    }
+                }
+            }
+            break
+        }
+    }
+    let rules_out: Vec<UfwRule> = []
+    let sep_idx: Option<u64> = .None
+    for i in 0u64..ls.len() {
+        if ls[i].starts_with("-- ") || ls[i].starts_with("--\t") || ls[i].starts_with("---") {
+            sep_idx = .Some(i)
+            break
+        }
+    }
+    if sep_idx is .Some(si) {
+        let j = si + 1u64
+        while j < ls.len() {
+            let l = ls[j]
+            j += 1u64
+            if l.starts_with("nft_") || l.starts_with("tool=") { continue }
+            let clean = strip_hash_comment(l)
+            let cols = split_two_plus_spaces(clean)
+            if cols.len() < 3u64 { continue }
+            rules_out.push(UfwRule {
+                to: cols[0u64].trim(),
+                action: cols[1u64].trim(),
+                from: cols[2u64].trim(),
+            })
+        }
+    }
+    .Some(UfwStatus { active, default_incoming, rules: rules_out })
+}
+
+priv fn rule_covers(to_raw: str, proto: str, port: u64) -> bool {
+    let spec = to_raw.trim()
+    if spec.ends_with("(v6)") {
+        spec = spec[0u64..(spec.len() - 4u64)].trim()
+    }
+    if find_str(spec, " on ") is .Some(idx) {
+        spec = spec[0u64..idx].trim()
+    }
+    if spec.starts_with("Anywhere") {
+        return true
+    }
+    if sec_model.to_lower_ascii(spec) == "openssh" {
+        return proto == "tcp" && port == 22u64
+    }
+    let port_part = spec.clone()
+    let proto_part = ""
+    if find_str(spec, "/") is .Some(si) {
+        port_part = spec[0u64..si].clone()
+        proto_part = spec[(si + 1u64)..spec.len()].clone()
+        if proto_part != "tcp" && proto_part != "udp" {
+            return false
+        }
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = 0u64
+    if find_str(port_part, ":") is .Some(ci) {
+        let .Some(a) = parse_u64_opt(port_part[0u64..ci].clone()) else { return false }
+        let .Some(b) = parse_u64_opt(port_part[(ci + 1u64)..port_part.len()].clone()) else { return false }
+        lo = a
+        hi = b
+    } else {
+        let .Some(a) = parse_u64_opt(port_part) else { return false }
+        lo = a
+        hi = a
+    }
+    let proto_ok = proto_part.is_empty() || proto_part == proto
+    proto_ok && port >= lo && port <= hi
+}
+
+pub fn ufw_exposure(st_opt: Option<UfwStatus>, proto: str, port: u64) -> str {
+    let .Some(st) = st_opt else { return "unknown" }
+    if !st.active { return "unknown" }
+    let restricted = false
+    for r in st.rules {
+        if !r.action.contains("IN") { continue }
+        if !rule_covers(r.to, proto, port) { continue }
+        let is_allow = r.action.contains("ALLOW") || r.action.contains("LIMIT")
+        let is_deny = r.action.contains("DENY") || r.action.contains("REJECT")
+        if is_allow {
+            if r.from.starts_with("Anywhere") { return "open" }
+            restricted = true
+        } else if is_deny {
+            if r.from.starts_with("Anywhere") {
+                return if restricted { "restricted" } else { "blocked" }
+            }
+        }
+    }
+    if st.default_incoming is .Some(d) {
+        if d == "allow" { return "open" }
+    }
+    if restricted { "restricted" } else { "blocked" }
+}
+
+pub fn parse_journal(s: str) -> Vec<JournalLine> {
+    let out: Vec<JournalLine> = []
+    for l in non_empty_lines(s) {
+        let .Some(sp1) = find_str(l, " ") else { continue }
+        let time = l[0u64..sp1].clone()
+        let rest1 = l[(sp1 + 1u64)..l.len()].clone()
+        let .Some(sp2) = find_str(rest1, " ") else { continue }
+        let rest2 = rest1[(sp2 + 1u64)..rest1.len()].clone()
+        let .Some(colon_sp) = find_str(rest2, ": ") else { continue }
+        let raw_ident = rest2[0u64..colon_sp].clone()
+        let message = rest2[(colon_sp + 2u64)..rest2.len()].clone()
+        let ident = match find_str(raw_ident, "[") {
+            .Some(bi) => raw_ident[0u64..bi].clone(),
+            .None => raw_ident,
+        }
+        if !ident.is_empty() && !ident.contains(" ") {
+            out.push(JournalLine { time, ident, message })
+        }
+    }
+    out
+}

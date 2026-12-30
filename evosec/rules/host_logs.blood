@@ -1,0 +1,214 @@
+namespace sec_rules
+
+
+priv fn check_logmeta(mut ctx: HostCtx, text: str, prev: Option<Map<str, str>>, now: i64, uptime: i64) {
+    let ls = non_empty_lines(text)
+    let rotated_recently = false
+    for l in ls {
+        if l.starts_with("rotated\t") {
+            let parts = l.split("\t")
+            if parts.len() >= 3u64 {
+                let ts = parse_i64_opt(parts[2u64]) ?? 0
+                if now - ts < 2 * 86400 { rotated_recently = true }
+            }
+        }
+    }
+    for l in ls {
+        let parts = l.split("\t")
+        if parts.len() < 3u64 || parts[0u64] != "file" { continue }
+        let path = parts[1u64]
+        let size_s = parts[2u64]
+        if path.is_empty() || size_s.is_empty() { continue }
+        ctx.fact("_logmeta", path, size_s)
+        if prev is .Some(pm) {
+            let before = parse_i64_opt(pm.lookup(path) ?? "") ?? 0
+            let cur = parse_i64_opt(size_s) ?? 0
+            if before > 0 && cur < before && !rotated_recently && !path.contains("btmp") {
+                ctx.add(.High, .Attack, "log-shrank:${path}", "${path} shrank from ${before} to ${size_s} bytes", "Login records got smaller without a log rotation. That's a sign someone removed entries to hide a login.", [], .None)
+            }
+        }
+    }
+    let oldest = parse_i64_opt(parse_kv(text).lookup("journal_oldest") ?? "") ?? 0
+    if oldest > 0 && uptime > 2 * 86400 && now - oldest < 86400 {
+        let hrs = (now - oldest + 1800) / 3600
+        let days = (uptime + 43200) / 86400
+        ctx.add(.High, .Attack, "journal-wiped", "System journal only goes back ${hrs} hours", "The host has been up ${days} days, so older logs were deleted. Check the journal size limits; otherwise logs may have been cleared.", [], .None)
+    }
+}
+
+priv fn match_ssh_accepted(msg: str) -> Option<(str, str, str)> {
+    // ^Accepted (\S+) for (\S+) from (\S+) port
+    if !msg.starts_with("Accepted ") { return .None }
+    let toks = split_ws(msg)
+    if toks.len() < 7u64 { return .None }
+    if toks[2u64] != "for" || toks[4u64] != "from" || toks[6u64] != "port" { return .None }
+    .Some((toks[1u64].clone(), toks[3u64].clone(), toks[5u64].clone()))
+}
+
+priv fn match_ssh_fail(msg: str) -> Option<(u8, str, str)> {
+    // Pattern 0: Failed (password|publickey|none|keyboard-interactive/pam) for [invalid user ]<user> from <ip>
+    let fail_prefixes: Vec<str> = [
+        "Failed password for ",
+        "Failed publickey for ",
+        "Failed none for ",
+        "Failed keyboard-interactive/pam for ",
+    ]
+    for p in fail_prefixes {
+        if find_str(msg, p) is .Some(idx) {
+            let rest = msg[(idx + p.len())..msg.len()].clone()
+            if rest.starts_with("invalid user ") {
+                rest = rest[13u64..rest.len()].clone()
+            }
+            if find_str(rest, " from ") is .Some(fi) {
+                let user = rest[0u64..fi].trim()
+                let after_from = rest[(fi + 6u64)..rest.len()].clone()
+                let toks = split_ws(after_from)
+                if !toks.is_empty() {
+                    return .Some((0u8, user, toks[0u64].clone()))
+                }
+            }
+        }
+    }
+    // Pattern 1: Invalid user <user> from <ip>
+    if find_str(msg, "Invalid user ") is .Some(idx) {
+        let rest = msg[(idx + 13u64)..msg.len()].clone()
+        if find_str(rest, " from ") is .Some(fi) {
+            let user = rest[0u64..fi].trim()
+            let after_from = rest[(fi + 6u64)..rest.len()].clone()
+            let toks = split_ws(after_from)
+            if !toks.is_empty() {
+                return .Some((1u8, user, toks[0u64].clone()))
+            }
+        }
+    }
+    // Pattern 2: Connection closed by (authenticating|invalid) user <user> <ip> port <num> [preauth]
+    if msg.contains("[preauth]") {
+        let c_prefixes: Vec<str> = [
+            "Connection closed by authenticating user ",
+            "Connection closed by invalid user ",
+        ]
+        for p in c_prefixes {
+            if find_str(msg, p) is .Some(idx) {
+                let rest = msg[(idx + p.len())..msg.len()].clone()
+                let toks = split_ws(rest)
+                if toks.len() >= 4u64 && toks[2u64] == "port" {
+                    return .Some((2u8, toks[0u64].clone(), toks[1u64].clone()))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv struct SshFailAcc {
+    c0: i64,
+    c1: i64,
+    c2: i64,
+    users: Vec<str>,
+}
+
+priv fn check_journal(mut ctx: HostCtx, host: sec_config.HostTarget, text: str) {
+    let fails = Map.new<str, SshFailAcc>()
+    let sudo_fails = Map.new<str, i64>()
+    let sudo_use = Map.new<str, i64>()
+
+    for jl in parse_journal(text) {
+        if jl.ident.starts_with("sshd") {
+            if match_ssh_accepted(jl.message) is .Some((method, user, ip)) {
+                if !sec_net.ip_matches(ip, host.allowed_login_ips) {
+                    ctx.add(.Critical, .Attack, "ssh-login:${ip}:${user}", "SSH login as ${user} from unexpected address ${ip}", "Accepted ${method} at ${jl.time}. If this wasn't you, the account's credentials are compromised.", [jl.message.clone()], .Some(1))
+                }
+                continue
+            }
+            if match_ssh_fail(jl.message) is .Some((pat, user, ip)) {
+                let acc = fails.remove(ip) ?? SshFailAcc { c0: 0, c1: 0, c2: 0, users: [] }
+                if pat == 0u8 { acc.c0 += 1 }
+                else if pat == 1u8 { acc.c1 += 1 }
+                else { acc.c2 += 1 }
+                let ulabel = if user.is_empty() { "(none)" } else { user }
+                if !vec_contains_str(acc.users, ulabel) {
+                    acc.users.push(ulabel)
+                }
+                fails.insert(ip, move acc)
+            }
+        } else if jl.ident == "sudo" {
+            if jl.message.contains("incorrect password attempt") || jl.message.contains("authentication failure") {
+                let who = "?"
+                let trimmed = jl.message.trim()
+                if find_str(trimmed, " :") is .Some(ci) {
+                    let cand = trimmed[0u64..ci].trim()
+                    if !cand.is_empty() && !cand.contains(" ") { who = cand }
+                }
+                if who == "?" {
+                    if find_str(jl.message, "ruser=") is .Some(ri) {
+                        let after = jl.message[(ri + 6u64)..jl.message.len()].clone()
+                        let toks = split_ws(after)
+                        if !toks.is_empty() { who = toks[0u64].clone() }
+                    }
+                }
+                let prev = sudo_fails.lookup(who) ?? 0
+                sudo_fails.insert(who.clone(), prev + 1)
+                continue
+            }
+            let trimmed = jl.message.trim()
+            if find_str(trimmed, " :") is .Some(ci) {
+                if find_str(trimmed, "COMMAND=") is .Some(cmdi) {
+                    let who = trimmed[0u64..ci].trim()
+                    let cmd = trimmed[(cmdi + 8u64)..trimmed.len()].clone()
+                    if !who.is_empty() && !who.contains(" ") && !is_collector_sudo_rule(cmd) && !vec_contains_str(host.expected_sudo_users, who) {
+                        let prev = sudo_use.lookup(who) ?? 0
+                        sudo_use.insert(who, prev + 1)
+                    }
+                }
+            }
+        } else if jl.ident == "su" {
+            if jl.message.contains("FAILED SU") || jl.message.contains("authentication failure") {
+                let who = "?"
+                if find_str(jl.message, "(") is .Some(lp) {
+                    let after = jl.message[(lp + 1u64)..jl.message.len()].clone()
+                    if find_str(after, ")") is .Some(rp) {
+                        let inner = after[0u64..rp].trim()
+                        if inner.starts_with("to ") {
+                            let toks = split_ws(inner[3u64..inner.len()].clone())
+                            if !toks.is_empty() { who = toks[0u64].clone() }
+                        } else {
+                            let toks = split_ws(inner)
+                            if !toks.is_empty() { who = toks[0u64].clone() }
+                        }
+                    }
+                }
+                let key = "su:${who}"
+                let prev = sudo_fails.lookup(key) ?? 0
+                sudo_fails.insert(key, prev + 1)
+            }
+        }
+    }
+
+    let fks = fails.keys_view()
+    for i in 0u64..fks.len() {
+        let ip = fks[i]
+        let .Some(acc) = fails.get_view(ip) else { continue }
+        let n = acc.c0
+        if acc.c1 > n { n = acc.c1 }
+        if acc.c2 > n { n = acc.c2 }
+        let allowed = sec_net.ip_matches(ip, host.allowed_login_ips)
+        if allowed && n < 20 { continue }
+        let sev: sec_model.Severity = if n >= 20 { .High } else if n >= 5 { .Medium } else { .Low }
+        let where = if sec_net.is_private(ip) { "a device on your network" } else { "the internet" }
+        let note = if allowed { " (an allowed address, so possibly a misconfigured client)" } else { "" }
+        let cap = if acc.users.len() < 15u64 { acc.users.len() } else { 15u64 }
+        ctx.add(sev, .Attack, "ssh-fail:${ip}", "${n} failed SSH login(s) from ${ip}", "From ${where}${note}.", ["users tried: ${std.text.join(acc.users.slice(0u64, cap), "}, ")}"], .Some(n))
+    }
+    let sfks = sudo_fails.keys_view()
+    for i in 0u64..sfks.len() {
+        let user = sfks[i]
+        let n = sudo_fails.lookup(user) ?? 0
+        ctx.add(if n >= 3 { .High } else { .Medium }, .Attack, "sudo-fail:${user}", "${n} failed sudo/su authentication(s) by ${user}", "Someone tried to become root with the wrong password.", [], .Some(n))
+    }
+    let suks = sudo_use.keys_view()
+    for i in 0u64..suks.len() {
+        let user = suks[i]
+        let n = sudo_use.lookup(user) ?? 0
+        ctx.add(.Info, .Attack, "sudo-use:${user}", "${user} ran sudo ${n} time(s)", "For the timeline only.", [], .Some(n))
+    }
+}

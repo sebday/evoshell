@@ -16,29 +16,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/prctl.h>
-#include <sys/signalfd.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <wayland-client.h>
 
+#include "bridge.h"
 #include "ext-idle-notify-v1-client-protocol.h"
-
-static volatile sig_atomic_t g_stop = 0;
-
-static void on_sig(int sig) {
-    (void)sig;
-    g_stop = 1;
-}
-
-static int setup_signalfd(void) {
-    sigset_t mask;
-    sigemptyset(&mask);
-    sigaddset(&mask, SIGINT);
-    sigaddset(&mask, SIGTERM);
-    if (sigprocmask(SIG_BLOCK, &mask, NULL) != 0) return -1;
-    return signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
-}
 
 typedef struct {
     struct wl_seat *seat;
@@ -51,15 +34,20 @@ typedef struct {
 static void spawn_lock(const char *evo_path) {
     pid_t pid = fork();
     if (pid == 0) {
-        sigset_t empty;
-        sigemptyset(&empty);
-        (void)sigprocmask(SIG_SETMASK, &empty, NULL);
-        setsid();
-        execl(evo_path, "evo", "system", "lock", (char *)NULL);
-        _exit(127);
+        pid_t grand = fork();
+        if (grand == 0) {
+            sigset_t empty;
+            sigemptyset(&empty);
+            (void)sigprocmask(SIG_SETMASK, &empty, NULL);
+            setsid();
+            execl(evo_path, "evo", "system", "lock", (char *)NULL);
+            _exit(127);
+        }
+        _exit(0);
     }
-    /* Reap zombies non-blockingly */
-    while (waitpid(-1, NULL, WNOHANG) > 0) {}
+    if (pid > 0) {
+        (void)waitpid(pid, NULL, 0);
+    }
 }
 
 static void on_idled(void *data, struct ext_idle_notification_v1 *n) {
@@ -100,20 +88,9 @@ static const struct wl_registry_listener g_reg_listener = {
     .global_remove = on_global_remove,
 };
 
-int main(int argc, char **argv) {
-    signal(SIGCHLD, SIG_IGN);
-    prctl(PR_SET_PDEATHSIG, SIGTERM);
-    int sig_fd = setup_signalfd();
-    if (sig_fd < 0) {
-        signal(SIGINT, on_sig);
-        signal(SIGTERM, on_sig);
-    }
-
-    uint32_t secs = 1200;
-    if (argc >= 2) {
-        long parsed = strtol(argv[1], NULL, 10);
-        if (parsed >= 10 && parsed <= 86400) secs = (uint32_t)parsed;
-    }
+int evo_idle_bridge_run(uint32_t secs) {
+    int stop_fd = evo_bridge_stop_fd();
+    if (secs < 10 || secs > 86400) secs = 1200;
 
     const char *home = getenv("HOME");
     if (!home || !home[0]) {
@@ -152,7 +129,7 @@ int main(int argc, char **argv) {
     wl_display_flush(dpy);
 
     int wl_fd = wl_display_get_fd(dpy);
-    while (!g_stop) {
+    while (!g_evo_bridge_stop) {
         while (wl_display_prepare_read(dpy) != 0) {
             if (wl_display_dispatch_pending(dpy) < 0) goto done;
         }
@@ -162,16 +139,13 @@ int main(int argc, char **argv) {
         }
         struct pollfd pfds[2] = {
             { .fd = wl_fd, .events = POLLIN },
-            { .fd = sig_fd, .events = POLLIN },
+            { .fd = stop_fd, .events = POLLIN },
         };
-        nfds_t nfds = sig_fd >= 0 ? 2 : 1;
-        int timeout_ms = sig_fd >= 0 ? -1 : 500;
+        nfds_t nfds = stop_fd >= 0 ? 2 : 1;
+        int timeout_ms = stop_fd >= 0 ? -1 : 500;
         int r = poll(pfds, nfds, timeout_ms);
-        if (sig_fd >= 0 && r > 0 && (pfds[1].revents & POLLIN)) {
-            struct signalfd_siginfo si;
-            (void)read(sig_fd, &si, sizeof(si));
+        if (stop_fd >= 0 && r > 0 && (pfds[1].revents & POLLIN)) {
             wl_display_cancel_read(dpy);
-            g_stop = 1;
             break;
         }
         if (r > 0 && (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))) {
@@ -188,7 +162,6 @@ int main(int argc, char **argv) {
     }
 
 done:
-    if (sig_fd >= 0) close(sig_fd);
     if (ctx.notif) ext_idle_notification_v1_destroy(ctx.notif);
     if (ctx.notifier) ext_idle_notifier_v1_destroy(ctx.notifier);
     if (ctx.seat) wl_seat_destroy(ctx.seat);

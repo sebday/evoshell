@@ -1,0 +1,750 @@
+namespace player_remote
+
+
+priv fn artwork_thumb(item: std.json.Value) -> str {
+    let raw = json_str(item, "artwork_url")
+    if raw.len() == 0 {
+        raw = match item.get_view("user") {
+            .Some(u) => json_str(u, "avatar_url"),
+            .None => "",
+        }
+    }
+    raw = raw.replace("-large", "-t300x300")
+    raw = raw.replace("-t500x500", "-t300x300")
+    raw = raw.replace("-original", "-t300x300")
+    let lower = std.text.lower(raw)
+    if lower.contains(".sndcdn.com/") && lower.contains("/artworks-") && lower.ends_with(".png") {
+        let stem = raw[0..raw.len() - 4]
+        return "$stem.jpg"
+    }
+    raw
+}
+
+priv fn created_year(item: std.json.Value) -> i64 {
+    leading_4_digit_year(json_str(item, "created_at"))
+}
+
+priv fn listable(item: std.json.Value) -> bool {
+    if json_i64(item, "id") == 0 {
+        return false
+    }
+    let policy = std.text.lower(json_str(item, "policy").trim())
+    if policy == "block" || policy == "snip" {
+        return false
+    }
+    if item.get_view("streamable") is .Some(v) {
+        if v.as_bool() is .Some(on) {
+            if !on {
+                return false
+            }
+        }
+    }
+    match item.get_view("media") {
+        .Some(media) => {
+            match media.get_view("transcodings") {
+                .Some(list) => {
+                    if list.is_array() && list.len() > 0 {
+                        for i in 0..list.len() {
+                            match list.at_view(i) {
+                                .Some(tc) => {
+                                    match tc.get_view("format") {
+                                        .Some(fmt) => {
+                                            if !json_str(fmt, "protocol").contains("encrypted") {
+                                                return true
+                                            }
+                                        },
+                                        .None => return true,
+                                    }
+                                },
+                                .None => {},
+                            }
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                },
+                .None => true,
+            }
+        },
+        .None => true,
+    }
+}
+
+priv fn similar_track(item: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", std.json.Value.from_i64(json_i64(item, "id")))
+    o.push("title", std.json.Value.Str(json_str(item, "title").trim()))
+    o.push("artist", std.json.Value.Str(json_username(item).trim()))
+    o.push("duration", std.json.Value.from_f64(json_f64(item, "duration") / 1000.0))
+    o.push("artwork", std.json.Value.Str(artwork_thumb(item)))
+    o.push("permalink", std.json.Value.Str(json_str(item, "permalink_url").trim()))
+    let genre = json_str(item, "genre").trim()
+    if genre.len() > 0 {
+        o.push("genre", std.json.Value.Str(genre))
+    }
+    let year = created_year(item)
+    if year != 0 {
+        o.push("year", std.json.Value.from_i64(year))
+    }
+    let plays = json_i64(item, "playback_count")
+    if plays != 0 {
+        o.push("plays", std.json.Value.from_i64(plays))
+    }
+    let likes = json_i64(item, "likes_count")
+    if likes != 0 {
+        o.push("likes", std.json.Value.from_i64(likes))
+    }
+    o.finish()
+}
+
+priv fn link_track(item: std.json.Value, source: str) -> std.json.Value {
+    let id = json_i64(item, "id")
+    let id_text = if id != 0 { "$id" } else { json_str(item, "id") }
+    let artist = json_username(item)
+    let o = std.json.object()
+    o.push("source", std.json.Value.Str(source.clone()))
+    o.push("id", std.json.Value.Str(id_text))
+    let url = json_str(item, "permalink_url")
+    o.push("url", std.json.Value.Str(if url.len() > 0 { url } else { json_str(item, "webpage_url") }))
+    o.push("title", std.json.Value.Str(json_str(item, "title")))
+    o.push("artist", std.json.Value.Str(if artist.len() > 0 { artist } else { json_str(item, "uploader") }))
+    o.push("duration", std.json.Value.from_f64(json_f64(item, "duration")))
+    let art = json_str(item, "artwork_url")
+    o.push("art", std.json.Value.Str(if art.len() > 0 { art } else { json_str(item, "thumbnail") }))
+    let year = created_year(item)
+    if year == 0 {
+        year = leading_4_digit_year(json_str(item, "upload_date"))
+    }
+    if year == 0 {
+        let release = json_i64(item, "release_year")
+        if release != 0 {
+            year = release
+        }
+    }
+    if year != 0 {
+        o.push("year", std.json.Value.Str("$year"))
+    }
+    o.finish()
+}
+
+priv fn load_dismissed(state_dir: str) -> Set<i64> needs { std.sys.Fs } {
+    let ids: Set<i64> = Set.new()
+    if state_dir.len() == 0 {
+        return ids
+    }
+    let path = std.path.join(state_dir, "discover-dismissed.json")
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.len() == 0 {
+        return ids
+    }
+    let parsed = std.json.Value.parse(text) ?? std.json.Value.Null
+    if parsed.get_view("ids") is .Some(list) {
+        if list.is_array() {
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(item) {
+                    let id = item.as_i64() ?? 0
+                    if id != 0 {
+                        let _ = ids.insert(id)
+                    }
+                }
+            }
+        }
+    }
+    ids
+}
+
+priv fn body_list(body: str) -> std.json.Value {
+    if body.trim().len() == 0 {
+        return std.json.Value.Null
+    }
+    let parsed = std.json.Value.parse(body) ?? std.json.Value.Null
+    match parsed.get_view("collection") {
+        .Some(found) => found.to_owned(),
+        .None => parsed,
+    }
+}
+
+priv fn list_has_ids(list: std.json.Value) -> bool {
+    if !list.is_array() {
+        return false
+    }
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(item) {
+            if json_i64(track_view(item), "id") != 0 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn similar_from_list(list: std.json.Value, archived: Set<str>, dismissed: Set<i64>, seed_id: i64, catalog: bool) -> Vec<std.json.Value> {
+    let tracks: Vec<std.json.Value> = []
+    if !list.is_array() {
+        return tracks
+    }
+    for i in 0..list.len() {
+        if tracks.len() >= 50 {
+            break
+        }
+        if list.at_view(i) is .Some(item) {
+            let track = track_view(item)
+            let id = json_i64(track, "id")
+            let duration = json_f64(track, "duration")
+            let catalog_ok = !catalog || (duration >= 90_000.0 && duration <= 900_000.0)
+            if id != 0 && id != seed_id && catalog_ok && listable(track) && !archived.contains("sc:$id") && !dismissed.contains(id) {
+                tracks.push(similar_track(track))
+            }
+        }
+    }
+    tracks
+}
+
+priv fn discover_list_with(cid: str, token: str, archived: Set<str>, dismissed: Set<i64>, seed_id: i64, seed_title: str, seed_artist: str) -> std.json.Value needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    if cid.len() == 0 || seed_id == 0 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "soundcloud seed")
+    }
+    let related_body = api_get_with_opt(api_url("/tracks/$seed_id/related?limit=50&linked_partitioning=1", cid), token) ?? ""
+    let related_list = body_list(related_body)
+    let tracks = if list_has_ids(related_list) {
+        similar_from_list(related_list, archived, dismissed, seed_id, false)
+    } else {
+        let station_body = api_get_with(api_url("/stations/soundcloud:track-stations:$seed_id/tracks?limit=50&linked_partitioning=1", cid), token)?
+        similar_from_list(body_list(station_body), archived, dismissed, seed_id, false)
+    }
+    let o = std.json.object()
+    o.push("seed_id", std.json.Value.from_i64(seed_id))
+    o.push("seed_title", std.json.Value.Str(seed_title.clone()))
+    o.push("seed_artist", std.json.Value.Str(seed_artist.clone()))
+    o.push("tracks", json_list(move tracks))
+    o.finish()
+}
+
+priv fn discover_list_with_opt(cid: str, token: str, archived: Set<str>, dismissed: Set<i64>, seed_id: i64) -> Option<std.json.Value> needs { std.sys.Process } {
+    try {
+        .Some(discover_list_with(cid, token, archived, dismissed, seed_id, "", "")?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Related SoundCloud tracks for a seed id, skipping dismissed ids.
+pub fn discover_list(music_config: str, state_dir: str, seed_id: i64, seed_title: str, seed_artist: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let cid = client_id(music_config)
+    let token = oauth_token()
+    let archived = load_archive(state_dir)
+    let dismissed = load_dismissed(state_dir)
+    discover_list_with(cid, token, archived, dismissed, seed_id, seed_title, seed_artist)?
+}
+
+priv fn empty_similar(title: str, artist: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("seed_id", std.json.Value.from_i64(0))
+    o.push("seed_title", std.json.Value.Str(title.trim()))
+    o.push("seed_artist", std.json.Value.Str(artist.trim()))
+    o.push("tracks", empty_json_list())
+    o.finish()
+}
+
+/// Artist and title identifying a SoundCloud catalog seed.
+pub struct SeedQuery {
+    pub artist: str,
+    pub title: str,
+}
+
+priv fn catalog_similar_with(cid: str, archived: Set<str>, dismissed: Set<i64>, seed: SeedQuery) -> std.json.Value needs { std.sys.Process } {
+    if cid.len() == 0 || seed.artist.trim().len() == 0 {
+        return empty_similar(seed.title, seed.artist)
+    }
+    let users = search_users(cid, seed.artist, 8)
+    let user_id = pick_artist_user(users, seed.artist)
+    if user_id == 0 {
+        return empty_similar(seed.title, seed.artist)
+    }
+    let raw = user_tracks(cid, user_id, "", 50)
+    let tracks = similar_from_list(json_list(move raw), archived, dismissed, 0, true)
+    if tracks.len() == 0 {
+        return empty_similar(seed.title, seed.artist)
+    }
+    let o = std.json.object()
+    o.push("seed_id", std.json.Value.from_i64(0))
+    o.push("seed_title", std.json.Value.Str(seed.title.trim()))
+    o.push("seed_artist", std.json.Value.Str(seed.artist.trim()))
+    o.push("tracks", json_list(move tracks))
+    o.finish()
+}
+
+/// Artist catalog fallback when SoundCloud has no matching seed track.
+pub fn catalog_similar(music_config: str, state_dir: str, seed: SeedQuery) -> std.json.Value needs { std.sys.Fs, std.sys.Process } {
+    let cid = client_id(music_config)
+    let archived = load_archive(state_dir)
+    let dismissed = load_dismissed(state_dir)
+    catalog_similar_with(cid, archived, dismissed, seed)
+}
+
+priv fn queue_seeds(paths: Vec<str>, limit: u64) -> Vec<str> {
+    let clean: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for raw in paths {
+        let path = raw.trim()
+        if path.len() > 0 && !path.contains("/discover/") && !seen.contains(path) {
+            let _ = seen.insert(path.clone())
+            clean.push(path)
+        }
+    }
+    if clean.len() <= limit {
+        return clean
+    }
+    let out: Vec<str> = []
+    let picked: Set<str> = Set.new()
+    for i in 0..limit {
+        let idx = i * clean.len() / limit
+        if !picked.contains(clean[idx]) {
+            let _ = picked.insert(clean[idx].clone())
+            out.push(clean[idx].clone())
+        }
+    }
+    out
+}
+
+priv fn extract_tracks_field(data: std.json.Value) -> Vec<std.json.Value> {
+    let rows: Vec<std.json.Value> = []
+    if data.get_view("tracks") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(item) {
+                rows.push(item.to_owned())
+            }
+        }
+    }
+    rows
+}
+
+/// Related tracks mixed from seeds spread across the queue.
+pub fn discover_related(music_config: str, state_dir: str, db_path: str, paths: Vec<str>) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let seeds = queue_seeds(paths, 8)
+    if seeds.len() == 0 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "path or id required")
+    }
+    let cid = client_id(music_config)
+    let token = oauth_token()
+    let archived = load_archive(state_dir)
+    let dismissed = load_dismissed(state_dir)
+    let owned: Set<str> = Set.new()
+    for key in move player_library.owned_title_keys(db_path) {
+        let _ = owned.insert(move key)
+    }
+    let lists: Vec<Vec<std.json.Value>> = []
+    let failed = false
+    for seed in seeds {
+        let raw_id = file_soundcloud_id(seed)
+        let meta: Option<player_library.Track> = if raw_id == 0 { meta_opt(db_path, seed) } else { .None }
+        let seed_id = if raw_id != 0 {
+            raw_id
+        } else {
+            match meta {
+                .Some(track) => search_track_id_for_cid(cid, track.artist, track.title, track.duration),
+                .None => 0,
+            }
+        }
+        if seed_id == 0 {
+            match meta {
+                .Some(track) => {
+                    let catalog = catalog_similar_with(cid, archived, dismissed, SeedQuery { artist: track.artist.clone(), title: track.title.clone() })
+                    let rows = extract_tracks_field(catalog)
+                    if rows.len() == 0 {
+                        failed = true
+                    } else {
+                        lists.push(rows)
+                    }
+                },
+                .None => failed = true,
+            }
+            continue
+        }
+        match discover_list_with_opt(cid, token, archived, dismissed, seed_id) {
+            .None => failed = true,
+            .Some(data) => lists.push(extract_tracks_field(data)),
+        }
+    }
+    let merged: Vec<std.json.Value> = []
+    let ids: Set<i64> = Set.new()
+    loop (n: u64 = 0) {
+        if merged.len() >= 50 {
+            break
+        }
+        let added = false
+        for s in 0..lists.len() {
+            if merged.len() >= 50 {
+                break
+            }
+            if n < lists[s].len() {
+                let id = json_i64(lists[s][n], "id")
+                if id != 0 && !ids.contains(id) {
+                    let _ = ids.insert(id)
+                    merged.push(lists[s][n].clone())
+                    added = true
+                }
+            }
+        }
+        if !added {
+            break
+        }
+        continue(n + 1)
+    }
+    let tracks: Vec<std.json.Value> = []
+    for item in move merged {
+        if tracks.len() >= 20 {
+            break
+        }
+        let id = json_i64(item, "id")
+        let key = player_library.owned_title_key(json_str(item, "artist"), json_str(item, "title"))
+        if id != 0 && !archived.contains("sc:$id") && (key.len() == 0 || !owned.contains(key)) {
+            tracks.push(item)
+        }
+    }
+    if tracks.len() == 0 && failed {
+        fail std.sys.io(std.sys.IoKind.Other(1), "discover related failed")
+    }
+    let o = std.json.object()
+    o.push("tracks", json_list(move tracks))
+    o.finish()
+}
+
+/// SoundCloud track id stored on a local file, or 0.
+pub fn file_soundcloud_id(path: str) -> i64 needs { std.sys.Process } {
+    let body = capture_opt("ffprobe", ["-v", "error", "-show_entries", "format_tags=soundcloud_id,SOUNDCLOUD_ID", "-of", "json", path.clone()], 65536) ?? ""
+    if body.len() == 0 {
+        return 0
+    }
+    try {
+        let cur = std.json.Cursor.new(body)
+        let fmt = cur.field("format")?
+        let tags = fmt.field("tags")?
+        let raw = tags.opt_str("soundcloud_id")? ?? (tags.opt_str("SOUNDCLOUD_ID")? ?? "")
+        parse_i64_opt(raw) ?? 0
+    } catch {
+        std.json.Bad { .. } => 0,
+    }
+}
+
+priv fn track_info_with(cid: str, id: i64) -> (str, str, str) needs { std.sys.Process } {
+    if cid.len() == 0 || id == 0 {
+        return ("", "", "")
+    }
+    let body = curl_get_no_redir_opt(api_url("/tracks/$id", cid)) ?? ""
+    if body.len() == 0 {
+        return ("", "", "")
+    }
+    try {
+        let cur = std.json.Cursor.new(body)
+        let permalink = cur.str_or("permalink_url", "")?
+        let title = cur.str_or("title", "")?
+        let artist = match cur.get_field("user")? {
+            .Some(u) => u.str_or("username", "")?,
+            .None => "",
+        }
+        (permalink, artist, title)
+    } catch {
+        std.json.Bad { .. } => ("", "", ""),
+    }
+}
+
+/// SoundCloud permalink, artist, and title for a track id.
+pub fn track_info(music_config: str, id: i64) -> (str, str, str) needs { std.sys.Fs, std.sys.Process } {
+    let cid = client_id(music_config)
+    track_info_with(cid, id)
+}
+
+priv fn link_from_sc_item(item: std.json.Value) -> std.json.Value {
+    let row = similar_track(item)
+    let id = json_i64(row, "id")
+    let o = std.json.object()
+    o.push("source", std.json.Value.Str("soundcloud"))
+    o.push("id", std.json.Value.Str("$id"))
+    o.push("url", std.json.Value.Str(json_str(row, "permalink")))
+    o.push("title", std.json.Value.Str(json_str(row, "title")))
+    o.push("artist", std.json.Value.Str(json_str(row, "artist")))
+    o.push("duration", std.json.Value.from_f64(json_f64(row, "duration")))
+    o.push("art", std.json.Value.Str(json_str(row, "artwork")))
+    let year = json_i64(row, "year")
+    if year != 0 {
+        o.push("year", std.json.Value.Str("$year"))
+    }
+    o.finish()
+}
+
+priv fn link_page(move tracks: Vec<std.json.Value>, source: str, truncated: bool) -> std.json.Value {
+    let o = std.json.object()
+    o.push("tracks", json_list(move tracks))
+    o.push("source", std.json.Value.Str(source.clone()))
+    o.push("truncated", std.json.Value.Bool(truncated))
+    o.finish()
+}
+
+priv fn sc_resolve_url(page_url: str, cid: str) -> str {
+    if cid.trim().len() == 0 || !valid_https_url(page_url) {
+        return ""
+    }
+    let encoded_url = url_encode_component(page_url.trim())
+    let encoded_cid = url_encode_component(cid.trim())
+    "https://api-v2.soundcloud.com/resolve?url=$encoded_url&client_id=$encoded_cid"
+}
+
+priv fn sc_resolve_body(page_url: str, cid: str, token: str) -> str needs { std.sys.Process } {
+    let url = sc_resolve_url(page_url, cid)
+    if url.len() == 0 {
+        return ""
+    }
+    sc_api_body(url, token)
+}
+
+priv fn sc_push_titled(mut tracks: Vec<std.json.Value>, item: std.json.Value, limit: i64) -> bool {
+    let cap = std.num.max(limit, 0).to_u64()
+    let track = track_view(item)
+    if json_i64(track, "id") == 0 || json_str(track, "title").trim().len() == 0 {
+        return false
+    }
+    if tracks.len() >= cap {
+        return true
+    }
+    tracks.push(link_from_sc_item(track))
+    false
+}
+
+priv fn sc_collect_tracks(first: str, cid: str, token: str, limit: i64) -> (Vec<std.json.Value>, bool) needs { std.sys.Process } {
+    let cap = std.num.max(limit, 0).to_u64()
+    let tracks: Vec<std.json.Value> = []
+    let pager = sc_pager_new(first, cid, 6)
+    let truncated = false
+    loop {
+        if tracks.len() >= cap {
+            break
+        }
+        let .Some(url) = sc_pager_next_url(mut pager) else { break }
+        let body = sc_api_body(url, token)
+        let parsed = std.json.Value.parse(body) ?? std.json.Value.Null
+        if parsed.get_view("collection") is .Some(list) {
+            if list.is_array() {
+                for i in 0..list.len() {
+                    if list.at_view(i) is .Some(item) {
+                        if sc_push_titled(mut tracks, item, limit) {
+                            truncated = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        let href = json_str(parsed, "next_href")
+        if tracks.len() >= cap && href.len() > 0 {
+            truncated = true
+            break
+        }
+        sc_pager_advance(mut pager, parsed)
+        continue
+    }
+    (tracks, truncated)
+}
+
+priv struct ScPlaylistExtract {
+    ordered_ids: Vec<i64>,
+    by_id: Map<i64, std.json.Value>,
+    stub_ids: Vec<i64>,
+    truncated: bool,
+    track_count: i64,
+}
+
+priv fn sc_playlist_extract(parsed: std.json.Value, limit: i64) -> ScPlaylistExtract {
+    let cap = std.num.max(limit, 0).to_u64()
+    let ordered_ids: Vec<i64> = []
+    let by_id: Map<i64, std.json.Value> = Map.new()
+    let stub_ids: Vec<i64> = []
+    let seen: Set<i64> = Set.new()
+    let truncated = false
+    if parsed.get_view("tracks") is .Some(list) {
+        if list.is_array() {
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(item) {
+                    let track = track_view(item)
+                    let id = json_i64(track, "id")
+                    if id == 0 || !seen.insert(id) {
+                        continue
+                    }
+                    if ordered_ids.len() >= cap {
+                        truncated = true
+                        break
+                    }
+                    ordered_ids.push(id)
+                    if json_str(track, "title").trim().len() > 0 {
+                        by_id.insert(id, link_from_sc_item(track))
+                    } else {
+                        stub_ids.push(id)
+                    }
+                }
+            }
+        }
+    }
+    let count = json_i64(parsed, "track_count")
+    if count > cap.to_i64() {
+        truncated = true
+    }
+    ScPlaylistExtract {
+        ordered_ids: ordered_ids,
+        by_id: by_id,
+        stub_ids: stub_ids,
+        truncated: truncated,
+        track_count: count,
+    }
+}
+
+priv fn sc_hydrate_tracks(stub_ids: Vec<i64>, cid: str, token: str, mut by_id: Map<i64, std.json.Value>) -> u64 needs { std.sys.Process } {
+    if stub_ids.len() == 0 || cid.len() == 0 {
+        return 0
+    }
+    let hydrated: u64 = 0
+    let start: u64 = 0
+    loop {
+        if start >= stub_ids.len() {
+            break
+        }
+        let end = std.num.min(start + 50u64, stub_ids.len())
+        let ids_param = ""
+        for i in start..end {
+            if i > start {
+                ids_param.push(",")
+            }
+            std.text.push_i64(mut ids_param, stub_ids[i])
+        }
+        let body = sc_api_body(api_url("/tracks?ids=$ids_param", cid), token)
+        let parsed = std.json.Value.parse(body) ?? std.json.Value.Null
+        if parsed.is_array() {
+            for i in 0..parsed.len() {
+                if parsed.at_view(i) is .Some(item) {
+                    let track = track_view(item)
+                    let id = json_i64(track, "id")
+                    if id != 0 && json_str(track, "title").trim().len() > 0 {
+                        by_id.insert(id, link_from_sc_item(track))
+                        hydrated += 1
+                    }
+                }
+            }
+        }
+        start = end
+    }
+    hydrated
+}
+
+priv fn sc_playlist_assemble(ordered_ids: Vec<i64>, by_id: Map<i64, std.json.Value>) -> Vec<std.json.Value> {
+    let tracks: Vec<std.json.Value> = Vec.with_capacity(ordered_ids.len())
+    for id in ordered_ids {
+        if by_id.get_view(id) is .Some(row) {
+            tracks.push(row.to_owned())
+        }
+    }
+    tracks
+}
+
+priv fn sc_api_list(kind: UrlKind, page_url: str, cid: str, token: str) -> Option<std.json.Value> needs { std.sys.Process } {
+    if cid.len() == 0 {
+        return .None
+    }
+    let limit: i64 = 80
+    if kind == .ScLikes {
+        if token.len() == 0 {
+            return .None
+        }
+        let me = sc_api_body(api_url("/me", cid), token)
+        let parsed_me = std.json.Value.parse(me) ?? std.json.Value.Null
+        let user_id = json_i64(parsed_me, "id")
+        if user_id == 0 {
+            return .None
+        }
+        let first = api_url("/users/$user_id/track_likes?limit=50&linked_partitioning=1", cid)
+        let (tracks, truncated) = sc_collect_tracks(first, cid, token, limit)
+        if tracks.len() == 0 {
+            return .None
+        }
+        return .Some(link_page(move tracks, "soundcloud", truncated))
+    }
+    let body = sc_resolve_body(page_url, cid, token)
+    let parsed = std.json.Value.parse(body) ?? std.json.Value.Null
+    let resolved_kind = json_str(parsed, "kind")
+    if kind == .ScTrack || resolved_kind == "track" {
+        if json_i64(parsed, "id") == 0 || json_str(parsed, "title").trim().len() == 0 {
+            return .None
+        }
+        let tracks: Vec<std.json.Value> = [link_from_sc_item(parsed)]
+        return .Some(link_page(move tracks, "soundcloud", false))
+    }
+    if resolved_kind == "user" {
+        let user_id = json_i64(parsed, "id")
+        if user_id == 0 {
+            return .None
+        }
+        let first = api_url("/users/$user_id/tracks?limit=50&linked_partitioning=1", cid)
+        let (tracks, truncated) = sc_collect_tracks(first, cid, token, limit)
+        if tracks.len() == 0 {
+            return .None
+        }
+        return .Some(link_page(move tracks, "soundcloud", truncated))
+    }
+    if resolved_kind == "playlist" || resolved_kind == "system-playlist" || kind == .ScPlaylist || kind == .ScArtist {
+        let ex = sc_playlist_extract(parsed, limit)
+        let hydrated = sc_hydrate_tracks(ex.stub_ids, cid, token, mut ex.by_id)
+        if ex.stub_ids.len() > 0 && hydrated == 0 {
+            return .None
+        }
+        let tracks = sc_playlist_assemble(ex.ordered_ids, ex.by_id)
+        let cap = std.num.max(limit, 0).to_u64()
+        if tracks.len() == 0 || (ex.track_count > tracks.len().to_i64() && tracks.len() < cap && ex.stub_ids.len() == 0) {
+            return .None
+        }
+        let truncated = ex.truncated || ex.track_count > tracks.len().to_i64()
+        return .Some(link_page(move tracks, "soundcloud", truncated))
+    }
+    .None
+}
+
+/// Lists tracks behind a YouTube or SoundCloud URL through SoundCloud API or yt-dlp.
+pub fn resolve_link(url: str) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.json.Bad } {
+    let page = url.trim()
+    let kind = classify_url_kind(page)
+    if kind == .ScShort {
+        page = expand_short_link(page).trim()
+        kind = classify_url_kind(page)
+    }
+    if kind == .Unknown || kind == .ScShort || page.len() == 0 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "unsupported download url (youtube or soundcloud only)")
+    }
+    let sc = url_kind_is_sc(kind)
+    let cid = if sc { sc_client_id_config() } else { "" }
+    let token = if sc { oauth_token() } else { "" }
+    if sc {
+        if sc_api_list(kind, page, cid, token) is .Some(listed) {
+            return listed
+        }
+    }
+    let listed = listing_url(page, kind)
+    let body = ytdlp_capture(["-J", "--flat-playlist", "--no-warnings", "--playlist-end", "81"], listed, sc, cid, token, 8_000_000)?
+    let parsed = std.json.Value.parse(body)?
+    let source = link_source(kind)
+    let tracks: Vec<std.json.Value> = []
+    let truncated = false
+    match parsed.get_view("entries") {
+        .Some(list) => {
+            if list.is_array() {
+                truncated = list.len() > 80
+                let take = std.num.min(list.len(), 80u64)
+                for i in 0..take {
+                    if list.at_view(i) is .Some(item) {
+                        tracks.push(link_track(item, source))
+                    }
+                }
+            }
+        },
+        .None => tracks.push(link_track(parsed, source)),
+    }
+    link_page(move tracks, source, truncated)
+}

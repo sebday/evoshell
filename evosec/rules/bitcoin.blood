@@ -1,0 +1,266 @@
+namespace sec_rules
+
+pub const BITCOIN_TARGET: str = "bitcoin"
+
+pub struct BitcoinTx {
+    pub txid: str,
+    pub category: str,
+    pub amount: str,
+    pub confirmations: str,
+    pub address: str,
+    pub time: str,
+}
+
+pub struct BitcoinSnapshot {
+    pub wallet: Option<str>,
+    pub loaded: bool,
+    pub ibd: bool,
+    pub blocks: Option<str>,
+    pub headers: Option<str>,
+    pub progress: Option<str>,
+    pub error: Option<str>,
+    pub txs: Vec<BitcoinTx>,
+}
+
+priv fn round_f64_i64(f: f64) -> i64 {
+    if f >= 0.0 {
+        (f + 0.5).to_i64()
+    } else {
+        (f - 0.5).to_i64()
+    }
+}
+
+priv fn whole_number(value: Option<str>) -> Option<i64> {
+    let .Some(s) = value else { return .None }
+    if s.is_empty() { return .None }
+    let .Some(f) = parse_f64_opt(s) else { return .None }
+    if f < 0.0 || f != f { return .None }
+    .Some(round_f64_i64(f))
+}
+
+priv fn unit_interval(value: Option<str>) -> Option<f64> {
+    let .Some(s) = value else { return .None }
+    if s.is_empty() { return .None }
+    let .Some(f) = parse_f64_opt(s) else { return .None }
+    if f != f { return .None }
+    if f < 0.0 { return .Some(0.0) }
+    if f > 1.0 { return .Some(1.0) }
+    .Some(f)
+}
+
+pub fn bitcoin_node_snapshot(
+    snap: Option<BitcoinSnapshot>,
+    collected_at: str,
+    ok: bool,
+    error: Option<str>,
+    previous: Option<sec_model.BitcoinNodeSnapshot>,
+) -> sec_model.BitcoinNodeSnapshot {
+    let blocks: Option<i64> = match snap {
+        .Some(s) => whole_number(s.blocks),
+        .None => match previous { .Some(p) => p.blocks, .None => .None },
+    }
+    let headers: Option<i64> = match snap {
+        .Some(s) => whole_number(s.headers),
+        .None => match previous { .Some(p) => p.headers, .None => .None },
+    }
+    let progress: Option<f64> = match snap {
+        .Some(s) => unit_interval(s.progress),
+        .None => match previous { .Some(p) => p.progress, .None => .None },
+    }
+    let msg_raw = match error {
+        .Some(e) if !e.trim().is_empty() => e.trim(),
+        _ => match snap {
+            .Some(s) => match s.error {
+                .Some(se) if !se.trim().is_empty() => se.trim(),
+                _ => "",
+            },
+            .None => match previous {
+                .Some(p) => match p.error {
+                    .Some(pe) => pe.trim(),
+                    .None => "",
+                },
+                .None => "",
+            },
+        },
+    }
+    let err_out: Option<str> = if msg_raw.is_empty() { .None } else { .Some(sec_model.clip_str(msg_raw, 200u64)) }
+    let wallet_out: Option<str> = match snap {
+        .Some(s) if s.wallet.is_some() => s.wallet,
+        _ => match previous { .Some(p) => p.wallet, .None => .None },
+    }
+    let loaded = match snap {
+        .Some(s) => s.loaded,
+        .None => match previous { .Some(p) => p.loaded, .None => false },
+    }
+    let ibd = match snap {
+        .Some(s) => s.ibd,
+        .None => match previous { .Some(p) => p.ibd, .None => false },
+    }
+    sec_model.BitcoinNodeSnapshot {
+        collected_at: collected_at.clone(),
+        ok,
+        error: err_out,
+        wallet: wallet_out,
+        loaded,
+        ibd,
+        blocks,
+        headers,
+        progress,
+    }
+}
+
+priv fn kv_line_space(line: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for part in line.split(" ") {
+        if find_str(part, "=") is .Some(eq) {
+            if eq > 0u64 {
+                out.insert(part[0u64..eq].clone(), part[(eq + 1u64)..part.len()].clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_bitcoin(section: Option<str>) -> Option<BitcoinSnapshot> {
+    let .Some(text) = section else { return .None }
+    let wallet: Option<str> = .None
+    let loaded = false
+    let ibd = false
+    let blocks: Option<str> = .None
+    let headers: Option<str> = .None
+    let progress: Option<str> = .None
+    let error: Option<str> = .None
+    let txs: Vec<BitcoinTx> = []
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        if line.starts_with("tx ") {
+            let fields = kv_line_space(line[3u64..line.len()].clone())
+            let txid = fields.lookup("txid") ?? ""
+            let category = fields.lookup("category") ?? ""
+            if txid.is_empty() || (category != "receive" && category != "send") { continue }
+            txs.push(BitcoinTx {
+                txid,
+                category,
+                amount: fields.lookup("amount") ?? "",
+                confirmations: fields.lookup("confirmations") ?? "",
+                address: fields.lookup("address") ?? "",
+                time: fields.lookup("time") ?? "",
+            })
+            continue
+        }
+        let .Some(eq) = find_str(line, "=") else { continue }
+        let key = line[0u64..eq].clone()
+        let value = line[(eq + 1u64)..line.len()].clone()
+        if key == "wallet" { wallet = .Some(value) }
+        else if key == "loaded" { loaded = value == "true" }
+        else if key == "ibd" { ibd = value == "true" }
+        else if key == "blocks" { blocks = .Some(value) }
+        else if key == "headers" { headers = .Some(value) }
+        else if key == "progress" { progress = .Some(value) }
+        else if key == "error" { error = .Some(value) }
+    }
+    .Some(BitcoinSnapshot { wallet, loaded, ibd, blocks, headers, progress, error, txs })
+}
+
+priv fn btc_finding(id: str, severity: sec_model.Severity, title: str, detail: str) -> sec_model.Finding {
+    sec_model.Finding {
+        fingerprint: "${BITCOIN_TARGET}:${id}",
+        target: BITCOIN_TARGET,
+        severity,
+        kind: .Posture,
+        title: title.clone(),
+        detail: detail.clone(),
+        evidence: [],
+        count: .None,
+        quiet_resolve: true,
+    }
+}
+
+priv fn format_fixed_1(x: f64) -> str {
+    let tenths = round_f64_i64(x * 10.0)
+    let neg = tenths < 0
+    let abs_t = if neg { -tenths } else { tenths }
+    let whole = abs_t / 10
+    let frac = abs_t % 10
+    if neg { "-${whole}.${frac}" } else { "${whole}.${frac}" }
+}
+
+priv fn format_btc_amount(amount: str) -> str {
+    let .Some(n) = parse_f64_opt(amount) else {
+        return if amount.is_empty() { "an unknown amount" } else { amount.clone() }
+    }
+    if n != n {
+        return if amount.is_empty() { "an unknown amount" } else { amount.clone() }
+    }
+    let abs_n = if n < 0.0 { -n } else { n }
+    let sats = round_f64_i64(abs_n * 100_000_000.0)
+    let whole = sats / 100_000_000
+    let frac = sats % 100_000_000
+    let frac_str = "${frac}"
+    let pad = std.bytes.Bytes.with_capacity(8u64)
+    let missing = if frac_str.len() < 8u64 { 8u64 - frac_str.len() } else { 0u64 }
+    for _ in 0u64..missing {
+        pad.push_byte(48u8)
+    }
+    pad.push_str(frac_str)
+    let f8 = std.bytes.Bytes.into_str_lossy(move pad)
+    "${whole}.${f8} BTC"
+}
+
+pub fn evaluate_bitcoin(target: sec_config.BitcoinTarget, snap_opt: Option<BitcoinSnapshot>, collected: bool) -> Vec<sec_model.Finding> {
+    let cfg = target
+    if !collected {
+        return [btc_finding("unreachable", .High, "Can't read the Bitcoin wallet", "No fresh snapshot from ${cfg.host}.")]
+    }
+    let .Some(snap) = snap_opt else {
+        return [btc_finding("missing", .High, "Bitcoin wallet watch is not installed", "${cfg.host} did not report a bitcoin section.")]
+    }
+    if snap.error is .Some(err) {
+        if !err.is_empty() {
+            return [btc_finding("error", .High, "Can't read the Bitcoin wallet", err)]
+        }
+    }
+    let wallet_ok = match snap.wallet {
+        .Some(w) => w == cfg.wallet,
+        .None => false,
+    }
+    if !wallet_ok || !snap.loaded {
+        return [btc_finding("unloaded", .High, "Bitcoin watch wallet is not loaded", "Expected wallet ${cfg.wallet} on ${cfg.host}.")]
+    }
+    let findings: Vec<sec_model.Finding> = []
+    if snap.ibd {
+        let pct = match snap.progress {
+            .Some(p) => match parse_f64_opt(p) {
+                .Some(f) => "${format_fixed_1(f * 100.0)}%",
+                .None => "unknown",
+            },
+            .None => "unknown",
+        }
+        let b_str = snap.blocks ?? "?"
+        let h_str = snap.headers ?? "?"
+        findings.push(btc_finding(
+            "syncing",
+            .Info,
+            "Bitcoin node is still syncing",
+            "Wallet alerts start after the node catches up. Block ${b_str} of ${h_str}, ${pct} verified.",
+        ))
+    }
+    for tx in snap.txs {
+        let amount = format_btc_amount(tx.amount)
+        let verb = if tx.category == "receive" { "received" } else { "sent" }
+        let confs = if tx.confirmations.is_empty() { "0" } else { tx.confirmations }
+        let addr = if tx.address.is_empty() { "address unavailable" } else { tx.address }
+        findings.push(sec_model.Finding {
+            fingerprint: "${BITCOIN_TARGET}:tx:${tx.txid}",
+            target: BITCOIN_TARGET,
+            severity: .High,
+            kind: .Posture,
+            title: "Bitcoin ${verb} ${amount}",
+            detail: "${confs} confirmation(s). ${addr}.",
+            evidence: [tx.txid.clone()],
+            count: .None,
+            quiet_resolve: true,
+        })
+    }
+    findings
+}

@@ -22,8 +22,8 @@
 #include <unistd.h>
 #include <wayland-client.h>
 
-#include "protocols/ext-image-capture-source-v1-client-protocol.h"
-#include "protocols/ext-image-copy-capture-v1-client-protocol.h"
+#include "../wl_proto/ext-image-capture-source-v1-client-protocol.h"
+#include "../wl_proto/ext-image-copy-capture-v1-client-protocol.h"
 
 #define WIPE_MAX_OUTPUTS 8u
 #define WIPE_CAP_TIMEOUT_MS 1200ULL

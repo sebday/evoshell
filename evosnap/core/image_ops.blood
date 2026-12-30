@@ -1,0 +1,198 @@
+namespace evosnap_core
+
+/// Supported 32-bit `wl_shm` pixel formats from native Wayland capture.
+@derive(Copy, Eq)
+pub enum ShmFormat {
+    Abgr8888,
+    Xbgr8888,
+    Argb8888,
+    Xrgb8888,
+}
+
+pub fn ShmFormat.from_code(code: u32) -> Option<ShmFormat> {
+    match code {
+        1u32 => .Some(.Abgr8888),
+        2u32 => .Some(.Xbgr8888),
+        3u32 => .Some(.Argb8888),
+        4u32 => .Some(.Xrgb8888),
+        _ => .None,
+    }
+}
+
+/// Crops an RGBA image using a monitor-local logical `Rect`, automatically scaling
+/// from logical monitor dimensions `(mon_w, mon_h)` to physical buffer pixels `(img.w, img.h)`.
+/// Full-frame crops return `img` in O(1) without allocating or copying pixel data.
+pub fn crop_logical_rect(move img: image.Image, mon_w: i64, mon_h: i64, rect: Rect) -> image.Image fails { SnapError } {
+    let iw = img.w.to_i64()
+    let ih = img.h.to_i64()
+    if iw <= 0 || ih <= 0 || mon_w <= 0 || mon_h <= 0 {
+        fail SnapError { message: "invalid image or monitor dimensions" }
+    }
+    let need = img.w.to_u64() * img.h.to_u64() * 4
+    if img.pixels.len() < need {
+        fail SnapError { message: "truncated RGBA pixel buffer" }
+    }
+    let sx = iw.to_f64() / mon_w.to_f64()
+    let sy = ih.to_f64() / mon_h.to_f64()
+    let px0 = std.num.clamp((rect.x.to_f64() * sx + 0.5).to_i64(), 0, iw)
+    let py0 = std.num.clamp((rect.y.to_f64() * sy + 0.5).to_i64(), 0, ih)
+    let px1 = std.num.clamp(((rect.x + rect.w).to_f64() * sx + 0.5).to_i64(), 0, iw)
+    let py1 = std.num.clamp(((rect.y + rect.h).to_f64() * sy + 0.5).to_i64(), 0, ih)
+    if px1 <= px0 || py1 <= py0 {
+        fail SnapError { message: "empty crop region" }
+    }
+    let cw = (px1 - px0).to_u64()
+    let ch = (py1 - py0).to_u64()
+    if px0 == 0 && py0 == 0 && cw == img.w.to_u64() && ch == img.h.to_u64() {
+        if img.pixels.len() > need {
+            img.pixels.truncate(need)
+        }
+        return move img
+    }
+    let stride = img.w.to_u64() * 4
+    let row_bytes = cw * 4
+    let src_x = px0.to_u64() * 4
+    let out = std.bytes.Bytes.with_capacity(ch * row_bytes)
+    let src_view = img.pixels.view_of()
+    for row in 0..ch {
+        let start = (py0.to_u64() + row) * stride + src_x
+        out.push_bytes(src_view[start..(start + row_bytes)])
+    }
+    image.Image {
+        w: cw.to_u32(),
+        h: ch.to_u32(),
+        pixels: std.bytes.Bytes.into_vec(move out),
+    }
+}
+
+priv fn is_opaque_rgba(pixels: [u8], pixel_bytes: u64) -> bool {
+    let i: u64 = 3u64
+    while i < pixel_bytes {
+        if pixels[i] != 255u8 {
+            return false
+        }
+        i += 4u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn filter_rows_sub(pixels: [u8], w: u64, h: u64, opaque: bool) -> Vec<u8> {
+    let bpp: u64 = if opaque { 3u64 } else { 4u64 }
+    let src_stride = w * 4u64
+    let dst_stride = 1u64 + w * bpp
+    let raw: Vec<u8> = Vec.filled(dst_stride * h, 0u8)
+    let dst = raw.view_of_mut()
+    if opaque {
+        for y in 0u64..h {
+            let srow = y * src_stride
+            let drow = y * dst_stride
+            dst[drow] = 1u8
+            let pr = pixels[srow]
+            let pg = pixels[srow + 1u64]
+            let pb = pixels[srow + 2u64]
+            dst[drow + 1u64] = pr
+            dst[drow + 2u64] = pg
+            dst[drow + 3u64] = pb
+            for x in 1u64..w {
+                let s = srow + x * 4u64
+                let d = drow + 1u64 + x * 3u64
+                let r = pixels[s]
+                let g = pixels[s + 1u64]
+                let b = pixels[s + 2u64]
+                dst[d] = r - pr
+                dst[d + 1u64] = g - pg
+                dst[d + 2u64] = b - pb
+                pr = r
+                pg = g
+                pb = b
+            }
+        }
+    } else {
+        for y in 0u64..h {
+            let srow = y * src_stride
+            let drow = y * dst_stride
+            dst[drow] = 1u8
+            let pr = pixels[srow]
+            let pg = pixels[srow + 1u64]
+            let pb = pixels[srow + 2u64]
+            let pa = pixels[srow + 3u64]
+            dst[drow + 1u64] = pr
+            dst[drow + 2u64] = pg
+            dst[drow + 3u64] = pb
+            dst[drow + 4u64] = pa
+            for x in 1u64..w {
+                let s = srow + x * 4u64
+                let d = drow + 1u64 + x * 4u64
+                let r = pixels[s]
+                let g = pixels[s + 1u64]
+                let b = pixels[s + 2u64]
+                let a = pixels[s + 3u64]
+                dst[d] = r - pr
+                dst[d + 1u64] = g - pg
+                dst[d + 2u64] = b - pb
+                dst[d + 3u64] = a - pa
+                pr = r
+                pg = g
+                pb = b
+                pa = a
+            }
+        }
+    }
+    raw
+}
+
+priv fn push_be_u32(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(((v >> 24) & 0xffu32).to_u8())
+    out.push_byte(((v >> 16) & 0xffu32).to_u8())
+    out.push_byte(((v >> 8) & 0xffu32).to_u8())
+    out.push_byte((v & 0xffu32).to_u8())
+}
+
+priv fn push_png_chunk(mut out: std.bytes.Bytes, tag: [u8], payload: [u8]) {
+    push_be_u32(mut out, payload.len().to_u32())
+    let crc_start = out.len()
+    out.push_bytes(tag)
+    if payload.len() > 0u64 {
+        out.push_bytes(payload)
+    }
+    let crc = std.hash.crc32(out.view_of()[crc_start..out.len()])
+    push_be_u32(mut out, crc)
+}
+
+/// Fast pure-Blood screenshot PNG encoder using `Sub` scanline filter + level-1 zlib deflate.
+pub fn encode_png(img: image.Image) -> Vec<u8> fails { SnapError } {
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    if w == 0u64 || h == 0u64 || w > 32768u64 || h > 32768u64 {
+        fail SnapError { message: "invalid PNG dimensions ${w}x${h}" }
+    }
+    let pixel_bytes = w * h * 4u64
+    if img.pixels.len() < pixel_bytes {
+        fail SnapError { message: "truncated RGBA pixel buffer" }
+    }
+    let px = img.pixels.view_of()
+    let opaque = is_opaque_rgba(px, pixel_bytes)
+    let compressed = {
+        let raw = filter_rows_sub(px, w, h, opaque)
+        std.compress.deflate.deflate_zlib_level(raw.view_of(), 1u8)
+    }
+    if compressed.len() > 0xffff_ffffu64 {
+        fail SnapError { message: "PNG IDAT exceeds 4 GiB limit" }
+    }
+    let out = std.bytes.Bytes.with_capacity(8u64 + 25u64 + 12u64 + compressed.len() + 12u64)
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    push_be_u32(mut ihdr, img.w)
+    push_be_u32(mut ihdr, img.h)
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(if opaque { 2u8 } else { 6u8 })
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    push_png_chunk(mut out, b"IHDR", ihdr.view_of())
+    push_png_chunk(mut out, b"IDAT", compressed.view_of())
+    let empty: [u8] = []
+    push_png_chunk(mut out, b"IEND", empty)
+    std.bytes.Bytes.into_vec(move out)
+}

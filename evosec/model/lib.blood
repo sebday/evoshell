@@ -1,0 +1,425 @@
+namespace sec_model
+
+@derive(Copy, Eq)
+pub enum Severity {
+    Info
+    Low
+    Medium
+    High
+    Critical
+}
+
+@derive(Copy, Eq)
+pub enum FindingKind {
+    Posture
+    Attack
+}
+
+pub fn severity_rank(s: Severity) -> u8 {
+    match s {
+        .Info => 0u8,
+        .Low => 1u8,
+        .Medium => 2u8,
+        .High => 3u8,
+        .Critical => 4u8,
+    }
+}
+
+pub fn severity_str(s: Severity) -> str {
+    match s {
+        .Info => "info",
+        .Low => "low",
+        .Medium => "medium",
+        .High => "high",
+        .Critical => "critical",
+    }
+}
+
+pub fn parse_severity(s: str) -> Option<Severity> {
+    let t = to_lower_ascii(s.trim())
+    if t == "info" { return .Some(.Info) }
+    if t == "low" { return .Some(.Low) }
+    if t == "medium" { return .Some(.Medium) }
+    if t == "high" { return .Some(.High) }
+    if t == "critical" { return .Some(.Critical) }
+    .None
+}
+
+pub fn max_severity(a: Severity, b: Severity) -> Severity {
+    if severity_rank(a) >= severity_rank(b) { a } else { b }
+}
+
+pub fn all_severities() -> Vec<Severity> {
+    [.Info, .Low, .Medium, .High, .Critical]
+}
+
+pub fn kind_str(k: FindingKind) -> str {
+    match k {
+        .Posture => "posture",
+        .Attack => "attack",
+    }
+}
+
+pub fn parse_kind(s: str) -> FindingKind {
+    if to_lower_ascii(s.trim()) == "attack" { .Attack } else { .Posture }
+}
+
+pub fn to_lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn to_upper_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn clip_str(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    s[0u64..cut].clone()
+}
+
+pub fn sha256_hex_16(s: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(s))
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0u64..8u64 {
+        let b = digest[i]
+        out.push_byte(hex.byte(((b >> 4u8) & 15u8).to_u64()))
+        out.push_byte(hex.byte((b & 15u8).to_u64()))
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn now_iso() -> str needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    format_iso_from_ms(t.ns / 1_000_000)
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+pub fn format_iso_from_ms(ms: i64) -> str {
+    let t = std.time.Timestamp { ns: ms * 1_000_000 }
+    std.time.format_rfc3339(t)
+}
+
+pub fn parse_iso_ms(iso: str) -> Option<i64> {
+    let t = iso.trim()
+    if t.is_empty() {
+        return .None
+    }
+    try {
+        let ts = std.time.parse_rfc3339(t)?
+        .Some(ts.ns / 1_000_000)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn str_cmp(a: str, b: str) -> Ordering {
+    std.text.cmp(a, b)
+}
+
+pub struct Finding {
+    pub fingerprint: str,
+    pub target: str,
+    pub severity: Severity,
+    pub kind: FindingKind,
+    pub title: str,
+    pub detail: str,
+    pub evidence: Vec<str>,
+    pub count: Option<i64>,
+    pub quiet_resolve: bool,
+}
+
+pub fn new_finding(
+    fingerprint: str,
+    target: str,
+    severity: Severity,
+    kind: FindingKind,
+    title: str,
+    detail: str,
+) -> Finding {
+    Finding {
+        fingerprint: fingerprint.clone(),
+        target: target.clone(),
+        severity,
+        kind,
+        title: title.clone(),
+        detail: detail.clone(),
+        evidence: [],
+        count: .None,
+        quiet_resolve: false,
+    }
+}
+
+pub struct Facts {
+    pub facets: Map<str, Map<str, str>>,
+}
+
+pub fn Facts.new() -> Facts {
+    Facts { facets: Map.new() }
+}
+
+pub fn Facts.set(mut f: Facts, facet: str, key: str, value: str) {
+    let inner = match f.facets.remove(facet) {
+        .Some(m) => m,
+        .None => Map.new<str, str>(),
+    }
+    inner.insert(key.clone(), value.clone())
+    f.facets.insert(facet.clone(), move inner)
+}
+
+pub fn Facts.clone_facts(f: Facts) -> Facts {
+    let out = Facts.new()
+    let fkeys = f.facets.keys_view()
+    for i in 0u64..fkeys.len() {
+        let fname = fkeys[i]
+        if f.facets.get_view(fname) is .Some(m) {
+            let nm = Map.new<str, str>()
+            let kvs = m.keys_view()
+            for j in 0u64..kvs.len() {
+                let k = kvs[j]
+                if m.get_view(k) is .Some(v) {
+                    nm.insert(k.clone(), v.to_owned())
+                }
+            }
+            out.facets.insert(fname.clone(), move nm)
+        }
+    }
+    out
+}
+
+pub fn facts_equal(a: Facts, b: Facts) -> bool {
+    if a.facets.len() != b.facets.len() {
+        return false
+    }
+    let fkeys = a.facets.keys_view()
+    for i in 0u64..fkeys.len() {
+        let fname = fkeys[i]
+        let .Some(am) = a.facets.get_view(fname) else { return false }
+        let .Some(bm) = b.facets.get_view(fname) else { return false }
+        if am.len() != bm.len() {
+            return false
+        }
+        let akeys = am.keys_view()
+        for j in 0u64..akeys.len() {
+            let k = akeys[j]
+            let .Some(av) = am.get_view(k) else { return false }
+            let .Some(bv) = bm.get_view(k) else { return false }
+            if av != bv {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub struct Observation {
+    pub target: str,
+    pub ok: bool,
+    pub error: Option<str>,
+    pub collected_at: str,
+    pub findings: Vec<Finding>,
+    pub facts: Facts,
+    pub fresh_events: bool,
+}
+
+pub struct FindingRecord {
+    pub finding: Finding,
+    pub first_seen: str,
+    pub last_seen: str,
+    pub status: str,
+    pub resolved_at: Option<str>,
+    pub notified_at: Option<str>,
+    pub notified_severity: Option<Severity>,
+    pub muted: bool,
+    pub resolved_notified: bool,
+}
+
+pub struct FacetPolicy {
+    pub title: str,
+    pub added: Severity,
+    pub removed: Severity,
+    pub changed: Severity,
+    pub kind: FindingKind,
+}
+
+pub struct Dismissal {
+    pub fingerprint: str,
+    pub first_seen: str,
+}
+
+pub struct TargetStatus {
+    pub last_attempt: Option<str>,
+    pub last_success: Option<str>,
+    pub consecutive_failures: i64,
+    pub last_error: Option<str>,
+    pub last_run_id: Option<str>,
+}
+
+pub fn TargetStatus.empty() -> TargetStatus {
+    TargetStatus {
+        last_attempt: .None,
+        last_success: .None,
+        consecutive_failures: 0,
+        last_error: .None,
+        last_run_id: .None,
+    }
+}
+
+pub struct Cursors {
+    pub targets: Map<str, TargetStatus>,
+    pub since: Map<str, str>,
+    pub last_digest: Option<str>,
+}
+
+pub fn Cursors.empty() -> Cursors {
+    Cursors {
+        targets: Map.new(),
+        since: Map.new(),
+        last_digest: .None,
+    }
+}
+
+pub struct TimelineEvent {
+    pub at: str,
+    pub target: str,
+    pub fingerprint: str,
+    pub severity: Severity,
+    pub title: str,
+    pub count: i64,
+}
+
+pub struct NetworkUpstream {
+    pub name: str,
+    pub ip: str,
+    pub mac: str,
+    pub online: bool,
+    pub note: Option<str>,
+}
+
+pub struct NetworkRouter {
+    pub name: str,
+    pub ip: str,
+    pub mac: str,
+    pub wan_ip: str,
+    pub wan_mac: Option<str>,
+    pub ssid: Option<str>,
+    pub online: bool,
+    pub wan_online: Option<bool>,
+    pub software_version: Option<str>,
+    pub uptime_sec: Option<i64>,
+}
+
+pub struct NetworkHubClient {
+    pub name: str,
+    pub ip: str,
+    pub mac: str,
+    pub port: Option<str>,
+    pub online: bool,
+    pub model: Option<str>,
+    pub children: Vec<str>,
+}
+
+pub struct NetworkDevice {
+    pub mac: str,
+    pub ip: str,
+    pub name: str,
+    pub group: str,
+    pub online: bool,
+    pub known: bool,
+    pub last_seen: str,
+    pub note: Option<str>,
+}
+
+pub struct NetworkRadio {
+    pub bssid: str,
+    pub ssid: str,
+    pub signal_dbm: i64,
+    pub freq_mhz: i64,
+    pub security: str,
+    pub category: str,
+    pub source: str,
+    pub last_seen: str,
+}
+
+pub struct NetworkSummary {
+    pub online: i64,
+    pub known: i64,
+    pub known_online: i64,
+    pub unknown: i64,
+    pub total: i64,
+    pub mesh_online: i64,
+    pub mesh_total: i64,
+    pub wired_online: i64,
+    pub wired_total: i64,
+    pub wifi_online: i64,
+    pub wifi_total: i64,
+    pub hub_online: bool,
+    pub router_online: bool,
+    pub hue_online: bool,
+    pub radio_count: i64,
+    pub neighbour_radio_count: i64,
+}
+
+pub struct NetworkSnapshot {
+    pub collected_at: str,
+    pub subnet: str,
+    pub scanner: str,
+    pub upstream: NetworkUpstream,
+    pub router: NetworkRouter,
+    pub hub_clients: Vec<NetworkHubClient>,
+    pub devices: Vec<NetworkDevice>,
+    pub radios: Vec<NetworkRadio>,
+    pub summary: NetworkSummary,
+}
+
+pub struct BitcoinNodeSnapshot {
+    pub collected_at: str,
+    pub ok: bool,
+    pub error: Option<str>,
+    pub wallet: Option<str>,
+    pub loaded: bool,
+    pub ibd: bool,
+    pub blocks: Option<i64>,
+    pub headers: Option<i64>,
+    pub progress: Option<f64>,
+}
+
+pub struct AuditSnapshot {
+    pub audited_at: str,
+    pub model: str,
+    pub ok: bool,
+    pub error: Option<str>,
+    pub summary: str,
+    pub finding_count: i64,
+    pub duration_ms: Option<i64>,
+    pub targets_audited: Vec<str>,
+}
+
+pub struct AnalyticsMark {
+    pub status: str,
+    pub at: str,
+}

@@ -1,0 +1,440 @@
+namespace sec_collect
+
+priv struct CfFirewallFetch {
+    firewall: Map<str, Vec<sec_rules.CfFwEvent>>,
+    truncated: Map<str, bool>,
+    totals: Map<str, i64>,
+}
+
+priv fn fetch_cf_firewall(
+    token: str,
+    tags: Vec<str>,
+    name_of: Map<str, str>,
+    window_start: str,
+    window_end: str,
+) -> Result<CfFirewallFetch, CfErr> needs { http.Client } {
+    let win_vars = std.json.object()
+    win_vars.push("tags", sec_model.jstr_list(tags))
+    win_vars.push("s", sec_model.jstr(window_start))
+    win_vars.push("u", sec_model.jstr(window_end))
+
+    let fw_q = "query($$tags:[string!],$$s:Time!,$$u:Time!){viewer{zones(filter:{zoneTag_in:$$tags}){zoneTag firewallEventsAdaptive(limit:2000,filter:{datetime_geq:$$s,datetime_lt:$$u},orderBy:[datetime_ASC]){datetime clientIP clientCountryName action source clientRequestPath}}}}"
+    let g = match try cf_graphql(token, fw_q, win_vars.finish()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+
+    let firewall = Map.new<str, Vec<sec_rules.CfFwEvent>>()
+    let truncated = Map.new<str, bool>()
+    let totals = Map.new<str, i64>()
+    let trunc_tags: Vec<str> = []
+
+    if g.get_view("viewer") is .Some(vw) {
+        if vw.get_view("zones") is .Some(zarr) {
+            if zarr.is_array() {
+                for i in 0u64..zarr.len() {
+                    let .Some(zv) = zarr.at_view(i) else { continue }
+                    let ztag = sec_model.get_str_or(zv, "zoneTag", "")
+                    let zname = name_of.lookup(ztag) ?? ztag
+                    let evs: Vec<sec_rules.CfFwEvent> = []
+                    if zv.get_view("firewallEventsAdaptive") is .Some(earr) {
+                        if earr.is_array() {
+                            for j in 0u64..earr.len() {
+                                if earr.at_view(j) is .Some(ev) {
+                                    evs.push(sec_rules.CfFwEvent {
+                                        datetime: sec_model.get_str_or(ev, "datetime", ""),
+                                        client_ip: sec_model.get_str_or(ev, "clientIP", ""),
+                                        client_country: sec_model.get_str_or(ev, "clientCountryName", ""),
+                                        action: sec_model.get_str_or(ev, "action", ""),
+                                        source: sec_model.get_str_or(ev, "source", ""),
+                                        client_request_path: sec_model.get_str_or(ev, "clientRequestPath", ""),
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    let is_trunc = evs.len() >= 2000u64
+                    if is_trunc { trunc_tags.push(ztag) }
+                    truncated.insert(zname.clone(), is_trunc)
+                    firewall.insert(zname, move evs)
+                }
+            }
+        }
+    }
+
+    // Exact firewall event totals for any zone that hit the 2000-row sample limit
+    if !trunc_tags.is_empty() {
+        let fwc_vars = std.json.object()
+        fwc_vars.push("tags", sec_model.jstr_list(trunc_tags))
+        fwc_vars.push("s", sec_model.jstr(window_start))
+        fwc_vars.push("u", sec_model.jstr(window_end))
+        let fwc_q = "query($$tags:[string!],$$s:Time!,$$u:Time!){viewer{zones(filter:{zoneTag_in:$$tags}){zoneTag firewallEventsAdaptiveGroups(limit:1,filter:{datetime_geq:$$s,datetime_lt:$$u}){count}}}}"
+        if (try cf_graphql(token, fwc_q, fwc_vars.finish())).ok() is .Some(cg) {
+            if cg.get_view("viewer") is .Some(vw) {
+                if vw.get_view("zones") is .Some(zarr) {
+                    if zarr.is_array() {
+                        for i in 0u64..zarr.len() {
+                            let .Some(zv) = zarr.at_view(i) else { continue }
+                            let ztag = sec_model.get_str_or(zv, "zoneTag", "")
+                            let zname = name_of.lookup(ztag) ?? ztag
+                            let sum_cnt: i64 = 0
+                            let saw_group = false
+                            if zv.get_view("firewallEventsAdaptiveGroups") is .Some(garr) {
+                                if garr.is_array() {
+                                    for j in 0u64..garr.len() {
+                                        if garr.at_view(j) is .Some(gv) {
+                                            sum_cnt += sec_model.get_i64_or(gv, "count", 0)
+                                            saw_group = true
+                                        }
+                                    }
+                                }
+                            }
+                            if saw_group && sum_cnt > 0 {
+                                totals.insert(zname, sum_cnt)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    .Ok(CfFirewallFetch { firewall, truncated, totals })
+}
+
+priv fn fetch_cf_top_clients(
+    token: str,
+    tags: Vec<str>,
+    name_of: Map<str, str>,
+    window_start: str,
+    window_end: str,
+) -> Result<Map<str, Vec<sec_rules.CfTopClient>>, CfErr> needs { http.Client } {
+    let win_vars = std.json.object()
+    win_vars.push("tags", sec_model.jstr_list(tags))
+    win_vars.push("s", sec_model.jstr(window_start))
+    win_vars.push("u", sec_model.jstr(window_end))
+    let tc_q = "query($$tags:[string!],$$s:Time!,$$u:Time!){viewer{zones(filter:{zoneTag_in:$$tags}){zoneTag httpRequestsAdaptiveGroups(limit:10,filter:{datetime_geq:$$s,datetime_lt:$$u},orderBy:[count_DESC]){count dimensions{clientIP}}}}}"
+    let g = match try cf_graphql(token, tc_q, win_vars.finish()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+
+    let out = Map.new<str, Vec<sec_rules.CfTopClient>>()
+    if g.get_view("viewer") is .Some(vw) {
+        if vw.get_view("zones") is .Some(zarr) {
+            if zarr.is_array() {
+                for i in 0u64..zarr.len() {
+                    let .Some(zv) = zarr.at_view(i) else { continue }
+                    let ztag = sec_model.get_str_or(zv, "zoneTag", "")
+                    let zname = name_of.lookup(ztag) ?? ztag
+                    let cs: Vec<sec_rules.CfTopClient> = []
+                    if zv.get_view("httpRequestsAdaptiveGroups") is .Some(garr) {
+                        if garr.is_array() {
+                            for j in 0u64..garr.len() {
+                                if garr.at_view(j) is .Some(gv) {
+                                    let ip = match gv.get_view("dimensions") {
+                                        .Some(dm) => sec_model.get_str_or(dm, "clientIP", ""),
+                                        .None => "",
+                                    }
+                                    cs.push(sec_rules.CfTopClient { ip, count: sec_model.get_i64_or(gv, "count", 0) })
+                                }
+                            }
+                        }
+                    }
+                    out.insert(zname, move cs)
+                }
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn fetch_cf_hourly(
+    token: str,
+    tags: Vec<str>,
+    name_of: Map<str, str>,
+    last_hour_ms: i64,
+) -> Result<Map<str, Vec<sec_rules.CfHourBucket>>, CfErr> needs { http.Client } {
+    let hr_ms: i64 = 3600 * 1000
+    let h_vars = std.json.object()
+    h_vars.push("tags", sec_model.jstr_list(tags))
+    h_vars.push("s", sec_model.jstr(sec_model.format_iso_from_ms(last_hour_ms - 70 * hr_ms)))
+    h_vars.push("u", sec_model.jstr(sec_model.format_iso_from_ms(last_hour_ms + hr_ms)))
+    let h_q = "query($$tags:[string!],$$s:Time!,$$u:Time!){viewer{zones(filter:{zoneTag_in:$$tags}){zoneTag httpRequests1hGroups(limit:100,filter:{datetime_geq:$$s,datetime_lt:$$u},orderBy:[datetime_ASC]){dimensions{datetime} sum{requests responseStatusMap{edgeResponseStatus requests}}}}}}"
+    let g = match try cf_graphql(token, h_q, h_vars.finish()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+
+    let out = Map.new<str, Vec<sec_rules.CfHourBucket>>()
+    if g.get_view("viewer") is .Some(vw) {
+        if vw.get_view("zones") is .Some(zarr) {
+            if zarr.is_array() {
+                for i in 0u64..zarr.len() {
+                    let .Some(zv) = zarr.at_view(i) else { continue }
+                    let ztag = sec_model.get_str_or(zv, "zoneTag", "")
+                    let zname = name_of.lookup(ztag) ?? ztag
+                    let buckets: Vec<sec_rules.CfHourBucket> = []
+                    if zv.get_view("httpRequests1hGroups") is .Some(garr) {
+                        if garr.is_array() {
+                            for j in 0u64..garr.len() {
+                                let .Some(gv) = garr.at_view(j) else { continue }
+                                let hr = match gv.get_view("dimensions") {
+                                    .Some(dm) => sec_model.get_str_or(dm, "datetime", ""),
+                                    .None => "",
+                                }
+                                let reqs: i64 = 0
+                                let s4: i64 = 0
+                                let s5: i64 = 0
+                                if gv.get_view("sum") is .Some(sm) {
+                                    reqs = sec_model.get_i64_or(sm, "requests", 0)
+                                    if sm.get_view("responseStatusMap") is .Some(rmap) {
+                                        if rmap.is_array() {
+                                            for k in 0u64..rmap.len() {
+                                                if rmap.at_view(k) is .Some(rv) {
+                                                    let st_code = sec_model.get_i64_or(rv, "edgeResponseStatus", 0)
+                                                    let cnt = sec_model.get_i64_or(rv, "requests", 0)
+                                                    if st_code >= 400 && st_code < 500 { s4 += cnt }
+                                                    else if st_code >= 500 && st_code < 600 { s5 += cnt }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                buckets.push(sec_rules.CfHourBucket { hour: hr, requests: reqs, s4xx: s4, s5xx: s5 })
+                            }
+                        }
+                    }
+                    out.insert(zname, move buckets)
+                }
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn fetch_cf_app_hosts(
+    token: str,
+    tags: Vec<str>,
+    hosts: Vec<str>,
+    window_start: str,
+    window_end: str,
+) -> Result<sec_rules.CfAppHostTraffic, CfErr> needs { http.Client } {
+    let app_vars = std.json.object()
+    app_vars.push("tags", sec_model.jstr_list(tags))
+    app_vars.push("s", sec_model.jstr(window_start))
+    app_vars.push("u", sec_model.jstr(window_end))
+    app_vars.push("hosts", sec_model.jstr_list(hosts))
+
+    let filt = "datetime_geq:$$s,datetime_lt:$$u,clientRequestHTTPHost_in:$$hosts"
+    let q = "query($$tags:[string!],$$s:Time!,$$u:Time!,$$hosts:[string!]){viewer{zones(filter:{zoneTag_in:$$tags}){byIp:httpRequestsAdaptiveGroups(limit:50,filter:{${filt}},orderBy:[count_DESC]){count dimensions{clientRequestHTTPHost clientIP}} byStatus:httpRequestsAdaptiveGroups(limit:100,filter:{${filt}},orderBy:[count_DESC]){count dimensions{clientRequestHTTPHost edgeResponseStatus}} byPath:httpRequestsAdaptiveGroups(limit:100,filter:{${filt}},orderBy:[count_DESC]){count dimensions{clientRequestHTTPHost clientRequestPath}}}}}"
+    let g = match try cf_graphql(token, q, app_vars.finish()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+
+    let ip_sum = Map.new<str, i64>()
+    let st_sum = Map.new<str, i64>()
+    let pa_sum = Map.new<str, i64>()
+
+    if g.get_view("viewer") is .Some(vw) {
+        if vw.get_view("zones") is .Some(zarr) {
+            if zarr.is_array() {
+                for i in 0u64..zarr.len() {
+                    let .Some(zv) = zarr.at_view(i) else { continue }
+                    if zv.get_view("byIp") is .Some(garr) {
+                        if garr.is_array() {
+                            for j in 0u64..garr.len() {
+                                let .Some(gv) = garr.at_view(j) else { continue }
+                                let cnt = sec_model.get_i64_or(gv, "count", 0)
+                                if gv.get_view("dimensions") is .Some(dm) {
+                                    let h = sec_model.get_str_or(dm, "clientRequestHTTPHost", "")
+                                    let ip = sec_model.get_str_or(dm, "clientIP", "")
+                                    let k = "${h}\n${ip}"
+                                    ip_sum.insert(k.clone(), (ip_sum.lookup(k) ?? 0) + cnt)
+                                }
+                            }
+                        }
+                    }
+                    if zv.get_view("byStatus") is .Some(garr) {
+                        if garr.is_array() {
+                            for j in 0u64..garr.len() {
+                                let .Some(gv) = garr.at_view(j) else { continue }
+                                let cnt = sec_model.get_i64_or(gv, "count", 0)
+                                if gv.get_view("dimensions") is .Some(dm) {
+                                    let h = sec_model.get_str_or(dm, "clientRequestHTTPHost", "")
+                                    let sc = sec_model.get_i64_or(dm, "edgeResponseStatus", 0)
+                                    let k = "${h}\n${sc}"
+                                    st_sum.insert(k.clone(), (st_sum.lookup(k) ?? 0) + cnt)
+                                }
+                            }
+                        }
+                    }
+                    if zv.get_view("byPath") is .Some(garr) {
+                        if garr.is_array() {
+                            for j in 0u64..garr.len() {
+                                let .Some(gv) = garr.at_view(j) else { continue }
+                                let cnt = sec_model.get_i64_or(gv, "count", 0)
+                                if gv.get_view("dimensions") is .Some(dm) {
+                                    let h = sec_model.get_str_or(dm, "clientRequestHTTPHost", "")
+                                    let p = sec_model.get_str_or(dm, "clientRequestPath", "")
+                                    let k = "${h}\n${p}"
+                                    pa_sum.insert(k.clone(), (pa_sum.lookup(k) ?? 0) + cnt)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let by_ip: Vec<sec_rules.CfAppIpRow> = []
+    let iks = ip_sum.keys_view()
+    for i in 0u64..iks.len() {
+        let k = iks[i]
+        let parts = k.split("\n")
+        by_ip.push(sec_rules.CfAppIpRow {
+            host: if !parts.is_empty() { parts[0u64].clone() } else { "" },
+            ip: if parts.len() >= 2u64 { parts[1u64].clone() } else { "" },
+            count: ip_sum.lookup(k) ?? 0,
+        })
+    }
+    let by_status: Vec<sec_rules.CfAppStatusRow> = []
+    let sks = st_sum.keys_view()
+    for i in 0u64..sks.len() {
+        let k = sks[i]
+        let parts = k.split("\n")
+        by_status.push(sec_rules.CfAppStatusRow {
+            host: if !parts.is_empty() { parts[0u64].clone() } else { "" },
+            status: if parts.len() >= 2u64 { sec_rules.parse_i64_opt(parts[1u64]) ?? 0 } else { 0 },
+            count: st_sum.lookup(k) ?? 0,
+        })
+    }
+    let by_path: Vec<sec_rules.CfAppPathRow> = []
+    let pks = pa_sum.keys_view()
+    for i in 0u64..pks.len() {
+        let k = pks[i]
+        let parts = k.split("\n")
+        by_path.push(sec_rules.CfAppPathRow {
+            host: if !parts.is_empty() { parts[0u64].clone() } else { "" },
+            path: if parts.len() >= 2u64 { parts[1u64].clone() } else { "" },
+            count: pa_sum.lookup(k) ?? 0,
+        })
+    }
+    .Ok(sec_rules.CfAppHostTraffic { by_ip, by_status, by_path })
+}
+
+priv struct CfAnalyticsBatch {
+    audit: Option<Vec<sec_rules.CfAuditEntry>>,
+    logins: Option<Vec<sec_rules.CfAccessLogin>>,
+    firewall: Map<str, Vec<sec_rules.CfFwEvent>>,
+    firewall_truncated: Map<str, bool>,
+    firewall_total: Map<str, i64>,
+    top_clients: Map<str, Vec<sec_rules.CfTopClient>>,
+    app_traffic: Option<sec_rules.CfAppHostTraffic>,
+    hourly: Map<str, Vec<sec_rules.CfHourBucket>>,
+    new_hour: Option<str>,
+    unavailable: Vec<sec_rules.CfUnavailable>,
+}
+
+priv struct CfAnalyticsParams {
+    token: str,
+    acct: str,
+    active_tags: Vec<str>,
+    name_of: Map<str, str>,
+    app_host_names: Vec<str>,
+    rest_start: str,
+    rest_end: str,
+    win_start: str,
+    win_end: str,
+    need_rest_win: bool,
+    need_gql_win: bool,
+    need_hourly: bool,
+    last_hour_ms: i64,
+    last_hour: str,
+}
+
+priv fn fetch_cf_logs_and_analytics(
+    p: CfAnalyticsParams,
+) -> CfAnalyticsBatch needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let out = CfAnalyticsBatch {
+        audit: .None,
+        logins: .None,
+        firewall: Map.new(),
+        firewall_truncated: Map.new(),
+        firewall_total: Map.new(),
+        top_clients: Map.new(),
+        app_traffic: .None,
+        hourly: Map.new(),
+        new_hour: .None,
+        unavailable: [],
+    }
+    scope(max_concurrency = 3) {
+        let t_audit: Vec<std.tasks.Task<Result<Vec<sec_rules.CfAuditEntry>, CfErr>, std.tasks.NoError>> = []
+        let t_logins: Vec<std.tasks.Task<Result<Vec<sec_rules.CfAccessLogin>, CfErr>, std.tasks.NoError>> = []
+        if p.need_rest_win {
+            t_audit.push(fork { fetch_cf_audit(p.token, p.acct, CfTimeRange { start: p.rest_start.clone(), end: p.rest_end.clone() }) })
+            t_logins.push(fork { fetch_cf_logins(p.token, p.acct, CfTimeRange { start: p.rest_start.clone(), end: p.rest_end.clone() }) })
+        }
+        let t_fw: Vec<std.tasks.Task<Result<CfFirewallFetch, CfErr>, std.tasks.NoError>> = []
+        let t_tc: Vec<std.tasks.Task<Result<Map<str, Vec<sec_rules.CfTopClient>>, CfErr>, std.tasks.NoError>> = []
+        let t_app: Vec<std.tasks.Task<Result<sec_rules.CfAppHostTraffic, CfErr>, std.tasks.NoError>> = []
+        if p.need_gql_win {
+            t_fw.push(fork { fetch_cf_firewall(p.token, p.active_tags, p.name_of, p.win_start, p.win_end) })
+            t_tc.push(fork { fetch_cf_top_clients(p.token, p.active_tags, p.name_of, p.win_start, p.win_end) })
+            if !p.app_host_names.is_empty() {
+                t_app.push(fork { fetch_cf_app_hosts(p.token, p.active_tags, p.app_host_names, p.win_start, p.win_end) })
+            }
+        }
+        let t_hr: Vec<std.tasks.Task<Result<Map<str, Vec<sec_rules.CfHourBucket>>, CfErr>, std.tasks.NoError>> = []
+        if p.need_hourly {
+            t_hr.push(fork { fetch_cf_hourly(p.token, p.active_tags, p.name_of, p.last_hour_ms) })
+        }
+
+        std.Vec.drain_with(move t_audit) { move task =>
+            match std.tasks.Task.join_ok(move task) {
+                .Ok(entries) => out.audit = .Some(move entries),
+                .Err(e) => out.unavailable.push(sec_rules.CfUnavailable { section: "Audit log", error: sec_model.clip_str(e.message, 300u64) }),
+            }
+        }
+        std.Vec.drain_with(move t_logins) { move task =>
+            match std.tasks.Task.join_ok(move task) {
+                .Ok(logs) => out.logins = .Some(move logs),
+                .Err(e) => out.unavailable.push(sec_rules.CfUnavailable { section: "Access login log", error: sec_model.clip_str(e.message, 300u64) }),
+            }
+        }
+        std.Vec.drain_with(move t_fw) { move task =>
+            match std.tasks.Task.join_ok(move task) {
+                .Ok(fw) => {
+                    out.firewall = move fw.firewall
+                    out.firewall_truncated = move fw.truncated
+                    out.firewall_total = move fw.totals
+                },
+                .Err(e) => out.unavailable.push(sec_rules.CfUnavailable { section: "Firewall events", error: sec_model.clip_str(e.message, 300u64) }),
+            }
+        }
+        std.Vec.drain_with(move t_tc) { move task =>
+            match std.tasks.Task.join_ok(move task) {
+                .Ok(tc) => out.top_clients = move tc,
+                .Err(e) => out.unavailable.push(sec_rules.CfUnavailable { section: "Top clients", error: sec_model.clip_str(e.message, 300u64) }),
+            }
+        }
+        std.Vec.drain_with(move t_app) { move task =>
+            match std.tasks.Task.join_ok(move task) {
+                .Ok(tr) => out.app_traffic = .Some(move tr),
+                .Err(e) => out.unavailable.push(sec_rules.CfUnavailable { section: "App host traffic", error: sec_model.clip_str(e.message, 300u64) }),
+            }
+        }
+        std.Vec.drain_with(move t_hr) { move task =>
+            match std.tasks.Task.join_ok(move task) {
+                .Ok(hr_map) => {
+                    out.new_hour = .Some(p.last_hour.clone())
+                    out.hourly = move hr_map
+                },
+                .Err(e) => out.unavailable.push(sec_rules.CfUnavailable { section: "Hourly traffic", error: sec_model.clip_str(e.message, 300u64) }),
+            }
+        }
+    }
+    out
+}

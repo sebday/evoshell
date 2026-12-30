@@ -1,0 +1,203 @@
+namespace player_playback
+
+
+test "property: circular PCM ring matches reference chronological oracle across arbitrary chunks" {
+    verify.property(.{ name: "pcm_ring_oracle", seed: 105u64, trials: 80u64 }) { mut t =>
+        let ring = make_ring()
+        let pos: u64 = 0
+        let len: u64 = 0
+        let ring_carry = frame_carry_empty()
+        let dsp = eq_dsp_flat()
+        let carry = frame_carry_empty()
+        let oracle: Vec<f64> = []
+        let chunks = t.uint_span(1u64, 6u64)
+        let out_total: u64 = 0
+        let in_total: u64 = 0
+        for _ in 0..chunks {
+            let frames = t.uint_span(0u64, 64u64)
+            let raw = std.bytes.Bytes.new()
+            for _ in 0..frames {
+                let l_i = t.int_span(-32767, 32767)
+                let r_i = t.int_span(-32767, 32767)
+                let lf = l_i.to_f64() / 32768.0
+                let rf = r_i.to_f64() / 32768.0
+                push_s16le(mut raw, lf)
+                push_s16le(mut raw, rf)
+                let mono = (lf + rf) * 0.5
+                oracle.push(mono)
+            }
+            // Split raw arbitrarily to also exercise partial-frame carry handling.
+            let split = if raw.len() == 0u64 { 0u64 } else { t.uint_span(0u64, raw.len()) }
+            let raw_v = raw.view_of()
+            in_total += raw.len()
+            let out1 = std.bytes.Bytes.new()
+            carry = process_frames_only(mut dsp, 100, carry, raw_v[0..split], mut out1)
+            push_pcm_to_ring_aligned(mut ring, mut pos, mut len, mut ring_carry, out1.view_of())
+            out_total += out1.len()
+            let out2 = std.bytes.Bytes.new()
+            carry = process_frames_only(mut dsp, 100, carry, raw_v[split..raw.len()], mut out2)
+            push_pcm_to_ring_aligned(mut ring, mut pos, mut len, mut ring_carry, out2.view_of())
+            out_total += out2.len()
+        }
+        let snap = ring_chronological(ring, pos, len)
+        let want_len = if oracle.len() > RING_CAP { RING_CAP } else { oracle.len() }
+        let start = oracle.len() - want_len
+        if frame_carry_len(carry) != 0u64 || frame_carry_len(ring_carry) != 0u64 || out_total != in_total || snap.len() != want_len {
+            false
+        } else {
+            for i in 0..want_len {
+                let diff = snap[i] - oracle[start + i]
+                if diff < -0.0005 || diff > 0.0005 { break false }
+            } else {
+                true
+            }
+        }
+    }
+}
+
+test "property: EqDsp stays finite and preserves PCM byte length for arbitrary 10-band gains" {
+    verify.property(.{ name: "eq_dsp_stability", seed: 106u64, trials: 100u64 }) { mut t =>
+        let pre = t.int_span(-60, 60).to_f64() / 10.0
+        let filt = "volume=${pre}dB"
+        for b in 0..10 {
+            let g = t.int_span(-120, 120).to_f64() / 10.0
+            let f = EQ_FREQS[b].to_i64()
+            filt.push(",equalizer=f=${f}:t=q:w=1.1:g=${g}")
+        }
+        let dsp = eq_dsp_flat()
+        eq_dsp_update(mut dsp, filt)
+        let vol = t.int_span(0, 100)
+        let ring = make_ring()
+        let pos: u64 = 0
+        let len: u64 = 0
+        let ring_carry = frame_carry_empty()
+        let frames = t.uint_span(1u64, 48u64)
+        let raw = std.bytes.Bytes.new()
+        for _ in 0..frames {
+            push_s16le(mut raw, t.int_span(-32767, 32767).to_f64() / 32768.0)
+            push_s16le(mut raw, t.int_span(-32767, 32767).to_f64() / 32768.0)
+        }
+        let out = std.bytes.Bytes.new()
+        let rest = process_frames_only(mut dsp, vol, frame_carry_empty(), raw.view_of(), mut out)
+        push_pcm_to_ring_aligned(mut ring, mut pos, mut len, mut ring_carry, out.view_of())
+        if frame_carry_len(rest) != 0u64 || out.len() != frames * 4u64 || len != frames {
+            false
+        } else {
+            let snap = ring_chronological(ring, pos, len)
+            for v in snap {
+                if !std.f64.is_finite(v) || v < -1.01 || v > 1.01 { break false }
+            } else {
+                true
+            }
+        }
+    }
+}
+
+test "Engine.sync_step does not respawn after start_failed for same path and seek_gen" {
+    provide { std.sys.Host } {
+        let s = EngineState.idle_with(100, "")
+        s.path = "/nonexistent/broken.mp3"
+        s.seek_gen = 3
+        s.mark_failed()
+        let e = Engine { pipe: .Idle, state: s }
+        let p = Player.new()
+        p.replace_queue(["/nonexistent/broken.mp3"], "/nonexistent/broken.mp3")
+        let snap = p.snapshot()
+        let (after, status) = Engine.sync_step(move e, snap, 3, "")
+        assert status == SyncStatus.Failed
+        assert after.pipe is Pipe.Idle
+        assert after.state.start_failed
+        assert after.state.failed_seek_gen == 3
+        let halted = Engine.halt(move after)
+        assert !halted.state.start_failed
+        Engine.close(move halted)
+    }
+}
+
+test "Engine.sync_step reports Failed when decoder exits non-zero without producing PCM" {
+    provide { std.sys.Host } {
+        let dec_cmd = std.sys.command("false")
+        let dec_opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let dec = std.sys.spawn_io(dec_cmd, dec_opts)?
+        errdefer std.sys.IoChild.abort(move dec)
+        let sink_cmd = std.sys.command("cat")
+        let sink_opts = std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let sink = std.sys.spawn_io(sink_cmd, sink_opts)?
+        loop (tries: u64 = 0) {
+            let waited = std.sys.IoChild.try_wait(mut dec) ?? .None
+            if waited is .Some(_) || tries >= 200000 {
+                break
+            }
+            continue(tries + 1)
+        }
+        let s = EngineState.idle_with(100, "")
+        s.path = "/nonexistent/broken.mp3"
+        s.paused = false
+        s.seek_gen = 1
+        let e = Engine {
+            pipe: .Pcm {
+                decoder: .Some(dec),
+                sink: sink,
+                decoder_eof: false,
+                sink_closed_stdin: false,
+            },
+            state: s,
+        }
+        let p = Player.new()
+        p.replace_queue(["/nonexistent/broken.mp3"], "/nonexistent/broken.mp3")
+        let (after, status) = Engine.sync_step(move e, p.snapshot(), 1, "")
+        assert status == SyncStatus.Failed
+        assert after.pipe is Pipe.Idle
+        assert after.state.start_failed
+        Engine.close(move after)
+    }
+}
+
+test "Biquad and EqDsp ignore NaN and Inf gains without poisoning state" {
+    let b = biquad_identity()
+    biquad_set_peaking(mut b, 1000.0, 6.0)
+    assert b.live
+    biquad_set_peaking(mut b, 1000.0, std.f64.NAN)
+    assert !b.live
+    assert std.f64.is_finite(biquad_step_l(mut b, 0.5))
+    biquad_set_peaking(mut b, 1000.0, std.f64.INFINITY)
+    assert !b.live
+    let dsp = eq_dsp_flat()
+    eq_dsp_update(mut dsp, "volume=NaNdB,equalizer=f=1000:t=q:w=1.1:g=NaN,equalizer=f=2000:t=q:w=1.1:g=inf")
+    assert dsp.bypass
+    assert std.f64.is_finite(dsp.preamp)
+    assert soft_clip(std.f64.NAN) == 0.0
+    assert soft_clip(std.f64.INFINITY) == 0.0
+    assert soft_clip(std.f64.NEG_INFINITY) == 0.0
+    let out = std.bytes.Bytes.new()
+    push_s16le(mut out, std.f64.NAN)
+    assert out.len() == 2 && out.byte(0) == 0u8 && out.byte(1) == 0u8
+}
+
+test "copy_ring_window copies only the 4096-sample slice centered at ring_len - delay_samples" {
+    let ring = make_ring()
+    for i in 0..RING_CAP {
+        ring[i] = i.to_f64()
+    }
+    let full = ring_chronological(ring, 10000u64, RING_CAP)
+    let win: Vec<f64> = []
+    let delay: u64 = 2160u64
+    copy_ring_window(ring, 10000u64, RING_CAP, delay, mut win)
+    assert win.len() == 4096u64
+    let expected_start = RING_CAP - delay - 2048u64
+    for i in 0..4096u64 {
+        assert win[i] == full[expected_start + i]
+    }
+}

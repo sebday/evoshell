@@ -1,0 +1,747 @@
+namespace player_library
+
+pub struct Paths {
+    pub db: str = "",
+    pub cache_dir: str = "",
+    pub music_root: str = "",
+    pub state_dir: str = "",
+    pub playlist_dir: str = "",
+    pub likes_file: str = "",
+    pub incoming_dir: str = "",
+    pub music_config: str = "",
+}
+
+pub struct TrackTags {
+    pub title: str = "",
+    pub artist: str = "",
+    pub album: str = "",
+    pub year: str = "",
+    pub genre: str = "",
+    pub label: str = "",
+}
+
+pub struct ScrobbleTrack {
+    pub path: str = "",
+    pub artist: str = "",
+    pub title: str = "",
+    pub album: str = "",
+}
+
+pub struct Track {
+    pub path: str,
+    pub genre: str,
+    pub title: str,
+    pub artist: str,
+    pub album: str,
+    pub year: str,
+    pub label: str,
+    pub duration: f64,
+    pub art: str,
+    pub thumb: str,
+    pub waveform: str,
+    pub liked: bool,
+    pub playlist: str = "",
+}
+
+@derive(Show)
+pub struct Missing {
+    pub path: str,
+}
+
+@derive(Show)
+pub struct UnknownKind {
+    pub kind: str,
+}
+
+@derive(std.Json)
+pub struct IndexRef {
+    pub name: str,
+    pub count: i64,
+    pub art: str,
+    pub thumb: str,
+    pub starred: bool,
+}
+
+pub struct PlaylistRow {
+    pub name: str,
+    pub count: i64,
+    pub kind: str,
+    pub starred: bool,
+    pub art: str = "",
+    pub thumb: str = "",
+}
+
+pub struct SavedPlayer {
+    pub path: str,
+    pub genre: str = "",
+    pub title: str = "",
+    pub artist: str = "",
+    pub position: f64,
+    pub volume: i64,
+}
+
+priv fn Track.to_json_opts(t: Track, include_duration_label: bool) -> std.json.Value {
+    let o = std.json.object()
+    o.push("path", std.json.Value.Str(t.path.clone()))
+    if t.genre.len() > 0 {
+        o.push("genre", std.json.Value.Str(t.genre.clone()))
+    }
+    o.push("title", std.json.Value.Str(t.title.clone()))
+    if t.artist.len() > 0 {
+        o.push("artist", std.json.Value.Str(t.artist.clone()))
+    }
+    if t.album.len() > 0 {
+        o.push("album", std.json.Value.Str(t.album.clone()))
+    }
+    if t.year.len() > 0 {
+        o.push("year", std.json.Value.Str(t.year.clone()))
+    }
+    if t.label.len() > 0 {
+        o.push("label", std.json.Value.Str(t.label.clone()))
+    }
+    o.push("duration", std.json.Value.from_f64(t.duration))
+    if include_duration_label {
+        o.push("duration_label", std.json.Value.Str(format_time(t.duration)))
+    }
+    if t.art.len() > 0 {
+        o.push("art", std.json.Value.Str(t.art.clone()))
+    }
+    if t.thumb.len() > 0 {
+        o.push("thumb", std.json.Value.Str(t.thumb.clone()))
+    }
+    if t.waveform.len() > 0 {
+        o.push("waveform", std.json.Value.Str(t.waveform.clone()))
+    }
+    if t.liked {
+        o.push("liked", std.json.Value.Bool(true))
+    }
+    if t.playlist.len() > 0 {
+        o.push("playlist", std.json.Value.Str(t.playlist.clone()))
+    }
+    o.finish()
+}
+
+pub fn Track.to_json(t: Track) -> std.json.Value {
+    t.to_json_opts(true)
+}
+
+priv fn Track.search_json(t: Track) -> std.json.Value {
+    let o = std.json.object()
+    o.push("path", std.json.Value.Str(t.path.clone()))
+    o.push("genre", std.json.Value.Str(t.genre.clone()))
+    o.push("title", std.json.Value.Str(t.title.clone()))
+    o.push("artist", std.json.Value.Str(t.artist.clone()))
+    o.push("album", std.json.Value.Str(t.album.clone()))
+    o.push("year", std.json.Value.Str(t.year.clone()))
+    o.push("label", std.json.Value.Str(t.label.clone()))
+    o.push("duration", std.json.Value.from_f64(t.duration))
+    o.push("liked", std.json.Value.Bool(t.liked))
+    if t.art.len() > 0 {
+        o.push("art", std.json.Value.Str(t.art.clone()))
+    }
+    if t.thumb.len() > 0 {
+        o.push("thumb", std.json.Value.Str(t.thumb.clone()))
+    }
+    o.finish()
+}
+
+/// Search hits in the Go `library.track.search` JSON shape.
+pub fn search_json(tracks: Vec<Track>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.with_capacity(tracks.len())
+    for t in tracks {
+        items.push(t.search_json())
+    }
+    std.json.Value.List { items: items.items }
+}
+
+pub fn tracks_json(tracks: Vec<Track>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.with_capacity(tracks.len())
+    for t in tracks {
+        items.push(t.to_json_opts(true))
+    }
+    std.json.Value.List { items: items.items }
+}
+
+/// CLI `tracks --json` shape: Go folder tracks omit `duration_label`.
+pub fn tracks_cli_json(tracks: Vec<Track>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.with_capacity(tracks.len())
+    for t in tracks {
+        items.push(t.to_json_opts(false))
+    }
+    std.json.Value.List { items: items.items }
+}
+
+pub fn strs_json(items: Vec<str>) -> std.json.Value {
+    let vals: Vec<std.json.Value> = Vec.with_capacity(items.len())
+    for item in items {
+        vals.push(std.json.Value.Str(item.clone()))
+    }
+    std.json.Value.List { items: vals.items }
+}
+
+priv fn index_json(rows: Vec<(str, i64)>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.with_capacity(rows.len())
+    for row in rows {
+        let item = std.json.object()
+        item.push("name", std.json.Value.Str(row.0.clone()))
+        item.push("count", std.json.Value.from_i64(row.1))
+        items.push(item.finish())
+    }
+    std.json.Value.List { items: items.items }
+}
+
+pub fn index_refs_json(rows: Vec<IndexRef>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.with_capacity(rows.len())
+    for row in rows {
+        let item = std.json.object()
+        item.push("name", std.json.Value.Str(row.name.clone()))
+        item.push("count", std.json.Value.from_i64(row.count))
+        if row.art.len() > 0 {
+            item.push("art", std.json.Value.Str(row.art.clone()))
+        }
+        if row.thumb.len() > 0 {
+            item.push("thumb", std.json.Value.Str(row.thumb.clone()))
+        }
+        if row.starred {
+            item.push("starred", std.json.Value.Bool(true))
+        }
+        items.push(item.finish())
+    }
+    std.json.Value.List { items: items.items }
+}
+
+pub fn playlist_index_json(rows: Vec<PlaylistRow>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.with_capacity(rows.len())
+    for row in rows {
+        let item = std.json.object()
+        item.push("name", std.json.Value.Str(row.name.clone()))
+        item.push("count", std.json.Value.from_i64(row.count))
+        item.push("kind", std.json.Value.Str(row.kind.clone()))
+        item.push("starred", std.json.Value.Bool(row.starred))
+        if row.art.len() > 0 {
+            item.push("art", std.json.Value.Str(row.art.clone()))
+        }
+        if row.thumb.len() > 0 {
+            item.push("thumb", std.json.Value.Str(row.thumb.clone()))
+        }
+        items.push(item.finish())
+    }
+    std.json.Value.List { items: items.items }
+}
+
+/// Reads one track row from the existing Go SQLite cache.
+/// When the row is missing and the file exists, tags come from the file.
+pub fn meta(db_path: str, path: str) -> Track needs { std.sys.Fs } fails { bsqlite.Error, Missing } {
+    if path.len() == 0 {
+        fail Missing { path: path.clone() }
+    }
+    match meta_from_db(db_path, path)? {
+        .Some(track) => track,
+        .None => {
+            if !(std.sys.Fs.exists(path) ?? false) {
+                fail Missing { path: path.clone() }
+            }
+            track_from_file_tags(path, "")
+        },
+    }
+}
+
+/// SQLite meta, or file tags plus likes.json when the cache row is missing.
+pub fn meta_or_file(db_path: str, likes_file: str, path: str) -> Track needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error, Missing } {
+    if path.len() == 0 {
+        fail Missing { path: path.clone() }
+    }
+    let present = try {
+        let _ = std.sys.Fs.stat(path)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !present {
+        fail Missing { path: path.clone() }
+    }
+    match meta_from_db(db_path, path)? {
+        .Some(track) => {
+            let liked = track.liked || (likes_file.len() > 0 && likes_liked(likes_file, path))
+            Track {
+                path: track.path,
+                genre: track.genre,
+                title: track.title,
+                artist: track.artist,
+                album: track.album,
+                year: track.year,
+                label: track.label,
+                duration: track.duration,
+                art: track.art,
+                thumb: track.thumb,
+                waveform: track.waveform,
+                liked: liked,
+                playlist: track.playlist,
+            }
+        },
+        .None => {
+            let media = probe_media(path)
+            let probed = media.tags
+            track_from_file(FileTrackMeta {
+                path: path.clone(),
+                likes_file: likes_file.clone(),
+                title: json_tag(probed, "title"),
+                artist: json_tag(probed, "artist"),
+                album: json_tag(probed, "album"),
+                year: json_tag(probed, "year"),
+                genre: json_tag(probed, "genre"),
+                label: json_tag(probed, "label"),
+                duration: media.duration,
+            })
+        },
+    }
+}
+
+pub fn load_player_state(path: str) -> SavedPlayer needs { std.sys.Fs } {
+    let parsed = load_json_file(path)
+    SavedPlayer {
+        path: json_tag(parsed, "path"),
+        position: match parsed.get_view("position") {
+            .Some(v) => v.as_f64() ?? (v.as_i64() ?? 0).to_f64(),
+            .None => 0.0,
+        },
+        volume: match parsed.get_view("volume") {
+            .Some(v) => v.as_i64() ?? 100,
+            .None => 100,
+        },
+    }
+}
+
+pub fn save_player_state(path: str, state: SavedPlayer) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let o = std.json.object()
+    if state.path.len() > 0 {
+        o.push("path", std.json.Value.Str(state.path.clone()))
+    }
+    if state.genre.len() > 0 {
+        o.push("genre", std.json.Value.Str(state.genre.clone()))
+    }
+    o.push("position", std.json.Value.from_f64(state.position))
+    if state.title.len() > 0 {
+        o.push("title", std.json.Value.Str(state.title.clone()))
+    }
+    if state.artist.len() > 0 {
+        o.push("artist", std.json.Value.Str(state.artist.clone()))
+    }
+    o.push("volume", std.json.Value.from_i64(state.volume))
+    write_atomic_text(path, o.finish().encode())?
+}
+
+/// Next sibling folder of `last_path` and the audio files in it.
+pub fn extend_folder(music_root: str, last_path: str) -> (str, Vec<str>) needs { std.sys.Fs } {
+    if last_path.len() == 0 {
+        return ("", [])
+    }
+    let cur = parent_dir(last_path)
+    if cur.len() == 0 {
+        return ("", [])
+    }
+    let parent = parent_dir(cur)
+    if parent.len() == 0 || parent == cur {
+        return ("", [])
+    }
+    let entries = std.sys.Fs.list(parent) ?? []
+    let dirs: Vec<str> = []
+    for entry in entries {
+        if entry.kind is .Dir && !entry.name.starts_with(".") && entry.name != "incoming" {
+            dirs.push(std.path.join(parent, entry.name))
+        }
+    }
+    dirs.sort()
+    if dirs.len() == 0 {
+        return ("", [])
+    }
+    let idx: i64 = -1
+    for i in 0..dirs.len() {
+        if dirs[i] == cur {
+            idx = i.to_i64()
+            break
+        }
+    }
+    let next = if idx < 0 || idx + 1 >= dirs.len().to_i64() {
+        dirs[0].clone()
+    } else {
+        dirs[(idx + 1).to_u64()].clone()
+    }
+    let files = walk_audio(next, [])
+    files.sort()
+    let _ = music_root
+    (next, files)
+}
+
+pub fn stats_json(music_root: str, db_path: str) -> std.json.Value needs { std.sys.Fs } {
+    let genres = genre_choices(music_root)
+    let tracks = (try query_count(db_path, "SELECT COUNT(*) FROM tracks")).ok() ?? 0
+    let o = std.json.object()
+    o.push("root", std.json.Value.Str(music_root.clone()))
+    o.push("genres", std.json.Value.from_u64(genres.len()))
+    o.push("tracks", std.json.Value.from_i64(tracks))
+    o.finish()
+}
+
+/// Folder genres under the music root, with track counts.
+pub fn folder_genres(music_root: str, db_path: str) -> Vec<(str, i64)> needs { std.sys.Fs } {
+    let names = genre_choices(music_root)
+    let out: Vec<(str, i64)> = Vec.with_capacity(names.len())
+    match open_db_opt(db_path) {
+        .Some(db) => {
+            defer bsqlite.Database.close(move db)
+            for name in names {
+                let dir = std.path.join(music_root, name)
+                let count = count_under_with(mut db, dir)
+                let n = if count > 0 { count } else { walk_audio(dir, []).len().to_i64() }
+                out.push((name.clone(), n))
+            }
+        },
+        .None => {
+            for name in names {
+                let dir = std.path.join(music_root, name)
+                out.push((name.clone(), walk_audio(dir, []).len().to_i64()))
+            }
+        },
+    }
+    out
+}
+
+pub fn folder_genres_json(music_root: str, db_path: str) -> std.json.Value needs { std.sys.Fs } {
+    index_json(folder_genres(music_root, db_path))
+}
+
+/// Tracks stored under one music-root genre folder.
+pub fn folder_tracks(music_root: str, db_path: str, genre: str) -> Vec<Track> needs { std.sys.Fs } {
+    let trimmed = genre.trim()
+    if trimmed.len() == 0 {
+        return []
+    }
+    let croot = strip_trailing_slash(clean_path(music_root))
+    let dir = strip_trailing_slash(clean_path(std.path.join(music_root, trimmed)))
+    if !under_dir(dir, music_root) || dir == croot {
+        return []
+    }
+    let lo = "${dir}/"
+    let hi = "${dir}0"
+    match open_db_opt(db_path) {
+        .Some(db) => {
+            defer bsqlite.Database.close(move db)
+            let rows = (try query_tracks_with(
+                mut db,
+                "${TRACK_SELECT} WHERE path = ? OR (path >= ? AND path < ?) ORDER BY path",
+                [bsqlite.OwnedVal.text(dir), bsqlite.OwnedVal.text(lo), bsqlite.OwnedVal.text(hi)],
+            )).ok() ?? []
+            if rows.len() > 0 {
+                return fill_tracks_db(move rows, db_path, music_root)
+            }
+            let files = walk_audio(dir, [])
+            let out: Vec<Track> = Vec.with_capacity(files.len())
+            for file in files {
+                let got: Option<Track> = if file.len() == 0 {
+                    .None
+                } else {
+                    match (try meta_from_db_with(mut db, file)).ok() {
+                        .Some(.Some(t)) => .Some(t),
+                        .Some(.None) | .None => {
+                            if std.sys.Fs.exists(file) ?? false {
+                                .Some(track_from_file_tags(file, ""))
+                            } else {
+                                .None
+                            }
+                        },
+                    }
+                }
+                match got {
+                    .Some(track) => out.push(track),
+                    .None => out.push(Track {
+                        path: file.clone(),
+                        genre: trimmed.clone(),
+                        title: basename(file),
+                        artist: "",
+                        album: "",
+                        year: "",
+                        label: "",
+                        duration: 0.0,
+                        art: "",
+                        thumb: "",
+                        waveform: "",
+                        liked: false,
+                        playlist: "",
+                    }),
+                }
+            }
+            fill_tracks_db(move out, db_path, music_root)
+        },
+        .None => {
+            let files = walk_audio(dir, [])
+            let out: Vec<Track> = Vec.with_capacity(files.len())
+            for file in files {
+                out.push(Track {
+                    path: file.clone(),
+                    genre: trimmed.clone(),
+                    title: basename(file),
+                    artist: "",
+                    album: "",
+                    year: "",
+                    label: "",
+                    duration: 0.0,
+                    art: "",
+                    thumb: "",
+                    waveform: "",
+                    liked: false,
+                    playlist: "",
+                })
+            }
+            fill_tracks_db(move out, db_path, music_root)
+        },
+    }
+}
+
+pub fn browse_json(music_root: str, db_path: str, rel: str, offset: i64, limit: i64) -> std.json.Value needs { std.sys.Fs } {
+    let trimmed = rel.trim()
+    let dir = if trimmed.len() == 0 { clean_path(music_root) } else { clean_path(std.path.join(music_root, trimmed)) }
+    if trimmed.len() > 0 && !under_dir(dir, music_root) {
+        let bad = std.json.object()
+        bad.push("path", std.json.Value.Str(""))
+        bad.push("parent", std.json.Value.Null)
+        bad.push("entries", empty_json_list())
+        return bad.finish()
+    }
+    let o = std.json.object()
+    o.push("path", std.json.Value.Str(trimmed.clone()))
+    if trimmed.len() == 0 {
+        o.push("parent", std.json.Value.Null)
+        let genres = folder_genres(music_root, db_path)
+        let out_entries: Vec<std.json.Value> = Vec.with_capacity(genres.len())
+        for g in genres {
+            let item = std.json.object()
+            item.push("type", std.json.Value.Str("dir"))
+            item.push("name", std.json.Value.Str(g.0.clone()))
+            item.push("count", std.json.Value.from_i64(g.1))
+            item.push("path", std.json.Value.Str(g.0.clone()))
+            out_entries.push(item.finish())
+        }
+        o.push("entries", std.json.Value.List { items: out_entries.items })
+        return o.finish()
+    }
+    let parent = if trimmed.contains("/") { parent_dir(trimmed) } else { "" }
+    o.push("parent", std.json.Value.Str(parent))
+    let entries = std.sys.Fs.list(dir) ?? []
+    let out_entries: Vec<std.json.Value> = []
+    for entry in entries {
+        if entry.kind is .Dir && !entry.name.starts_with(".") {
+            let item = std.json.object()
+            item.push("type", std.json.Value.Str("dir"))
+            item.push("name", std.json.Value.Str(entry.name.clone()))
+            let child = "${trimmed}/${entry.name}"
+            item.push("path", std.json.Value.Str(child))
+            out_entries.push(item.finish())
+        }
+    }
+    let files = walk_audio(dir, [])
+    let start = if offset < 0 { 0 } else { offset.to_u64() }
+    let take = if limit <= 0 { 50 } else { limit.to_u64() }
+    let shown: Vec<str> = []
+    for i in start..files.len() {
+        if shown.len() >= take {
+            break
+        }
+        shown.push(files[i].clone())
+    }
+    let tracks = tracks_for_paths(db_path, shown)
+    for t in tracks {
+        let item = t.to_json()
+        let wrapped = std.json.object()
+        wrapped.push("type", std.json.Value.Str("track"))
+        match item {
+            .Object { keys, values } => {
+                for k in 0..keys.len() {
+                    wrapped.push(keys[k].clone(), values[k].clone())
+                }
+            },
+            _ => {},
+        }
+        out_entries.push(wrapped.finish())
+    }
+    o.push("entries", std.json.Value.List { items: out_entries.items })
+    o.push("trackTotal", std.json.Value.from_u64(files.len()))
+    o.push("trackOffset", std.json.Value.from_i64(offset))
+    o.push("trackLimit", std.json.Value.from_i64(if limit <= 0 { 50 } else { limit }))
+    o.finish()
+}
+
+/// Queue browse payload: all audio paths under a folder tree.
+pub fn browse_queue_json(music_root: str, db_path: str, rel: str, paths_only: bool) -> std.json.Value needs { std.sys.Fs } {
+    let trimmed = rel.trim()
+    let dir = if trimmed.len() == 0 { clean_path(music_root) } else { clean_path(std.path.join(music_root, trimmed)) }
+    if trimmed.len() > 0 && !under_dir(dir, music_root) {
+        let bad = std.json.object()
+        bad.push("path", std.json.Value.Str(""))
+        if paths_only {
+            bad.push("paths", empty_json_list())
+        } else {
+            bad.push("tracks", empty_json_list())
+        }
+        return bad.finish()
+    }
+    let files = walk_audio(dir, [])
+    let o = std.json.object()
+    o.push("path", std.json.Value.Str(trimmed.clone()))
+    if paths_only {
+        o.push("paths", strs_json(files))
+        return o.finish()
+    }
+    o.push("tracks", tracks_json(fill_tracks_db(tracks_for_paths(db_path, files), db_path, music_root)))
+    o.finish()
+}
+
+/// True when the music root has audio files and the sqlite index is missing or empty.
+pub fn needs_bootstrap(db_path: str, music_root: str) -> bool needs { std.sys.Fs } {
+    if music_root.len() == 0 || !is_dir(music_root) {
+        return false
+    }
+    if library_ready(db_path) {
+        return false
+    }
+    list_audio(music_root).len() > 0
+}
+
+/// True when the sqlite index is stale versus on-disk files (add/remove/mtime/size).
+pub fn needs_scan(db_path: str, music_root: str) -> bool needs { std.sys.Fs } {
+    if music_root.len() == 0 || !is_dir(music_root) {
+        return false
+    }
+    let files = list_audio(music_root)
+    if !(std.sys.Fs.exists(db_path) ?? false) {
+        return files.len() > 0
+    }
+    let existing = match load_file_stats(db_path, music_root) {
+        .Some(rows) => rows,
+        .None => return true,
+    }
+    if files.len() != existing.len() {
+        return true
+    }
+    if files.len() == 0 {
+        return false
+    }
+    let by_path: std.Map<str, (i64, i64)> = std.Map.new()
+    for row in existing {
+        let _ = by_path.insert(row.0.clone(), (row.1, row.2))
+    }
+    for file in files {
+        let (mtime, size) = file_stat(file)
+        match by_path.get_view(file) {
+            .None => break true,
+            .Some(st) => {
+                if st.0 != mtime || st.1 != size {
+                    break true
+                }
+            },
+        }
+    } else {
+        false
+    }
+}
+
+priv struct ProbedTrack {
+    path: str,
+    genre: str,
+    title: str,
+    artist: str,
+    album: str,
+    year: str,
+    label: str,
+    duration: f64,
+}
+
+priv fn probe_one_track(music_root: str, path: str) -> ProbedTrack needs { std.sys.Fs, std.sys.Process } {
+    let media = probe_media(path)
+    let tags = media.tags
+    let title = json_tag(tags, "title")
+    ProbedTrack {
+        path: path.clone(),
+        genre: genre_from_path(music_root, path),
+        title: if title.len() > 0 { title } else { title_fallback(path, "") },
+        artist: json_tag(tags, "artist"),
+        album: json_tag(tags, "album"),
+        year: json_tag(tags, "year"),
+        label: json_tag(tags, "label"),
+        duration: media.duration,
+    }
+}
+
+/// Rebuilds the SQLite cache from the music tree, probing changed files in parallel across cores.
+pub fn cache_library(paths: Paths, genre: str, force: bool) -> (i64, Vec<str>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { bsqlite.Error, std.sys.IoError } {
+    let parent = parent_dir(paths.db)
+    if parent.len() > 0 {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let db = open_rw(paths.db)?
+    defer bsqlite.Database.close(move db)
+    ensure_schema_with(mut db)?
+    let root = if genre.trim().len() > 0 { std.path.join(paths.music_root, genre.trim()) } else { paths.music_root.clone() }
+    let cached_stats = load_file_stats_with(mut db)?
+    let files = walk_audio(root, [])
+    let dirty: Vec<str> = []
+    for file in files {
+        let (mtime, size) = file_stat(file)
+        let changed = match cached_stats.get_view(file) {
+            .Some(st) => force || st.0 != mtime || st.1 != size || st.1 <= 0,
+            .None => true,
+        }
+        if changed {
+            dirty.push(file.clone())
+        }
+    }
+    let probed: Vec<ProbedTrack> = if dirty.len() > 1 {
+        let root_copy = paths.music_root.clone()
+        std.tasks.par_map(dirty, { p => probe_one_track(root_copy, p) })
+    } else if dirty.len() == 1 {
+        [probe_one_track(paths.music_root, dirty[0])]
+    } else {
+        []
+    }
+    let stale: Vec<str> = []
+    for cached_path in cached_stats.keys_view() {
+        if under_dir(cached_path, root) && !file_ready(cached_path) {
+            stale.push(cached_path.clone())
+        }
+    }
+    let likes = likes_object_checked(paths.likes_file)?
+    let built: i64 = probed.len().to_i64()
+    let removed: i64 = stale.len().to_i64()
+    let built_paths: Vec<str> = Vec.with_capacity(probed.len())
+    for entry in probed {
+        built_paths.push(entry.path.clone())
+    }
+    db.transaction_immediate({ mut tx =>
+        for item in move probed {
+            upsert_cached_with(mut tx, CachedTrackRow {
+                path: item.path,
+                genre: item.genre,
+                title: item.title,
+                artist: item.artist,
+                album: item.album,
+                year: item.year,
+                label: item.label,
+                duration: item.duration,
+                liked: false,
+            })?
+        }
+        for path in stale {
+            exec_sql_with(mut tx, "DELETE FROM track_tags WHERE path=?", [bsqlite.OwnedVal.text(path)])?
+            exec_sql_with(mut tx, "DELETE FROM waveforms WHERE path=?", [bsqlite.OwnedVal.text(path)])?
+            exec_sql_with(mut tx, "DELETE FROM tracks WHERE path=?", [bsqlite.OwnedVal.text(path)])?
+        }
+        sync_liked_tx(mut tx, likes)?
+        if built > 0 || removed > 0 {
+            rebuild_fts_tx(mut tx)?
+        }
+    })?
+    if built > 0 || removed > 0 {
+        let _ = checkpoint_wal_with(mut db)
+    }
+    (built, built_paths)
+}

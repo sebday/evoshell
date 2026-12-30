@@ -1,0 +1,773 @@
+namespace sec_rules
+
+pub struct CollectorDoc {
+    pub version: i64,
+    pub run_id: str,
+    pub collected_at: str,
+    pub sections: Map<str, str>,
+    pub error: Option<str>,
+}
+
+pub struct HostEvaluation {
+    pub findings: Vec<sec_model.Finding>,
+    pub facts: sec_model.Facts,
+}
+
+pub fn host_facets() -> Map<str, sec_model.FacetPolicy> {
+    let m = Map.new<str, sec_model.FacetPolicy>()
+    m.insert("users", sec_model.FacetPolicy { title: "User account", added: .High, removed: .Medium, changed: .High, kind: .Posture })
+    m.insert("privileged-groups", sec_model.FacetPolicy { title: "Privileged group membership", added: .High, removed: .Low, changed: .High, kind: .Posture })
+    m.insert("authorized-keys", sec_model.FacetPolicy { title: "SSH authorized key", added: .High, removed: .Low, changed: .High, kind: .Posture })
+    m.insert("sudoers", sec_model.FacetPolicy { title: "Passwordless sudo rule", added: .High, removed: .Low, changed: .High, kind: .Posture })
+    m.insert("sshd", sec_model.FacetPolicy { title: "sshd setting", added: .Medium, removed: .Medium, changed: .High, kind: .Posture })
+    m.insert("firewall", sec_model.FacetPolicy { title: "Firewall rules", added: .High, removed: .High, changed: .High, kind: .Posture })
+    m.insert("auth-files", sec_model.FacetPolicy { title: "Auth/system file", added: .High, removed: .High, changed: .High, kind: .Posture })
+    m.insert("cron", sec_model.FacetPolicy { title: "Scheduled job file", added: .High, removed: .Low, changed: .Medium, kind: .Posture })
+    m.insert("autostart", sec_model.FacetPolicy { title: "Service/autostart file", added: .Medium, removed: .Low, changed: .Medium, kind: .Posture })
+    m.insert("shell-rc", sec_model.FacetPolicy { title: "Shell startup file", added: .Medium, removed: .Low, changed: .Medium, kind: .Posture })
+    m.insert("config-files", sec_model.FacetPolicy { title: "Config file", added: .Medium, removed: .Low, changed: .Low, kind: .Posture })
+    m.insert("suid", sec_model.FacetPolicy { title: "SUID/SGID binary", added: .High, removed: .Low, changed: .Medium, kind: .Posture })
+    m.insert("services", sec_model.FacetPolicy { title: "Enabled service/timer", added: .Medium, removed: .Low, changed: .Medium, kind: .Posture })
+    m.insert("listening", sec_model.FacetPolicy { title: "Listening socket", added: .Medium, removed: .Info, changed: .Low, kind: .Attack })
+    m.insert("kernel-modules", sec_model.FacetPolicy { title: "Kernel module", added: .Low, removed: .Info, changed: .Low, kind: .Attack })
+    m
+}
+
+pub struct HostCtx {
+    pub target: str,
+    pub findings: Vec<sec_model.Finding>,
+    pub facts: sec_model.Facts,
+}
+
+pub fn HostCtx.add(
+    mut ctx: HostCtx,
+    severity: sec_model.Severity,
+    kind: sec_model.FindingKind,
+    id: str,
+    title: str,
+    detail: str,
+    evidence: Vec<str>,
+    count: Option<i64>,
+) {
+    ctx.findings.push(sec_model.Finding {
+        fingerprint: "${ctx.target}:${id}",
+        target: ctx.target.clone(),
+        severity,
+        kind,
+        title: title.clone(),
+        detail: detail.clone(),
+        evidence: evidence.clone(),
+        count,
+        quiet_resolve: false,
+    })
+}
+
+pub fn HostCtx.fact(mut ctx: HostCtx, facet: str, key: str, value: str) {
+    ctx.facts.set(facet, key, value)
+}
+
+priv fn HostCtx.merged_findings(ctx: HostCtx) -> Vec<sec_model.Finding> {
+    let by_fp = Map.new<str, u64>()
+    let out: Vec<sec_model.Finding> = []
+    for f in ctx.findings {
+        if by_fp.lookup(f.fingerprint) is .Some(idx) {
+            if out[idx].count.is_some() || f.count.is_some() {
+                let a = out[idx].count ?? 1
+                let b = f.count ?? 1
+                out[idx].count = .Some(a + b)
+            }
+            out[idx].severity = sec_model.max_severity(out[idx].severity, f.severity)
+            for e in f.evidence {
+                if out[idx].evidence.len() >= 20u64 { break }
+                if !vec_contains_str(out[idx].evidence, e) {
+                    out[idx].evidence.push(e.clone())
+                }
+            }
+        } else {
+            by_fp.insert(f.fingerprint.clone(), out.len())
+            out.push(f.clone())
+        }
+    }
+    out
+}
+
+priv fn vec_contains_str(xs: Vec<str>, s: str) -> bool {
+    for x in xs {
+        if x == s { return true }
+    }
+    false
+}
+
+pub fn is_steam_or_proton(process: str, exe: str) -> bool {
+    let path = sec_model.to_lower_ascii(exe)
+    if !path.is_empty() {
+        return path.contains("/steam/") || path.contains("/.steam/") || path.contains("steamapps/") || path.contains("/proton") || path.contains("/wine")
+    }
+    let p = sec_model.to_lower_ascii(process)
+    p == "steam" || p == "steamwebhelper" || p == "wineserver" || p == "wine" || p == "wine64" || p == "wine-preloader" || p == "wine64-preloader" || p.ends_with(".exe") || p.ends_with(".ex")
+}
+
+priv fn sec(sections: Map<str, str>, name: str) -> str {
+    sections.lookup(name) ?? ""
+}
+
+pub fn evaluate_host(
+    host: sec_config.HostTarget,
+    docs: Vec<CollectorDoc>,
+    previous: Option<sec_model.Facts>,
+    fresh_events: bool,
+    fallback_now_sec: i64,
+) -> HostEvaluation {
+    if docs.is_empty() {
+        return HostEvaluation { findings: [], facts: sec_model.Facts.new() }
+    }
+    let latest = docs[docs.len() - 1u64]
+    let ctx = HostCtx { target: host.name.clone(), findings: [], facts: sec_model.Facts.new() }
+    let meta = parse_kv(sec(latest.sections, "meta"))
+    let now = parse_i64_opt(meta.lookup("now") ?? "") ?? fallback_now_sec
+    let boot = parse_i64_opt(meta.lookup("boot_time") ?? "") ?? now
+    let uptime = now - boot
+
+    check_reboot(mut ctx, parse_kv(sec(latest.sections, "reboot")), uptime)
+    check_updates(mut ctx, sec(latest.sections, "updates"))
+    check_vulns(mut ctx, sec(latest.sections, "vulns"), sec(latest.sections, "updates"))
+    let fw_text = sec(latest.sections, "firewall")
+    let ufw = parse_ufw(fw_text)
+    check_firewall(mut ctx, host, fw_text, ufw)
+    check_listeners(mut ctx, host, sec(latest.sections, "listen"), ufw)
+    let sshd_text = sec(latest.sections, "sshd")
+    let sshd_active = check_sshd(mut ctx, sshd_text, ufw)
+    check_fail2ban(mut ctx, host, sec(latest.sections, "fail2ban"), sshd_text, sshd_active, ufw)
+    check_sudoers(mut ctx, host, sec(latest.sections, "sudoers"))
+    check_users(mut ctx, sec(latest.sections, "passwd"), sec(latest.sections, "groups"))
+    check_authkeys(mut ctx, sec(latest.sections, "authkeys"))
+    check_failed_units(mut ctx, sec(latest.sections, "failed_units"))
+    check_integrity(mut ctx, sec(latest.sections, "integrity"))
+    check_suid(mut ctx, sec(latest.sections, "suid"))
+    check_units(mut ctx, sec(latest.sections, "units"), sec(latest.sections, "modules"))
+    check_tmpexec(mut ctx, sec(latest.sections, "tmpexec"))
+    check_procs(mut ctx, sec(latest.sections, "procs"))
+    check_cpu(mut ctx, host, sec(latest.sections, "cpu"))
+    check_evosync(mut ctx, sec(latest.sections, "evosync"))
+    let prev_logmeta: Option<Map<str, str>> = match previous {
+        .Some(pf) => match pf.facets.get_view("_logmeta") {
+            .Some(m) => .Some(m.to_owned()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    check_logmeta(mut ctx, sec(latest.sections, "logmeta"), prev_logmeta, now, uptime)
+    if fresh_events {
+        for d in docs {
+            check_journal(mut ctx, host, sec(d.sections, "journal"))
+        }
+    }
+
+    let sks = latest.sections.keys_view()
+    for i in 0u64..sks.len() {
+        let name = sks[i]
+        if latest.sections.get_view(name) is .Some(text) {
+            if timed_out(text.to_owned()) {
+                ctx.add(.Info, .Posture, "timeout:${name}", "Collector section \"${name}\" timed out", "Results for this check are incomplete.", [], .None)
+            }
+        }
+    }
+    HostEvaluation { findings: ctx.merged_findings(), facts: ctx.facts }
+}
+
+priv fn check_reboot(mut ctx: HostCtx, r: Map<str, str>, uptime: i64) {
+    let running = r.lookup("running") ?? ""
+    let newest = r.lookup("newest_same_flavour") ?? ""
+    let reasons: Vec<str> = []
+    if r.lookup("reboot_required_file") is .Some(v) {
+        if !v.is_empty() { reasons.push("the system reports a reboot is required") }
+    }
+    if r.lookup("running_kernel_modules_missing") is .Some(v) {
+        if !v.is_empty() { reasons.push("the running kernel ${running}'s modules were removed by an upgrade") }
+    }
+    if !newest.is_empty() && !running.is_empty() && newest != running {
+        reasons.push("kernel ${newest} is installed but ${running} is running")
+    }
+    if reasons.is_empty() { return }
+    let days = uptime / 86400
+    let sev: sec_model.Severity = if days > 30 { .High } else { .Medium }
+    ctx.add(sev, .Posture, "reboot", "Reboot needed for security updates", "${std.text.join(reasons, "}; ")}. Up ${days} days.", [], .None)
+}
+
+priv fn check_updates(mut ctx: HostCtx, text: str) {
+    let m = parse_kv(text)
+    let tool = m.lookup("tool") ?? ""
+    if tool == "none" {
+        ctx.add(.Info, .Posture, "updates:unavailable", "Can't check for pending updates", "Install pacman-contrib (Arch) so checkupdates is available.", [], .None)
+        return
+    }
+    let ls = non_empty_lines(text)
+    if tool == "apt" {
+        let age = parse_i64_opt(m.lookup("lists_age_s") ?? "") ?? 0
+        if age > 3 * 86400 {
+            let days = (age + 43200) / 86400
+            ctx.add(.Low, .Posture, "updates:stale-lists", "Package lists are ${days} days old", "Package lists aren't being refreshed, so security updates go unnoticed. Run `sudo apt update && sudo apt upgrade`, and enable daily refreshes with `APT::Periodic::Update-Package-Lists \"1\";` in /etc/apt/apt.conf.d/20auto-upgrades (or install unattended-upgrades).", [], .None)
+        }
+        let sec_lines: Vec<str> = []
+        let other_lines: Vec<str> = []
+        for l in ls {
+            if !l.starts_with("Inst ") { continue }
+            let rest = l[5u64..l.len()].clone()
+            let low = sec_model.to_lower_ascii(l)
+            if low.contains("-security") || low.contains("debian-security") {
+                sec_lines.push(rest)
+            } else {
+                other_lines.push(rest)
+            }
+        }
+        if !sec_lines.is_empty() {
+            let cap = if sec_lines.len() < 20u64 { sec_lines.len() } else { 20u64 }
+            ctx.add(.Medium, .Posture, "updates:security", "${sec_lines.len()} security update(s) pending", "Install with `sudo apt upgrade`.", sec_lines.slice(0u64, cap), .None)
+        }
+        if !other_lines.is_empty() {
+            let cap = if other_lines.len() < 20u64 { other_lines.len() } else { 20u64 }
+            ctx.add(.Info, .Posture, "updates:pending", "${other_lines.len()} other update(s) pending", "", other_lines.slice(0u64, cap), .None)
+        }
+        return
+    }
+    if tool == "checkupdates" {
+        let ups: Vec<str> = []
+        let errs: Vec<str> = []
+        for l in ls {
+            if l.contains("->") { ups.push(l.clone()) }
+            if l.contains("ERROR") { errs.push(l.clone()) }
+        }
+        if !ups.is_empty() {
+            let cap = if ups.len() < 20u64 { ups.len() } else { 20u64 }
+            ctx.add(.Info, .Posture, "updates:pending", "${ups.len()} update(s) pending", "Run `sudo pacman -Syu`.", ups.slice(0u64, cap), .None)
+        }
+        if !errs.is_empty() {
+            ctx.add(.Info, .Posture, "updates:unavailable", "checkupdates failed", "", errs, .None)
+        }
+    }
+}
+
+priv struct VulnItem {
+    sev: sec_model.Severity,
+    pkg: str,
+    line: str,
+}
+
+priv fn check_vulns(mut ctx: HostCtx, text: str, updates: str) {
+    let m = parse_kv(text)
+    let tool = m.lookup("tool") ?? ""
+    if tool == "none" {
+        ctx.add(.Info, .Posture, "vulns:unavailable", "Can't check installed packages for known CVEs", "Install arch-audit (Arch) or debsecan (Debian).", [], .None)
+        return
+    }
+    let items: Vec<VulnItem> = []
+    for l in non_empty_lines(text) {
+        if tool == "arch-audit" {
+            // Package <pkg> is affected by <desc>. <Risk> risk!
+            if !l.starts_with("Package ") { continue }
+            let rest = l[8u64..l.len()].clone()
+            let .Some(mid) = find_str(rest, " is affected by ") else { continue }
+            let pkg = rest[0u64..mid].clone()
+            let after_mid = rest[(mid + 16u64)..rest.len()].clone()
+            let .Some(dot_sp) = find_str(after_mid, ". ") else { continue }
+            let desc = after_mid[0u64..dot_sp].clone()
+            let tail = after_mid[(dot_sp + 2u64)..after_mid.len()].clone()
+            let .Some(risk_idx) = find_str(tail, " risk!") else { continue }
+            let risk = sec_model.to_lower_ascii(tail[0u64..risk_idx].trim())
+            let sev: sec_model.Severity = if risk == "critical" || risk == "high" { .High } else if risk == "medium" { .Medium } else { .Low }
+            items.push(VulnItem { sev, pkg: pkg.clone(), line: "${pkg} (${risk}): ${desc}" })
+        } else if tool == "debsecan" {
+            // CVE-... pkg (flags)
+            if !l.starts_with("CVE-") && !l.starts_with("TEMP-") { continue }
+            let toks = split_ws(l)
+            if toks.len() < 3u64 { continue }
+            let cve = toks[0u64]
+            let pkg = toks[1u64]
+            let .Some(lp) = find_str(l, "(") else { continue }
+            let .Some(rp) = rfind_str(l, ")") else { continue }
+            if rp <= lp { continue }
+            let flags = l[(lp + 1u64)..rp].clone()
+            let remote = flags.contains("remotely exploitable")
+            let urgency = "low"
+            if find_str(flags, " urgency") is .Some(ui) {
+                let before = flags[0u64..ui].trim()
+                let btoks = split_ws(before)
+                if !btoks.is_empty() {
+                    urgency = btoks[btoks.len() - 1u64].replace(",", "")
+                }
+            }
+            let sev: sec_model.Severity = if urgency == "high" {
+                if remote { .High } else { .Medium }
+            } else if urgency == "medium" {
+                if remote { .Medium } else { .Low }
+            } else {
+                .Low
+            }
+            items.push(VulnItem { sev, pkg: pkg.clone(), line: "${pkg} ${cve} (${flags})" })
+        }
+    }
+    if items.is_empty() { return }
+
+    let use_upgradable = tool == "debsecan" && (parse_kv(updates).lookup("tool") ?? "") == "apt"
+    let upgradable = Set.new<str>()
+    if use_upgradable {
+        for l in non_empty_lines(updates) {
+            if !l.starts_with("Inst ") { continue }
+            let rest = l[5u64..l.len()].clone()
+            let toks = split_ws(rest)
+            if toks.is_empty() { continue }
+            let raw_pkg = toks[0u64]
+            let pkg = match find_str(raw_pkg, ":") {
+                .Some(ci) => raw_pkg[0u64..ci].clone(),
+                .None => raw_pkg.clone(),
+            }
+            upgradable.insert(pkg)
+        }
+    }
+
+    let fixable: Vec<VulnItem> = []
+    let waiting: Vec<VulnItem> = []
+    for it in items {
+        if !use_upgradable || upgradable.contains(it.pkg) {
+            fixable.push(it.clone())
+        } else {
+            waiting.push(it.clone())
+        }
+    }
+
+    if !fixable.is_empty() {
+        fixable.sort_by { a, b =>
+            let ra = sec_model.severity_rank(a.sev)
+            let rb = sec_model.severity_rank(b.sev)
+            if rb < ra { .Less } else if rb > ra { .Greater } else { .Equal }
+        }
+        let pkgs = Set.new<str>()
+        for it in fixable { pkgs.insert(it.pkg.clone()) }
+        let sev: sec_model.Severity = if pkgs.len() >= 20u64 { .Medium } else { .Info }
+        for it in fixable { sev = sec_model.max_severity(sev, it.sev) }
+        let ev: Vec<str> = []
+        let lim = if fixable.len() < 25u64 { fixable.len() } else { 25u64 }
+        for i in 0u64..lim { ev.push(fixable[i].line.clone()) }
+        ctx.add(sev, .Posture, "vulns", "${pkgs.len()} package(s) with fixable known vulnerabilities", "Updates that fix these are available; upgrade and restart affected services.", ev, .None)
+    }
+    if !waiting.is_empty() {
+        waiting.sort_by { a, b =>
+            let ra = sec_model.severity_rank(a.sev)
+            let rb = sec_model.severity_rank(b.sev)
+            if rb < ra { .Less } else if rb > ra { .Greater } else { .Equal }
+        }
+        let pkgs = Set.new<str>()
+        for it in waiting { pkgs.insert(it.pkg.clone()) }
+        let ev: Vec<str> = []
+        let lim = if waiting.len() < 25u64 { waiting.len() } else { 25u64 }
+        for i in 0u64..lim { ev.push(waiting[i].line.clone()) }
+        ctx.add(.Info, .Posture, "vulns:no-fix", "${pkgs.len()} package(s) with known vulnerabilities and no update yet", "Debian has fixed these only in a newer release, or the package comes from a third-party repository. There is nothing to install; they clear once an update ships.", ev, .None)
+    }
+}
+
+priv fn check_firewall(mut ctx: HostCtx, host: sec_config.HostTarget, text: str, ufw_opt: Option<UfwStatus>) {
+    let m = parse_kv(text)
+    let tool = m.lookup("tool") ?? ""
+    if tool == "none" || ufw_opt.is_none() {
+        if host.expect.firewall {
+            ctx.add(.High, .Posture, "firewall:missing", "No firewall (ufw) found", "Every listening service is reachable from the network.", [], .None)
+        }
+    } else if ufw_opt is .Some(ufw) {
+        if !ufw.active {
+            ctx.add(.High, .Posture, "firewall:inactive", "Firewall is inactive", "ufw is installed but not enabled.", [], .None)
+        }
+        if ufw.default_incoming is .Some(d) {
+            if d != "deny" && d != "reject" {
+                ctx.add(.High, .Posture, "firewall:default-allow", "Firewall allows incoming traffic by default (${d})", "Set `ufw default deny incoming`.", [], .None)
+            }
+        }
+        let rs: Vec<str> = []
+        for r in ufw.rules {
+            rs.push("${r.to} ${r.action} ${r.from}")
+        }
+        let act_s = if ufw.active { "active" } else { "inactive" }
+        let def_s = ufw.default_incoming ?? "undefined"
+        ctx.fact("firewall", "ufw", "${act_s} default=${def_s} | ${std.text.join(rs, "} | ")}")
+    }
+    if m.lookup("nft_sha") is .Some(nft) {
+        if !nft.is_empty() { ctx.fact("firewall", "nft-ruleset", nft) }
+    }
+}
+
+priv fn check_listeners(mut ctx: HostCtx, host: sec_config.HostTarget, text: str, ufw: Option<UfwStatus>) {
+    let seen = Set.new<str>()
+    for l in parse_listeners(text) {
+        if host.expect.steam && is_steam_or_proton(l.process, l.exe) { continue }
+        let loop_addr = sec_net.is_loopback_addr(l.addr)
+        let ephemeral = l.port >= 32768u64 && (loop_addr || l.proto == "udp")
+        let port_lbl = if ephemeral { "ephemeral" } else { "${l.port}" }
+        let scope_lbl = if loop_addr { "loopback" } else { "network" }
+        ctx.fact("listening", "${l.proto}/${port_lbl} ${scope_lbl} ${l.process}", "listening")
+        if loop_addr || ephemeral { continue }
+        let spec = "${l.proto}/${l.port}"
+        if vec_contains_str(host.exposed_ports, spec) || vec_contains_str(host.ignore_listeners, spec) || seen.contains(spec) {
+            continue
+        }
+        seen.insert(spec.clone())
+        let exposure = ufw_exposure(ufw, l.proto, l.port)
+        let sev: sec_model.Severity = if exposure == "blocked" || exposure == "restricted" { .Low } else { .Medium }
+        let how = if exposure == "blocked" {
+            "The firewall currently blocks it, so it's only one rule change away from being reachable."
+        } else if exposure == "restricted" {
+            "The firewall only allows specific sources."
+        } else {
+            "Nothing blocks it: any device on the network can connect."
+        }
+        ctx.add(sev, .Posture, "exposed:${spec}", "${l.process} listens on ${l.addr}:${l.port} (${l.proto})", "Not in the expected list for this host. ${how} Bind it to 127.0.0.1 or add \"${spec}\" to exposedPorts if intended.", [], .None)
+    }
+}
+
+priv fn is_lower_word(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let is_lower = b >= 97u8 && b <= 122u8
+        let is_digit = b >= 48u8 && b <= 57u8
+        if !is_lower && !is_digit { return false }
+    }
+    true
+}
+
+priv fn check_sshd(mut ctx: HostCtx, text: str, ufw: Option<UfwStatus>) -> bool {
+    let ls = non_empty_lines(text)
+    let active = false
+    let cfg = Map.new<str, str>()
+    for l in ls {
+        if l.starts_with("unit ") {
+            let toks = split_ws(l)
+            if toks.len() == 3u64 && toks[2u64] == "active" {
+                active = true
+            }
+            continue
+        }
+        if l.starts_with("sshd_session_binary ") { continue }
+        if find_str(l, " ") is .Some(sp) {
+            let k = l[0u64..sp].clone()
+            let v = l[(sp + 1u64)..l.len()].clone()
+            if is_lower_word(k) {
+                if cfg.lookup(k) is .Some(prev) {
+                    cfg.insert(k, "${prev} ${v}")
+                } else {
+                    cfg.insert(k, v)
+                }
+            }
+        }
+    }
+    if !active { return false }
+    let ks = cfg.keys_view()
+    for i in 0u64..ks.len() {
+        let k = ks[i]
+        if cfg.lookup(k) is .Some(v) { ctx.fact("sshd", k, v) }
+    }
+    let port_val: u64 = match cfg.lookup("port") {
+        .Some(ps) => {
+            let toks = split_ws(ps)
+            if !toks.is_empty() { parse_u64_opt(toks[0u64]) ?? 22u64 } else { 22u64 }
+        },
+        .None => 22u64,
+    }
+    let open = ufw_exposure(ufw, "tcp", port_val) == "open"
+    let pw_yes = (cfg.lookup("passwordauthentication") ?? "") == "yes"
+    let kbd_yes = (cfg.lookup("kbdinteractiveauthentication") ?? "") == "yes"
+    if pw_yes || kbd_yes {
+        let extra = if open { ", and the firewall lets anyone reach SSH" } else { "" }
+        ctx.add(if open { .High } else { .Medium }, .Posture, "sshd:password-auth", "SSH accepts passwords", "Password logins can be brute-forced${extra}. Set `PasswordAuthentication no` and `KbdInteractiveAuthentication no`.", [], .None)
+    }
+    if cfg.lookup("permitrootlogin") is .Some(root) {
+        if root == "yes" {
+            ctx.add(.High, .Posture, "sshd:root-login", "SSH allows root login with a password", "Set `PermitRootLogin no`.", [], .None)
+        } else if root != "no" {
+            ctx.add(.Low, .Posture, "sshd:root-login", "SSH allows root login with keys (PermitRootLogin ${root})", "Set `PermitRootLogin no` unless you need it.", [], .None)
+        }
+    }
+    if (cfg.lookup("permitemptypasswords") ?? "") == "yes" {
+        ctx.add(.Critical, .Posture, "sshd:empty-passwords", "SSH permits empty passwords", "Set `PermitEmptyPasswords no` now.", [], .None)
+    }
+    if (cfg.lookup("x11forwarding") ?? "") == "yes" {
+        ctx.add(.Info, .Posture, "sshd:x11", "SSH X11 forwarding is enabled", "Disable with `X11Forwarding no` unless used.", [], .None)
+    }
+    true
+}
+
+priv fn check_fail2ban(mut ctx: HostCtx, host: sec_config.HostTarget, text: str, sshd_text: str, sshd_active: bool, ufw: Option<UfwStatus>) {
+    let m = parse_kv(text)
+    if (m.lookup("tool") ?? "") == "none" {
+        if host.expect.fail2ban && sshd_active {
+            let open = ufw_exposure(ufw, "tcp", 22u64) == "open"
+            let extra = if open { ", and SSH is open to the whole network" } else { "" }
+            ctx.add(if open { .Medium } else { .Low }, .Posture, "fail2ban:missing", "fail2ban isn't installed", "Nothing blocks repeated SSH login attempts${extra}.", [], .None)
+        }
+        return
+    }
+    if (m.lookup("active") ?? "") != "active" {
+        ctx.add(.Medium, .Posture, "fail2ban:inactive", "fail2ban isn't running", "`systemctl status fail2ban`", [], .None)
+    }
+    let uses_session = for l in non_empty_lines(sshd_text) {
+        if l.starts_with("sshd_session_binary ") { break true }
+    } else {
+        false
+    }
+    let jails = text.split("== jail ")
+    for ji in 1u64..jails.len() {
+        let j = jails[ji]
+        let jlines = j.lines()
+        if jlines.is_empty() { continue }
+        let name = jlines[0u64].trim()
+        let matches = ""
+        let banned: i64 = 0
+        let ips: Vec<str> = []
+        for jl in jlines {
+            if find_str(jl, "Journal matches:") is .Some(idx) {
+                matches = jl[(idx + 16u64)..jl.len()].trim()
+            } else if find_str(jl, "Currently banned:") is .Some(idx) {
+                banned = parse_i64_opt(jl[(idx + 17u64)..jl.len()].trim()) ?? 0
+            } else if find_str(jl, "Banned IP list:") is .Some(idx) {
+                ips = split_ws(jl[(idx + 15u64)..jl.len()].trim())
+            }
+        }
+        if name.contains("sshd") && uses_session && matches.contains("_COMM=sshd") && !matches.contains("sshd-session") {
+            ctx.add(.Medium, .Posture, "fail2ban:blind:${name}", "fail2ban jail \"${name}\" can't see failed SSH logins", "OpenSSH 9.8+ logs authentication from the sshd-session process, but this jail only matches _COMM=sshd, so it never bans anyone. Set `journalmatch = _SYSTEMD_UNIT=ssh.service + _COMM=sshd + _COMM=sshd-session` (or use `backend = systemd` with the current filter from Debian's fail2ban 1.1+).", ["Journal matches: ${matches}"], .None)
+        }
+        if banned > 0 {
+            let cap = if ips.len() < 20u64 { ips.len() } else { 20u64 }
+            ctx.add(if banned >= 10 { .Medium } else { .Low }, .Attack, "fail2ban:banned:${name}", "fail2ban is banning ${banned} IP(s) in ${name}", "Someone has repeatedly failed to log in.", ips.slice(0u64, cap), .Some(banned))
+        }
+    }
+}
+
+priv fn is_collector_sudo_rule(rule: str) -> bool {
+    rule.contains("/usr/local/sbin/secmon-collect")
+        || rule.contains("/usr/local/sbin/secmon-netscan")
+        || rule.contains("/usr/local/sbin/evosec-collect")
+        || rule.contains("/usr/local/sbin/evosec-netscan")
+}
+
+priv fn has_nopasswd_all(rule: str) -> bool {
+    if find_str(rule, "NOPASSWD:") is .Some(idx) {
+        let rest = rule[(idx + 9u64)..rule.len()].trim()
+        return rest == "ALL" || rest.starts_with("ALL ") || rest.starts_with("ALL\t") || rest.starts_with("ALL,")
+    }
+    false
+}
+
+priv fn check_sudoers(mut ctx: HostCtx, host: sec_config.HostTarget, text: str) {
+    for l in non_empty_lines(text) {
+        let rule = collapse_ws(l)
+        if is_collector_sudo_rule(rule) { continue }
+        ctx.fact("sudoers", rule, "present")
+        if has_nopasswd_all(rule) {
+            let toks = split_ws(rule)
+            let who = if !toks.is_empty() { toks[0u64] } else { "" }
+            if vec_contains_str(host.expected_sudo_users, who) { continue }
+            ctx.add(.Medium, .Posture, "sudo:nopasswd:${who}", "Passwordless sudo for ${who}", "Anyone who gets this account (e.g. your SSH key) gets root without a password.", [rule], .None)
+        }
+    }
+}
+
+priv fn check_users(mut ctx: HostCtx, passwd: str, groups: str) {
+    for l in non_empty_lines(passwd) {
+        let parts = l.split(":")
+        if parts.len() < 7u64 { continue }
+        let name = parts[0u64]
+        let uid = parts[2u64]
+        let gid = parts[3u64]
+        let home = parts[5u64]
+        let shell = parts[6u64]
+        if name.is_empty() { continue }
+        ctx.fact("users", name, "${uid}:${gid}:${home}:${shell}")
+        if uid == "0" && name != "root" {
+            ctx.add(.Critical, .Attack, "uid0:${name}", "Account \"${name}\" has UID 0 (root)", "A second root account is a classic backdoor.", [l.clone()], .None)
+        }
+    }
+    for l in non_empty_lines(groups) {
+        let parts = l.split(":")
+        if parts.is_empty() || parts[0u64].is_empty() { continue }
+        let members = if parts.len() >= 4u64 { parts[3u64] } else { "" }
+        ctx.fact("privileged-groups", parts[0u64], members)
+    }
+}
+
+priv fn check_authkeys(mut ctx: HostCtx, text: str) {
+    for l in non_empty_lines(text) {
+        let parts = l.split("\t")
+        if parts.len() < 3u64 { continue }
+        let user = parts[0u64]
+        let fp = parts[1u64]
+        let hash = parts[2u64]
+        if user.is_empty() || fp.is_empty() { continue }
+        let raw_comment = if parts.len() >= 4u64 { parts[3u64].trim() } else { "" }
+        let label = if raw_comment.is_empty() { "(no comment)" } else { sec_model.clip_str(raw_comment, 60u64) }
+        let opts = if parts.len() < 5u64 {
+            "unrecorded"
+        } else {
+            let t = parts[4u64].trim()
+            if t.is_empty() { "(none)" } else { sec_model.clip_str(t, 180u64) }
+        }
+        ctx.fact("authorized-keys", "${user} ${fp}", "${hash} ${label} options=${opts}")
+    }
+}
+
+priv fn check_failed_units(mut ctx: HostCtx, text: str) {
+    for l in non_empty_lines(text) {
+        let toks = split_ws(l)
+        if !toks.is_empty() {
+            ctx.add(.Low, .Posture, "failed-unit:${toks[0u64]}", "Service failed: ${toks[0u64]}", l.trim(), [], .None)
+        }
+    }
+}
+
+priv fn classify_path(p: str) -> str {
+    let auth_ends: Vec<str> = ["/passwd", "/group", "/shadow", "/gshadow", "/sudoers", "/ld.so.preload", "/nsswitch.conf"]
+    for suf in auth_ends {
+        if p.ends_with(suf) { return "auth-files" }
+    }
+    if p.starts_with("/etc/ssh/") || p.starts_with("/etc/pam.d/") || p.starts_with("/etc/sudoers.d/") || p.starts_with("/etc/ld.so.conf.d/") {
+        return "auth-files"
+    }
+    if p.contains("/cron") { return "cron" }
+    if p.contains("/systemd/") || p.contains("/autostart/") || p.starts_with("/etc/udev/") { return "autostart" }
+    let rc_ends: Vec<str> = ["/.bashrc", "/.bash_profile", "/.profile", "/.zshrc", "/.zprofile", "/config.fish", "/bash.bashrc", "/profile"]
+    for suf in rc_ends {
+        if p.ends_with(suf) { return "shell-rc" }
+    }
+    if p.starts_with("/etc/profile.d/") { return "shell-rc" }
+    "config-files"
+}
+
+priv fn is_systemd_wants_link(kind: str, path: str) -> bool {
+    kind == "link"
+        && path.contains("/systemd/")
+        && (path.contains(".wants/") || path.contains(".requires/"))
+}
+
+priv fn check_integrity(mut ctx: HostCtx, text: str) {
+    for l in non_empty_lines(text) {
+        let parts = l.split("\t")
+        if parts.len() < 3u64 { continue }
+        let kind = parts[0u64]
+        let value = parts[1u64]
+        let path = parts[2u64]
+        if path.is_empty() || value.is_empty() { continue }
+        // Collapse duplicate enablement symlinks (*.wants/ / *.requires/) so each service
+        // produces one baseline entry (its unit file / enabled-services entry) instead of two.
+        if is_systemd_wants_link(kind, path) { continue }
+        ctx.fact(classify_path(path), path, if kind == "link" { "-> ${value}" } else { value })
+        if path == "/etc/ld.so.preload" {
+            ctx.add(.High, .Attack, "ld-preload", "/etc/ld.so.preload exists", "This file forces a library into every process. It's rarely legitimate and is a common rootkit technique.", [], .None)
+        }
+    }
+}
+
+priv fn check_suid(mut ctx: HostCtx, text: str) {
+    for l in non_empty_lines(text) {
+        let parts = l.split("\t")
+        if parts.len() >= 3u64 && !parts[2u64].is_empty() {
+            ctx.fact("suid", parts[2u64], "${parts[0u64]}:${parts[1u64]}")
+        }
+    }
+}
+
+priv fn check_units(mut ctx: HostCtx, units: str, modules: str) {
+    for l in non_empty_lines(units) { ctx.fact("services", l.trim(), "present") }
+    for l in non_empty_lines(modules) { ctx.fact("kernel-modules", l.trim(), "loaded") }
+}
+
+priv fn check_tmpexec(mut ctx: HostCtx, text: str) {
+    let tmp: Vec<str> = []
+    for l in non_empty_lines(text) {
+        let parts = l.split("\t")
+        if parts.len() < 3u64 { continue }
+        let mode = parts[0u64]
+        let owner = parts[1u64]
+        let path = parts[2u64]
+        if path.is_empty() || mode.is_empty() { continue }
+        let is_suid = mode.len() == 4u64 && mode.byte(0u64) >= 52u8 && mode.byte(0u64) <= 55u8
+        if is_suid {
+            ctx.add(.Critical, .Attack, "tmp-suid:${path}", "SUID binary in a temp directory: ${path}", "Owned by ${owner}. Setuid programs in world-writable directories are a privilege-escalation backdoor.", [], .None)
+        } else if path.starts_with("/dev/shm/") {
+            ctx.add(.High, .Attack, "shm-elf:${path}", "Executable in /dev/shm: ${path}", "Owned by ${owner}. Malware often runs from shared memory because it never touches disk.", [], .None)
+        } else {
+            tmp.push("${path} (${owner})")
+        }
+    }
+    if !tmp.is_empty() {
+        let cap = if tmp.len() < 20u64 { tmp.len() } else { 20u64 }
+        ctx.add(.Low, .Attack, "tmp-elf", "${tmp.len()} executable(s) in /tmp or /var/tmp", "Usually build tools or installers; check anything you don't recognise.", tmp.slice(0u64, cap), .None)
+    }
+}
+
+priv fn check_procs(mut ctx: HostCtx, text: str) {
+    let stale = Map.new<str, i64>()
+    for l in non_empty_lines(text) {
+        let parts = l.split("\t")
+        if parts.len() < 3u64 { continue }
+        let pid = parts[0u64]
+        let user = parts[1u64]
+        let exe = parts[2u64]
+        let cmd = if parts.len() >= 4u64 { parts[3u64] } else { "" }
+        if exe.is_empty() { continue }
+        let path = if exe.ends_with(" (deleted)") { exe[0u64..(exe.len() - 10u64)].clone() } else { exe.clone() }
+        if path.starts_with("/tmp/.mount_") { continue }
+        if exe.starts_with("/memfd:") {
+            let cmd0 = match find_str(cmd, " ") { .Some(i) => cmd[0u64..i].clone(), .None => cmd.clone() }
+            ctx.add(.High, .Attack, "proc-memfd:${user}:${cmd0}", "Process ${pid} (${user}) runs from memory: ${exe}", "Fileless execution is a common malware technique.", [cmd.clone()], .None)
+        } else if path.starts_with("/tmp/") || path.starts_with("/var/tmp/") || path.starts_with("/dev/shm/") {
+            let sev: sec_model.Severity = if path.starts_with("/dev/shm/") { .High } else { .Medium }
+            ctx.add(sev, .Attack, "proc-tmp:${path}", "Process ${pid} (${user}) runs from a temp directory: ${path}", "Check what started it.", [cmd.clone()], .None)
+        } else if exe.ends_with(" (deleted)") {
+            let expected_rebuild = path.starts_with("/usr/")
+                || path.starts_with("/opt/")
+                || path.starts_with("/lib/")
+                || path.starts_with("/bin/")
+                || path.starts_with("/sbin/")
+                || path.contains("/.build/")
+                || path.contains("/.local/bin/")
+                || path.contains("/.local/lib/")
+            if expected_rebuild {
+                let prev = stale.lookup(path) ?? 0
+                stale.insert(path, prev + 1)
+            } else {
+                ctx.add(.Medium, .Attack, "proc-deleted:${path}", "Process ${pid} (${user}) runs a deleted binary: ${path}", "The program file was removed after it started, outside system directories. Check what it is.", [cmd.clone()], .None)
+            }
+        }
+    }
+    if stale.len() > 0u64 {
+        let ev: Vec<str> = []
+        let ks = stale.keys_view()
+        for i in 0u64..ks.len() {
+            let p = ks[i]
+            let n = stale.lookup(p) ?? 1
+            let plural = if n > 1 { "es" } else { "" }
+            ev.push("${p} (${n} process${plural})")
+        }
+        ctx.add(.Low, .Posture, "restart-needed", "${stale.len()} program(s) still running pre-update code", "These were upgraded on disk but the running processes still use the old (possibly vulnerable) version. Restart them.", ev, .None)
+    }
+}
+
+priv fn check_cpu(mut ctx: HostCtx, host: sec_config.HostTarget, text: str) {
+    for l in non_empty_lines(text) {
+        let parts = l.split("\t")
+        let row = if !parts.is_empty() { parts[0u64] } else { "" }
+        let exe = if parts.len() >= 2u64 { parts[1u64] } else { "" }
+        let cols = split_ws(row)
+        if cols.len() < 5u64 { continue }
+        let pid = cols[0u64]
+        let user = cols[1u64]
+        let pcpu_str = cols[2u64]
+        let etimes_str = cols[3u64]
+        let comm = cols[4u64]
+        if comm.is_empty() || comm == "ps" || vec_contains_str(host.cpu_allowlist, comm) { continue }
+        if host.expect.steam && is_steam_or_proton(comm, exe) { continue }
+        let pcpu = parse_f64_opt(pcpu_str) ?? 0.0
+        let etimes = parse_i64_opt(etimes_str) ?? 0
+        if pcpu >= 80.0 && etimes >= 900 {
+            let mins = (etimes + 30) / 60
+            ctx.add(.Medium, .Attack, "cpu:${comm}", "${comm} (pid ${pid}, ${user}) has averaged ${pcpu_str}% CPU for ${mins} min", "Sustained full CPU from an unexpected process can be a crypto-miner. Add it to cpuAllowlist if it's expected.", [], .None)
+        }
+    }
+}

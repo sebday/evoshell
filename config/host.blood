@@ -1,0 +1,278 @@
+namespace config
+
+// Unified host configuration (`~/.config/evoshell/host.json`) with opinionated personal defaults.
+// Replaces the legacy `evoshell/shell.json`, `ui.json`, `font.json`, and `hypr-looks.json` split.
+
+pub const DEFAULT_FONT_FAMILY: str = "CaskaydiaMono Nerd Font"
+pub const DEFAULT_ROUNDING: i64 = 7
+pub const DEFAULT_ACTIVE_OPACITY: f64 = 0.99
+pub const DEFAULT_INACTIVE_OPACITY: f64 = 0.89
+pub const DEFAULT_IDLE_LOCK_SECS: i64 = 1200
+pub const DEFAULT_NOTIF_DURATION_MS: i64 = 3000
+
+pub struct HostConfig {
+    pub window_mode: bool = false,
+    pub font_family: str = DEFAULT_FONT_FAMILY,
+    pub rounding_on: bool = true,
+    pub rounding: i64 = DEFAULT_ROUNDING,
+    pub gaps_on: bool = true,
+    pub animations_on: bool = true,
+    pub active_opacity: f64 = DEFAULT_ACTIVE_OPACITY,
+    pub inactive_opacity: f64 = DEFAULT_INACTIVE_OPACITY,
+    pub idle_lock_secs: i64 = DEFAULT_IDLE_LOCK_SECS,
+    pub notif_duration_ms: i64 = DEFAULT_NOTIF_DURATION_MS,
+    pub notif_output: str = "",
+    pub notif_position: str = "bottom",
+    pub notif_align: str = "center",
+    pub bar_output: str = "",
+    pub bar_position: str = "bottom",
+    pub shopify: ShopifyConfig = ShopifyConfig {
+        api_url: "",
+        timezone: "UTC",
+        poll_interval_min: 5,
+        stores: [],
+    },
+}
+
+pub fn default_host() -> HostConfig {
+    HostConfig { shopify: default_shopify() }
+}
+
+pub fn host_json_path(config_dir: str) -> str {
+    if config_dir.len() == 0u64 { return "" }
+    "${config_dir}/host.json"
+}
+
+pub fn read_host_raw(config_dir: str) -> str needs { std.sys.Fs } {
+    read_text_opt(host_json_path(config_dir)) ?? ""
+}
+
+priv fn clamp_host_opacity(v: f64) -> f64 {
+    if !std.f64.is_finite(v) { return DEFAULT_ACTIVE_OPACITY }
+    if v < 0.25 { return 0.25 }
+    if v > 1.0 { return 1.0 }
+    v
+}
+
+priv fn safe_font_family(raw: str) -> str {
+    let fam = raw.trim()
+    if fam.len() > 0u64 && fam.len() < 128u64 && !fam.contains("/") {
+        fam
+    } else {
+        ""
+    }
+}
+
+priv fn json_f64_opt(node: std.json.DocNode, key: str) -> Option<f64> {
+    if node.get(key) is .Some(v) {
+        if v.as_f64() is .Some(f) { return .Some(f) }
+        if v.as_i64() is .Some(n) { return .Some(n.to_f64()) }
+    }
+    .None
+}
+
+priv fn json_i64_opt(node: std.json.DocNode, key: str) -> Option<i64> {
+    if node.get(key) is .Some(v) {
+        if v.as_i64() is .Some(n) { return .Some(n) }
+        if v.as_f64() is .Some(f) && std.f64.is_finite(f) { return .Some(f.to_i64()) }
+    }
+    .None
+}
+
+priv fn json_bool_opt(node: std.json.DocNode, key: str) -> Option<bool> {
+    if node.get(key) is .Some(v) {
+        return v.as_bool()
+    }
+    .None
+}
+
+priv fn json_str_opt(node: std.json.DocNode, key: str) -> Option<str> {
+    if node.get(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return .Some(s.clone()) }
+    }
+    .None
+}
+
+pub fn parse_host_json(raw: str) -> HostConfig {
+    let cfg = default_host()
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return cfg }
+    let doc_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return cfg }
+    let root = doc.root()
+    if !root.is_object() { return cfg }
+
+    if json_bool_opt(root, "windowMode") is .Some(b) { cfg.window_mode = b }
+    if json_str_opt(root, "font") is .Some(s) {
+        let fam = safe_font_family(s)
+        if fam.len() > 0u64 { cfg.font_family = fam }
+    }
+    if json_bool_opt(root, "roundingOn") is .Some(b) { cfg.rounding_on = b }
+    if json_i64_opt(root, "rounding") is .Some(r) {
+        cfg.rounding = if r < 0 { 0 } else if r > 24 { 24 } else { r }
+    }
+    if json_bool_opt(root, "gapsOn") is .Some(b) { cfg.gaps_on = b }
+    if json_bool_opt(root, "animationsOn") is .Some(b) { cfg.animations_on = b }
+    if json_f64_opt(root, "activeOpacity") is .Some(f) { cfg.active_opacity = clamp_host_opacity(f) }
+    if json_f64_opt(root, "inactiveOpacity") is .Some(f) { cfg.inactive_opacity = clamp_host_opacity(f) }
+
+    if root.get("idle") is .Some(idle) && idle.is_object() {
+        if json_i64_opt(idle, "lock") is .Some(secs) && secs > 0 {
+            cfg.idle_lock_secs = secs
+        }
+    }
+
+    if root.get("notifications") is .Some(n) && n.is_object() {
+        if json_i64_opt(n, "durationMs") is .Some(ms) && ms > 0 {
+            cfg.notif_duration_ms = ms
+        }
+        if json_str_opt(n, "output") is .Some(s) && s.len() > 0u64 {
+            cfg.notif_output = s
+        }
+        if json_str_opt(n, "position") is .Some(s) && (s == "top" || s == "bottom") {
+            cfg.notif_position = s
+        }
+        if json_str_opt(n, "align") is .Some(s) && (s == "left" || s == "center" || s == "right") {
+            cfg.notif_align = s
+        }
+    }
+
+    if root.get("bar") is .Some(bar_obj) && bar_obj.is_object() {
+        if json_str_opt(bar_obj, "output") is .Some(s) && s.len() > 0u64 {
+            cfg.bar_output = s.clone()
+            if cfg.notif_output.len() == 0u64 { cfg.notif_output = s }
+        }
+        if json_str_opt(bar_obj, "position") is .Some(s) && (s == "top" || s == "bottom") {
+            cfg.bar_position = s.clone()
+            if cfg.notif_position == "bottom" && s == "top" && root.get("notifications") is .None {
+                cfg.notif_position = s
+            }
+        }
+    }
+
+    cfg.shopify = parse_shopify_overlay(move cfg.shopify, trimmed)
+    cfg
+}
+
+pub fn load_host(p: Paths) -> HostConfig needs { std.sys.Fs, std.sys.Env } {
+    let cfg = parse_host_json(read_host_raw(p.config_dir))
+    if cfg.shopify.api_url.len() == 0u64 {
+        if env_nonempty("ECOMMERCE_API_URL") is .Some(v) {
+            let clean = sanitize_https_url(v)
+            if clean.len() > 0u64 { cfg.shopify.api_url = clean }
+        }
+    }
+    if cfg.shopify.api_url.len() == 0u64 {
+        if env_nonempty("CLOUD_STORE_URL") is .Some(v) {
+            let clean = sanitize_https_url(v)
+            if clean.len() > 0u64 { cfg.shopify.api_url = clean }
+        }
+    }
+    cfg
+}
+
+/// Losslessly updates the top-level `"font"` key in `host.json`.
+pub fn merge_host_font_json(existing_raw: str, family: str) -> str {
+    let fam = safe_font_family(family)
+    let doc_opt: Option<std.json.Doc> = if existing_raw.trim_view().len() > 0u64 {
+        try { .Some(std.json.Doc.parse(existing_raw.trim_view())?) } catch { std.json.Bad { .. } => .None }
+    } else {
+        .None
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if fam.len() > 0u64 {
+        w.field_str("font", fam)
+    }
+    if doc_opt is .Some(doc) {
+        let root = doc.root()
+        if root.is_object() {
+            let fields = root.fields()
+            while fields.next(root) is .Some(f) {
+                if !f.key_eq("font") {
+                    let _ = try { w.field_raw(f.key_str(), f.value.encode())?; true } catch { std.json.Bad { .. } => false }
+                }
+            }
+        }
+    }
+    w.end_object()
+    "${w.finish()}\n"
+}
+
+@derive(Copy)
+pub struct HostLooksPatch {
+    pub window_mode: bool = false,
+    pub rounding_on: bool = true,
+    pub rounding: i64 = DEFAULT_ROUNDING,
+    pub gaps_on: bool = true,
+    pub animations_on: bool = true,
+    pub active_opacity: f64 = DEFAULT_ACTIVE_OPACITY,
+    pub inactive_opacity: f64 = DEFAULT_INACTIVE_OPACITY,
+}
+
+/// Losslessly updates the top-level Hyprland looks keys in `host.json` while preserving `bar`, `notifications`, `shopify`, `font`, etc.
+pub fn merge_host_looks_json(existing_raw: str, patch: HostLooksPatch) -> str {
+    let doc_opt: Option<std.json.Doc> = if existing_raw.trim_view().len() > 0u64 {
+        try { .Some(std.json.Doc.parse(existing_raw.trim_view())?) } catch { std.json.Bad { .. } => .None }
+    } else {
+        .None
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("windowMode", patch.window_mode)
+    w.field_bool("roundingOn", patch.rounding_on)
+    w.field_i64("rounding", patch.rounding)
+    w.field_bool("gapsOn", patch.gaps_on)
+    w.field_bool("animationsOn", patch.animations_on)
+    w.field_f64("activeOpacity", clamp_host_opacity(patch.active_opacity))
+    w.field_f64("inactiveOpacity", clamp_host_opacity(patch.inactive_opacity))
+    if doc_opt is .Some(doc) {
+        let root = doc.root()
+        if root.is_object() {
+            let fields = root.fields()
+            while fields.next(root) is .Some(f) {
+                if !f.key_eq("windowMode") && !f.key_eq("roundingOn") && !f.key_eq("rounding")
+                    && !f.key_eq("gapsOn") && !f.key_eq("animationsOn")
+                    && !f.key_eq("activeOpacity") && !f.key_eq("inactiveOpacity")
+                {
+                    let _ = try { w.field_raw(f.key_str(), f.value.encode())?; true } catch { std.json.Bad { .. } => false }
+                }
+            }
+        }
+    }
+    w.end_object()
+    "${w.finish()}\n"
+}
+
+test "host.json parser and lossless mergers" {
+    let def = parse_host_json("")
+    assert !def.window_mode
+    assert def.font_family == DEFAULT_FONT_FAMILY
+    assert def.bar_position == "bottom"
+    assert def.idle_lock_secs == 1200
+
+    let raw = "{\"windowMode\":true,\"font\":\"Adwaita Sans\",\"activeOpacity\":1.0,\"inactiveOpacity\":0.96,\"bar\":{\"output\":\"DP-1\",\"position\":\"top\"},\"notifications\":{\"durationMs\":4500,\"position\":\"top\",\"align\":\"center\"},\"shopify\":{\"apiUrl\":\"https://data.day.marketing\",\"stores\":[{\"key\":\"TGS\",\"title\":\"TGS\"}]}}"
+    let h = parse_host_json(raw)
+    assert h.window_mode
+    assert h.font_family == "Adwaita Sans"
+    assert h.bar_output == "DP-1" && h.bar_position == "top"
+    assert h.notif_duration_ms == 4500 && h.notif_output == "DP-1"
+    assert h.shopify.api_url == "https://data.day.marketing" && h.shopify.stores.len() == 1u64
+
+    let m1 = merge_host_font_json(raw, "JetBrainsMono Nerd Font")
+    let h1 = parse_host_json(m1)
+    assert h1.font_family == "JetBrainsMono Nerd Font"
+    assert h1.bar_output == "DP-1" && h1.window_mode
+
+    let m2 = merge_host_looks_json(m1, HostLooksPatch {
+        window_mode: false,
+        rounding_on: true,
+        rounding: 7,
+        gaps_on: true,
+        animations_on: true,
+        active_opacity: 0.99,
+        inactive_opacity: 0.89,
+    })
+    let h2 = parse_host_json(m2)
+    assert !h2.window_mode && h2.font_family == "JetBrainsMono Nerd Font" && h2.bar_output == "DP-1"
+}

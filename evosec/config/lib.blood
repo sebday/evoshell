@@ -1,0 +1,548 @@
+namespace sec_config
+
+pub struct Error {
+    pub message: str,
+}
+
+pub struct SshConfig {
+    pub destination: str,
+    pub identity_file: Option<str>,
+    pub known_hosts_file: Option<str>,
+}
+
+@derive(Copy)
+pub struct HostExpect {
+    pub firewall: bool,
+    pub fail2ban: bool,
+    pub steam: bool,
+}
+
+pub struct HostTarget {
+    pub name: str,
+    pub mode: str,
+    pub ssh: Option<SshConfig>,
+    pub stale_after_minutes: Option<i64>,
+    pub failures_before_high: Option<i64>,
+    pub allowed_login_ips: Vec<str>,
+    pub exposed_ports: Vec<str>,
+    pub expect: HostExpect,
+    pub cpu_allowlist: Vec<str>,
+    pub expected_sudo_users: Vec<str>,
+    pub ignore_listeners: Vec<str>,
+}
+
+pub struct AppHost {
+    pub hostname: str,
+    pub paths: Vec<str>,
+}
+
+pub struct CloudflareTarget {
+    pub account_id: str,
+    pub allowed_actor_emails: Vec<str>,
+    pub allowed_actor_ips: Vec<str>,
+    pub cloudflare_egress_ips: Vec<str>,
+    pub allowed_login_countries: Vec<str>,
+    pub revoke_token_ids: Vec<str>,
+    pub workers_dev_allowed: Vec<str>,
+    pub ignore_client_ips: Vec<str>,
+    pub per_ip_request_threshold: i64,
+    pub app_hosts: Vec<AppHost>,
+    pub access_hosts: Vec<str>,
+    pub app_host_per_ip_threshold: i64,
+    pub app_host_auth_failure_threshold: i64,
+}
+
+pub struct NetworkUpstreamConfig {
+    pub name: str,
+    pub ip: str,
+    pub mac: str,
+    pub note: Option<str>,
+    pub disabled_ssids: Vec<str>,
+}
+
+pub struct NetworkRouterConfig {
+    pub name: str,
+    pub ip: str,
+    pub mac: str,
+    pub wan_ip: str,
+    pub wan_mac: Option<str>,
+    pub ssid: Option<str>,
+    pub http_status_url: Option<str>,
+}
+
+pub struct NetworkHubClientConfig {
+    pub name: str,
+    pub ip: str,
+    pub mac: str,
+    pub port: Option<str>,
+    pub http_status_url: Option<str>,
+    pub children: Vec<str>,
+}
+
+pub struct NetworkDeviceConfig {
+    pub mac: str,
+    pub name: str,
+    pub group: str,
+    pub ip: Option<str>,
+    pub note: Option<str>,
+}
+
+pub struct NetworkTarget {
+    pub subnet: str,
+    pub upstream: NetworkUpstreamConfig,
+    pub router: NetworkRouterConfig,
+    pub hub_clients: Vec<NetworkHubClientConfig>,
+    pub known_devices: Vec<NetworkDeviceConfig>,
+    pub our_ssids: Vec<str>,
+    pub our_bssids: Vec<str>,
+    pub neighbour_ssids: Vec<str>,
+    pub unknown_severity: sec_model.Severity,
+}
+
+pub struct BitcoinTarget {
+    pub host: str,
+    pub wallet: str,
+}
+
+pub struct AuditConfig {
+    pub enabled: bool,
+    pub model: str,
+    pub reasoning_effort: str,
+    pub notify_immediate: bool,
+    pub max_findings: u64,
+}
+
+@derive(Copy)
+pub struct NotifyConfig {
+    pub immediate_min: sec_model.Severity,
+    pub attack_renotify_hours: i64,
+}
+
+pub struct Config {
+    pub state_dir: str,
+    pub report_url: Option<str>,
+    pub hosts: Vec<HostTarget>,
+    pub cloudflare: Option<CloudflareTarget>,
+    pub network: Option<NetworkTarget>,
+    pub bitcoin: Option<BitcoinTarget>,
+    pub audit: Option<AuditConfig>,
+    pub notify: NotifyConfig,
+    pub mute: Vec<str>,
+    pub severity_overrides: Map<str, sec_model.Severity>,
+    pub collector_path: str,
+    pub netscan_path: str,
+    pub inbox_dir: str,
+}
+
+pub struct EnvStore {
+    pub vars: Map<str, str>,
+}
+
+pub fn EnvStore.empty() -> EnvStore {
+    EnvStore { vars: Map.new() }
+}
+
+pub fn EnvStore.get(e: EnvStore, key: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(key) is .Some(v) {
+        return .Some(v)
+    }
+    if e.vars.get_view(key) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    .None
+}
+
+pub fn EnvStore.get_trimmed(e: EnvStore, key: str) -> str needs { std.sys.Env } {
+    match e.get(key) {
+        .Some(v) => v.trim(),
+        .None => "",
+    }
+}
+
+priv fn valid_env_key(s: str) -> bool {
+    if s.is_empty() { return false }
+    let first = s.byte(0u64)
+    if !((first >= 65u8 && first <= 90u8) || first == 95u8) {
+        return false
+    }
+    for i in 1u64..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn unquote_env_val(raw: str) -> str {
+    let s = raw.trim()
+    if s.len() >= 2u64 {
+        let a = s.byte(0u64)
+        let b = s.byte(s.len() - 1u64)
+        if (a == 34u8 && b == 34u8) || (a == 39u8 && b == 39u8) {
+            return s[1u64..(s.len() - 1u64)].clone()
+        }
+    }
+    s
+}
+
+pub fn parse_env_text(text: str) -> EnvStore {
+    let out = EnvStore.empty()
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let eq_opt: Option<u64> = try {
+            .Some(trimmed.find("=")?)
+        } catch {
+            NotFound { .. } => .None,
+        }
+        let .Some(eq) = eq_opt else { continue }
+        let key = trimmed[0u64..eq].trim()
+        if !valid_env_key(key) {
+            continue
+        }
+        let val = unquote_env_val(trimmed[(eq + 1u64)..trimmed.len()].clone())
+        if !out.vars.contains(key) {
+            out.vars.insert(key, val)
+        }
+    }
+    out
+}
+
+pub fn load_env() -> EnvStore needs { std.sys.Env, std.sys.Fs } {
+    let path = match std.sys.Env.var("EVOSEC_ENV_FILE") {
+        .Some(p) if !p.trim().is_empty() => p.trim(),
+        _ => match std.sys.Env.var("SECMON_ENV_FILE") {
+            .Some(p) if !p.trim().is_empty() => p.trim(),
+            _ => {
+                let p1 = "/etc/evosec/env"
+                let exists1 = try { std.sys.Fs.exists(p1)? } catch { std.sys.IoError { .. } => false }
+                if exists1 { p1 } else { "/etc/secmon/env" }
+            },
+        },
+    }
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    match text_opt {
+        .Some(t) => parse_env_text(t),
+        .None => EnvStore.empty(),
+    }
+}
+
+pub fn resolve_config_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("EVOSEC_CONFIG") is .Some(p) {
+        let t = p.trim()
+        if !t.is_empty() { return t }
+    }
+    let candidates: Vec<str> = ["/etc/evosec/targets.json"]
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        if !xdg.trim().is_empty() {
+            candidates.push("${xdg.trim()}/evosec/targets.json")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.trim().is_empty() {
+            candidates.push("${home.trim()}/.config/evosec/targets.json")
+        }
+    }
+    candidates.push("targets.json")
+    candidates.push("config/targets.json")
+    for c in candidates {
+        let ok = try { std.sys.Fs.exists(c)? } catch { std.sys.IoError { .. } => false }
+        if ok { return c.clone() }
+    }
+    "/etc/evosec/targets.json"
+}
+
+pub fn load_config(env: EnvStore) -> Config needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let path = resolve_config_path()
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail Error { message: "cannot read config file ${path} (set EVOSEC_CONFIG or install /etc/evosec/targets.json)" },
+        std.Malformed { .. } => fail Error { message: "config file ${path} is not valid UTF-8" },
+    }
+    let cfg = parse_config_json(text)?
+    if env.get("EVOSEC_STATE") is .Some(sd) {
+        if !sd.trim().is_empty() { cfg.state_dir = sd.trim() }
+    } else if env.get("SECMON_STATE") is .Some(sd) {
+        if !sd.trim().is_empty() { cfg.state_dir = sd.trim() }
+    }
+    cfg
+}
+
+pub fn parse_config_json(text: str) -> Config fails { Error } {
+    let root = try {
+        std.json.Value.parse(text)?
+    } catch {
+        e => fail Error { message: "invalid targets JSON: ${e.format()}" },
+    }
+    if !root.is_object() {
+        fail Error { message: "targets JSON root must be an object" }
+    }
+
+    let state_dir = sec_model.get_str_or(root, "stateDir", "/var/lib/evosec")
+    let report_url = sec_model.get_str(root, "reportUrl")
+    let collector_path = sec_model.get_str_or(root, "collectorPath", "/usr/local/sbin/evosec-collect")
+    let netscan_path = sec_model.get_str_or(root, "netscanPath", "/usr/local/sbin/evosec-netscan")
+    let inbox_dir = sec_model.get_str_or(root, "inboxDir", "/var/spool/evosec")
+
+    let hosts: Vec<HostTarget> = []
+    if root.get_view("hosts") is .Some(harr) {
+        if harr.is_array() {
+            for i in 0u64..harr.len() {
+                if harr.at_view(i) is .Some(hv) {
+                    let h = hv.to_owned()
+                    let ssh_cfg: Option<SshConfig> = if h.get_view("ssh") is .Some(sv) {
+                        let s = sv.to_owned()
+                        .Some(SshConfig {
+                            destination: sec_model.get_str_or(s, "destination", ""),
+                            identity_file: sec_model.get_str(s, "identityFile"),
+                            known_hosts_file: sec_model.get_str(s, "knownHostsFile"),
+                        })
+                    } else {
+                        .None
+                    }
+                    let expect = if h.get_view("expect") is .Some(ev) {
+                        let e = ev.to_owned()
+                        HostExpect {
+                            firewall: sec_model.get_bool_or(e, "firewall", false),
+                            fail2ban: sec_model.get_bool_or(e, "fail2ban", false),
+                            steam: sec_model.get_bool_or(e, "steam", false),
+                        }
+                    } else {
+                        HostExpect { firewall: false, fail2ban: false, steam: false }
+                    }
+                    hosts.push(HostTarget {
+                        name: sec_model.get_str_or(h, "name", ""),
+                        mode: sec_model.get_str_or(h, "mode", "local"),
+                        ssh: ssh_cfg,
+                        stale_after_minutes: sec_model.get_i64(h, "staleAfterMinutes"),
+                        failures_before_high: sec_model.get_i64(h, "failuresBeforeHigh"),
+                        allowed_login_ips: sec_model.get_str_vec(h, "allowedLoginIps"),
+                        exposed_ports: sec_model.get_str_vec(h, "exposedPorts"),
+                        expect,
+                        cpu_allowlist: sec_model.get_str_vec(h, "cpuAllowlist"),
+                        expected_sudo_users: sec_model.get_str_vec(h, "expectedSudoUsers"),
+                        ignore_listeners: sec_model.get_str_vec(h, "ignoreListeners"),
+                    })
+                }
+            }
+        }
+    }
+
+    let cloudflare: Option<CloudflareTarget> = if root.get_view("cloudflare") is .Some(cfv) {
+        if cfv.is_object() {
+            let cf = cfv.to_owned()
+            let app_hosts: Vec<AppHost> = []
+            if cf.get_view("appHosts") is .Some(aarr) {
+                if aarr.is_array() {
+                    for i in 0u64..aarr.len() {
+                        if aarr.at_view(i) is .Some(av) {
+                            let a = av.to_owned()
+                            app_hosts.push(AppHost {
+                                hostname: sec_model.get_str_or(a, "hostname", ""),
+                                paths: sec_model.get_str_vec(a, "paths"),
+                            })
+                        }
+                    }
+                }
+            }
+            .Some(CloudflareTarget {
+                account_id: sec_model.get_str_or(cf, "accountId", ""),
+                allowed_actor_emails: sec_model.get_str_vec(cf, "allowedActorEmails"),
+                allowed_actor_ips: sec_model.get_str_vec(cf, "allowedActorIps"),
+                cloudflare_egress_ips: sec_model.get_str_vec(cf, "cloudflareEgressIps"),
+                allowed_login_countries: sec_model.get_str_vec(cf, "allowedLoginCountries"),
+                revoke_token_ids: sec_model.get_str_vec(cf, "revokeTokenIds"),
+                workers_dev_allowed: sec_model.get_str_vec(cf, "workersDevAllowed"),
+                ignore_client_ips: sec_model.get_str_vec(cf, "ignoreClientIps"),
+                per_ip_request_threshold: sec_model.get_i64_or(cf, "perIpRequestThreshold", 3000),
+                app_hosts,
+                access_hosts: sec_model.get_str_vec(cf, "accessHosts"),
+                app_host_per_ip_threshold: sec_model.get_i64_or(cf, "appHostPerIpThreshold", 500),
+                app_host_auth_failure_threshold: sec_model.get_i64_or(cf, "appHostAuthFailureThreshold", 30),
+            })
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let network: Option<NetworkTarget> = if root.get_view("network") is .Some(nv) {
+        if nv.is_object() {
+            let n = nv.to_owned()
+            let up = match n.get_view("upstream") {
+                .Some(u) => u.to_owned(),
+                .None => std.json.object().finish(),
+            }
+            let rt = match n.get_view("router") {
+                .Some(r) => r.to_owned(),
+                .None => std.json.object().finish(),
+            }
+            let hub_clients: Vec<NetworkHubClientConfig> = []
+            if n.get_view("hubClients") is .Some(hcarr) {
+                if hcarr.is_array() {
+                    for i in 0u64..hcarr.len() {
+                        if hcarr.at_view(i) is .Some(cv) {
+                            let c = cv.to_owned()
+                            hub_clients.push(NetworkHubClientConfig {
+                                name: sec_model.get_str_or(c, "name", ""),
+                                ip: sec_model.get_str_or(c, "ip", ""),
+                                mac: sec_model.get_str_or(c, "mac", ""),
+                                port: sec_model.get_str(c, "port"),
+                                http_status_url: sec_model.get_str(c, "httpStatusUrl"),
+                                children: sec_model.get_str_vec(c, "children"),
+                            })
+                        }
+                    }
+                }
+            }
+            let known_devices: Vec<NetworkDeviceConfig> = []
+            if n.get_view("knownDevices") is .Some(kdarr) {
+                if kdarr.is_array() {
+                    for i in 0u64..kdarr.len() {
+                        if kdarr.at_view(i) is .Some(dv) {
+                            let d = dv.to_owned()
+                            known_devices.push(NetworkDeviceConfig {
+                                mac: sec_model.get_str_or(d, "mac", ""),
+                                name: sec_model.get_str_or(d, "name", ""),
+                                group: sec_model.get_str_or(d, "group", "wifi"),
+                                ip: sec_model.get_str(d, "ip"),
+                                note: sec_model.get_str(d, "note"),
+                            })
+                        }
+                    }
+                }
+            }
+            let unknown_sev: sec_model.Severity = match sec_model.get_str(n, "unknownSeverity") {
+                .Some(s) => sec_model.parse_severity(s) ?? .Medium,
+                .None => .Medium,
+            }
+            .Some(NetworkTarget {
+                subnet: sec_model.get_str_or(n, "subnet", ""),
+                upstream: NetworkUpstreamConfig {
+                    name: sec_model.get_str_or(up, "name", ""),
+                    ip: sec_model.get_str_or(up, "ip", ""),
+                    mac: sec_model.get_str_or(up, "mac", ""),
+                    note: sec_model.get_str(up, "note"),
+                    disabled_ssids: sec_model.get_str_vec(up, "disabledSsids"),
+                },
+                router: NetworkRouterConfig {
+                    name: sec_model.get_str_or(rt, "name", ""),
+                    ip: sec_model.get_str_or(rt, "ip", ""),
+                    mac: sec_model.get_str_or(rt, "mac", ""),
+                    wan_ip: sec_model.get_str_or(rt, "wanIp", ""),
+                    wan_mac: sec_model.get_str(rt, "wanMac"),
+                    ssid: sec_model.get_str(rt, "ssid"),
+                    http_status_url: sec_model.get_str(rt, "httpStatusUrl"),
+                },
+                hub_clients,
+                known_devices,
+                our_ssids: sec_model.get_str_vec(n, "ourSsids"),
+                our_bssids: sec_model.get_str_vec(n, "ourBssids"),
+                neighbour_ssids: sec_model.get_str_vec(n, "neighbourSsids"),
+                unknown_severity: unknown_sev,
+            })
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let bitcoin: Option<BitcoinTarget> = if root.get_view("bitcoin") is .Some(bv) {
+        if bv.is_object() {
+            let b = bv.to_owned()
+            .Some(BitcoinTarget {
+                host: sec_model.get_str_or(b, "host", ""),
+                wallet: sec_model.get_str_or(b, "wallet", ""),
+            })
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let audit: Option<AuditConfig> = if root.get_view("audit") is .Some(auv) {
+        if auv.is_object() {
+            let a = auv.to_owned()
+            let max_f = sec_model.get_i64_or(a, "maxFindings", 8)
+            .Some(AuditConfig {
+                enabled: sec_model.get_bool_or(a, "enabled", false),
+                model: sec_model.get_str_or(a, "model", "grok-4.7"),
+                reasoning_effort: sec_model.get_str_or(a, "reasoningEffort", "high"),
+                notify_immediate: sec_model.get_bool_or(a, "notifyImmediate", false),
+                max_findings: if max_f > 0 { max_f.to_u64() } else { 8 },
+            })
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let notify = if root.get_view("notify") is .Some(ntv) {
+        let nt = ntv.to_owned()
+        NotifyConfig {
+            immediate_min: match sec_model.get_str(nt, "immediateMin") {
+                .Some(s) => sec_model.parse_severity(s) ?? .High,
+                .None => .High,
+            },
+            attack_renotify_hours: sec_model.get_i64_or(nt, "attackRenotifyHours", 6),
+        }
+    } else {
+        NotifyConfig { immediate_min: .High, attack_renotify_hours: 6 }
+    }
+
+    let mute = sec_model.get_str_vec(root, "mute")
+    let severity_overrides = Map.new<str, sec_model.Severity>()
+    let raw_ov = sec_model.get_str_map(root, "severityOverrides")
+    let okeys = raw_ov.keys_view()
+    for i in 0u64..okeys.len() {
+        let k = okeys[i]
+        if raw_ov.get_view(k) is .Some(sv) {
+            if sec_model.parse_severity(sv.to_owned()) is .Some(sev) {
+                severity_overrides.insert(k.clone(), sev)
+            }
+        }
+    }
+
+    Config {
+        state_dir,
+        report_url,
+        hosts,
+        cloudflare,
+        network,
+        bitcoin,
+        audit,
+        notify,
+        mute,
+        severity_overrides,
+        collector_path,
+        netscan_path,
+        inbox_dir,
+    }
+}
+
+pub fn all_target_names(settings: Config) -> Vec<str> {
+    let cfg = settings
+    let out: Vec<str> = []
+    for h in cfg.hosts {
+        out.push(h.name.clone())
+    }
+    if cfg.cloudflare.is_some() { out.push("cloudflare") }
+    if cfg.network.is_some() { out.push("network") }
+    if cfg.bitcoin.is_some() { out.push("bitcoin") }
+    if cfg.audit is .Some(a) {
+        if a.enabled { out.push("audit") }
+    }
+    out
+}

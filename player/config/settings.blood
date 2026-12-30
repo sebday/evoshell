@@ -1,0 +1,555 @@
+namespace player_config
+
+
+/// ffmpeg `-af` fragment for the saved EQ, or empty when EQ is off and flat.
+pub fn eq_filter(eq: Eq) -> str {
+    if !eq.enabled {
+        return ""
+    }
+    let out = ""
+    if eq.preamp != 0.0 {
+        out.push("volume=${db_text(eq.preamp)}dB")
+    }
+    for i in 0..10 {
+        let gain = if i < eq.gains.len() { eq.gains[i] } else { 0.0 }
+        if gain != 0.0 {
+            if !out.is_empty() {
+                out.push(",")
+            }
+            out.push("equalizer=f=")
+            std.text.push_i64(mut out, EQ_FREQS[i].to_i64())
+            out.push(":t=q:w=1.1:g=${db_text(gain)}")
+        }
+    }
+    out
+}
+
+/// Removes derived SoundCloud keys from music.toml.
+pub fn prune_derived(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = read_config_for_write(path)?
+    let next = prune_derived_text(text)
+    if next != text {
+        write_atomic_text(path, next)?
+    }
+}
+
+priv fn non_empty_env(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            let t = v.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        },
+        .None => .None,
+    }
+}
+
+/// Pass entry prefix from `EVOPLAYER_PASS_PREFIX` (empty when unset).
+pub fn pass_prefix() -> str needs { std.sys.Env } {
+    let raw = non_empty_env("EVOPLAYER_PASS_PREFIX") ?? ""
+    if raw.is_empty() {
+        return ""
+    }
+    if raw.ends_with("/") {
+        raw
+    } else {
+        "$raw/"
+    }
+}
+
+priv fn capture_opt(program: str, args: Vec<str>, limit: u64) -> Option<str> needs { std.sys.Process } {
+    try {
+        .Some(player_proc.capture(program, args, limit)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Brave, Chromium, env, pass, or missing, matching the Go oauth source label.
+pub fn oauth_source() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cfg = match non_empty_env("XDG_CONFIG_HOME") {
+        .Some(v) => v,
+        .None => match non_empty_env("HOME") {
+            .Some(h) => std.path.join(h, ".config"),
+            .None => "",
+        },
+    }
+    if !cfg.is_empty() {
+        let brave = std.path.join(cfg, "BraveSoftware/Brave-Browser/Default/Cookies")
+        if (std.sys.Fs.exists(brave) ?? false) {
+            return "brave"
+        }
+        let chromium = std.path.join(cfg, "chromium/Default/Cookies")
+        if (std.sys.Fs.exists(chromium) ?? false) {
+            return "chromium"
+        }
+    }
+    if non_empty_env("SOUNDCLOUD_OAUTH_TOKEN") is .Some(_) {
+        return "env"
+    }
+    let entry = "${pass_prefix()}soundcloud/oauth-token"
+    let tok = capture_opt("pass", ["show", entry], 4096) ?? ""
+    if !tok.trim().is_empty() { "pass" } else { "missing" }
+}
+
+pub fn json_view(path: str, music_root: str, oauth: str) -> std.json.Value needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let sc_sec = section_map(text, "soundcloud")
+    let user = map_or(sc_sec, "user", "")
+    let client_id = map_or(sc_sec, "client_id", "")
+    let root = if !music_root.is_empty() {
+        music_root.clone()
+    } else {
+        let paths_sec = section_map(text, "paths")
+        map_or(paths_sec, "root", "")
+    }
+    let sc = std.json.object()
+    sc.push("user", std.json.Value.Str(user))
+    if !oauth.is_empty() {
+        sc.push("oauth_source", std.json.Value.Str(oauth.clone()))
+    }
+    sc.push("client_id", std.json.Value.Str(client_id))
+    let paths = std.json.object()
+    paths.push("root", std.json.Value.Str(root))
+    let o = std.json.object()
+    o.push("soundcloud", sc.finish())
+    o.push("paths", paths.finish())
+    o.push("viz", viz_json_from_text(text))
+    o.finish()
+}
+
+/// Music root stored in the first readable config path.
+pub fn read_root(paths: Vec<str>) -> str needs { std.sys.Fs } {
+    for p in paths {
+        if !p.is_empty() {
+            let root = get(p, Key { section: "paths", key: "root" }, "")
+            if !root.is_empty() {
+                return root
+            }
+        }
+    }
+    ""
+}
+
+/// Folder mapped from a SoundCloud playlist title in `[playlist_folders]`.
+pub fn playlist_folder(path: str, title: str) -> str needs { std.sys.Fs } {
+    let trimmed_title = title.trim()
+    let want = std.text.lower(trimmed_title)
+    if want.is_empty() {
+        return ""
+    }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let bs: [u8] = text
+    let in_section = false
+    let fallback_match = ""
+    let at: u64 = 0
+    while at < bs.len() {
+        let start = at
+        let end = std.bytes.next_line(bs, mut at)
+        let trimmed = text[start..end].trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        if trimmed.starts_with("[") {
+            in_section = strip_comment(trimmed) == "[playlist_folders]"
+            continue
+        }
+        if !in_section {
+            continue
+        }
+        if split_toml_kv(trimmed) is .Some(kv) {
+            if kv.key == trimmed_title {
+                return unquote(kv.raw_value)
+            }
+            if fallback_match.is_empty() && std.text.lower(kv.key) == want {
+                fallback_match = unquote(kv.raw_value)
+            }
+        }
+    }
+    fallback_match
+}
+
+priv fn parse_toml_strings(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let text = raw.trim()
+    if text.is_empty() {
+        return out
+    }
+    let bs: [u8] = text
+    let start_idx: u64 = 0
+    let end_idx: u64 = bs.len()
+    if bs[0] == '[' {
+        start_idx = 1
+        let in_double = false
+        let in_single = false
+        let escaped = false
+        for i in 1..bs.len() {
+            let b = bs[i]
+            if escaped {
+                escaped = false
+                continue
+            }
+            if in_double {
+                if b == '\\' {
+                    escaped = true
+                } else if b == '"' {
+                    in_double = false
+                }
+                continue
+            }
+            if in_single {
+                if b == '\'' {
+                    in_single = false
+                }
+                continue
+            }
+            if b == '"' {
+                in_double = true
+            } else if b == '\'' {
+                in_single = true
+            } else if b == ']' {
+                end_idx = i
+                break
+            }
+        }
+    }
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    let seg_start = start_idx
+    for i in start_idx..end_idx {
+        let b = bs[i]
+        if escaped {
+            escaped = false
+            continue
+        }
+        if in_double {
+            if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_double = false
+            }
+            continue
+        }
+        if in_single {
+            if b == '\'' {
+                in_single = false
+            }
+            continue
+        }
+        if b == '"' {
+            in_double = true
+        } else if b == '\'' {
+            in_single = true
+        } else if b == ',' {
+            let name = unquote(text[seg_start..i])
+            if !name.is_empty() {
+                out.push(name)
+            }
+            seg_start = i + 1
+        }
+    }
+    if seg_start < end_idx {
+        let name = unquote(text[seg_start..end_idx])
+        if !name.is_empty() {
+            out.push(name)
+        }
+    }
+    out
+}
+
+/// Skip directory names from the top-level `skip` list in music.toml.
+pub fn skip_dirs(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let bs: [u8] = text
+    let collecting = false
+    let raw = ""
+    let at: u64 = 0
+    while at < bs.len() {
+        let start = at
+        let end = std.bytes.next_line(bs, mut at)
+        let trimmed = strip_comment(text[start..end])
+        if trimmed.is_empty() {
+            continue
+        }
+        if trimmed.starts_with("[") && !collecting {
+            break
+        }
+        if collecting {
+            raw.push(" ")
+            raw.push(trimmed)
+            if has_unquoted_byte(trimmed, ']') {
+                break
+            }
+            continue
+        }
+        if split_bare_kv(trimmed) is .Some(p) {
+            if p.before.trim() == "skip" {
+                raw = p.after.trim()
+                if has_unquoted_byte(raw, '[') && !has_unquoted_byte(raw, ']') {
+                    collecting = true
+                    continue
+                }
+                break
+            }
+        }
+    }
+    parse_toml_strings(raw)
+}
+
+priv fn parse_i64_or(raw: str, fallback: i64) -> i64 {
+    try {
+        std.num.parse_i64(raw.trim())?
+    } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+/// Folds genre names for fuzzy folder matching, matching Go NormalizeGenreKey.
+pub fn genre_key(raw: str) -> str {
+    let lower = std.text.lower(raw.trim())
+    let spaced = lower.replace("&", " and ")
+    let bs: [u8] = spaced
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Key/value pairs from one `music.toml` section.
+pub fn section_pairs(path: str, section: str) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let want = "[$section]"
+    let bs: [u8] = text
+    let keys: Vec<str> = []
+    let values: Vec<str> = []
+    let in_section = false
+    let at: u64 = 0
+    while at < bs.len() {
+        let start = at
+        let end = std.bytes.next_line(bs, mut at)
+        let trimmed = text[start..end].trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        if trimmed.starts_with("[") {
+            in_section = strip_comment(trimmed) == want
+            continue
+        }
+        if !in_section {
+            continue
+        }
+        if split_toml_kv(trimmed) is .Some(kv) {
+            keys.push(kv.key)
+            values.push(unquote(kv.raw_value))
+        }
+    }
+    (keys, values)
+}
+
+priv fn viz_json_from_text(text: str) -> std.json.Value {
+    let viz_sec = section_map(text, "viz")
+    let o = std.json.object()
+    o.push("sensitivity", std.json.Value.from_i64(parse_i64_or(map_or(viz_sec, "sensitivity", "145"), 145)))
+    o.push("autosens", std.json.Value.from_i64(parse_i64_or(map_or(viz_sec, "autosens", "2"), 2)))
+    o.push("noise_reduction", std.json.Value.from_i64(parse_i64_or(map_or(viz_sec, "noise_reduction", "34"), 34)))
+    o.push("monstercat", std.json.Value.from_f64(parse_f64_or(map_or(viz_sec, "monstercat", "1"), 1.0)))
+    o.push("frame_rate", std.json.Value.from_i64(parse_i64_or(map_or(viz_sec, "frame_rate", "30"), 30)))
+    o.push("low_cutoff", std.json.Value.from_i64(parse_i64_or(map_or(viz_sec, "low_cutoff", "50"), 50)))
+    o.push("high_cutoff", std.json.Value.from_i64(parse_i64_or(map_or(viz_sec, "high_cutoff", "10000"), 10000)))
+    o.push("offset_ms", std.json.Value.from_i64(parse_i64_or(map_or(viz_sec, "offset_ms", "0"), 0)))
+    o.finish()
+}
+
+/// Viz analyzer settings from `music.toml`, with the Go defaults.
+pub fn viz_json(path: str) -> std.json.Value needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    viz_json_from_text(text)
+}
+
+test "eq keys cover ten bands" {
+    assert EQ_KEYS.len() == 10
+    assert EQ_FREQS[0] == 31.0
+}
+
+test "genre key folds punctuation and case" {
+    assert genre_key("Drum & Bass") == "drumandbass"
+    assert genre_key("DnB") == "dnb"
+}
+
+test "skip dirs read the top-level skip list including commas and brackets inside quotes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-skip")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "music.toml")
+        std.sys.write_text(
+            path,
+            "skip = [\n  \"incoming,new\",\n  \"a]b\",\n  'c,d]e'\n] # comment\n[library]\nskip_dirs = \"ignored\"\n",
+        )?
+        let dirs = skip_dirs(path)
+        assert dirs.len() == 3
+        assert dirs[0] == "incoming,new"
+        assert dirs[1] == "a]b"
+        assert dirs[2] == "c,d]e"
+    }
+}
+
+test "set escapes special characters and rejects oauth_token" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-toml")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "sub/music.toml")
+        let written = set(path, Key { section: "paths", key: "root" }, "/music/a\"b\\c")?
+        assert !written.starts_with("\n")
+        assert get(path, Key { section: "paths", key: "root" }, "") == "/music/a\"b\\c"
+        let rejected = try {
+            let _ = set(path, Key { section: "soundcloud", key: "oauth_token" }, "secret")?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        assert rejected
+    }
+}
+
+test "set and set_all do not wipe non-UTF-8 music.toml" {
+    provide { std.sys.MemFs } {
+        let raw = std.bytes.Bytes.new()
+        raw.push_str("[paths]\nroot = \"/music/")
+        raw.push_byte(0xffu8)
+        raw.push_str("\"\n")
+        let original = std.bytes.Bytes.into_vec(move raw)
+        std.sys.Fs.write("/music.toml", original)?
+        let set_err = try {
+            let _ = set("/music.toml", Key { section: "paths", key: "root" }, "/new")?
+            false
+        } catch {
+            std.sys.IoError { kind, path: _ } => kind is .Invalid,
+        }
+        assert set_err
+        let batch_err = try {
+            let _ = set_all("/music.toml", "paths", ["root"], ["/new"])?
+            false
+        } catch {
+            std.sys.IoError { kind, path: _ } => kind is .Invalid,
+        }
+        assert batch_err
+        let after = std.sys.Fs.read("/music.toml")?
+        assert after == original
+    }
+}
+
+test "quoted keys work in playlist_folder and section_pairs" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text(
+            "/music.toml",
+            "[playlist_folders]\n\"Drum & Bass\" = \"dnb\"\n'A=B' = 'ab'\n",
+        )?
+        assert playlist_folder("/music.toml", "drum & bass") == "dnb"
+        let (ks, vs) = section_pairs("/music.toml", "playlist_folders")
+        assert ks.len() == 2
+        assert ks[0] == "Drum & Bass"
+        assert vs[0] == "dnb"
+        assert ks[1] == "A=B"
+        assert vs[1] == "ab"
+    }
+}
+
+test "escape_toml and unescape_toml handle control characters and unicode escapes" {
+    let raw_bytes = std.bytes.Bytes.new()
+    raw_bytes.push_byte(0x00u8)
+    raw_bytes.push_byte(0x07u8)
+    raw_bytes.push_byte(0x08u8)
+    raw_bytes.push_byte(0x0Cu8)
+    raw_bytes.push_byte(0x1Bu8)
+    raw_bytes.push_byte(0x7Fu8)
+    let raw = std.bytes.Bytes.into_str(move raw_bytes)?
+    let escaped = escape_toml(raw)
+    assert escaped == "\\u0000\\u0007\\u0008\\u000C\\u001B\\u007F"
+    assert unescape_toml(escaped) == raw
+    assert unescape_toml("\\b\\f\\u0041") == "\x08\x0CA"
+}
+
+test "rewrite_section_keys deduplicates duplicate keys in the same section" {
+    let src = "[paths]\nroot = \"/a\"\nroot = \"/b\"\n"
+    let got = rewrite_section_keys(src, "paths", ["root"], ["/c"], false)
+    assert got == "[paths]\nroot = \"/c\"\n"
+}
+
+test "db_text rounds tenths cleanly" {
+    assert db_text(1.96) == "2"
+    assert db_text(-0.04) == "0"
+    assert db_text(-1.55) == "-1.6"
+}
+
+test "set rejects invalid toml sections and keys" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-toml-valid")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "music.toml")
+        let bad_sections: Vec<str> = ["", "a]\n[evil", "a b", "paths#x", "a=b"]
+        for sec in bad_sections {
+            let rejected = try {
+                let _ = set(path, Key { section: sec.clone(), key: "root" }, "v")?
+                false
+            } catch {
+                std.sys.IoError { kind, path: _ } => kind is .Invalid,
+            }
+            assert rejected
+        }
+        let bad_keys: Vec<str> = ["", "a = 1\nb", "k#c", "k[0]", "bad key"]
+        for k in bad_keys {
+            let rejected = try {
+                let _ = set(path, Key { section: "paths", key: k.clone() }, "v")?
+                false
+            } catch {
+                std.sys.IoError { kind, path: _ } => kind is .Invalid,
+            }
+            assert rejected
+        }
+        let batch_rejected = try {
+            let _ = set_all(path, "paths", ["root", "bad\nkey"], ["/a", "/b"])?
+            false
+        } catch {
+            std.sys.IoError { kind, path: _ } => kind is .Invalid,
+        }
+        assert batch_rejected
+        let mismatch_rejected = try {
+            let _ = set_all(path, "paths", ["root"], ["/a", "/b"])?
+            false
+        } catch {
+            std.sys.IoError { kind, path: _ } => kind is .Invalid,
+        }
+        assert mismatch_rejected
+        let oauth_batch_rejected = try {
+            let _ = set_all(path, "soundcloud", ["oauth_token"], ["secret"])?
+            false
+        } catch {
+            std.sys.IoError { kind, path: _ } => kind is .Invalid,
+        }
+        assert oauth_batch_rejected
+        assert rewrite_section_keys("[paths]\nroot = \"/a\"\n", "paths]\n[x", ["k"], ["v"], false) == "[paths]\nroot = \"/a\"\n"
+    }
+}
+
+test "pass_prefix has no hardcoded evoshell fallback and json_view has no hardcoded user" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        assert pass_prefix() == ""
+        std.sys.Env.Test.set("EVOPLAYER_PASS_PREFIX", "custom")
+        assert pass_prefix() == "custom/"
+        std.sys.Env.Test.set("EVOPLAYER_PASS_PREFIX", "custom/")
+        assert pass_prefix() == "custom/"
+        let view = json_view("/nonexistent/music.toml", "", "")
+        let sc = view.get("soundcloud") ?? std.json.Value.Null
+        let user = match sc.get_view("user") {
+            .Some(v) => v.as_str() ?? "bad",
+            .None => "missing",
+        }
+        assert user == ""
+    }
+}

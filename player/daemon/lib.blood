@@ -1,0 +1,471 @@
+namespace player_daemon
+
+priv struct JobState {
+    status: str,
+    name: str,
+    error: str,
+    id: str,
+    seq: i64,
+    started: str,
+    ended: str,
+    pending_job: str,
+    pending_args: Vec<str>,
+    pending_play: str,
+    pending_art: bool,
+    cancel: bool,
+    last_key: str,
+}
+
+priv fn job_state_new() -> JobState {
+    JobState {
+        status: "idle",
+        name: "",
+        error: "",
+        id: "",
+        seq: 0,
+        started: "",
+        ended: "",
+        pending_job: "",
+        pending_args: [],
+        pending_play: "",
+        pending_art: false,
+        cancel: false,
+        last_key: "idle",
+    }
+}
+
+priv struct PersistState {
+    path: str,
+    state: str,
+    pos: i64,
+    vol: i64,
+    qrev: u64,
+    last_periodic_ns: u64,
+}
+
+priv fn persist_state_new() -> PersistState {
+    PersistState {
+        path: "",
+        state: "",
+        pos: -1,
+        vol: -1,
+        qrev: 0u64,
+        last_periodic_ns: 0u64,
+    }
+}
+
+priv struct ServerPaths {
+    library_db: str = "",
+    likes_file: str = "",
+    incoming_dir: str = "",
+    blood_bin: str = "",
+    state_dir: str = "",
+    music_root: str = "",
+    music_config: str = "",
+}
+
+priv struct Server {
+    player: player_playback.Player,
+    conns: Vec<ConnSlot>,
+    next_conn_id: u64,
+    library_db: str,
+    likes_file: str,
+    incoming_dir: str,
+    state_dir: str,
+    music_root: str,
+    music_config: str,
+    blood_bin: str,
+    job: JobState,
+    viz: VizState,
+    scrobble: ScrobbleState,
+    follow: FollowState,
+    eq: EqState,
+    watch: WatchState,
+    persist: PersistState,
+    discover_cache: std.SecureMap<str, str>,
+    discover_by_path: std.SecureMap<str, str>,
+    discover_cache_dirty: bool,
+    pending_warm: Vec<str>,
+    warm_head: u64,
+    last_warm_path: str,
+    pending_slow: Vec<SlowReq>,
+    scan_at: i64,
+    scan_inflight: bool,
+    warm_inflight: bool,
+    enriched_path: str,
+    live_queue_override: Option<Vec<str>>,
+    live_playing_override: Option<LivePlayingInfo>,
+}
+
+priv fn default_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x65u8, 0x76u8, 0x6fu8, 0x70u8, 0x6cu8, 0x61u8, 0x79u8, 0x65u8,
+        0x72u8, 0x2du8, 0x64u8, 0x61u8, 0x65u8, 0x6du8, 0x6fu8, 0x6eu8,
+    ])
+}
+
+priv fn runtime_sip_key() -> std.crypto.SipKey needs { std.sys.Clock } {
+    let seed = std.bytes.Bytes.with_capacity(24u64)
+    seed.push_u64_le(std.sys.Clock.now())
+    seed.push_u64_le(std.sys.Clock.wall().ns.to_u64())
+    seed.push_u64_le(std.os.current_pid().to_u64())
+    std.crypto.SipKey.from_bytes(std.crypto.md5(seed.view_of()))
+}
+
+priv fn server_new() -> Server {
+    server_from_paths(ServerPaths {})
+}
+
+priv fn server_from_env(env: player_paths.Env) -> Server {
+    server_from_paths(ServerPaths {
+        library_db: env.library_db.clone(),
+        likes_file: env.likes_file.clone(),
+        incoming_dir: env.incoming_dir.clone(),
+        blood_bin: env.blood_bin.clone(),
+        state_dir: env.state_dir.clone(),
+        music_root: env.music_root.clone(),
+        music_config: env.music_config.clone(),
+    })
+}
+
+priv fn server_from_paths(p: ServerPaths) -> Server {
+    let key = default_sip_key()
+    Server {
+        player: player_playback.Player.new(),
+        conns: [],
+        next_conn_id: 1u64,
+        library_db: p.library_db.clone(),
+        likes_file: p.likes_file.clone(),
+        incoming_dir: p.incoming_dir.clone(),
+        state_dir: p.state_dir.clone(),
+        music_root: p.music_root.clone(),
+        music_config: p.music_config.clone(),
+        blood_bin: p.blood_bin.clone(),
+        job: job_state_new(),
+        viz: viz_state_new(),
+        scrobble: scrobble_state_new(),
+        follow: follow_state_new(),
+        eq: eq_state_new(),
+        watch: watch_state_new(),
+        persist: persist_state_new(),
+        discover_cache: std.SecureMap.with_key(key),
+        discover_by_path: std.SecureMap.with_key(key),
+        discover_cache_dirty: false,
+        pending_warm: [],
+        warm_head: 0u64,
+        last_warm_path: "",
+        pending_slow: [],
+        scan_at: 0,
+        scan_inflight: false,
+        warm_inflight: false,
+        enriched_path: "",
+        live_queue_override: .None,
+        live_playing_override: .None,
+    }
+}
+
+priv fn server_cache_dir(s: Server) -> str {
+    std.path.parent(s.library_db) ?? ""
+}
+
+priv fn server_lib_paths(s: Server) -> player_library.Paths {
+    player_library.Paths {
+        db: s.library_db.clone(),
+        cache_dir: server_cache_dir(s),
+        music_root: s.music_root.clone(),
+        state_dir: s.state_dir.clone(),
+        playlist_dir: if s.state_dir.len() > 0u64 { std.path.join(s.state_dir, "playlists") } else { "" },
+        likes_file: s.likes_file.clone(),
+        incoming_dir: s.incoming_dir.clone(),
+        music_config: s.music_config.clone(),
+    }
+}
+
+priv fn server_enrich(mut s: Server) needs { std.sys.Fs } {
+    let path = s.player.path_view().to_owned()
+    s.enriched_path = path.clone()
+    if path.len() == 0u64 {
+        return
+    }
+    if meta_lookup(s.library_db, path) is .Found(track) {
+        let filled = player_library.fill_assets(move track, server_cache_dir(s), s.music_root)
+        s.player.apply_meta(player_playback.TrackMeta {
+            title: filled.title,
+            artist: filled.artist,
+            genre: filled.genre,
+            album: filled.album,
+            year: filled.year,
+            label: filled.label,
+            art: filled.art,
+            waveform: filled.waveform,
+            duration: filled.duration,
+            liked: filled.liked,
+        })
+    }
+}
+
+priv fn server_filled_tracks(s: Server, move tracks: Vec<player_library.Track>) -> Vec<player_library.Track> needs { std.sys.Fs } {
+    player_library.fill_tracks(move tracks, server_cache_dir(s), s.music_root)
+}
+
+priv fn server_filled_track(s: Server, move track: player_library.Track) -> player_library.Track needs { std.sys.Fs } {
+    player_library.fill_assets(move track, server_cache_dir(s), s.music_root)
+}
+
+priv fn server_job_busy(s: Server) -> bool {
+    s.job.status == "running" || s.job.pending_job.len() > 0u64
+}
+
+priv fn server_queue_pending(mut s: Server, name: str, move args: Vec<str>) -> bool needs { std.sys.Clock } {
+    if server_job_busy(s) {
+        return false
+    }
+    s.job.pending_job = name.clone()
+    s.job.pending_args = args
+    s.job.seq = s.job.seq + 1
+    s.job.id = "job-"
+    std.text.push_i64(mut s.job.id, s.job.seq)
+    s.job.started = std.time.format_rfc3339(std.sys.Clock.wall())
+    s.job.ended = ""
+    true
+}
+
+priv fn server_copy_job(mut s: Server, status: str, name: str, error: str) {
+    s.job.status = status.clone()
+    s.job.name = name.clone()
+    s.job.error = error.clone()
+}
+
+priv fn wall_unix() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000000
+}
+
+priv fn param_str(params: std.json.Value, key: str) -> str {
+    match params.get_view(key) {
+        .Some(x) => x.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn param_i64(params: std.json.Value, key: str, fallback: i64) -> i64 {
+    match params.get_view(key) {
+        .Some(x) => x.as_i64() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn param_f64(params: std.json.Value, key: str, fallback: f64) -> f64 {
+    match params.get_view(key) {
+        .Some(x) => match x.as_f64() {
+            .Some(v) => v,
+            .None => match x.as_i64() {
+                .Some(n) => n.to_f64(),
+                .None => fallback,
+            },
+        },
+        .None => fallback,
+    }
+}
+
+priv fn param_bool(params: std.json.Value, key: str, fallback: bool) -> bool {
+    match params.get_view(key) {
+        .Some(x) => x.as_bool() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn param_paths(params: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if params.get_view("paths") is .Some(list) {
+        if list.is_array() {
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(item) {
+                    if item.as_str() is .Some(path) {
+                        out.push(path.clone())
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn current_queue_paths(s: Server) -> Vec<str> needs { std.sys.Fs } {
+    if s.live_queue_override is .Some(live) {
+        return live.clone()
+    }
+    let queued = s.player.queue_paths()
+    if queued.len() > 0u64 {
+        return queued
+    }
+    let blood = std.path.join(s.state_dir, "current-blood.m3u")
+    let blood_paths = player_library.read_m3u(blood)
+    if blood_paths.len() > 0u64 {
+        return blood_paths
+    }
+    let live = player_library.read_m3u(std.path.join(std.path.join(s.state_dir, "playlists"), "current.m3u"))
+    if live.len() > 0u64 {
+        return live
+    }
+    s.player.queue_paths()
+}
+
+priv fn persist_blood(mut s: Server) needs { std.sys.Fs } {
+    if s.state_dir.len() == 0u64 {
+        return
+    }
+    let cur_state = if s.player.is_playing() { "playing" } else if s.player.is_paused() { "paused" } else { "stopped" }
+    let pos_sec = s.player.position().to_i64()
+    let vol = s.player.volume()
+    let qrev = s.player.queue_revision()
+    let state_changed = s.player.path_view() != s.persist.path
+        || cur_state != s.persist.state
+        || pos_sec != s.persist.pos
+        || vol != s.persist.vol
+    let queue_changed = qrev != s.persist.qrev
+    if !state_changed && !queue_changed {
+        return
+    }
+    if state_changed {
+        let snap = s.player.snapshot()
+        let state_path = std.path.join(s.state_dir, "player-blood.json")
+        let saved = try {
+            if snap.path.len() == 0u64 {
+                let prev = player_library.load_player_state(state_path)
+                player_library.save_player_state(state_path, player_library.SavedPlayer { path: prev.path, position: prev.position, volume: snap.volume })?
+            } else {
+                player_library.save_player_state(state_path, player_library.SavedPlayer { path: snap.path.clone(), genre: snap.genre.clone(), title: snap.title.clone(), artist: snap.artist.clone(), position: snap.position, volume: snap.volume })?
+            }
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+        if saved {
+            s.persist.path = snap.path.clone()
+            s.persist.state = snap.state.clone()
+            s.persist.pos = pos_sec
+            s.persist.vol = snap.volume
+        }
+    }
+    if queue_changed {
+        let queue_paths = s.player.queue_paths()
+        let m3u = std.path.join(s.state_dir, "current-blood.m3u")
+        let saved = try {
+            player_library.write_queue_m3u(m3u, queue_paths)?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+        if saved {
+            s.persist.qrev = qrev
+        }
+    }
+}
+
+priv fn restore_player(mut s: Server) needs { std.sys.Fs } {
+    let blood_state = std.path.join(s.state_dir, "player-blood.json")
+    let live_state = std.path.join(s.state_dir, "player.json")
+    let saved = if std.sys.Fs.exists(blood_state) ?? false {
+        player_library.load_player_state(blood_state)
+    } else {
+        player_library.load_player_state(live_state)
+    }
+    let paths = current_queue_paths(s)
+    if paths.len() == 0u64 && saved.path.len() == 0u64 {
+        s.player.set_volume(saved.volume)
+        return
+    }
+    let queue: Vec<str> = if paths.len() > 0u64 { paths } else { [saved.path.clone()] }
+    let start = if saved.path.len() > 0u64 { saved.path.clone() } else { queue[0].clone() }
+    s.player.restore_paused(move queue, start, saved.position, saved.volume)
+    server_enrich(mut s)
+}
+
+/// Top-level RPC dispatcher split cleanly by namespace prefix.
+priv fn handle(mut s: Server, req: player_ipc.Request) -> player_ipc.Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    if req.method == "state.get" || req.method == "state.subscribe" {
+        return player_ipc.Outcome.ok(s.player.snapshot().to_json())
+    }
+    if req.method.starts_with("playback.") {
+        return handle_playback(mut s, req.method, req.params)
+    }
+    if req.method.starts_with("queue.") {
+        return handle_queue(mut s, req.method, req.params)
+    }
+    if req.method.starts_with("library.") {
+        return handle_library(mut s, req.method, req.params)
+    }
+    if req.method.starts_with("job.") {
+        return handle_job(mut s, req.method, req.params)
+    }
+    if req.method.starts_with("eq.") {
+        return handle_eq(mut s, req.method, req.params)
+    }
+    if req.method.starts_with("viz.") {
+        return handle_viz(mut s, req.method)
+    }
+    if req.method.starts_with("discover.") {
+        return handle_discover(mut s, req.method, req.params)
+    }
+    if req.method.starts_with("scrobble.") {
+        return handle_scrobble(mut s, req.method, req.params)
+    }
+    if req.method.starts_with("config.") {
+        return handle_config(mut s, req.method, req.params)
+    }
+    player_ipc.Outcome.unknown(req.method)
+}
+
+priv fn player_engine_status(p: player_playback.Player) -> player_playback.Status {
+    let state = if p.is_playing() { "playing" } else if p.is_paused() { "paused" } else { "stopped" }
+    player_playback.Status {
+        state: state,
+        path: p.path_view().to_owned(),
+        title: "",
+        artist: "",
+        genre: "",
+        album: "",
+        year: "",
+        label: "",
+        position: p.position(),
+        duration: p.duration(),
+        volume: p.volume(),
+        art: "",
+        waveform: "",
+        shuffle: false,
+        repeat: p.is_repeat(),
+        playlist_pos: 0,
+        playlist_count: 0,
+        queue_revision: p.queue_revision(),
+        liked: false,
+        position_label: "",
+        duration_label: "",
+    }
+}
+
+priv fn note_warm(mut s: Server) {
+    let pv = s.player.path_view()
+    if pv.len() == 0u64 || pv == s.last_warm_path {
+        return
+    }
+    let path = pv.to_owned()
+    s.last_warm_path = path.clone()
+    s.pending_warm.push(path)
+}
+
+priv fn pop_warm_path(mut s: Server) -> Option<str> {
+    if s.warm_head >= s.pending_warm.len() {
+        if s.pending_warm.len() > 0u64 {
+            s.pending_warm.clear()
+            s.warm_head = 0u64
+        }
+        return .None
+    }
+    let path = s.pending_warm[s.warm_head].clone()
+    s.warm_head += 1u64
+    if s.warm_head >= s.pending_warm.len() {
+        s.pending_warm.clear()
+        s.warm_head = 0u64
+    }
+    .Some(path)
+}

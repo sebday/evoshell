@@ -58,13 +58,13 @@ end
 local function read_font_family()
 	local home = os.getenv("HOME") or ""
 	local cfg = os.getenv("EVOSHELL_CONFIG") or (home .. "/.config/evoshell")
-	local file = io.open(cfg .. "/font.json", "r")
+	local file = io.open(cfg .. "/host.json", "r")
 	if not file then
 		return "Sans"
 	end
 	local text = file:read("*a") or ""
 	file:close()
-	local fam = text:match('"family"%s*:%s*"([^"]+)"')
+	local fam = text:match('"font"%s*:%s*"([^"]+)"')
 	if fam and fam ~= "" then
 		return fam
 	end

@@ -1,0 +1,468 @@
+namespace sec_collect
+
+priv struct ZoneSettingsRes {
+    zone_name: str,
+    res: Result<Map<str, str>, CfErr>,
+}
+
+priv struct ZoneDnsRes {
+    zone_name: str,
+    res: Result<Vec<sec_rules.CfDnsRecord>, CfErr>,
+}
+
+priv struct ZoneRoutesRes {
+    zone_name: str,
+    res: Result<Vec<sec_rules.CfRoute>, CfErr>,
+}
+
+priv fn fetch_zone_settings(token: str, zone_id: str, zone_name: str) -> ZoneSettingsRes needs { http.Client, std.sys.Clock } {
+    let watch_settings: Vec<str> = ["ssl", "always_use_https", "min_tls_version", "tls_1_3", "automatic_https_rewrites"]
+    let res: Result<Map<str, str>, CfErr> = try {
+        let arr = cf_get_result(token, "/zones/${zone_id}/settings", [])?
+        let sm = Map.new<str, str>()
+        if arr.is_array() {
+            for i in 0u64..arr.len() {
+                if arr.at_view(i) is .Some(el) {
+                    let id = sec_model.get_str_or(el, "id", "")
+                    let keep = for ws in watch_settings {
+                        if ws == id { break true }
+                    } else {
+                        false
+                    }
+                    if keep {
+                        if el.get_view("value") is .Some(val) {
+                            sm.insert(id, json_value_to_str(val))
+                        }
+                    }
+                }
+            }
+        }
+        .Ok(move sm)
+    } catch {
+        e => .Err(e),
+    }
+    ZoneSettingsRes { zone_name: zone_name.clone(), res }
+}
+
+priv fn fetch_zone_dns(token: str, zone_id: str, zone_name: str) -> ZoneDnsRes needs { http.Client, std.sys.Clock } {
+    let res: Result<Vec<sec_rules.CfDnsRecord>, CfErr> = try {
+        let rows = cf_get_all(token, "/zones/${zone_id}/dns_records", [], 500, 20)?
+        let dns_list: Vec<sec_rules.CfDnsRecord> = []
+        for rv in rows {
+            dns_list.push(sec_rules.CfDnsRecord {
+                rtype: sec_model.get_str_or(rv, "type", ""),
+                name: sec_model.get_str_or(rv, "name", ""),
+                content: sec_model.get_str_or(rv, "content", ""),
+                proxied: sec_model.get_bool_or(rv, "proxied", false),
+            })
+        }
+        .Ok(move dns_list)
+    } catch {
+        e => .Err(e),
+    }
+    ZoneDnsRes { zone_name: zone_name.clone(), res }
+}
+
+priv fn fetch_zone_routes(token: str, zone_id: str, zone_name: str) -> ZoneRoutesRes needs { http.Client, std.sys.Clock } {
+    let res: Result<Vec<sec_rules.CfRoute>, CfErr> = try {
+        let arr = cf_get_result(token, "/zones/${zone_id}/workers/routes", [])?
+        let rts: Vec<sec_rules.CfRoute> = []
+        if arr.is_array() {
+            for i in 0u64..arr.len() {
+                if arr.at_view(i) is .Some(el) {
+                    rts.push(sec_rules.CfRoute {
+                        pattern: sec_model.get_str_or(el, "pattern", ""),
+                        script: sec_model.get_str(el, "script"),
+                    })
+                }
+            }
+        }
+        .Ok(move rts)
+    } catch {
+        e => .Err(e),
+    }
+    ZoneRoutesRes { zone_name: zone_name.clone(), res }
+}
+
+priv fn fetch_cf_workers(token: str, acct: str) -> Result<Vec<sec_rules.CfWorkerInfo>, CfErr> needs { http.Client, std.sys.Clock } {
+    try {
+        let arr = cf_get_result(token, "${acct}/workers/scripts", [])?
+        let ws: Vec<sec_rules.CfWorkerInfo> = []
+        if arr.is_array() {
+            for i in 0u64..arr.len() {
+                let .Some(el) = arr.at_view(i) else { continue }
+                let id = sec_model.get_str_or(el, "id", "")
+                if id.is_empty() { continue }
+                let sub_opt = (try cf_get_result(token, "${acct}/workers/scripts/${id}/subdomain", [])).ok()
+                let sec_opt = (try cf_get_result(token, "${acct}/workers/scripts/${id}/secrets", [])).ok()
+                let wd: Option<bool> = match sub_opt { .Some(s) => sec_model.get_bool(s, "enabled"), .None => .None }
+                let pv: Option<bool> = match sub_opt { .Some(s) => sec_model.get_bool(s, "previews_enabled"), .None => .None }
+                let secs: Vec<str> = []
+                if sec_opt is .Some(sa) {
+                    if sa.is_array() {
+                        for j in 0u64..sa.len() {
+                            if sa.at_view(j) is .Some(se) {
+                                let sn = sec_model.get_str_or(se, "name", "")
+                                if !sn.is_empty() { secs.push(sn) }
+                            }
+                        }
+                        secs.sort_by { a, b => sec_model.str_cmp(a, b) }
+                    }
+                }
+                ws.push(sec_rules.CfWorkerInfo { name: id, workers_dev: wd, previews: pv, secrets: secs })
+            }
+        }
+        .Ok(move ws)
+    } catch {
+        e => .Err(e),
+    }
+}
+
+priv fn fetch_cf_domains(token: str, acct: str) -> Result<Vec<sec_rules.CfWorkerDomain>, CfErr> needs { http.Client, std.sys.Clock } {
+    try {
+        let arr = cf_get_result(token, "${acct}/workers/domains", [])?
+        let dms: Vec<sec_rules.CfWorkerDomain> = []
+        if arr.is_array() {
+            for i in 0u64..arr.len() {
+                if arr.at_view(i) is .Some(el) {
+                    dms.push(sec_rules.CfWorkerDomain {
+                        hostname: sec_model.get_str_or(el, "hostname", ""),
+                        service: sec_model.get_str_or(el, "service", ""),
+                        zone_name: sec_model.get_str_or(el, "zone_name", ""),
+                    })
+                }
+            }
+        }
+        .Ok(move dms)
+    } catch {
+        e => .Err(e),
+    }
+}
+
+priv fn fetch_cf_apps(token: str, acct: str) -> Result<Vec<sec_rules.CfAccessApp>, CfErr> needs { http.Client, std.sys.Clock } {
+    try {
+        let rows = cf_get_all(token, "${acct}/access/apps", [], 50, 20)?
+        let apps: Vec<sec_rules.CfAccessApp> = []
+        for av in rows {
+            let dom_set = Set.new<str>()
+            for d in sec_model.get_str_vec(av, "self_hosted_domains") { if !d.is_empty() { dom_set.insert(d.clone()) } }
+            if av.get_view("destinations") is .Some(darr) {
+                if darr.is_array() {
+                    for j in 0u64..darr.len() {
+                        if darr.at_view(j) is .Some(de) {
+                            let u = sec_model.get_str_or(de, "uri", "")
+                            if !u.is_empty() { dom_set.insert(u) }
+                        }
+                    }
+                }
+            }
+            let d1 = sec_model.get_str_or(av, "domain", "")
+            if !d1.is_empty() { dom_set.insert(d1) }
+            let doms: Vec<str> = []
+            let dks = dom_set.items_view()
+            for j in 0u64..dks.len() { doms.push(dks[j].clone()) }
+            doms.sort_by { a, b => sec_model.str_cmp(a, b) }
+
+            let pols: Vec<sec_rules.CfAccessPolicy> = []
+            let pol_json_items: Vec<std.json.Value> = []
+            if av.get_view("policies") is .Some(parr) {
+                if parr.is_array() {
+                    for j in 0u64..parr.len() {
+                        if parr.at_view(j) is .Some(pv) {
+                            let inc = match pv.get_view("include") { .Some(x) => x.to_owned(), .None => sec_model.jlist([]) }
+                            let exc = match pv.get_view("exclude") { .Some(x) => x.to_owned(), .None => sec_model.jlist([]) }
+                            let req_v = match pv.get_view("require") { .Some(x) => x.to_owned(), .None => sec_model.jlist([]) }
+                            let po = std.json.object()
+                            let pname = sec_model.get_str_or(pv, "name", "")
+                            let pdec = sec_model.get_str_or(pv, "decision", "")
+                            let everyone = has_everyone_in_array(inc)
+                            po.push("name", sec_model.jstr(pname))
+                            po.push("decision", sec_model.jstr(pdec))
+                            po.push("include", inc)
+                            po.push("exclude", exc)
+                            po.push("require", req_v)
+                            let po_val = po.finish()
+                            let raw_p = std.json.Value.encode(po_val)
+                            pol_json_items.push(po_val)
+                            pols.push(sec_rules.CfAccessPolicy {
+                                name: pname,
+                                decision: pdec,
+                                has_everyone: everyone,
+                                raw_json: raw_p,
+                            })
+                        }
+                    }
+                }
+            }
+            let policies_json = std.json.Value.encode(sec_model.jlist(move pol_json_items))
+            apps.push(sec_rules.CfAccessApp {
+                id: sec_model.get_str_or(av, "id", ""),
+                name: sec_model.get_str_or(av, "name", ""),
+                app_type: sec_model.get_str_or(av, "type", ""),
+                domains: doms,
+                policies: pols,
+                policies_json,
+            })
+        }
+        .Ok(move apps)
+    } catch {
+        e => .Err(e),
+    }
+}
+
+priv fn fetch_cf_tunnels(token: str, acct: str) -> Result<Vec<sec_rules.CfTunnel>, CfErr> needs { http.Client, std.sys.Clock } {
+    try {
+        let rows = cf_get_all(token, "${acct}/cfd_tunnel", [("is_deleted", "false")], 50, 20)?
+        let tunnels: Vec<sec_rules.CfTunnel> = []
+        for tv in rows {
+            let tid = sec_model.get_str_or(tv, "id", "")
+            let cfg_opt = (try cf_get_result(token, "${acct}/cfd_tunnel/${tid}/configurations", [])).ok()
+            let ingress: Vec<sec_rules.CfTunnelIngress> = []
+            if cfg_opt is .Some(cv) {
+                if cv.get_view("config") is .Some(c2) {
+                    if c2.get_view("ingress") is .Some(iarr) {
+                        if iarr.is_array() {
+                            for j in 0u64..iarr.len() {
+                                if iarr.at_view(j) is .Some(ie) {
+                                    ingress.push(sec_rules.CfTunnelIngress {
+                                        hostname: sec_model.get_str(ie, "hostname"),
+                                        path: sec_model.get_str(ie, "path"),
+                                        service: sec_model.get_str_or(ie, "service", ""),
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            tunnels.push(sec_rules.CfTunnel {
+                id: tid,
+                name: sec_model.get_str_or(tv, "name", ""),
+                status: sec_model.get_str_or(tv, "status", ""),
+                ingress,
+            })
+        }
+        .Ok(move tunnels)
+    } catch {
+        e => .Err(e),
+    }
+}
+
+priv fn fetch_cf_members(token: str, acct: str) -> Result<Vec<sec_rules.CfMember>, CfErr> needs { http.Client, std.sys.Clock } {
+    try {
+        let rows = cf_get_all(token, "${acct}/members", [], 50, 20)?
+        let mems: Vec<sec_rules.CfMember> = []
+        for mv in rows {
+            let email = match mv.get_view("user") {
+                .Some(u) => sec_model.get_str_or(u, "email", "?"),
+                .None => "?",
+            }
+            let tfa = match mv.get_view("user") {
+                .Some(u) => sec_model.get_bool_or(u, "two_factor_authentication_enabled", false),
+                .None => false,
+            }
+            let roles: Vec<str> = []
+            if mv.get_view("roles") is .Some(rarr) {
+                if rarr.is_array() {
+                    for j in 0u64..rarr.len() {
+                        if rarr.at_view(j) is .Some(re) {
+                            let rn = sec_model.get_str_or(re, "name", "")
+                            if !rn.is_empty() { roles.push(rn) }
+                        }
+                    }
+                    roles.sort_by { a, b => sec_model.str_cmp(a, b) }
+                }
+            }
+            mems.push(sec_rules.CfMember { email, tfa, status: sec_model.get_str_or(mv, "status", ""), roles })
+        }
+        .Ok(move mems)
+    } catch {
+        e => .Err(e),
+    }
+}
+
+priv fn fetch_cf_tokens(token: str, acct: str) -> Result<Vec<sec_rules.CfToken>, CfErr> needs { http.Client, std.sys.Clock } {
+    try {
+        let user_rows = cf_get_all(token, "/user/tokens", [], 50, 20)?
+        let toks: Vec<sec_rules.CfToken> = []
+        for tv in user_rows {
+            toks.push(sec_rules.CfToken {
+                id: sec_model.get_str_or(tv, "id", ""),
+                name: sec_model.get_str_or(tv, "name", ""),
+                status: sec_model.get_str_or(tv, "status", ""),
+                scope: "user",
+                expires_on: sec_model.get_str(tv, "expires_on"),
+                last_used_on: sec_model.get_str(tv, "last_used_on"),
+                issued_on: sec_model.get_str(tv, "issued_on"),
+            })
+        }
+        let acct_rows = (try cf_get_all(token, "${acct}/tokens", [], 50, 20)).ok() ?? []
+        for tv in acct_rows {
+            toks.push(sec_rules.CfToken {
+                id: sec_model.get_str_or(tv, "id", ""),
+                name: sec_model.get_str_or(tv, "name", ""),
+                status: sec_model.get_str_or(tv, "status", ""),
+                scope: "account",
+                expires_on: sec_model.get_str(tv, "expires_on"),
+                last_used_on: sec_model.get_str(tv, "last_used_on"),
+                issued_on: sec_model.get_str(tv, "issued_on"),
+            })
+        }
+        .Ok(move toks)
+    } catch {
+        e => .Err(e),
+    }
+}
+
+priv struct CfRestBatch {
+    settings: Map<str, Map<str, str>>,
+    dns: Map<str, Vec<sec_rules.CfDnsRecord>>,
+    routes: Map<str, Vec<sec_rules.CfRoute>>,
+    workers: Option<Vec<sec_rules.CfWorkerInfo>>,
+    domains: Option<Vec<sec_rules.CfWorkerDomain>>,
+    apps: Option<Vec<sec_rules.CfAccessApp>>,
+    tunnels: Option<Vec<sec_rules.CfTunnel>>,
+    members: Option<Vec<sec_rules.CfMember>>,
+    tokens: Option<Vec<sec_rules.CfToken>>,
+    unavailable: Vec<sec_rules.CfUnavailable>,
+}
+
+priv fn fetch_cf_zones_and_account(
+    token: str,
+    acct: str,
+    zones: Vec<sec_rules.CfZone>,
+) -> CfRestBatch needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let batch = CfRestBatch {
+        settings: Map.new(),
+        dns: Map.new(),
+        routes: Map.new(),
+        workers: .None,
+        domains: .None,
+        apps: .None,
+        tunnels: .None,
+        members: .None,
+        tokens: .None,
+        unavailable: [],
+    }
+    scope(max_concurrency = 3) {
+        let z_set_tasks: Vec<std.tasks.Task<ZoneSettingsRes, std.tasks.NoError>> = []
+        let z_dns_tasks: Vec<std.tasks.Task<ZoneDnsRes, std.tasks.NoError>> = []
+        let z_rts_tasks: Vec<std.tasks.Task<ZoneRoutesRes, std.tasks.NoError>> = []
+        for i in 0u64..zones.len() {
+            let idx = i
+            z_set_tasks.push(fork { fetch_zone_settings(token, zones[idx].id, zones[idx].name) })
+            z_dns_tasks.push(fork { fetch_zone_dns(token, zones[idx].id, zones[idx].name) })
+            z_rts_tasks.push(fork { fetch_zone_routes(token, zones[idx].id, zones[idx].name) })
+        }
+
+        let tw = fork { fetch_cf_workers(token, acct) }
+        let td = fork { fetch_cf_domains(token, acct) }
+        let ta = fork { fetch_cf_apps(token, acct) }
+        let tt = fork { fetch_cf_tunnels(token, acct) }
+        let tm = fork { fetch_cf_members(token, acct) }
+        let tk = fork { fetch_cf_tokens(token, acct) }
+
+        std.Vec.drain_with(move z_set_tasks) { move task =>
+            let r = std.tasks.Task.join_ok(move task)
+            match r.res {
+                .Ok(sm) => batch.settings.insert(r.zone_name, move sm),
+                .Err(e) => batch.unavailable.push(sec_rules.CfUnavailable { section: "zone settings (${r.zone_name})", error: sec_model.clip_str(e.message, 300u64) }),
+            }
+        }
+        std.Vec.drain_with(move z_dns_tasks) { move task =>
+            let r = std.tasks.Task.join_ok(move task)
+            match r.res {
+                .Ok(dl) => batch.dns.insert(r.zone_name, move dl),
+                .Err(e) => batch.unavailable.push(sec_rules.CfUnavailable { section: "DNS (${r.zone_name})", error: sec_model.clip_str(e.message, 300u64) }),
+            }
+        }
+        std.Vec.drain_with(move z_rts_tasks) { move task =>
+            let r = std.tasks.Task.join_ok(move task)
+            match r.res {
+                .Ok(rl) => batch.routes.insert(r.zone_name, move rl),
+                .Err(e) => batch.unavailable.push(sec_rules.CfUnavailable { section: "Worker routes (${r.zone_name})", error: sec_model.clip_str(e.message, 300u64) }),
+            }
+        }
+
+        match std.tasks.Task.join_ok(move tw) {
+            .Ok(ws) => batch.workers = .Some(move ws),
+            .Err(e) => batch.unavailable.push(sec_rules.CfUnavailable { section: "Workers", error: sec_model.clip_str(e.message, 300u64) }),
+        }
+        match std.tasks.Task.join_ok(move td) {
+            .Ok(dms) => batch.domains = .Some(move dms),
+            .Err(e) => batch.unavailable.push(sec_rules.CfUnavailable { section: "Worker custom domains", error: sec_model.clip_str(e.message, 300u64) }),
+        }
+        match std.tasks.Task.join_ok(move ta) {
+            .Ok(apps) => batch.apps = .Some(move apps),
+            .Err(e) => batch.unavailable.push(sec_rules.CfUnavailable { section: "Access applications", error: sec_model.clip_str(e.message, 300u64) }),
+        }
+        match std.tasks.Task.join_ok(move tt) {
+            .Ok(tuns) => batch.tunnels = .Some(move tuns),
+            .Err(e) => batch.unavailable.push(sec_rules.CfUnavailable { section: "Tunnels", error: sec_model.clip_str(e.message, 300u64) }),
+        }
+        match std.tasks.Task.join_ok(move tm) {
+            .Ok(mems) => batch.members = .Some(move mems),
+            .Err(e) => batch.unavailable.push(sec_rules.CfUnavailable { section: "Account members", error: sec_model.clip_str(e.message, 300u64) }),
+        }
+        match std.tasks.Task.join_ok(move tk) {
+            .Ok(toks) => batch.tokens = .Some(move toks),
+            .Err(e) => batch.unavailable.push(sec_rules.CfUnavailable { section: "API tokens", error: sec_model.clip_str(e.message, 300u64) }),
+        }
+    }
+    batch
+}
+
+priv struct CfTimeRange {
+    start: str,
+    end: str,
+}
+
+priv fn fetch_cf_audit(token: str, acct: str, range: CfTimeRange) -> Result<Vec<sec_rules.CfAuditEntry>, CfErr> needs { http.Client, std.sys.Clock } {
+    try {
+        let rows = cf_get_all(token, "${acct}/audit_logs", [("since", range.start.clone()), ("before", range.end.clone()), ("direction", "asc")], 100, 10)?
+        let entries: Vec<sec_rules.CfAuditEntry> = []
+        for av in rows {
+            let action_type = match av.get_view("action") { .Some(x) => sec_model.get_str_or(x, "type", ""), .None => "" }
+            let action_result = match av.get_view("action") { .Some(x) => sec_model.get_bool_or(x, "result", true), .None => true }
+            let action_info: Option<str> = match av.get_view("action") { .Some(x) => sec_model.get_str(x, "info"), .None => .None }
+            let actor_email: Option<str> = match av.get_view("actor") { .Some(x) => sec_model.get_str(x, "email"), .None => .None }
+            let actor_ip: Option<str> = match av.get_view("actor") { .Some(x) => sec_model.get_str(x, "ip"), .None => .None }
+            let actor_type = match av.get_view("actor") { .Some(x) => sec_model.get_str_or(x, "type", ""), .None => "" }
+            let res_id: Option<str> = match av.get_view("resource") { .Some(x) => sec_model.get_str(x, "id"), .None => .None }
+            entries.push(sec_rules.CfAuditEntry {
+                when: sec_model.get_str_or(av, "when", ""),
+                action_type,
+                action_result,
+                action_info,
+                actor_email,
+                actor_ip,
+                actor_type,
+                resource_id: res_id,
+            })
+        }
+        .Ok(move entries)
+    } catch {
+        e => .Err(e),
+    }
+}
+
+priv fn fetch_cf_logins(token: str, acct: str, range: CfTimeRange) -> Result<Vec<sec_rules.CfAccessLogin>, CfErr> needs { http.Client, std.sys.Clock } {
+    try {
+        let rows = cf_get_all(token, "${acct}/access/logs/access_requests", [("since", range.start.clone()), ("until", range.end.clone()), ("direction", "asc")], 100, 10)?
+        let logs: Vec<sec_rules.CfAccessLogin> = []
+        for lv in rows {
+            logs.push(sec_rules.CfAccessLogin {
+                created_at: sec_model.get_str_or(lv, "created_at", ""),
+                allowed: sec_model.get_bool_or(lv, "allowed", false),
+                app_domain: sec_model.get_str_or(lv, "app_domain", ""),
+                user_email: sec_model.get_str(lv, "user_email"),
+                ip_address: sec_model.get_str_or(lv, "ip_address", ""),
+                country: sec_model.get_str(lv, "country"),
+                action: sec_model.get_str_or(lv, "action", ""),
+            })
+        }
+        .Ok(move logs)
+    } catch {
+        e => .Err(e),
+    }
+}

@@ -1,0 +1,104 @@
+namespace evod
+
+// Unified GPU/Wayland shell daemon (`.build/evod`).
+// Combines `bar`, `overlays` (OSD, notifications, wallpaper, live multi-monitor wipe, push state bus),
+// `evotheme serve` (HTTP 127.0.0.1:8008), and `evosnap` (via `argv[0] == "evosnap"` or `evod snap`).
+
+priv fn tail_args(args: Vec<str>, start: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if start < args.len() {
+        for i in start..args.len() {
+            out.push(args[i].clone())
+        }
+    }
+    out
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        ui.WindowHost,
+        ui.WaylandHost,
+        sys.Host,
+        overlays.WpHost,
+        overlays.WipeHost,
+        evosnap.WlHost,
+        evosnap.PngHost,
+    } {
+        let prog = match std.os.argv0_bytes() {
+            .Some(b) => config.basename(std.bytes.Bytes.into_str_lossy(move b)),
+            .None => "evod",
+        }
+        let args = std.os.args()
+
+        if prog == "evosnap" {
+            return evosnap.run_args(args)
+        }
+        if prog == "evobar" {
+            return bar.run_bar()
+        }
+        if prog == "evodesk" {
+            return overlays.run_overlays()
+        }
+
+        if args.len() > 0u64 {
+            let sub = args[0u64]
+            if sub == "snap" {
+                return evosnap.run_args(tail_args(args, 1u64))
+            }
+            if sub == "bar" {
+                return bar.run_bar()
+            }
+            if sub == "overlays" {
+                return overlays.run_overlays()
+            }
+            if sub == "theme-serve" {
+                let p = config.load_paths()
+                return evotheme.run_theme_serve([], "${p.home}/.themes")
+            }
+        }
+
+        // Unified daemon mode: run evotheme HTTP server in-process via structured concurrency,
+        // launch `evod bar` as a managed child process (sharing the exact same ELF/wgpu pages
+        // while keeping `ui.WaylandHost` cleanly single-threaded per Wayland client), and run
+        // overlays (IPC, wallpaper, wipe, OSD, notifications, push state bus, bridge) on main.
+        let paths = config.load_paths()
+        let themes_dir = "${paths.home}/.themes"
+        let self_bin = sys.realpath("/proc/self/exe") ?? "${paths.home}/.local/bin/evod"
+        let bar_cmd = std.sys.command(self_bin)
+        std.sys.arg(mut bar_cmd, "bar")
+        let bar_opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Inherit,
+            stderr: .Inherit,
+            own_group: false,
+            reset_sigpipe: true,
+        }
+        let bar_child: Option<std.sys.IoChild> = try {
+            .Some(std.sys.spawn_io(bar_cmd, bar_opts)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let stop_theme = std.sync.Atomic.new(false)
+        let rc = scope {
+            let theme_h = fork {
+                let _ = evotheme.run_theme_serve_until([], themes_dir, stop_theme)
+            }
+            let r = overlays.run_overlays()
+            stop_theme.store(true, .Release)
+            std.tasks.Task.join_ok(move theme_h)
+            r
+        }
+        if move bar_child is .Some(ch) {
+            std.sys.IoChild.abort(move ch)
+        }
+        rc
+    }
+}
+
+test "evod arg slicing helper" {
+    let a: Vec<str> = ["snap", "-f", "-o", "/tmp/a.png"]
+    let t = tail_args(a, 1u64)
+    assert t.len() == 3u64 && t[0u64] == "-f" && t[2u64] == "/tmp/a.png"
+}

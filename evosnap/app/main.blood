@@ -1,0 +1,174 @@
+namespace evosnap
+
+priv fn print_out(s: str) needs { std.sys.Stdio } {
+    match try std.sys.Stdio.write_out("${s}\n") {
+        .Ok(_) => {},
+        .Err(std.sys.IoError { kind, .. }) => std.sys.Stdio.eprintln("evosnap: stdout: ${kind.message()}"),
+    }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    print_out("evosnap — lightweight Hyprland region & window snapper (Blood 0.0.26)")
+    print_out("")
+    print_out("Usage:")
+    print_out("  evosnap [options]")
+    print_out("")
+    print_out("Options:")
+    print_out("  -f, --full            Capture the full active monitor immediately")
+    print_out("  -g, --pick-region     Select window/region/monitor and print geometry (no PNG)")
+    print_out("  -m, --monitor NAME    Target a specific Hyprland monitor (e.g. DP-1)")
+    print_out("  -o, --output PATH     Write PNG to PATH (default: $$XDG_RUNTIME_DIR/evosnap/)")
+    print_out("  --keep PATH           Move a temp capture to ~/Pictures/Screenshots")
+    print_out("  --keep-edit PATH      Move a temp capture to ~/Pictures/Screenshots and open in PhotoCraft")
+    print_out("  -c, --copy-only       Copy to Wayland clipboard only (do not save PNG)")
+    print_out("  -s, --save-only       Save PNG only (do not copy to clipboard)")
+    print_out("  -h, --help            Show this help")
+    print_out("")
+    print_out("Overlay controls:")
+    print_out("  Click                 Snap hovered window")
+    print_out("  Click + drag          Snap custom region")
+    print_out("  F                     Snap full monitor")
+    print_out("  Enter / Space         Confirm hovered window (or full monitor)")
+    print_out("  Esc / Q / Right-click Cancel")
+}
+
+priv fn run_app(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Stdio, ui.WindowHost, ui.WaylandHost, WlHost, PngHost }
+    fails { evosnap_core.SnapError }
+{
+    let opts = evosnap_core.parse_cli(args)?
+    if opts.help {
+        print_usage()
+        return 0u8
+    }
+    if opts.keep is .Some(src_path) {
+        let dest = keep_temp_screenshot(src_path)?
+        notify_saved(NotifySpec {
+            summary: "Saved screenshot",
+            body: dest.clone(),
+            image_path: dest.clone(),
+            exec_cmd: "",
+            right_exec_cmd: "photocraft '${dest}'",
+            timeout_ms: 5000u64,
+        })
+        print_out(dest)
+        return 0u8
+    }
+    if opts.keep_edit is .Some(src_path) {
+        let dest = keep_temp_screenshot(src_path)?
+        spawn_photocraft(dest)
+        print_out(dest)
+        return 0u8
+    }
+
+    let monitors = query_monitors()?
+    let .Some(mon) = evosnap_core.pick_monitor(monitors, opts.monitor) else {
+        let msg = match opts.monitor {
+            .Some(name) => "monitor ${name} not found",
+            .None => "no active Hyprland monitor found",
+        }
+        fail evosnap_core.SnapError { message: msg }
+    }
+    let (mon_w, mon_h) = mon.logical_size()
+    if opts.pick_region && opts.full {
+        let full_rect = evosnap_core.Rect { x: 0, y: 0, w: mon_w, h: mon_h }
+        print_out(evosnap_core.format_gsr_target(mon, full_rect, "monitor"))
+        return 0u8
+    }
+
+    let (frozen, output_index) = capture_monitor_native(mon.name)?
+
+    let outcome = if opts.full {
+        evosnap_core.SnapOutcome.Capture {
+            rect: evosnap_core.Rect { x: 0, y: 0, w: mon_w, h: mon_h },
+            label: "monitor",
+        }
+    } else {
+        let windows = query_windows(mon)?
+        let pal = load_evoshell_palette()
+        run_selector_overlay(mon, frozen, move windows, pal, .Some(output_index))?
+    }
+
+    if opts.pick_region {
+        return match outcome {
+            .Cancel | .Continue => 1u8,
+            .Capture { rect, label } => {
+                print_out(evosnap_core.format_gsr_target(mon, rect, label))
+                0u8
+            },
+        }
+    }
+
+    match outcome {
+        .Cancel | .Continue => 0u8,
+        .Capture { rect, label } => {
+            let (png, cap_w, cap_h) = {
+                let cropped = evosnap_core.crop_logical_rect(move frozen, mon_w, mon_h, rect)?
+                let cw = cropped.w
+                let ch = cropped.h
+                let encoded = encode_png_zlib(cropped)?
+                (encoded, cw, ch)
+            }
+            let saved_path = ""
+            let is_temp_capture = false
+            if opts.save {
+                let path = match opts.output {
+                    .Some(p) => p,
+                    .None => {
+                        is_temp_capture = true
+                        default_output_path()?
+                    },
+                }
+                save_png(path, png.view_of())?
+                saved_path = path
+            }
+            if opts.copy {
+                copy_png_clipboard(png.view_of())?
+            }
+            let summary = "Captured ${label} (${cap_w}×${cap_h})"
+            let body = if is_temp_capture || !saved_path.is_empty() {
+                "Click to save or edit"
+            } else {
+                "Copied to clipboard"
+            }
+            let click_exec = if is_temp_capture {
+                "evosnap --keep '${saved_path}'"
+            } else {
+                ""
+            }
+            let right_exec = if is_temp_capture {
+                "evosnap --keep-edit '${saved_path}'"
+            } else if !saved_path.is_empty() {
+                "photocraft '${saved_path}'"
+            } else {
+                ""
+            }
+            let toast_ms: u64 = if is_temp_capture { 10000u64 } else { 5000u64 }
+            notify_saved(NotifySpec {
+                summary,
+                body,
+                image_path: saved_path.clone(),
+                exec_cmd: click_exec,
+                right_exec_cmd: right_exec,
+                timeout_ms: toast_ms,
+            })
+            if !saved_path.is_empty() {
+                print_out(saved_path)
+            }
+            0u8
+        },
+    }
+}
+
+pub fn run_args(args: Vec<str>) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll,
+    std.sys.Process, std.sys.Clock, std.sys.Stdio,
+    ui.WindowHost, ui.WaylandHost, WlHost, PngHost,
+} {
+    run_app(args) catch {
+        evosnap_core.SnapError { message } => {
+            std.sys.Stdio.eprintln("evosnap: ${message}")
+            1u8
+        },
+    }
+}

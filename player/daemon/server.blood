@@ -1,0 +1,767 @@
+namespace player_daemon
+
+
+priv fn run(
+    listener: i32,
+    mut poll: std.sys.Poller,
+    sig_watcher: view std.sys.SignalWatcher,
+    env: player_paths.Env,
+) -> Option<std.sys.IoError> needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.os.Libc, std.Log, std.tasks.Tasks } {
+    let s = server_from_env(env)
+    let key = runtime_sip_key()
+    s.discover_cache = std.SecureMap.with_key(key)
+    s.discover_by_path = std.SecureMap.with_key(key)
+    let shared_discover = std.sync.Shared.new_mutex(discover_cache_new(key))
+    defer std.sync.Shared.release_mutex(move shared_discover)
+
+    if !player_library.ensure_fts(s.library_db) {
+        std.Log.warn("library FTS sync failed")
+    }
+    if !player_library.checkpoint_wal(s.library_db) {
+        std.Log.warn("library WAL checkpoint failed")
+    }
+    restore_player(mut s)
+    persist_blood(mut s)
+    s.persist.last_periodic_ns = std.sys.Clock.now()
+    std.Log.info("daemon started", [std.log.Field.Str("socket", env.socket_path), std.log.Field.Str("music_root", env.music_root)])
+
+    let watched = watch_token(mut poll, listener, LISTENER, std.sys.Interest.of(.Readable))
+    if !watched {
+        std.Log.error("listener poll registration failed")
+        return .Some(std.sys.io(std.sys.IoKind.Invalid, "listener"))
+    }
+    // Register signal watcher fd on the poller so SIGTERM/SIGINT wakes Poll.wait immediately.
+    if std.sys.Signals.poll_fd(sig_watcher) is .Some(sig_fd) {
+        let _ = try {
+            std.sys.Poll.register_fd(mut poll, sig_fd, std.sys.Token { raw: SIGNAL_TOKEN }, std.sys.Interest.of(.Readable))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    // Attach a Poller.Waker so background workers wake Poll.wait instantly (zero 5 ms busy-poll).
+    let waker_opt: Option<std.sys.Waker> = try {
+        .Some(std.sys.Poller.waker(mut poll, std.sys.Token { raw: WAKE_TOKEN })?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(waker) = move waker_opt else {
+        std.Log.error("poller waker attach failed")
+        return .Some(std.sys.io(std.sys.IoKind.Invalid, "waker"))
+    }
+    defer std.sys.Waker.release(move waker)
+
+    let engine = player_playback.Engine.idle()
+    let worker = player_jobs.Worker.idle()
+    let watcher = open_music_watcher(env.music_root, env.incoming_dir)
+    // Spawn mpris AFTER listener is registered on Poll so the socket is ready.
+    let mpris = mpris_start(env.blood_bin)
+
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    let jobs_ch = std.sync.Channel.new<SlowJob>(SLOW_QUEUE_CAP)
+    let done_ch = std.sync.Channel.new<SlowDone>(SLOW_QUEUE_CAP * 2u64)
+    let tag_ch = std.sync.Channel.new<TagWriteJob>(SLOW_QUEUE_CAP)
+    let bg_ch = std.sync.Channel.new<BgJob>(64u64)
+    let bg_done_ch = std.sync.Channel.new<BgDone>(64u64)
+    let stopped: Option<std.sys.IoError> = .None
+    let env_vars = std.sys.Env.snapshot()
+    let bg_jobs_scratch: Vec<BgJob> = []
+
+    scope {
+        let tag_task = fork { tag_writer(env_vars, tag_ch) }
+        let bg_task = fork { bg_worker_supervisor(env_vars, bg_ch, bg_done_ch, waker) }
+        let slow_task_0 = fork { slow_worker_supervisor(env, env_vars, jobs_ch, done_ch, tag_ch, shared_discover, waker) }
+        let slow_task_1 = fork { slow_worker_supervisor(env, env_vars, jobs_ch, done_ch, tag_ch, shared_discover, waker) }
+        let slow_task_2 = fork { slow_worker_supervisor(env, env_vars, jobs_ch, done_ch, tag_ch, shared_discover, waker) }
+
+        stopped = loop {
+            let playing = s.player.is_playing() || server_job_busy(s)
+            let viz_active = has_viz_clients(s) || wall_unix() <= s.viz.poll_until
+            let viz_period = viz_period_ns(mut s)
+            let poll_viz_wait: u64 = if s.viz.last_ns == 0u64 {
+                viz_period
+            } else {
+                let now_ns = std.sys.Clock.now()
+                let due_ns = s.viz.last_ns + viz_period
+                if now_ns >= due_ns {
+                    1000000u64
+                } else {
+                    let rem = due_ns - now_ns
+                    if rem < 1000000u64 { 1000000u64 } else if rem > viz_period { viz_period } else { rem }
+                }
+            }
+            let timeout: Option<u64> = if playing && viz_active { .Some(poll_viz_wait) } else if playing { .Some(12000000u64) } else { .Some(200000000u64) }
+            let got_signal = false
+            let failed: Option<std.sys.IoError> = try {
+                let _ = std.sys.Poll.wait(mut poll, mut ready, timeout)?
+                for i in 0..ready.len() {
+                    let ev = ready[i]
+                    if ev.token.raw == LISTENER {
+                        accept_all(mut s, mut poll, listener)
+                    } else if ev.token.raw == SIGNAL_TOKEN {
+                        got_signal = true
+                    } else if ev.token.raw == WAKE_TOKEN {
+                        // Woken by background worker completion; drained below.
+                    } else {
+                        on_client(mut s, mut poll, (ev.token.raw - 1u64).to_i32(), ev.readable, ev.writable, ev.hangup || ev.error)
+                    }
+                }
+                .None
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    let err = std.sys.io(kind, path)
+                    if err.is_interrupted() { .None } else { .Some(err) }
+                },
+            }
+            // Check Signals.try_recv on signal fd wake or periodically.
+            let sig_opt: Option<std.sys.Signal> = try {
+                std.sys.Signals.try_recv(sig_watcher)?
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if got_signal || sig_opt is .Some(_) {
+                if sig_opt is .Some(sig) {
+                    let sig_name = "$sig"
+                    std.Log.info("daemon received shutdown signal", [std.log.Field.Str("signal", sig_name)])
+                } else {
+                    std.Log.info("daemon received shutdown signal")
+                }
+                break .None
+            }
+            if failed is .Some(value) {
+                break .Some(value)
+            }
+
+            let now_ns = std.sys.Clock.now()
+            mpris = mpris_tick(move mpris, now_ns)
+            if s.watch.reattach {
+                s.watch.reattach = false
+                close_music_watcher(move watcher)
+                watcher = open_music_watcher(s.music_root, s.incoming_dir)
+            }
+            if s.job.cancel {
+                let (next, _) = player_jobs.Worker.cancel(move worker)
+                worker = next
+                s.job.cancel = false
+                s.job.pending_job = ""
+                s.job.pending_args = []
+                s.job.pending_play = ""
+                s.pending_warm.clear()
+                s.warm_head = 0u64
+                server_copy_job(mut s, "idle", "", "")
+            }
+            if s.job.pending_job.len() > 0u64 {
+                let name = s.job.pending_job.clone()
+                let args = s.job.pending_args.clone()
+                s.job.pending_job = ""
+                s.job.pending_args = []
+                std.Log.info("job started", [std.log.Field.Str("name", name), std.log.Field.Str("id", s.job.id)])
+                worker = player_jobs.Worker.start(move worker, s.blood_bin, name, args, job_log_path(s))
+                s.job.ended = ""
+            }
+            if s.discover_cache_dirty {
+                s.discover_cache_dirty = false
+                discover_cache_clear(shared_discover)
+            }
+            let was_running = s.job.status == "running"
+            worker = player_jobs.Worker.tick(move worker)
+            server_copy_job(mut s, worker.status, worker.name, worker.error)
+            if was_running && s.job.status != "running" && s.job.ended.len() == 0u64 {
+                s.job.ended = std.time.format_rfc3339(std.sys.Clock.wall())
+                if s.job.status == "error" {
+                    std.Log.error("job failed", [std.log.Field.Str("name", s.job.name), std.log.Field.Str("error", s.job.error)])
+                } else {
+                    std.Log.info("job finished", [std.log.Field.Str("name", s.job.name), std.log.Field.Str("status", s.job.status)])
+                }
+            }
+            let job_key = s.job.status.clone()
+            job_key.push(":")
+            job_key.push(s.job.name)
+            if job_key != s.job.last_key {
+                s.job.last_key = job_key
+                broadcast_event(mut s, "job", job_json(s), false)
+            }
+            if was_running && s.job.status != "running" && s.job.name == "discover-keep" && s.job.status != "error" {
+                s.discover_cache.clear()
+                s.discover_by_path.clear()
+                discover_cache_clear(shared_discover)
+            }
+            if was_running && s.job.status == "done" && (s.job.name == "import" || s.job.name == "cache" || s.job.name == "scan" || s.job.name == "download" || s.job.name == "download-url" || s.job.name == "like-link") {
+                server_enrich(mut s)
+                broadcast_state(mut s)
+                if s.job.name != "cache" && s.job.name != "scan" {
+                    s.job.pending_art = true
+                }
+            }
+            if s.job.pending_art && !server_job_busy(s) {
+                if server_queue_pending(mut s, "art-maintain", ["art-maintain"]) {
+                    s.job.pending_art = false
+                }
+            }
+            if was_running && s.job.status != "running" && s.job.pending_play.len() > 0u64 {
+                let path = s.job.pending_play.clone()
+                s.job.pending_play = ""
+                if s.job.status != "error" && player_library.file_ready(path) {
+                    s.player.play_detached(path)
+                    server_enrich(mut s)
+                    persist_blood(mut s)
+                    broadcast_state(mut s)
+                }
+            }
+            note_warm(mut s)
+            // Schedule non-blocking scan check via background worker.
+            let now_unix = wall_unix()
+            if !s.scan_inflight && !server_job_busy(s) {
+                if s.scan_at == 0 {
+                    s.scan_at = now_unix + 15
+                    if bg_ch.try_send(BgJob.CheckScan {
+                        db_path: s.library_db.clone(),
+                        cache_dir: server_cache_dir(s),
+                        music_root: s.music_root.clone(),
+                        bootstrap: true,
+                    }) is .Ok(_) {
+                        s.scan_inflight = true
+                    }
+                } else if now_unix >= s.scan_at {
+                    let scan_interval = if watcher is .Some(_) { 1800 } else { 120 }
+                    s.scan_at = now_unix + scan_interval
+                    if bg_ch.try_send(BgJob.CheckScan {
+                        db_path: s.library_db.clone(),
+                        cache_dir: server_cache_dir(s),
+                        music_root: s.music_root.clone(),
+                        bootstrap: false,
+                    }) is .Ok(_) {
+                        s.scan_inflight = true
+                    }
+                }
+            }
+            // Schedule non-blocking art warming one item at a time via background worker.
+            if !s.warm_inflight {
+                if pop_warm_path(mut s) is .Some(wpath) {
+                    if bg_ch.try_send(BgJob.Warm { paths: server_lib_paths(s), path: wpath }) is .Ok(_) {
+                        s.warm_inflight = true
+                    }
+                }
+            }
+            flush_eq(mut s, false)
+            if s.watch.last_ns == 0u64 || now_ns >= s.watch.last_ns + WATCH_POLL_NS {
+                s.watch.last_ns = now_ns
+                let (next_watcher, watch_hits) = poll_music_watcher(move watcher)
+                watcher = next_watcher
+                if watch_hits > 0 {
+                    s.watch.dirty = true
+                    s.watch.due_at = now_unix + 4
+                }
+            }
+            if s.watch.dirty && now_unix >= s.watch.due_at && !server_job_busy(s) {
+                s.watch.dirty = false
+                if server_queue_pending(mut s, "scan", ["cache"]) {
+                    std.Log.info("filesystem watcher queued library scan")
+                }
+            }
+            // Dispatch slow requests to worker pool (and scrobble RPCs to serialized bg worker).
+            dispatch_pending_slow(mut s, jobs_ch, bg_ch)
+            // Drain finished slow replies.
+            loop {
+                match done_ch.try_recv() {
+                    .Ok(finished) => reply_slow(mut s, finished),
+                    .Err(_) => break,
+                }
+            }
+            // Drain background maintenance completions.
+            loop {
+                match bg_done_ch.try_recv() {
+                    .Ok(done) => {
+                        match move done {
+                            .Warmed { path, built_art, thumb } => {
+                                s.warm_inflight = false
+                                let o = std.json.object()
+                                o.push("path", std.json.Value.Str(path))
+                                o.push("art", std.json.Value.Bool(built_art))
+                                if thumb.len() > 0u64 {
+                                    o.push("thumb", std.json.Value.Str(thumb))
+                                }
+                                broadcast_event(mut s, "warm", o.finish(), false)
+                            },
+                            .ScanChecked { need_scan, dirty_art, bootstrap } => {
+                                s.scan_inflight = false
+                                if dirty_art {
+                                    s.job.pending_art = true
+                                }
+                                if need_scan && !server_job_busy(s) {
+                                    let jname = if bootstrap { "scan" } else { "cache" }
+                                    let _ = server_queue_pending(mut s, jname, ["cache"])
+                                }
+                            },
+                            .ScrobbleReady { ready } => {
+                                s.scrobble.ready_known = true
+                                s.scrobble.ready_cache = ready
+                            },
+                            .RpcReply(finished) => reply_slow(mut s, finished),
+                        }
+                    },
+                    .Err(_) => break,
+                }
+            }
+            s.player.tick(std.sys.Clock.now())
+            bg_jobs_scratch.clear()
+            auto_scrobble_step(mut s, mut bg_jobs_scratch)
+            for bj in move bg_jobs_scratch {
+                let _ = bg_ch.try_send(move bj)
+            }
+            bg_jobs_scratch = []
+
+            let want_viz = has_viz_clients(s) || wall_unix() <= s.viz.poll_until
+            ensure_eq_loaded(mut s)
+            let (next_engine, step_status) = player_playback.Engine.sync_step(move engine, player_engine_status(s.player), s.player.seek_gen(), s.eq.filter_cache)
+            engine = next_engine
+            continue_follow(mut s)
+            if step_status == player_playback.SyncStatus.Failed {
+                if s.player.is_playing() {
+                    std.Log.warn("playback engine failed, pausing", [std.log.Field.Str("path", s.player.path_view().to_owned())])
+                    s.player.pause()
+                    persist_blood(mut s)
+                    broadcast_state(mut s)
+                }
+            } else if (step_status == player_playback.SyncStatus.Ended || s.player.ended()) && s.follow.wait < 0 {
+                if s.player.is_repeat() {
+                    s.player.seek(0.0)
+                    if !s.player.is_playing() {
+                        s.player.toggle()
+                    }
+                } else {
+                    advance_follow(mut s)
+                    server_enrich(mut s)
+                }
+                persist_blood(mut s)
+                broadcast_state(mut s)
+            }
+            let viz_now_ns = std.sys.Clock.now()
+            let viz_due = s.viz.last_ns == 0u64 || viz_now_ns >= s.viz.last_ns + viz_period
+            if viz_due {
+                s.viz.last_ns = viz_now_ns
+                s.viz.seq += 1u64
+                let is_playing = s.player.is_playing()
+                let is_paused = s.player.is_paused()
+                if is_playing && (s.persist.last_periodic_ns == 0u64 || viz_now_ns >= s.persist.last_periodic_ns + 25_000_000_000u64) {
+                    s.persist.last_periodic_ns = viz_now_ns
+                    persist_blood(mut s)
+                }
+                let viz_subs = has_viz_clients(s)
+                if want_viz && is_playing {
+                    ensure_viz_config(mut s)
+                    let delay_ms = clamp_f64(45.0 + s.viz.offset_ms, 0.0, 580.0)
+                    let delay_samples = (delay_ms * 48.0).to_u64()
+                    player_playback.Engine.copy_ring_into(engine, delay_samples, mut s.viz.ring)
+                    viz_refresh(mut s)
+                    if viz_subs {
+                        broadcast_line(mut s, encode_viz_event_line(s.viz.last, s.viz.seq, s.viz.gen), true)
+                    }
+                } else if want_viz && is_paused && s.viz.seq % 4u64 == 0u64 {
+                    viz_refresh(mut s)
+                    if viz_subs {
+                        broadcast_line(mut s, encode_viz_event_line(s.viz.last, s.viz.seq, s.viz.gen), true)
+                    }
+                }
+                if s.viz.seq % 8u64 == 0u64 && is_playing {
+                    broadcast_state(mut s)
+                }
+            }
+            flush_pending(mut s, mut poll)
+            continue
+        }
+
+        // Shutdown sequence: flush state, close all clients, stop engine/jobs/mpris/watcher,
+        // then close channels and join ALL worker tasks BEFORE returning to `serve` (which closes
+        // `sig_watcher` only after all child-spawning workers have exited — anomalyco/blood#6108).
+        flush_eq(mut s, true)
+        persist_blood(mut s)
+        close_all_conns(mut s, mut poll)
+        player_playback.Engine.close(move engine)
+        player_jobs.Worker.close(move worker)
+        close_music_watcher(move watcher)
+        mpris_close(move mpris)
+
+        std.sync.Channel.close(jobs_ch)
+        std.sync.Channel.close(done_ch)
+        std.tasks.Task.join_ok(move slow_task_0)
+        std.tasks.Task.join_ok(move slow_task_1)
+        std.tasks.Task.join_ok(move slow_task_2)
+        std.sync.Channel.close(tag_ch)
+        std.tasks.Task.join_ok(move tag_task)
+        std.sync.Channel.close(bg_ch)
+        std.sync.Channel.close(bg_done_ch)
+        std.tasks.Task.join_ok(move bg_task)
+    }
+
+    std.sync.Channel.release(move jobs_ch)
+    std.sync.Channel.release(move done_ch)
+    std.sync.Channel.release(move tag_ch)
+    std.sync.Channel.release(move bg_ch)
+    std.sync.Channel.release(move bg_done_ch)
+    if !player_library.checkpoint_wal(s.library_db) {
+        std.Log.warn("library WAL checkpoint failed")
+    }
+    std.Log.info("daemon stopped")
+    stopped
+}
+
+priv const S_IFMT: u16 = 61440u16
+priv const S_IFSOCK: u16 = 49152u16
+
+priv fn is_shared_tmp(path: str) -> bool {
+    path == "/tmp" || path == "/tmp/" || path == "/var/tmp" || path == "/var/tmp/"
+}
+
+priv fn ensure_socket_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = try {
+        std.path.parent(path)?
+    } catch {
+        std.NotFound {} => fail std.sys.io(std.sys.IoKind.Invalid, "socket path missing parent"),
+    }
+    if parent.len() == 0u64 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "socket path missing parent")
+    }
+    if is_shared_tmp(parent) {
+        fail std.sys.io(std.sys.IoKind.Denied, "socket parent directory must not be shared tmp")
+    }
+    if !(std.sys.Fs.exists(parent)?) {
+        std.sys.Fs.create_dir_mode(parent, 448u32)?
+    }
+    let st = std.sys.Fs.lstat(parent)?
+    if !(st.kind is .Dir) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "socket parent is not a directory")
+    }
+    if st.mode != 0u16 && (st.mode & 63u16) != 0u16 {
+        fail std.sys.io(std.sys.IoKind.Denied, "socket parent directory must be mode 0700")
+    }
+}
+
+/// Validates with `lstat` that any existing entry at `path` is a Unix socket (`S_ISSOCK`)
+/// before unlinking it, refusing to delete regular files, symlinks, FIFOs, or directories.
+priv fn remove_stale_socket(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        std.sys.IoError { kind, path: p } => fail std.sys.io(kind, p),
+    }
+    let .Some(st) = st_opt else { return }
+    let is_sock = (st.kind is .Other) && (st.mode == 0u16 || (st.mode & S_IFMT) == S_IFSOCK)
+    if !is_sock {
+        fail std.sys.io(std.sys.IoKind.Denied, "refusing to unlink non-socket at $path")
+    }
+    std.sys.Fs.remove(path)?
+}
+
+priv fn close_signal_watcher_quiet(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try {
+        std.sys.Signals.close(move w)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Listens on the Blood socket and serves until SIGTERM/SIGINT (clean return) or fatal poll error.
+pub fn serve(env: player_paths.Env) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.os.Libc, std.Log, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Process.ignore_sigpipe()
+    std.sys.Fs.make_dir_all(env.state_dir)?
+    let lock = std.path.join(env.state_dir, "evoplayer.lock")
+    let lock_fd = std.sys.Fs.open(lock, .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    let locked = try {
+        std.sys.Fs.lock(lock_fd, std.os.FlockMode.ExclusiveNonBlocking)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !locked {
+        fail std.sys.io(std.sys.IoKind.Exists, "daemon already running")
+    }
+    let pid_text = ""
+    std.text.push_i64(mut pid_text, std.os.current_pid().to_i64())
+    pid_text.push("\n")
+    let pid_buf = std.bytes.Bytes.new()
+    pid_buf.push_str(pid_text)
+    let _ = try {
+        std.sys.Fs.truncate(lock_fd, 0)?
+        std.sys.Fs.write_at(lock_fd, 0, pid_buf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+
+    // Open SIGTERM/SIGINT watcher before spawning any workers; defer closes it ONLY AFTER
+    // `run` has joined all workers (critical per anomalyco/blood#6108).
+    let sig_watcher = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
+    defer close_signal_watcher_quiet(move sig_watcher)
+
+    let path = env.socket_path.clone()
+    ensure_socket_parent(path)?
+    remove_stale_socket(path)?
+    let listener = std.sys.Unix.listen_with_mode(path, 128, 384u32)?
+    let blocked: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch {
+        std.sys.IoError { kind, path } => .Some(std.sys.io(kind, path)),
+    }
+    let raw = std.os.into_raw(move listener)
+    defer {
+        close_fd(raw)
+        std.sys.Fs.remove(path) ?? ()
+        let _ = try {
+            std.sys.Fs.truncate(lock_fd, 0)?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+    }
+    if blocked is .Some(value) {
+        fail value
+    }
+    let q = std.sys.Poll.open()?
+    let stopped = run(raw, mut q, sig_watcher, env)
+    std.sys.Poll.close(mut q) ?? ()
+    if stopped is .Some(err) {
+        fail err
+    }
+}
+
+test "state.get starts stopped" {
+    provide { std.sys.Host } {
+        let s = server_new()
+        let req = player_ipc.Request { id: 1, method: "state.get", params: std.json.Value.Null }
+        let out = handle(mut s, req)
+        assert out.ok
+        assert out.data.get_view("state") is .Some(_)
+    }
+}
+
+test "unknown methods keep the Go error code" {
+    provide { std.sys.Host } {
+        let s = server_new()
+        let req = player_ipc.Request { id: 1, method: "nope", params: std.json.Value.Null }
+        let out = handle(mut s, req)
+        assert !out.ok
+        assert out.code == player_ipc.CODE_UNKNOWN_METHOD
+        let leftover = player_ipc.Request { id: 2, method: "library.nope", params: std.json.Value.Null }
+        let missed = handle(mut s, leftover)
+        assert !missed.ok
+        assert missed.code == player_ipc.CODE_UNKNOWN_METHOD
+    }
+}
+
+test "reply_slow drops stale response when fd is reused by a newer conn_id" {
+    provide { std.sys.Host } {
+        let s = server_new()
+        s.conns.push(conn_slot_new(7, 2u64))
+        // Stale reply for old connection conn_id=1 on fd=7 must NOT be written.
+        reply_slow(mut s, SlowDone {
+            fd: 7,
+            conn_id: 1u64,
+            id: 10,
+            method: "library.index",
+            path: "",
+            ok: true,
+            line: "{\"id\":10,\"ok\":true}",
+        })
+        assert s.conns[0].outbox.len() == 0u64
+        // Matching conn_id=2 reply IS delivered.
+        reply_slow(mut s, SlowDone {
+            fd: 7,
+            conn_id: 2u64,
+            id: 11,
+            method: "library.index",
+            path: "",
+            ok: true,
+            line: "{\"id\":11,\"ok\":true}",
+        })
+        assert s.conns[0].outbox.len() > 0u64
+    }
+}
+
+test "playlist_known rejects path traversal names" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-pl-known")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.join(dir.path(), "music")
+        let state = std.path.join(root, ".evoplayer")
+        let pl_dir = std.path.join(state, "playlists")
+        std.sys.Fs.make_dir_all(pl_dir)?
+        let outside_dir = std.path.join(dir.path(), "secret_dir")
+        std.sys.Fs.make_dir_all(outside_dir)?
+        std.sys.write_text(std.path.join(state, "escape.m3u"), "#EXTM3U\n")?
+        std.sys.write_text(std.path.join(pl_dir, "good.m3u"), "#EXTM3U\n")?
+        let s = server_from_paths(ServerPaths {
+            music_root: root,
+            state_dir: state,
+        })
+        assert playlist_known(s, "good")
+        assert !playlist_known(s, "../secret_dir")
+        assert !playlist_known(s, "../escape")
+        assert !playlist_known(s, "../../etc")
+        assert !playlist_known(s, "..")
+    }
+}
+
+test "play_follow pauses player and gates ended checks while waiting for uncached preview" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-follow-wait")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = server_from_paths(ServerPaths {
+            music_root: dir.path(),
+            state_dir: std.path.join(dir.path(), ".evoplayer"),
+            blood_bin: "/nonexistent/evoplayer",
+        })
+        s.player.replace_queue(["/music/a.mp3"], "/music/a.mp3")
+        s.player.apply_meta(player_playback.TrackMeta { duration: 10.0 })
+        s.player.seek(10.0)
+        assert s.player.ended()
+        s.follow.paths = [
+            std.path.join(dir.path(), "missing_a.mp3"),
+            std.path.join(dir.path(), "missing_b.mp3"),
+        ]
+        advance_follow(mut s)
+        assert s.follow.idx == 0
+        assert s.follow.wait == 0
+        assert !s.player.ended()
+        if s.player.ended() && s.follow.wait < 0 {
+            advance_follow(mut s)
+        }
+        assert s.follow.idx == 0
+        assert s.follow.wait == 0
+    }
+}
+
+test "ensure_socket_parent creates 0700 dir, rejects /tmp, and listen_with_mode sets 0600" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "es")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let priv_dir = std.path.join(dir.path(), "p")
+        let sock = std.path.join(priv_dir, "s.sock")
+        ensure_socket_parent(sock)?
+        let dst = std.sys.Fs.stat(priv_dir)?
+        assert dst.kind is .Dir
+        assert (dst.mode & 511u16) == 448u16
+        let listener = std.sys.Unix.listen_with_mode(sock, 16, 384u32)?
+        defer std.sys.Net.close_quiet(move listener)
+        let sst = std.sys.Fs.stat(sock)?
+        assert (sst.mode & 511u16) == 384u16
+        let rejected = try {
+            ensure_socket_parent("/tmp/evoplayer.sock")?
+            false
+        } catch {
+            std.sys.IoError { kind, path: _ } => kind is .Denied,
+        }
+        assert rejected
+    }
+}
+
+test "remove_stale_socket refuses non-sockets and unlinks stale Unix sockets" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "es-sock")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let priv_dir = std.path.join(dir.path(), "p")
+        let reg = std.path.join(priv_dir, "regular.txt")
+        ensure_socket_parent(reg)?
+        std.sys.write_text(reg, "keep-me")?
+
+        let reg_refused = try {
+            remove_stale_socket(reg)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .Denied,
+        }
+        assert reg_refused
+        assert std.sys.Fs.exists(reg)?
+
+        let dir_refused = try {
+            remove_stale_socket(priv_dir)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .Denied,
+        }
+        assert dir_refused
+
+        let sock = std.path.join(priv_dir, "stale.sock")
+        let listener = std.sys.Unix.listen_with_mode(sock, 4, 384u32)?
+        std.sys.Net.close_quiet(move listener)
+        assert std.sys.Fs.exists(sock)?
+        remove_stale_socket(sock)?
+        assert !(std.sys.Fs.exists(sock)?)
+    }
+}
+
+test "check_peercred accepts same-UID Unix socketpair" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        assert check_peercred(a)
+        assert check_peercred(b)
+    }
+}
+
+test "clamp_f64 handles NaN and Inf without contract trap" {
+    assert clamp_f64(std.f64.NAN, 0.0, 1.0) == 0.0
+    assert clamp_f64(std.f64.INFINITY, 0.0, 1.0) == 1.0
+    assert clamp_f64(std.f64.NEG_INFINITY, 0.0, 1.0) == 0.0
+    assert clamp_f64(0.5, 0.0, 1.0) == 0.5
+}
+
+test "eq.set updates in-memory DSP immediately and debounces music.toml writes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-eq-debounce")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = std.path.join(dir.path(), "music.toml")
+        let s = server_from_paths(ServerPaths { music_config: cfg.clone() })
+        let params = std.json.Value.parse("{\"enabled\":true,\"preamp\":3.5,\"bands\":[4.0,-2.0,0,0,0,0,0,0,0,0]}") ?? std.json.Value.Null
+        let out = handle(mut s, player_ipc.Request { id: 1, method: "eq.set", params: params })
+        assert out.ok
+        assert s.eq.dirty
+        ensure_eq_loaded(mut s)
+        assert s.eq.filter_cache.contains("volume=3.5dB")
+        assert s.eq.filter_cache.contains("equalizer=f=31:t=q:w=1.1:g=4")
+        assert !(std.sys.Fs.exists(cfg) ?? false)
+        let got = handle(mut s, player_ipc.Request { id: 2, method: "eq.get", params: std.json.Value.Null })
+        assert got.ok
+        let pre_got = match got.data.get_view("preamp") {
+            .Some(v) => v.as_f64() ?? 0.0,
+            .None => 0.0,
+        }
+        assert pre_got == 3.5
+        flush_eq(mut s, false)
+        assert s.eq.dirty
+        assert !(std.sys.Fs.exists(cfg) ?? false)
+        flush_eq(mut s, true)
+        assert !s.eq.dirty
+        assert std.sys.Fs.exists(cfg) ?? false
+        let persisted = player_config.load_eq(cfg)
+        assert persisted.preamp == 3.5
+        assert persisted.gains[0] == 4.0
+        assert persisted.gains[1] == -2.0
+    }
+}
+
+test "persist_blood writes an empty queue file after stop" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-persist-stop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = dir.path()
+        let track = std.path.join(state, "keep.mp3")
+        std.sys.Fs.write(track, b"ID3")?
+        let m3u = std.path.join(state, "current-blood.m3u")
+        player_library.write_queue_m3u(m3u, [track.clone()])?
+        let s = server_from_paths(ServerPaths { state_dir: state.clone() })
+        s.player.replace_queue([track.clone()], track)
+        persist_blood(mut s)
+        assert std.sys.Fs.read_text(m3u)?.contains(track)
+        s.player.stop()
+        persist_blood(mut s)
+        let cleared = std.sys.Fs.read_text(m3u)?
+        assert cleared == "#EXTM3U\n"
+        assert player_library.read_m3u(m3u).len() == 0
+    }
+}

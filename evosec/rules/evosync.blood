@@ -1,0 +1,73 @@
+namespace sec_rules
+
+// Evaluates per-user EvoSync health reported by collector section `evosync`.
+// Format per TSV line:
+//   user \t status \t paused(0|1) \t daemon_live(0|1) \t session_active(0|1) \t err_count \t age_sec \t first_error
+pub fn check_evosync(mut ctx: HostCtx, text: str) {
+    for l in non_empty_lines(text) {
+        let parts = l.split("\t")
+        if parts.len() < 7u64 { continue }
+        let user = parts[0u64].trim()
+        if user.is_empty() { continue }
+        let status = parts[1u64].trim()
+        let paused = parts[2u64].trim() == "1"
+        let daemon_live = parts[3u64].trim() == "1"
+        let session_active = parts[4u64].trim() == "1"
+        let err_cnt = parse_i64_opt(parts[5u64].trim()) ?? 0
+        let first_err = if parts.len() >= 8u64 { parts[7u64].trim() } else { "" }
+
+        let status_low = sec_model.to_lower_ascii(status)
+        if status_low == "error" || status_low == "corrupt" || err_cnt > 0 {
+            let err_low = sec_model.to_lower_ascii(first_err)
+            let is_oauth = err_low.contains("invalid_grant") || err_low.contains("oauth")
+            let detail = if is_oauth {
+                "Google Drive OAuth token expired or revoked — reconnect with `evosync connect` as ${user}."
+            } else if !first_err.is_empty() {
+                first_err.clone()
+            } else {
+                "EvoSync reported status `${status}` for ${user}. Check `~/.local/state/evosync/evosync.log`."
+            }
+            let title = if is_oauth {
+                "EvoSync OAuth expired for ${user}"
+            } else {
+                "EvoSync error for ${user}"
+            }
+            let ev: Vec<str> = if !first_err.is_empty() { [first_err.clone()] } else { [] }
+            ctx.add(.Medium, .Posture, "evosync:error:${user}", title, detail, ev, .None)
+        } else if status_low == "missing" {
+            ctx.add(
+                .Low,
+                .Posture,
+                "evosync:missing:${user}",
+                "EvoSync status missing for ${user}",
+                "~/.config/evosync exists for ${user}, but ~/.local/state/evosync/status.json is absent.",
+                [],
+                .None,
+            )
+        }
+
+        if session_active && !daemon_live {
+            ctx.add(
+                .Medium,
+                .Posture,
+                "evosync:daemon-down:${user}",
+                "EvoSync daemon not running for ${user}",
+                "User session is active for ${user}, but no `evosync` daemon process is running. Check `systemctl --user status evosync.service`.",
+                [],
+                .None,
+            )
+        }
+
+        if paused {
+            ctx.add(
+                .Low,
+                .Posture,
+                "evosync:paused:${user}",
+                "EvoSync is paused for ${user}",
+                "Resume syncing with `evosync resume` as ${user}.",
+                [],
+                .None,
+            )
+        }
+    }
+}

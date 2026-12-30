@@ -1,0 +1,188 @@
+namespace evosnap
+
+priv fn audit_overlay_frame(mw: f32, mh: f32, move sel: evosnap_core.SelectionState) {
+    let vm = OverlayViewModel {
+        mon_w: mw,
+        mon_h: mh,
+        img_id: ui.ImageId { raw: 0u32 },
+        pal: evosnap_core.SnapPalette.default_dark(),
+        sel,
+    }
+    let sc = ui.Scene.open<OverlayMsg>(128u64, mw, mh)
+    let sh = ui.FakeShell {}
+    let _ = sc.step_with(vm, mut sh, ui.OutlineText {}, draw_overlay)
+    let findings = ui.lint_layout_frame(sc, ui.engine.FrameBuffers.new(), ui.LayoutLintConfig {
+        viewport: ui.Rect.new(0.0, 0.0, mw, mh),
+        check_viewport_read: false,
+        check_text_below_6pt: true,
+    })
+    for f in findings {
+        match f.rule {
+            .CanvasOverflow | .DuplicateSiblingKey | .TextBelow6pt | .ZeroSizeInteractive => { assert false },
+            _ => {},
+        }
+    }
+    assert sh.quads > 0u64 && sh.runs > 0u64
+}
+
+test "headless GPU layout audit: overlay passes lint_layout_frame across resolutions and states" {
+    verify.property(.{ name: "evosnap_overlay_layout_audit", seed: 803u64, trials: 24u64 }) { mut t =>
+        let lw = t.int_span(1280, 3840)
+        let lh = t.int_span(720, 2160)
+        let mw = lw.to_f32()
+        let mh = lh.to_f32()
+
+        // 1. Idle state (no selection)
+        let s_idle = evosnap_core.SelectionState.new(lw, lh, [])
+        audit_overlay_frame(mw, mh, move s_idle)
+
+        // 2. Top-edge hovered window (HUD flips to bottom)
+        let top_wins: Vec<evosnap_core.WindowRect> = [evosnap_core.WindowRect {
+            rect: evosnap_core.Rect { x: 40, y: 12, w: 600, h: 400 },
+            title: "Ghostty",
+            class_name: "com.mitchellh.ghostty",
+            floating: false,
+            pinned: false,
+            special: false,
+            focus_history_id: 0,
+        }]
+        let s_top = evosnap_core.SelectionState.new(lw, lh, move top_wins)
+        let _ = s_top.on_move(100, 30)
+        audit_overlay_frame(mw, mh, move s_top)
+
+        // 3. Dragged custom region
+        let s_drag = evosnap_core.SelectionState.new(lw, lh, [])
+        let _ = s_drag.on_down(200, 180)
+        let _ = s_drag.on_move(720, 520)
+        audit_overlay_frame(mw, mh, move s_drag)
+        true
+    }
+}
+
+test "overlay host events cancel on right-click and ignore middle-click" {
+    let right_bits = 1u32 << ui.engine.BUTTON_SHIFT
+    let middle_bits = 2u32 << ui.engine.BUTTON_SHIFT
+    let right_down = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: right_bits, a: 100, b: 100, t_ns: 0u64 }
+    let right_up = ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: right_bits, a: 100, b: 100, t_ns: 0u64 }
+    let middle_down = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: middle_bits, a: 100, b: 100, t_ns: 0u64 }
+    let left_down = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0u32, a: 100, b: 100, t_ns: 0u64 }
+    let menu_ev = ui.engine.HostEvent { kind: ui.engine.EV_MENU, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+    assert is_cancel_host_event(right_down)
+    assert is_cancel_host_event(right_up)
+    assert is_cancel_host_event(menu_ev)
+    assert !is_cancel_host_event(middle_down)
+    assert is_ignored_pointer_event(middle_down)
+    assert !is_cancel_host_event(left_down)
+    assert !is_ignored_pointer_event(left_down)
+}
+
+test "keep_screenshot_to_dir moves temp PNG into Pictures/Screenshots and removes source" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evosnap-keep")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let tmp_dir = "${dir.path()}/tmp_snaps"
+        let pic_dir = "${dir.path()}/Pictures/Screenshots"
+        std.sys.Fs.make_dir_all(tmp_dir)?
+        let src = "${tmp_dir}/evosnap-999.png"
+        std.sys.Fs.write(src, std.bytes.of_str("fakepngbytes"))?
+
+        let dest = keep_screenshot_to_dir(src, tmp_dir, pic_dir)?
+        assert dest == "${pic_dir}/evosnap-999.png"
+        assert !(std.sys.Fs.exists(src) ?? false)
+        assert std.sys.Fs.read_text(dest)? == "fakepngbytes"
+    }
+}
+
+test "encode_png_zlib roundtrips both opaque RGB8 and transparent RGBA8 via image.decode" {
+    provide { PngHost } {
+        let w: u32 = 17u32
+        let h: u32 = 13u32
+        let opaque_px: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+        for y in 0u64..h.to_u64() {
+            for x in 0u64..w.to_u64() {
+                opaque_px.push(((x * 13u64 + y * 7u64) % 256u64).to_u8())
+                opaque_px.push(((x * 5u64 + y * 19u64) % 256u64).to_u8())
+                opaque_px.push(((x * 23u64 + y * 3u64) % 256u64).to_u8())
+                opaque_px.push(255u8)
+            }
+        }
+        let img = image.Image { w, h, pixels: opaque_px }
+        let png = encode_png_zlib(img)?
+        let dec = image.decode(png.view_of(), image.Caps {})?
+        assert dec.w == w && dec.h == h && dec.pixels == img.pixels
+
+        let alpha_img = image.Image {
+            w: 3u32,
+            h: 2u32,
+            pixels: [
+                10u8, 20u8, 30u8, 128u8, 40u8, 50u8, 60u8, 255u8, 70u8, 80u8, 90u8, 0u8,
+                100u8, 110u8, 120u8, 64u8, 130u8, 140u8, 150u8, 200u8, 250u8, 240u8, 230u8, 1u8,
+            ],
+        }
+        let alpha_png = encode_png_zlib(alpha_img)?
+        let alpha_dec = image.decode(alpha_png.view_of(), image.Caps {})?
+        assert alpha_dec.w == 3u32 && alpha_dec.h == 2u32 && alpha_dec.pixels == alpha_img.pixels
+    }
+}
+
+test "C WlHost.convert_rgba converts BGRX/ABGR formats, stride padding, and all 8 transforms" {
+    provide { WlHost } {
+        // 2x1 XRGB8888 (little-endian [B, G, R, X]) with 4 bytes of stride padding (stride = 12).
+        let bgrx: Vec<u8> = [
+            10u8, 20u8, 30u8, 0u8,
+            40u8, 50u8, 60u8, 0u8,
+            99u8, 99u8, 99u8, 99u8,
+        ]
+        let out_bgrx: Vec<u8> = Vec.filled(8u64, 0u8)
+        assert WlHost.convert_rgba(bgrx.view_of(), 2u32, 1u32, 12u32, 4u32, 0u32, mut out_bgrx) == 8u64
+        assert out_bgrx[0] == 30u8 && out_bgrx[1] == 20u8 && out_bgrx[2] == 10u8 && out_bgrx[3] == 255u8
+        assert out_bgrx[4] == 60u8 && out_bgrx[5] == 50u8 && out_bgrx[6] == 40u8 && out_bgrx[7] == 255u8
+
+        // 2x1 ABGR8888 rotated 90 deg -> 1x2 upright.
+        let abgr: Vec<u8> = [
+            1u8, 2u8, 3u8, 255u8,
+            4u8, 5u8, 6u8, 255u8,
+        ]
+        let out_rot: Vec<u8> = Vec.filled(8u64, 0u8)
+        assert WlHost.convert_rgba(abgr.view_of(), 2u32, 1u32, 8u32, 1u32, 1u32, mut out_rot) == 8u64
+        assert out_rot[0] == 4u8 && out_rot[1] == 5u8 && out_rot[2] == 6u8 && out_rot[3] == 255u8
+        assert out_rot[4] == 1u8 && out_rot[5] == 2u8 && out_rot[6] == 3u8 && out_rot[7] == 255u8
+
+        // Property check across random sizes, strides, all 4 formats, and all 8 transforms.
+        verify.property(.{ name: "wl_convert_rgba_formats_and_transforms", seed: 804u64, trials: 64u64 }) { mut t =>
+            let w = t.uint_span(1u64, 12u64).to_u32()
+            let h = t.uint_span(1u64, 12u64).to_u32()
+            let pad = t.uint_span(0u64, 3u64).to_u32() * 4u32
+            let stride = w * 4u32 + pad
+            let fmt_code = t.uint_span(1u64, 4u32.to_u64()).to_u32()
+            let tr = t.uint_span(0u64, 7u64).to_u32()
+            let total = stride.to_u64() * h.to_u64()
+            let raw: Vec<u8> = Vec.with_capacity(total)
+            for i in 0u64..total {
+                raw.push((i % 251u64).to_u8())
+            }
+            let out_len = w.to_u64() * h.to_u64() * 4u64
+            let dst: Vec<u8> = Vec.filled(out_len, 0u8)
+            let got = WlHost.convert_rgba(raw.view_of(), w, h, stride, fmt_code, tr, mut dst)
+            if got != out_len { return false }
+            if fmt_code == 2u32 || fmt_code == 4u32 {
+                for p in 0u64..(w.to_u64() * h.to_u64()) {
+                    if dst[p * 4u64 + 3u64] != 255u8 { return false }
+                }
+            }
+            true
+        }
+    }
+}
+
+test "save_png writes bytes directly without copying" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evosnap-save")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/out.png"
+        let sample: Vec<u8> = [0x89u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 42u8]
+        save_png(path, sample.view_of())?
+        let read_back = std.sys.Fs.read(path)?
+        assert read_back == sample
+    }
+}

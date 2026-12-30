@@ -1,0 +1,471 @@
+namespace sec_rules
+
+priv fn test_host() -> sec_config.HostTarget {
+    sec_config.HostTarget {
+        name: "box",
+        mode: "local",
+        ssh: .None,
+        stale_after_minutes: .None,
+        failures_before_high: .None,
+        allowed_login_ips: ["192.0.2.10"],
+        exposed_ports: ["tcp/22"],
+        expect: sec_config.HostExpect { firewall: true, fail2ban: true, steam: false },
+        cpu_allowlist: [],
+        expected_sudo_users: ["alice", "root"],
+        ignore_listeners: [],
+    }
+}
+
+priv fn make_doc(sections: Map<str, str>) -> CollectorDoc {
+    CollectorDoc {
+        version: 1,
+        run_id: "1",
+        collected_at: "2026-10-19T10:00:00Z",
+        sections: sections.clone(),
+        error: .None,
+    }
+}
+
+test "host rules detect ssh login from unexpected IP, uid0 backdoor, steam exclusion, authkeys options" {
+    let ufw = """
+tool=ufw
+Status: active
+Default: deny (incoming), allow (outgoing), disabled (routed)
+To                         Action      From
+--                         ------      ----
+22/tcp                     ALLOW IN    192.0.2.10              # admin SSH
+nft_sha=abcd1234
+"""
+    let secs = Map.new<str, str>()
+    secs.insert("meta", "now=1760868000\nboot_time=1760700000\n")
+    secs.insert("firewall", ufw)
+    secs.insert("listen", "tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=1,fd=3))\texe=/usr/sbin/sshd\ntcp LISTEN 0 128 0.0.0.0:8080 0.0.0.0:* users:((\"node\",pid=2,fd=4))\texe=/usr/bin/node\n")
+    secs.insert("sshd", "unit ssh.service active\nport 22\npasswordauthentication no\npermitrootlogin no\n")
+    secs.insert("passwd", "root:x:0:0:root:/root:/bin/bash\nbackdoor:x:0:0::/tmp:/bin/sh\n")
+    secs.insert("authkeys", "alice\tSHA256:login\tabc123\t\tfrom=\"192.0.2.10\"\nalice\tSHA256:push\tdef456\tevosec-push@workstation\trestrict,from=\"192.0.2.10\",command=\"/usr/local/bin/evosec-ingest workstation\"\n")
+    secs.insert("journal", "2026-10-19T10:00:03+00:00 box sshd-session[3]: Accepted publickey for alice from 192.0.2.10 port 5000 ssh2: ED25519 SHA256:x\n2026-10-19T10:00:04+00:00 box sshd-session[4]: Accepted publickey for alice from 203.0.113.55 port 5001 ssh2: ED25519 SHA256:y\n")
+    let ev = evaluate_host(test_host(), [make_doc(secs)], .None, true, 1760868000)
+
+    let has_uid0 = false
+    let has_bad_ssh = false
+    let has_good_ssh = false
+    let has_exposed = false
+    for f in ev.findings {
+        if f.fingerprint == "box:uid0:backdoor" && f.severity == .Critical { has_uid0 = true }
+        if f.fingerprint == "box:ssh-login:203.0.113.55:alice" && f.severity == .Critical { has_bad_ssh = true }
+        if f.fingerprint == "box:ssh-login:192.0.2.10:alice" { has_good_ssh = true }
+        if f.fingerprint == "box:exposed:tcp/8080" && f.severity == .Low { has_exposed = true }
+    }
+    assert has_uid0
+    assert has_bad_ssh
+    assert !has_good_ssh
+    assert has_exposed
+
+    let ak = ev.facts.facets.lookup("authorized-keys") ?? Map.new()
+    assert ak.lookup("alice SHA256:login") is .Some("abc123 (no comment) options=from=\"192.0.2.10\"")
+    assert ak.lookup("alice SHA256:push") is .Some("def456 evosec-push@workstation options=restrict,from=\"192.0.2.10\",command=\"/usr/local/bin/evosec-ingest workstation\"")
+}
+
+test "cloudflare rules detect ssl, unprotected tunnel, access country, app probes" {
+    let apps: Vec<CfAccessApp> = [
+        CfAccessApp {
+            id: "1",
+            name: "seo",
+            app_type: "self_hosted",
+            domains: ["seo.example.com"],
+            policies: [CfAccessPolicy { name: "Admin", decision: "allow", has_everyone: false, raw_json: "{}" }],
+            policies_json: "[]",
+        },
+        CfAccessApp {
+            id: "2",
+            name: "mcp",
+            app_type: "self_hosted",
+            domains: ["api.example.com/mcp"],
+            policies: [CfAccessPolicy { name: "t", decision: "non_identity", has_everyone: false, raw_json: "{}" }],
+            policies_json: "[]",
+        },
+    ]
+    assert covered_by_access("seo.example.com", apps)
+    assert !covered_by_access("api.example.com", apps)
+    assert !covered_by_access("open.example.com", apps)
+    assert path_allowed("/app/settings?tab=1", ["/", "/app"])
+    assert !path_allowed("/wp-login.php", ["/", "/app"])
+
+    let d = CfData.empty("2026-10-19T09:45:00Z", "2026-10-19T10:00:00Z")
+    d.zones = [CfZone { id: "z1", name: "example.com", status: "active", plan: .None }]
+    let zs = Map.new<str, str>()
+    zs.insert("ssl", "flexible")
+    zs.insert("always_use_https", "on")
+    zs.insert("min_tls_version", "1.2")
+    d.settings.insert("example.com", move zs)
+    d.apps = .Some(apps)
+    d.tunnels = .Some([
+        CfTunnel {
+            id: "t1",
+            name: "hub",
+            status: "healthy",
+            ingress: [
+                CfTunnelIngress { hostname: .Some("seo.example.com"), path: .None, service: "http://127.0.0.1:3001" },
+                CfTunnelIngress { hostname: .Some("open.example.com"), path: .None, service: "http://127.0.0.1:9" },
+            ],
+        },
+    ])
+    d.logins = .Some([
+        CfAccessLogin { created_at: "2026-10-19T10:00:00Z", allowed: true, app_domain: "seo.example.com", user_email: .Some("alice@example.com"), ip_address: "203.0.113.1", country: .Some("RU"), action: "login" },
+        CfAccessLogin { created_at: "2026-10-19T10:01:00Z", allowed: true, app_domain: "monitor.example.com/events", user_email: .Some("svc123.access"), ip_address: "2a06:98c0:3600::1", country: .Some("US"), action: "login" },
+    ])
+    let cfg = sec_config.CloudflareTarget {
+        account_id: "acct",
+        allowed_actor_emails: ["alice@example.com"],
+        allowed_actor_ips: ["203.0.113.10"],
+        cloudflare_egress_ips: ["2a06:98c0::/29"],
+        allowed_login_countries: ["GB"],
+        revoke_token_ids: [],
+        workers_dev_allowed: [],
+        ignore_client_ips: ["203.0.113.10"],
+        per_ip_request_threshold: 3000,
+        app_hosts: [],
+        access_hosts: ["seo.example.com", "locked.example.com"],
+        app_host_per_ip_threshold: 500,
+        app_host_auth_failure_threshold: 30,
+    }
+    let ev = evaluate_cloudflare(cfg, d, 1760868000000)
+    let has_ssl = false
+    let has_tunnel = false
+    let has_country = false
+    let has_svc = false
+    let has_locked = false
+    let has_seo_required = false
+    for f in ev.findings {
+        if f.fingerprint == "cloudflare:ssl:example.com" && f.severity == .High { has_ssl = true }
+        if f.fingerprint == "cloudflare:tunnel-unprotected:open.example.com" && f.severity == .High { has_tunnel = true }
+        if f.fingerprint == "cloudflare:access-country:alice@example.com:RU" && f.severity == .High { has_country = true }
+        if f.fingerprint.contains("svc123.access") { has_svc = true }
+        if f.fingerprint == "cloudflare:access-required:locked.example.com" && f.severity == .High { has_locked = true }
+        if f.fingerprint == "cloudflare:access-required:seo.example.com" { has_seo_required = true }
+    }
+    assert has_ssl
+    assert has_tunnel
+    assert has_country
+    assert !has_svc
+    assert has_locked
+    assert !has_seo_required
+}
+
+test "network rules detect unknown device and disabled SSID" {
+    let cfg = sec_config.NetworkTarget {
+        subnet: "192.0.2.0/24",
+        upstream: sec_config.NetworkUpstreamConfig { name: "ISP Hub", ip: "198.51.100.1", mac: "02:00:00:00:00:01", note: .None, disabled_ssids: ["ISP-DEFAULT"] },
+        router: sec_config.NetworkRouterConfig { name: "Router", ip: "192.0.2.1", mac: "02:00:00:00:00:02", wan_ip: "198.51.100.2", wan_mac: .None, ssid: .Some("Home-WiFi"), http_status_url: .None },
+        hub_clients: [],
+        known_devices: [
+            sec_config.NetworkDeviceConfig { mac: "02:00:00:00:00:10", name: "Box", group: "wired", ip: .Some("192.0.2.10"), note: .None },
+        ],
+        our_ssids: ["Home-WiFi"],
+        our_bssids: ["02:00:00:00:00:02"],
+        neighbour_ssids: ["ISP-"],
+        unknown_severity: .Medium,
+    }
+    let now = "2026-12-21T22:00:00Z"
+    let scan = NetworkScanData {
+        collected_at: now.clone(),
+        scanner: "hub",
+        self_ip: .Some("192.0.2.10"),
+        self_mac: .Some("02:00:00:00:00:10"),
+        hosts: [
+            ScannedHost { ip: "192.0.2.1", mac: "02:00:00:00:00:02" },
+            ScannedHost { ip: "192.0.2.10", mac: "02:00:00:00:00:10" },
+            ScannedHost { ip: "192.0.2.99", mac: "02:00:00:00:00:99" },
+        ],
+        radios: [
+            ScannedRadio { bssid: "02:00:00:00:00:02", ssid: "Home-WiFi", signal_dbm: -45, freq_mhz: 2412, security: "WPA2/3", source: "hub", seen_at: now.clone() },
+        ],
+        upstream_online: true,
+        router_probe: RouterProbe { online: true, wan_online: .Some(true), wan_ip: .Some("198.51.100.2"), software_version: .None, uptime_sec: .None },
+        hub_client_probes: [],
+        error: .None,
+    }
+    let extra: Vec<ScannedRadio> = [
+        ScannedRadio { bssid: "02:00:00:00:00:09", ssid: "ISP-DEFAULT", signal_dbm: -55, freq_mhz: 2437, security: "WPA2/3", source: "laptop", seen_at: now.clone() },
+    ]
+    let ev = evaluate_network(cfg, scan, extra, .None, now)
+    let has_unk = false
+    let has_dis = false
+    for f in ev.findings {
+        if f.fingerprint == "network:unknown-device:02:00:00:00:00:99" { has_unk = true }
+        if f.fingerprint == "network:disabled-ssid:ISP-DEFAULT" { has_dis = true }
+    }
+    assert has_unk
+    assert has_dis
+    assert ev.snapshot.summary.unknown == 1
+    assert ev.snapshot.summary.radio_count == 2
+}
+
+test "bitcoin rules parse sync and transactions" {
+    let cfg = sec_config.BitcoinTarget { host: "hub", wallet: "watch-wallet" }
+    let raw = "wallet=watch-wallet\nloaded=true\nibd=true\nblocks=800000\nheaders=900000\nprogress=0.8888\ntx txid=abc123 category=receive amount=0.125 confirmations=3 address=bc1qtest time=1700000000\n"
+    let snap = parse_bitcoin(.Some(raw))
+    assert snap.is_some()
+    let findings = evaluate_bitcoin(cfg, snap, true)
+    assert findings.len() == 2u64
+    assert findings[0u64].fingerprint == "bitcoin:syncing"
+    assert findings[1u64].fingerprint == "bitcoin:tx:abc123"
+    assert findings[1u64].title == "Bitcoin received 0.12500000 BTC"
+}
+
+test "audit parser strips fences, caps severity at high, deduplicates slugs" {
+    let raw = "```json\n{\"summary\":\"All good.\",\"findings\":[{\"subject\":\"hub\",\"slug\":\"Broad SSH Rule!!\",\"severity\":\"critical\",\"title\":\"SSH allows /24\",\"detail\":\"Restrict it\",\"evidence\":[\"192.0.2.0/24\"]},{\"subject\":\"hub\",\"slug\":\"broad-ssh-rule\",\"severity\":\"low\",\"title\":\"Dup\",\"detail\":\"dup\"}]}\n```"
+    let parsed = parse_audit_output(raw, ["hub", "cloudflare"], 8u64)?
+    assert parsed.summary == "All good."
+    assert parsed.findings.len() == 1u64
+    assert parsed.findings[0u64].slug == "broad-ssh-rule"
+    assert parsed.findings[0u64].severity == .High
+}
+
+test "dismissals validate timestamp and match only open matching firstSeen" {
+    let items = parse_hide_items("{\"items\":[{\"fingerprint\":\"hub:test\",\"firstSeen\":\"2026-10-19T10:00:00.000Z\"}]}")
+    assert items.is_some()
+    let recs = Map.new<str, sec_model.FindingRecord>()
+    recs.insert("hub:test", sec_model.FindingRecord {
+        finding: sec_model.new_finding("hub:test", "hub", .Medium, .Posture, "t", "d"),
+        first_seen: "2026-10-19T10:00:00.000Z",
+        last_seen: "2026-10-19T10:00:00.000Z",
+        status: "open",
+        resolved_at: .None,
+        notified_at: .None,
+        notified_severity: .None,
+        muted: false,
+        resolved_notified: false,
+    })
+    let merged = merge_dismissals(recs, [], items ?? [])
+    assert merged.len() == 1u64
+    let merged_idx = dismissal_set(merged)
+    assert is_dismissed_in("hub:test", "2026-10-19T10:00:00.000Z", merged_idx)
+    assert !is_dismissed_in("hub:test", "2026-10-20T10:00:00.000Z", merged_idx)
+}
+
+test "baseline diff reports facets missing from either snapshot" {
+    let baseline = sec_model.Facts.new()
+    baseline.set("users", "alice", "1000")
+    baseline.set("listening", "tcp/22 loopback sshd", "listening")
+    let current = sec_model.Facts.new()
+    current.set("users", "alice", "1000")
+    current.set("sudoers", "root ALL", "present")
+    let diffs = diff_baseline("box", baseline, current, all_facets())
+    let saw_removed_listen = false
+    let saw_added_sudo = false
+    for d in diffs {
+        if d.fingerprint == "box:change:listening:tcp/22 loopback sshd" { saw_removed_listen = true }
+        if d.fingerprint == "box:change:sudoers:root ALL" { saw_added_sudo = true }
+    }
+    assert saw_removed_listen
+    assert saw_added_sudo
+}
+
+test "sshd parses x11forwarding into baseline facts and emits sshd:x11" {
+    let secs = Map.new<str, str>()
+    secs.insert("meta", "now=1760868000\nboot_time=1760700000\n")
+    secs.insert("sshd", "unit ssh.service active\nport 22\npasswordauthentication no\npermitrootlogin no\nx11forwarding yes\n")
+    let ev = evaluate_host(test_host(), [make_doc(secs)], .None, true, 1760868000)
+
+    let has_x11 = false
+    for f in ev.findings {
+        if f.fingerprint == "box:sshd:x11" && f.severity == .Info { has_x11 = true }
+    }
+    assert has_x11
+    let sshd_facts = ev.facts.facets.lookup("sshd") ?? Map.new()
+    assert sshd_facts.lookup("x11forwarding") is .Some("yes")
+}
+
+test "ufw_exposure ignores FWD rules, evaluates first-match DENY/REJECT IN, and applies default_incoming last" {
+    let ufw_fwd = parse_ufw("""
+Status: active
+Default: deny (incoming), allow (outgoing), allow (routed)
+To                         Action      From
+--                         ------      ----
+8080/tcp                   ALLOW FWD   Anywhere
+""")
+    assert ufw_exposure(ufw_fwd, "tcp", 8080u64) == "blocked"
+
+    let ufw_deny_first = parse_ufw("""
+Status: active
+Default: deny (incoming), allow (outgoing)
+To                         Action      From
+--                         ------      ----
+22/tcp                     DENY IN     Anywhere
+22/tcp                     ALLOW IN    Anywhere
+""")
+    assert ufw_exposure(ufw_deny_first, "tcp", 22u64) == "blocked"
+
+    let ufw_allow_then_deny = parse_ufw("""
+Status: active
+Default: allow (incoming), allow (outgoing)
+To                         Action      From
+--                         ------      ----
+22/tcp                     ALLOW IN    192.0.2.10
+22/tcp                     DENY IN     Anywhere
+22/tcp                     ALLOW IN    Anywhere
+8080/tcp                   REJECT IN   Anywhere
+""")
+    assert ufw_exposure(ufw_allow_then_deny, "tcp", 22u64) == "restricted"
+    assert ufw_exposure(ufw_allow_then_deny, "tcp", 8080u64) == "blocked"
+    assert ufw_exposure(ufw_allow_then_deny, "tcp", 9090u64) == "open"
+}
+
+test "cloudflare WAF severity escalates to High when truncated or exact total >= 5000" {
+    let cfg = sec_config.CloudflareTarget {
+        account_id: "acct",
+        allowed_actor_emails: [],
+        allowed_actor_ips: [],
+        cloudflare_egress_ips: [],
+        allowed_login_countries: ["GB"],
+        revoke_token_ids: [],
+        workers_dev_allowed: [],
+        ignore_client_ips: [],
+        per_ip_request_threshold: 3000,
+        app_hosts: [],
+        access_hosts: [],
+        app_host_per_ip_threshold: 500,
+        app_host_auth_failure_threshold: 30,
+    }
+    let sample_ev = CfFwEvent {
+        datetime: "2026-10-19T09:50:00Z",
+        client_ip: "203.0.113.9",
+        client_country: "US",
+        action: "block",
+        source: "waf",
+        client_request_path: "/login",
+    }
+
+    let d1 = CfData.empty("2026-10-19T09:45:00Z", "2026-10-19T10:00:00Z")
+    d1.firewall.insert("example.com", [sample_ev.clone()])
+    d1.firewall_truncated.insert("example.com", true)
+    let ev1 = evaluate_cloudflare(cfg, d1, 1760868000000)
+    assert ev1.findings.len() == 1u64
+    assert ev1.findings[0u64].fingerprint == "cloudflare:waf:example.com"
+    assert ev1.findings[0u64].severity == .High
+    assert ev1.findings[0u64].title.contains("+")
+
+    let d2 = CfData.empty("2026-10-19T09:45:00Z", "2026-10-19T10:00:00Z")
+    d2.firewall.insert("example.com", [sample_ev.clone()])
+    d2.firewall_truncated.insert("example.com", true)
+    d2.firewall_total.insert("example.com", 6200)
+    let ev2 = evaluate_cloudflare(cfg, d2, 1760868000000)
+    assert ev2.findings[0u64].severity == .High
+    assert ev2.findings[0u64].title.contains("6200 security event(s)")
+    assert !ev2.findings[0u64].title.contains("+")
+    assert ev2.findings[0u64].count == .Some(6200)
+
+    let d3 = CfData.empty("2026-10-19T09:45:00Z", "2026-10-19T10:00:00Z")
+    d3.firewall.insert("example.com", [sample_ev])
+    d3.firewall_truncated.insert("example.com", true)
+    d3.firewall_total.insert("example.com", 2500)
+    let ev3 = evaluate_cloudflare(cfg, d3, 1760868000000)
+    assert ev3.findings[0u64].severity == .Medium
+    assert ev3.findings[0u64].title.contains("2500 security event(s)")
+}
+
+test "baseline diff lowers expected local churn while keeping network listeners and system autostart medium" {
+    let baseline = sec_model.Facts.new()
+    let current = sec_model.Facts.new()
+    current.set("listening", "tcp/8008 loopback evotheme", "listening")
+    current.set("listening", "tcp/51413 network evotorrent", "listening")
+    current.set("autostart", "/home/seb/.config/systemd/user/evotheme.service", "sha256:aaa")
+    current.set("autostart", "/etc/systemd/system/custom.service", "sha256:bbb")
+    current.set("services", "enabled systemd-sysext.socket", "present")
+    current.set("shell-rc", "/home/seb/.bashrc", "sha256:ccc")
+
+    let diffs = diff_baseline("shed", baseline, current, all_facets())
+    let saw_loop = false
+    let saw_net = false
+    let saw_user_auto = false
+    let saw_sys_auto = false
+    let saw_stock_sock = false
+    let saw_rc = false
+    for d in diffs {
+        if d.fingerprint == "shed:change:listening:tcp/8008 loopback evotheme" {
+            assert d.severity == .Low && d.kind == .Posture
+            saw_loop = true
+        } else if d.fingerprint == "shed:change:listening:tcp/51413 network evotorrent" {
+            assert d.severity == .Medium && d.kind == .Attack
+            saw_net = true
+        } else if d.fingerprint == "shed:change:autostart:/home/seb/.config/systemd/user/evotheme.service" {
+            assert d.severity == .Low
+            saw_user_auto = true
+        } else if d.fingerprint == "shed:change:autostart:/etc/systemd/system/custom.service" {
+            assert d.severity == .Medium
+            saw_sys_auto = true
+        } else if d.fingerprint == "shed:change:services:enabled systemd-sysext.socket" {
+            assert d.severity == .Info
+            saw_stock_sock = true
+        } else if d.fingerprint == "shed:change:shell-rc:/home/seb/.bashrc" {
+            assert d.severity == .Low
+            saw_rc = true
+        }
+    }
+    assert saw_loop && saw_net && saw_user_auto && saw_sys_auto && saw_stock_sock && saw_rc
+}
+
+test "check_integrity collapses systemd wants symlinks and check_procs groups .build deleted binaries as low restart-needed" {
+    let secs = Map.new<str, str>()
+    secs.insert("meta", "now=1760868000\nboot_time=1760700000\n")
+    secs.insert("integrity", "file\tsha256:111\t/home/seb/.config/systemd/user/evotheme.service\nlink\t../evotheme.service\t/home/seb/.config/systemd/user/default.target.wants/evotheme.service\n")
+    secs.insert("procs", "1234\tseb\t/home/seb/Projects/evoshell/.build/evodash (deleted)\t/home/seb/Projects/evoshell/.build/evodash\n")
+    let ev = evaluate_host(test_host(), [make_doc(secs)], .None, true, 1760868000)
+
+    let auto_facts = ev.facts.facets.lookup("autostart") ?? Map.new()
+    assert auto_facts.lookup("/home/seb/.config/systemd/user/evotheme.service").is_some()
+    assert auto_facts.lookup("/home/seb/.config/systemd/user/default.target.wants/evotheme.service").is_none()
+
+    let saw_restart_low = false
+    let saw_deleted_attack = false
+    for f in ev.findings {
+        if f.fingerprint == "box:restart-needed" && f.severity == .Low { saw_restart_low = true }
+        if f.fingerprint.contains("proc-deleted:") { saw_deleted_attack = true }
+    }
+    assert saw_restart_low && !saw_deleted_attack
+}
+
+test "diff_baseline skips Cloudflare facets marked unavailable so transient API failures do not report deletions" {
+    let baseline = sec_model.Facts.new()
+    baseline.set("cf-tokens", "user tok-a id1", "active expires=never")
+    baseline.set("cf-dns", "A example.com 1.2.3.4", "proxied")
+    baseline.set("cf-zones", "example.com", "active plan=free")
+
+    let current = sec_model.Facts.new()
+    current.set("cf-zones", "example.com", "active plan=free")
+    current.set("_skip_facets", "cf-tokens", "1")
+    current.set("_skip_facets", "cf-dns", "1")
+
+    let diffs = diff_baseline(CF_TARGET, baseline, current, all_facets())
+    assert diffs.len() == 0u64
+}
+
+test "check_evosync flags OAuth expiry, active-session daemon down, and paused without false positives on logged-out users" {
+    let secs = Map.new<str, str>()
+    secs.insert("meta", "now=1760868000\nboot_time=1760700000\n")
+    let rows: Vec<str> = [
+        "seb\tIdle\t0\t1\t1\t0\t12\t",
+        "elena\tError\t0\t0\t0\t1\t400\tzidarelena-gmail-com: oauth refresh 400: invalid_grant",
+        "bob\tIdle\t0\t0\t1\t0\t30\t",
+        "carol\tIdle\t0\t0\t0\t0\t900\t",
+        "dave\tPaused\t1\t1\t1\t0\t10\t",
+    ]
+    secs.insert("evosync", std.text.join(rows, "\n"))
+    let ev = evaluate_host(test_host(), [make_doc(secs)], .None, true, 1760868000)
+    let saw_elena_oauth = false
+    let saw_elena_down = false
+    let saw_bob_down = false
+    let saw_carol = false
+    let saw_dave_paused = false
+    for f in ev.findings {
+        if f.fingerprint == "box:evosync:error:elena" && f.severity == .Medium && f.title.contains("OAuth expired") {
+            saw_elena_oauth = true
+        }
+        if f.fingerprint == "box:evosync:daemon-down:elena" { saw_elena_down = true }
+        if f.fingerprint == "box:evosync:daemon-down:bob" && f.severity == .Medium { saw_bob_down = true }
+        if f.fingerprint.contains(":carol") { saw_carol = true }
+        if f.fingerprint == "box:evosync:paused:dave" && f.severity == .Low { saw_dave_paused = true }
+    }
+    assert saw_elena_oauth && !saw_elena_down && saw_bob_down && !saw_carol && saw_dave_paused
+}

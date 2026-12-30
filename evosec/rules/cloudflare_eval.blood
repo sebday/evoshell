@@ -1,0 +1,510 @@
+namespace sec_rules
+
+
+pub fn evaluate_cloudflare(target: sec_config.CloudflareTarget, d: CfData, now_ms: i64) -> CfEvaluation {
+    let cfg = target
+    let findings: Vec<sec_model.Finding> = []
+    let facts = sec_model.Facts.new()
+
+    for u in d.unavailable {
+        push_cf(mut findings, .Info, .Posture, "unavailable:${u.section}", "Can't check ${u.section}", "The API token is probably missing a read permission for this. ${u.error}", [], .None)
+        if u.section.starts_with("zone settings (") {
+            facts.set("_skip_facets", "cf-zone-settings", "1")
+        } else if u.section.starts_with("DNS (") {
+            facts.set("_skip_facets", "cf-dns", "1")
+        } else if u.section.starts_with("Worker routes (") {
+            facts.set("_skip_facets", "cf-routes", "1")
+        }
+    }
+    if d.workers.is_none() {
+        facts.set("_skip_facets", "cf-workers", "1")
+        facts.set("_skip_facets", "cf-worker-secrets", "1")
+    }
+    if d.domains.is_none() { facts.set("_skip_facets", "cf-worker-domains", "1") }
+    if d.apps.is_none() { facts.set("_skip_facets", "cf-access", "1") }
+    if d.tunnels.is_none() {
+        facts.set("_skip_facets", "cf-tunnels", "1")
+        facts.set("_skip_facets", "cf-tunnel-ingress", "1")
+    }
+    if d.members.is_none() { facts.set("_skip_facets", "cf-members", "1") }
+    if d.tokens.is_none() { facts.set("_skip_facets", "cf-tokens", "1") }
+
+    // Zones, settings, DNS, routes
+    for z in d.zones {
+        let plan_str = z.plan ?? "?"
+        facts.set("cf-zones", z.name, "${z.status} plan=${plan_str}")
+        if d.settings.get_view(z.name) is .Some(sm) {
+            let sks = sm.keys_view()
+            for i in 0u64..sks.len() {
+                let k = sks[i]
+                if sm.lookup(k) is .Some(v) {
+                    facts.set("cf-zone-settings", "${z.name} ${k}", v)
+                }
+            }
+            if sm.get_view("ssl") is .Some(ssl) {
+                if ssl == "off" || ssl == "flexible" {
+                    push_cf(mut findings, .High, .Posture, "ssl:${z.name}", "${z.name} SSL mode is \"${ssl}\"", "Traffic between Cloudflare and the origin is unencrypted. Use Full (strict).", [], .None)
+                } else if ssl == "full" {
+                    push_cf(mut findings, .Medium, .Posture, "ssl:${z.name}", "${z.name} SSL mode is \"full\" (not strict)", "Cloudflare doesn't validate the origin certificate. Use Full (strict).", [], .None)
+                }
+            }
+            if sm.get_view("always_use_https") is .Some(h) {
+                if h == "off" {
+                    push_cf(mut findings, .Medium, .Posture, "https:${z.name}", "${z.name} doesn't force HTTPS", "Turn on Always Use HTTPS.", [], .None)
+                }
+            }
+            if sm.get_view("min_tls_version") is .Some(tls) {
+                if parse_f64_opt(tls) is .Some(v) {
+                    if v < 1.2 {
+                        push_cf(mut findings, .Low, .Posture, "tls:${z.name}", "${z.name} accepts TLS ${tls}", "Set the minimum TLS version to 1.2.", [], .None)
+                    }
+                }
+            }
+        }
+        if d.dns.lookup(z.name) is .Some(recs) {
+            for r in recs {
+                facts.set("cf-dns", "${r.rtype} ${r.name} ${r.content}", if r.proxied { "proxied" } else { "dns-only" })
+                if !r.proxied && (r.rtype == "A" || r.rtype == "AAAA") && sec_net.is_private(r.content) {
+                    push_cf(mut findings, .Low, .Posture, "dns-private:${r.name}", "${r.name} publishes a private IP (${r.content})", "Public DNS leaks your internal network layout. Remove it unless intended.", [], .None)
+                }
+            }
+        }
+        if d.routes.lookup(z.name) is .Some(rts) {
+            for r in rts {
+                facts.set("cf-routes", r.pattern, r.script ?? "(none)")
+            }
+        }
+    }
+
+    // Workers & custom domains
+    if d.workers is .Some(ws) {
+        for w in ws {
+            let wd_s = match w.workers_dev { .Some(true) => "true", .Some(false) => "false", .None => "?" }
+            let pv_s = match w.previews { .Some(true) => "true", .Some(false) => "false", .None => "?" }
+            facts.set("cf-workers", w.name, "workers.dev=${wd_s} previews=${pv_s}")
+            for s in w.secrets {
+                facts.set("cf-worker-secrets", "${w.name} ${s}", "set")
+            }
+            let wd_on = w.workers_dev ?? false
+            let pv_on = w.previews ?? false
+            if (wd_on || pv_on) && !vec_contains(cfg.workers_dev_allowed, w.name) {
+                let what = if wd_on && pv_on { "workers.dev URL and preview URLs" } else if wd_on { "workers.dev URL" } else { "preview URLs" }
+                push_cf(mut findings, .Low, .Posture, "workers-dev:${w.name}", "${w.name} has its ${what} enabled", "These bypass anything that only protects the custom domain (WAF rules, Access apps on the custom hostname). Disable them or add the Worker to workersDevAllowed.", [], .None)
+            }
+        }
+    }
+    if d.domains is .Some(dms) {
+        for dm in dms {
+            facts.set("cf-worker-domains", dm.hostname, dm.service)
+        }
+    }
+
+    // Access apps & tunnels
+    if d.apps is .Some(apps) {
+        for a in apps {
+            let p_desc: Vec<str> = []
+            for p in a.policies {
+                p_desc.push("${p.name}:${p.decision}")
+            }
+            let h16 = sec_model.sha256_hex_16(a.policies_json)
+            facts.set("cf-access", "${a.name} [${std.text.join(a.domains, "}, ")}]", "${a.app_type} policies=${std.text.join(p_desc, "},")} #${h16}")
+            for p in a.policies {
+                if p.decision == "bypass" {
+                    let health = is_health_bypass(a.domains)
+                    push_cf(
+                        mut findings,
+                        if health { .Info } else { .High },
+                        .Posture,
+                        "access-bypass:${a.name}:${p.name}",
+                        "Access app \"${a.name}\" has a bypass policy \"${p.name}\"",
+                        if health { "This bypass only publishes a health or Shopify OAuth path." } else { "Bypass skips authentication for whoever matches it." },
+                        a.domains,
+                        .None,
+                    )
+                } else if p.has_everyone && p.decision == "allow" {
+                    push_cf(
+                        mut findings,
+                        .High,
+                        .Posture,
+                        "access-everyone:${a.name}:${p.name}",
+                        "Access app \"${a.name}\" allows everyone (\"${p.name}\")",
+                        "Any email that can receive a one-time code gets in.",
+                        a.domains,
+                        .None,
+                    )
+                }
+            }
+        }
+        for host in cfg.access_hosts {
+            if host.is_empty() { continue }
+            if !covered_by_access(host, apps) {
+                push_cf(mut findings, .High, .Posture, "access-required:${host}", "${host} is listed in accessHosts but has no Cloudflare Access app", "This hostname is private. Add an Access application that covers it, or remove it from accessHosts if it should be public.", [host.clone()], .None)
+            }
+        }
+    }
+    if d.tunnels is .Some(tunnels) {
+        for t in tunnels {
+            facts.set("cf-tunnels", t.name, t.id)
+            if t.status != "healthy" && t.status != "inactive" {
+                push_cf(mut findings, .Medium, .Posture, "tunnel-status:${t.name}", "Tunnel ${t.name} is ${t.status}", "Its services may be unreachable, or the connector on the origin host has stopped.", [], .None)
+            }
+            for r in t.ingress {
+                let .Some(hn) = r.hostname else { continue }
+                if hn.is_empty() { continue }
+                let path_part = match r.path {
+                    .Some(p) if !p.is_empty() => "/${p}",
+                    _ => "",
+                }
+                facts.set("cf-tunnel-ingress", "${t.name} ${hn}${path_part}", r.service)
+                if d.apps is .Some(apps) {
+                    if !covered_by_access(hn, apps) {
+                        push_cf(mut findings, .High, .Posture, "tunnel-unprotected:${hn}", "${hn} is published through tunnel ${t.name} without Cloudflare Access", "Anyone on the internet can reach ${r.service} on the origin. Add an Access application for the whole hostname.", [], .None)
+                    }
+                }
+            }
+        }
+    }
+
+    // Account members & API tokens
+    if d.members is .Some(members) {
+        for m in members {
+            let tfa_s = if m.tfa { "true" } else { "false" }
+            facts.set("cf-members", m.email, "${m.status} 2fa=${tfa_s} roles=${std.text.join(m.roles, "}+")}")
+            if !m.tfa && m.status == "accepted" {
+                push_cf(mut findings, .High, .Posture, "member-2fa:${m.email}", "${m.email} has no two-factor authentication", "A stolen password gives full access to the account.", [], .None)
+            }
+            if !vec_contains(cfg.allowed_actor_emails, m.email) {
+                push_cf(mut findings, .Medium, .Posture, "member-unknown:${m.email}", "${m.email} is an account member but not in allowedActorEmails", "Roles: ${std.text.join(m.roles, "}, ")}. Their changes will be flagged as unknown.", [], .None)
+            }
+        }
+    }
+    if d.tokens is .Some(tokens) {
+        for t in tokens {
+            let exp_s = t.expires_on ?? "never"
+            facts.set("cf-tokens", "${t.scope} ${t.name} ${t.id}", "${t.status} expires=${exp_s}")
+            if t.status != "active" { continue }
+            if vec_contains(cfg.revoke_token_ids, t.id) {
+                push_cf(mut findings, .High, .Posture, "token-revoke:${t.id}", "API token \"${t.name}\" should have been revoked", "Its credentials sat on disk somewhere they shouldn't. Roll or delete it in My Profile > API Tokens.", ["id ${t.id}"], .None)
+            }
+            if t.expires_on.is_none() {
+                let used_ms = match t.last_used_on {
+                    .Some(s) => sec_model.parse_iso_ms(s) ?? (match t.issued_on { .Some(is2) => sec_model.parse_iso_ms(is2) ?? now_ms, .None => now_ms }),
+                    .None => match t.issued_on { .Some(is2) => sec_model.parse_iso_ms(is2) ?? now_ms, .None => now_ms },
+                }
+                let age_ms = now_ms - used_ms
+                if age_ms > 180 * 86400 * 1000 {
+                    let days = (age_ms + 43200 * 1000) / (86400 * 1000)
+                    push_cf(mut findings, .Low, .Posture, "token-stale:${t.id}", "API token \"${t.name}\" hasn't been used in ${days} days and never expires", "Delete tokens you no longer use.", [], .None)
+                }
+            }
+        }
+    }
+
+    // Audit log
+    if d.audit is .Some(entries) {
+        let by_actor = Map.new<str, Vec<str>>()
+        let by_ip = Map.new<str, Vec<str>>()
+        let via_cf: Vec<str> = []
+        let mine: i64 = 0
+        for e in entries {
+            let when16 = sec_model.clip_str(e.when, 16u64)
+            let res_tag = if e.action_result { "" } else { " (failed)" }
+            let info_part = match e.action_info {
+                .Some(s) => s.clone(),
+                .None => match e.resource_id { .Some(r) => r.clone(), .None => "" },
+            }
+            let what = sec_model.clip_str("${when16} ${e.action_type}${res_tag}: ${info_part}", 160u64)
+            let email = match e.actor_email { .Some(s) => s.clone(), .None => "" }
+            let ip = match e.actor_ip { .Some(s) => s.clone(), .None => "" }
+            let known = !email.is_empty() && vec_contains(cfg.allowed_actor_emails, email)
+            let actor_label = if !email.is_empty() { email.clone() } else { e.actor_type.clone() }
+            if e.actor_type == "user" && !email.is_empty() && !known {
+                let list = by_actor.remove(email) ?? []
+                list.push("${what} from ${ip}")
+                by_actor.insert(email, move list)
+            } else if !ip.is_empty() && sec_net.ip_matches(ip, cfg.cloudflare_egress_ips) {
+                via_cf.push("${what} by ${actor_label} from ${ip}")
+            } else if known || ip.is_empty() || sec_net.ip_matches(ip, cfg.allowed_actor_ips) {
+                mine += 1
+            } else {
+                let list = by_ip.remove(ip) ?? []
+                list.push("${what} by ${actor_label}")
+                by_ip.insert(ip, move list)
+            }
+        }
+        let aks = by_actor.keys_view()
+        for i in 0u64..aks.len() {
+            let email = aks[i]
+            if by_actor.get_view(email) is .Some(ev) {
+                let cap = if ev.len() < 15u64 { ev.len() } else { 15u64 }
+                push_cf(mut findings, .Critical, .Attack, "audit-actor:${email}", "${ev.len()} Cloudflare change(s)/login(s) by ${email}", "This account isn't in allowedActorEmails. If you don't know it, remove the member and rotate tokens.", ev.slice(0u64, cap), .Some(ev.len().to_i64()))
+            }
+        }
+        let iks = by_ip.keys_view()
+        for i in 0u64..iks.len() {
+            let ip = iks[i]
+            if by_ip.get_view(ip) is .Some(ev) {
+                let cap = if ev.len() < 15u64 { ev.len() } else { 15u64 }
+                push_cf(mut findings, .Medium, .Attack, "audit-ip:${ip}", "${ev.len()} Cloudflare change(s)/login(s) from unfamiliar IP ${ip}", "This actor has no allowlisted account email. If it is a token you use, add its source to allowedActorIps. Otherwise someone else is using a Cloudflare credential.", ev.slice(0u64, cap), .Some(ev.len().to_i64()))
+            }
+        }
+        if !via_cf.is_empty() {
+            let cap = if via_cf.len() < 15u64 { via_cf.len() } else { 15u64 }
+            push_cf(mut findings, .Low, .Attack, "audit-cfnet", "${via_cf.len()} Cloudflare change(s) made from Cloudflare's network", "These came through the Cloudflare MCP or a Worker using one of your tokens. Expected when an agent changes Cloudflare for you; if you didn't, find the token and revoke it.", via_cf.slice(0u64, cap), .Some(via_cf.len().to_i64()))
+        }
+        if mine > 0 {
+            push_cf(mut findings, .Info, .Attack, "audit-own", "${mine} Cloudflare change(s) by you", "For the timeline only.", [], .Some(mine))
+        }
+    }
+
+    // Access logins
+    if d.logins is .Some(logs) {
+        let denied = Map.new<str, Vec<str>>()
+        for l in logs {
+            let em = l.user_email ?? ""
+            let ctry = l.country ?? ""
+            if !l.allowed {
+                let list = denied.remove(l.ip_address) ?? []
+                list.push("${sec_model.clip_str(l.created_at, 16u64)} ${l.app_domain} ${em} ${ctry}")
+                denied.insert(l.ip_address.clone(), move list)
+            } else if !ctry.is_empty() && !vec_contains(cfg.allowed_login_countries, sec_model.to_upper_ascii(ctry)) && !em.ends_with(".access") {
+                push_cf(mut findings, .High, .Attack, "access-country:${em}:${ctry}", "Access login by ${em} from ${ctry}", "Allowed into ${l.app_domain} from ${l.ip_address}. If that wasn't you or someone you've granted access, revoke their sessions.", ["${l.created_at} ${l.app_domain}"], .Some(1))
+            }
+        }
+        let dks = denied.keys_view()
+        for i in 0u64..dks.len() {
+            let ip = dks[i]
+            if denied.get_view(ip) is .Some(ev) {
+                let sev: sec_model.Severity = if ev.len() >= 10u64 { .Medium } else { .Low }
+                let cap = if ev.len() < 10u64 { ev.len() } else { 10u64 }
+                push_cf(mut findings, sev, .Attack, "access-denied:${ip}", "${ev.len()} denied Access login(s) from ${ip}", "Someone tried to get into a protected app and was refused.", ev.slice(0u64, cap), .Some(ev.len().to_i64()))
+            }
+        }
+    }
+
+    // WAF / firewall events
+    let fw_zones = d.firewall.keys_view()
+    for zi in 0u64..fw_zones.len() {
+        let zone = fw_zones[zi]
+        let .Some(events) = d.firewall.lookup(zone) else { continue }
+        if events.is_empty() { continue }
+        let ip_counts = Map.new<str, i64>()
+        let ip_country = Map.new<str, str>()
+        let ip_paths = Map.new<str, Vec<str>>()
+        let ip_actions = Map.new<str, Vec<str>>()
+        let unblocked: i64 = 0
+        for e in events {
+            let prev_n = ip_counts.lookup(e.client_ip) ?? 0
+            ip_counts.insert(e.client_ip.clone(), prev_n + 1)
+            if !ip_country.contains(e.client_ip) {
+                ip_country.insert(e.client_ip.clone(), e.client_country.clone())
+            }
+            let ps = ip_paths.remove(e.client_ip) ?? []
+            if ps.len() < 4u64 && !vec_contains(ps, e.client_request_path) {
+                ps.push(e.client_request_path.clone())
+            }
+            ip_paths.insert(e.client_ip.clone(), move ps)
+            let acts = ip_actions.remove(e.client_ip) ?? []
+            if !vec_contains(acts, e.action) {
+                acts.push(e.action.clone())
+            }
+            ip_actions.insert(e.client_ip.clone(), move acts)
+            if e.action == "log" || e.action == "allow" || e.action == "skip" {
+                unblocked += 1
+            }
+        }
+        let ips: Vec<str> = []
+        let iks = ip_counts.keys_view()
+        for i in 0u64..iks.len() { ips.push(iks[i].clone()) }
+        ips.sort_by { a, b =>
+            let ca = ip_counts.lookup(a) ?? 0
+            let cb = ip_counts.lookup(b) ?? 0
+            if cb < ca { .Less } else if cb > ca { .Greater } else { sec_model.str_cmp(a, b) }
+        }
+        let sampled = events.len().to_i64()
+        let trunc = d.firewall_truncated.lookup(zone) ?? false
+        let exact_total = d.firewall_total.lookup(zone)
+        let total = match exact_total {
+            .Some(n) if n > sampled => n,
+            _ => sampled,
+        }
+        let top_n = if !ips.is_empty() { ip_counts.lookup(ips[0u64]) ?? 0 } else { 0 }
+        let sev: sec_model.Severity = if total >= 5000 || (trunc && exact_total.is_none()) { .High } else if total >= 500 || top_n >= 200 { .Medium } else { .Low }
+        let plus = if trunc && exact_total.is_none() { "+" } else { "" }
+        let unb_note = if unblocked > 0 { " (${unblocked} were only logged, not blocked)" } else { "" }
+        let ev_lines: Vec<str> = []
+        let lim = if ips.len() < 8u64 { ips.len() } else { 8u64 }
+        for i in 0u64..lim {
+            let ip = ips[i]
+            let n = ip_counts.lookup(ip) ?? 0
+            let cc = ip_country.lookup(ip) ?? ""
+            let acts = ip_actions.lookup(ip) ?? []
+            let ps = ip_paths.lookup(ip) ?? []
+            ev_lines.push("${ip} (${cc}) ${n}× [${std.text.join(acts, "}/")}] ${std.text.join(ps, "} ")}")
+        }
+        push_cf(
+            mut findings,
+            sev,
+            .Attack,
+            "waf:${zone}",
+            "${total}${plus} security event(s) on ${zone} from ${ips.len()} IP(s)",
+            "Cloudflare's firewall acted on these requests${unb_note}. Mostly automated scanners; it matters when one IP is persistent or the volume spikes.",
+            ev_lines,
+            .Some(total),
+        )
+    }
+
+    // Top clients rate limit
+    let win_min = minutes_in_window(d)
+    let tc_zones = d.top_clients.keys_view()
+    for zi in 0u64..tc_zones.len() {
+        let zone = tc_zones[zi]
+        let .Some(clients) = d.top_clients.lookup(zone) else { continue }
+        for c in clients {
+            if c.count < cfg.per_ip_request_threshold || sec_net.ip_matches(c.ip, cfg.ignore_client_ips) { continue }
+            push_cf(mut findings, .Medium, .Attack, "rate:${zone}:${c.ip}", "${c.ip} made ${c.count} requests to ${zone} in ${win_min} min", "Unusually heavy traffic from one client: scraping, a load test or the start of a DoS. Consider a rate-limiting rule.", [], .Some(c.count))
+        }
+    }
+
+    // Hourly spikes & 5xx errors
+    if d.new_hour is .Some(nh) {
+        let h_zones = d.hourly.keys_view()
+        for zi in 0u64..h_zones.len() {
+            let zone = h_zones[zi]
+            let .Some(hours) = d.hourly.lookup(zone) else { continue }
+            let last_opt: Option<CfHourBucket> = .None
+            let prior_sum: i64 = 0
+            let prior_cnt: i64 = 0
+            for h in hours {
+                if h.hour == nh {
+                    last_opt = .Some(h.clone())
+                } else {
+                    prior_sum += h.requests
+                    prior_cnt += 1
+                }
+            }
+            let .Some(last) = last_opt else { continue }
+            if prior_cnt < 12 { continue }
+            let mean = prior_sum.to_f64() / prior_cnt.to_f64()
+            let thresh = if 10.0 * mean > mean + 2000.0 { 10.0 * mean } else { mean + 2000.0 }
+            if last.requests.to_f64() > thresh {
+                let hhmm: view str = if nh.len() >= 16 {
+                    let start = nh.floor_char_boundary(11u64)
+                    let end = nh.floor_char_boundary(16u64)
+                    nh[start..end]
+                } else {
+                    nh
+                }
+                let mean_r = (mean + 0.5).to_i64()
+                push_cf(mut findings, .Medium, .Attack, "spike:${zone}", "Traffic spike on ${zone}: ${last.requests} requests in the hour from ${hhmm} UTC", "The previous ${prior_cnt}h averaged ${mean_r} per hour.", [], .Some(last.requests))
+            }
+            if last.requests >= 200 && last.s5xx.to_f64() / last.requests.to_f64() > 0.25 {
+                let pct = ((100.0 * last.s5xx.to_f64() / last.requests.to_f64()) + 0.5).to_i64()
+                push_cf(mut findings, .Medium, .Attack, "errors:${zone}", "${pct}% of requests to ${zone} failed with 5xx in the last hour", "The origin or Worker is erroring, which can be caused by an attack or an outage.", [], .Some(last.s5xx))
+            }
+        }
+    }
+
+    // Per-app-host traffic
+    if !cfg.app_hosts.is_empty() {
+        if d.app_traffic is .Some(tr) {
+            let by_host = Map.new<str, Vec<str>>()
+            for ah in cfg.app_hosts {
+                by_host.insert(ah.hostname.clone(), ah.paths.clone())
+            }
+            for row in tr.by_ip {
+                if !by_host.contains(row.host) || row.count < cfg.app_host_per_ip_threshold || sec_net.ip_matches(row.ip, cfg.ignore_client_ips) {
+                    continue
+                }
+                push_cf(mut findings, .Medium, .Attack, "app-rate:${row.host}:${row.ip}", "${row.ip} made ${row.count} requests to ${row.host} in ${win_min} min", "Unusually heavy traffic to one app. This is the inbound version of the Dev Dashboard client-IP check.", [], .Some(row.count))
+            }
+            let denied = Map.new<str, i64>()
+            for row in tr.by_status {
+                if row.status != 401 && row.status != 403 { continue }
+                let cur = denied.lookup(row.host) ?? 0
+                denied.insert(row.host.clone(), cur + row.count)
+            }
+            let dks = denied.keys_view()
+            for i in 0u64..dks.len() {
+                let host = dks[i]
+                let cnt = denied.lookup(host) ?? 0
+                if !by_host.contains(host) || cnt < cfg.app_host_auth_failure_threshold { continue }
+                push_cf(mut findings, .Medium, .Attack, "app-auth:${host}", "${cnt} rejected requests (401/403) on ${host} in ${win_min} min", "Requests are arriving without a valid session or webhook signature.", [], .Some(cnt))
+            }
+            let probe_totals = Map.new<str, i64>()
+            let probe_paths = Map.new<str, Vec<CfAppPathRow>>()
+            for row in tr.by_path {
+                let .Some(prefixes) = by_host.lookup(row.host) else { continue }
+                if path_allowed(row.path, prefixes) { continue }
+                if row.count >= 50 {
+                    push_cf(mut findings, .Medium, .Attack, "app-path:${row.host}:${row.path}", "${row.count} request(s) to unexpected path ${row.path} on ${row.host}", "This path is not part of the app. Scanners look for endpoints that are not here.", [], .Some(row.count))
+                    continue
+                }
+                let prev_t = probe_totals.lookup(row.host) ?? 0
+                probe_totals.insert(row.host.clone(), prev_t + row.count)
+                let list = probe_paths.remove(row.host) ?? []
+                list.push(row.clone())
+                probe_paths.insert(row.host.clone(), move list)
+            }
+            let pks = probe_totals.keys_view()
+            for i in 0u64..pks.len() {
+                let host = pks[i]
+                let tot = probe_totals.lookup(host) ?? 0
+                let rows = probe_paths.lookup(host) ?? []
+                rows.sort_by { a, b =>
+                    if b.count < a.count { .Less }
+                    else if b.count > a.count { .Greater }
+                    else { sec_model.str_cmp(a.path, b.path) }
+                }
+                let ev: Vec<str> = []
+                let lim = if rows.len() < 15u64 { rows.len() } else { 15u64 }
+                for j in 0u64..lim {
+                    ev.push("${rows[j].path} (${rows[j].count}×)")
+                }
+                push_cf(mut findings, .Low, .Attack, "app-probes:${host}", "${tot} probe request(s) across ${rows.len()} unexpected path(s) on ${host}", "Automated scanners probing paths not served by this app.", ev, .Some(tot))
+            }
+        }
+    }
+
+    CfEvaluation { findings, facts }
+}
+
+pub fn app_finding_host(fingerprint: str) -> Option<str> {
+    let parts = fingerprint.split(":")
+    if parts.len() < 3u64 { return .None }
+    if parts[0u64] != "cloudflare" || !parts[1u64].starts_with("app-") { return .None }
+    if parts[2u64].is_empty() { .None } else { .Some(parts[2u64].clone()) }
+}
+
+priv fn short_app_name(hostname: str) -> str {
+    if find_str(hostname, ".") is .Some(dot) {
+        if dot > 0u64 { return hostname[0u64..dot].clone() }
+    }
+    hostname.clone()
+}
+
+pub fn summarize_app_hosts(hostnames: Vec<str>, open: Vec<sec_model.FindingRecord>) -> AppHostSummary {
+    let hosts: Vec<AppHostStat> = []
+    let idx_by_host = Map.new<str, u64>()
+    for hn in hostnames {
+        idx_by_host.insert(hn.clone(), hosts.len())
+        hosts.push(AppHostStat {
+            name: short_app_name(hn),
+            hostname: hn.clone(),
+            open: 0,
+            worst: .Info,
+        })
+    }
+    let total: i64 = 0
+    let worst: sec_model.Severity = .Info
+    for r in open {
+        if r.finding.severity == .Info { continue }
+        let .Some(hn) = app_finding_host(r.finding.fingerprint) else { continue }
+        let .Some(idx) = idx_by_host.lookup(hn) else { continue }
+        hosts[idx].open += 1
+        hosts[idx].worst = sec_model.max_severity(hosts[idx].worst, r.finding.severity)
+        total += 1
+        worst = sec_model.max_severity(worst, r.finding.severity)
+    }
+    AppHostSummary { open: total, worst, hosts }
+}

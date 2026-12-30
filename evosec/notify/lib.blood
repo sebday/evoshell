@@ -1,0 +1,524 @@
+namespace sec_notify
+
+priv const TG_LIMIT: u64 = 3900u64
+
+pub struct Error {
+    pub message: str,
+}
+
+pub struct TargetOverview {
+    pub name: str,
+    pub failures: i64,
+    pub note: Option<str>,
+}
+
+pub struct DigestContext {
+    pub targets: Vec<TargetOverview>,
+    pub attacks_24h: i64,
+}
+
+pub fn esc_html(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+priv fn strip_tags(html: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(html.len())
+    let in_tag = false
+    for i in 0u64..html.len() {
+        let b = html.byte(i)
+        if b == 60u8 { in_tag = true; continue }
+        if b == 62u8 { in_tag = false; continue }
+        if !in_tag { out.push_byte(b) }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn is_entity_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 35u8
+}
+
+priv fn safe_html_cut(s: str, max_len: u64) -> u64 {
+    let cut = s.floor_char_boundary(max_len)
+    if cut == 0u64 || cut >= s.len() {
+        return cut
+    }
+    let in_tag = false
+    let tag_start: u64 = 0u64
+    for i in 0u64..cut {
+        let b = s.byte(i)
+        if b == 60u8 {
+            in_tag = true
+            tag_start = i
+        } else if b == 62u8 {
+            in_tag = false
+        }
+    }
+    if in_tag && tag_start > 0u64 {
+        cut = tag_start
+    }
+    let back: u64 = 0u64
+    let scan = cut
+    while scan > 0u64 && back < 16u64 {
+        let b = s.byte(scan - 1u64)
+        if b == 38u8 {
+            let amp = scan - 1u64
+            if amp > 0u64 {
+                cut = amp
+            }
+            break
+        }
+        if !is_entity_byte(b) {
+            break
+        }
+        scan -= 1u64
+        back += 1u64
+    }
+    cut
+}
+
+priv fn open_tags_in(s: str) -> Vec<(str, str)> {
+    let stack: Vec<(str, str)> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) != 60u8 {
+            i += 1u64
+            continue
+        }
+        let close_gt: Option<u64> = .None
+        let j = i + 1u64
+        while j < n {
+            if s.byte(j) == 62u8 {
+                close_gt = .Some(j)
+                break
+            }
+            j += 1u64
+        }
+        let .Some(gt) = close_gt else { break }
+        let inner = s[(i + 1u64)..gt].trim()
+        let full = s[i..(gt + 1u64)].clone()
+        if !inner.is_empty() && !inner.ends_with("/") {
+            if inner.starts_with("/") {
+                let cname = inner[1u64..inner.len()].trim()
+                let k = stack.len()
+                while k > 0u64 {
+                    k -= 1u64
+                    if stack[k].0 == cname {
+                        let next_stack: Vec<(str, str)> = []
+                        for m in 0u64..k {
+                            next_stack.push((stack[m].0.clone(), stack[m].1.clone()))
+                        }
+                        stack = move next_stack
+                        break
+                    }
+                }
+            } else {
+                let name_end = inner.len()
+                for t in 0u64..inner.len() {
+                    let tb = inner.byte(t)
+                    if tb == 32u8 || tb == 9u8 || tb == 10u8 || tb == 13u8 || tb == 47u8 {
+                        name_end = t
+                        break
+                    }
+                }
+                let tname = inner[0u64..name_end].clone()
+                if !tname.is_empty() {
+                    stack.push((tname, full))
+                }
+            }
+        }
+        i = gt + 1u64
+    }
+    stack
+}
+
+priv fn close_and_reopen(tags: Vec<(str, str)>) -> (str, str) {
+    let close_buf = std.bytes.Bytes.new()
+    let reopen_buf = std.bytes.Bytes.new()
+    let k = tags.len()
+    while k > 0u64 {
+        k -= 1u64
+        close_buf.push_str("</")
+        close_buf.push_str(tags[k].0)
+        close_buf.push_str(">")
+    }
+    for m in 0u64..tags.len() {
+        reopen_buf.push_str(tags[m].1)
+    }
+    (std.bytes.Bytes.into_str_lossy(move close_buf), std.bytes.Bytes.into_str_lossy(move reopen_buf))
+}
+
+priv fn split_long_line(line: str, limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let rem = line.clone()
+    while rem.len() > limit {
+        let cut = safe_html_cut(rem, limit)
+        if cut == 0u64 {
+            cut = rem.floor_char_boundary(limit)
+            if cut == 0u64 { break }
+        }
+        let prefix = rem[0u64..cut].clone()
+        let open = open_tags_in(prefix)
+        if !open.is_empty() {
+            let (close_s, reopen_s) = close_and_reopen(open)
+            let avail = if limit > close_s.len() { limit - close_s.len() } else { 0u64 }
+            let adj_cut = safe_html_cut(rem, avail)
+            if adj_cut > reopen_s.len() {
+                let adj_prefix = rem[0u64..adj_cut].clone()
+                let (adj_close, adj_reopen) = close_and_reopen(open_tags_in(adj_prefix))
+                if adj_prefix.len() + adj_close.len() <= limit && adj_cut > adj_reopen.len() {
+                    out.push("${adj_prefix}${adj_close}")
+                    rem = "${adj_reopen}${rem[adj_cut..rem.len()]}"
+                    continue
+                }
+            }
+        }
+        out.push(prefix)
+        rem = rem[cut..rem.len()].clone()
+    }
+    if !rem.is_empty() {
+        out.push(rem)
+    }
+    out
+}
+
+pub fn split_chunks(html: str) -> Vec<str> {
+    if html.len() <= TG_LIMIT {
+        return [html.clone()]
+    }
+    let out: Vec<str> = []
+    let cur = ""
+    for block in html.split("\n\n") {
+        if block.len() <= TG_LIMIT {
+            if !cur.is_empty() && cur.len() + block.len() + 2u64 > TG_LIMIT {
+                out.push(cur.clone())
+                cur = ""
+            }
+            if !cur.is_empty() {
+                cur = "${cur}\n\n${block}"
+            } else {
+                cur = block.clone()
+            }
+            continue
+        }
+        if !cur.is_empty() {
+            out.push(cur.clone())
+            cur = ""
+        }
+        for line in block.split("\n") {
+            if line.len() > TG_LIMIT {
+                if !cur.is_empty() {
+                    out.push(cur.clone())
+                    cur = ""
+                }
+                for piece in split_long_line(line, TG_LIMIT) {
+                    out.push(piece.clone())
+                }
+                continue
+            }
+            if !cur.is_empty() && cur.len() + line.len() + 1u64 > TG_LIMIT {
+                out.push(cur.clone())
+                cur = ""
+            }
+            if !cur.is_empty() {
+                cur = "${cur}\n${line}"
+            } else {
+                cur = line.clone()
+            }
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur)
+    }
+    out
+}
+
+priv fn sev_icon(s: sec_model.Severity) -> str {
+    match s {
+        .Critical => "🔴",
+        .High => "🟠",
+        .Medium => "🟡",
+        .Low => "🔵",
+        .Info => "⚪",
+    }
+}
+
+priv fn sev_short(s: sec_model.Severity) -> str {
+    match s {
+        .Critical => "CRIT",
+        .High => "HIGH",
+        .Medium => "MED",
+        .Low => "LOW",
+        .Info => "INFO",
+    }
+}
+
+priv fn sev_counts_summary(records: Vec<sec_model.FindingRecord>, sep: str) -> str {
+    let crit: i64 = 0
+    let high: i64 = 0
+    let med: i64 = 0
+    let low: i64 = 0
+    for r in records {
+        match r.finding.severity {
+            .Critical => crit += 1,
+            .High => high += 1,
+            .Medium => med += 1,
+            .Low => low += 1,
+            .Info => {},
+        }
+    }
+    let parts: Vec<str> = []
+    if crit > 0 { parts.push("${crit} critical") }
+    if high > 0 { parts.push("${high} high") }
+    if med > 0 { parts.push("${med} med") }
+    if low > 0 { parts.push("${low} low") }
+    std.text.join(parts, sep)
+}
+
+priv fn format_line(r: sec_model.FindingRecord) -> str {
+    let f = r.finding
+    let title = sec_model.clip_str(f.title, 120u64)
+    "${sev_icon(f.severity)} <b>${sev_short(f.severity)}</b> ${esc_html(f.target)} — ${esc_html(title)}"
+}
+
+pub fn format_alerts(alerts: Vec<sec_model.FindingRecord>, resolved: Vec<sec_model.FindingRecord>, report_url: Option<str>) -> Option<str> {
+    if alerts.is_empty() && resolved.is_empty() {
+        return .None
+    }
+    let parts: Vec<str> = []
+    if !alerts.is_empty() {
+        let plural = if alerts.len() > 1u64 { "s" } else { "" }
+        let header = "<b>evosec · ${alerts.len()} alert${plural}</b>"
+        let sum = sev_counts_summary(alerts, " · ")
+        if !sum.is_empty() && alerts.len() > 1u64 {
+            header = "${header}\n${sum}"
+        }
+        parts.push(header)
+
+        let sorted = alerts.clone()
+        sorted.sort_by { a, b =>
+            let ra = sec_model.severity_rank(a.finding.severity)
+            let rb = sec_model.severity_rank(b.finding.severity)
+            if rb < ra { .Less }
+            else if rb > ra { .Greater }
+            else {
+                match sec_model.str_cmp(a.finding.target, b.finding.target) {
+                    .Equal => sec_model.str_cmp(a.finding.title, b.finding.title),
+                    other => other,
+                }
+            }
+        }
+        let lim = if sorted.len() < 10u64 { sorted.len() } else { 10u64 }
+        let alines: Vec<str> = []
+        for i in 0u64..lim {
+            alines.push(format_line(sorted[i]))
+        }
+        if sorted.len() > 10u64 {
+            alines.push("…and ${sorted.len() - 10u64} more")
+        }
+        parts.push(std.text.join(alines, "\n"))
+    }
+    if !resolved.is_empty() {
+        let lim = if resolved.len() < 6u64 { resolved.len() } else { 6u64 }
+        let rlines: Vec<str> = []
+        for i in 0u64..lim {
+            let r = resolved[i]
+            let title = sec_model.clip_str(r.finding.title, 120u64)
+            rlines.push("✓ ${esc_html(r.finding.target)} — ${esc_html(title)}")
+        }
+        if resolved.len() > 6u64 {
+            rlines.push("…and ${resolved.len() - 6u64} more")
+        }
+        parts.push("<b>Resolved (${resolved.len()})</b>\n${std.text.join(rlines, "}\n")}")
+    }
+    if report_url is .Some(u) {
+        if !u.is_empty() {
+            parts.push("<a href=\"${esc_html(u)}\">Open report</a>")
+        }
+    }
+    .Some(std.text.join(parts, "\n\n"))
+}
+
+pub fn format_digest_overview(
+    records: Map<str, sec_model.FindingRecord>,
+    report_url: Option<str>,
+    dismissed: Vec<sec_model.Dismissal>,
+    ctx: Option<DigestContext>,
+) -> str {
+    let dismissed_idx = sec_rules.dismissal_set(dismissed)
+    let open: Vec<sec_model.FindingRecord> = []
+    let ks = records.keys_view()
+    for i in 0u64..ks.len() {
+        let .Some(r) = records.get_view(ks[i]) else { continue }
+        if r.status == "open"
+            && !r.muted
+            && sec_model.severity_rank(r.finding.severity) >= sec_model.severity_rank(.Medium)
+            && !sec_rules.is_dismissed_in(r.finding.fingerprint, r.first_seen, dismissed_idx)
+        {
+            open.push(r.to_owned())
+        }
+    }
+    open.sort_by { a, b =>
+        let ra = sec_model.severity_rank(a.finding.severity)
+        let rb = sec_model.severity_rank(b.finding.severity)
+        if rb < ra { .Less }
+        else if rb > ra { .Greater }
+        else {
+            match sec_model.str_cmp(a.finding.target, b.finding.target) {
+                .Equal => sec_model.str_cmp(a.finding.title, b.finding.title),
+                other => other,
+            }
+        }
+    }
+
+    let sev_sum = sev_counts_summary(open, " · ")
+    let status_line = if sev_sum.is_empty() { "✅ All clear" } else { "<b>${sev_sum}</b>" }
+    if ctx is .Some(c) {
+        if c.attacks_24h > 0 {
+            status_line = "${status_line} · ${c.attacks_24h} attacks/24h"
+        }
+    }
+    let parts: Vec<str> = ["<b>evosec daily overview</b>\n${status_line}"]
+
+    if ctx is .Some(c) {
+        if !c.targets.is_empty() {
+            let tlines: Vec<str> = []
+            for t in c.targets {
+                let topen: Vec<sec_model.FindingRecord> = []
+                let worst: sec_model.Severity = .Info
+                for r in open {
+                    if r.finding.target == t.name {
+                        topen.push(r.clone())
+                        worst = sec_model.max_severity(worst, r.finding.severity)
+                    }
+                }
+                let icon = if t.failures > 0 { "❌" }
+                    else if topen.is_empty() { "✓" }
+                    else { sev_icon(worst) }
+                let detail = if t.failures > 0 {
+                    "collector error (${t.failures}x)"
+                } else if !topen.is_empty() {
+                    sev_counts_summary(topen, ", ")
+                } else {
+                    "ok"
+                }
+                let line = "${icon} ${esc_html(t.name)} · ${detail}"
+                if t.note is .Some(n) {
+                    if !n.is_empty() {
+                        line = if detail == "ok" {
+                            "${icon} ${esc_html(t.name)} · ${esc_html(n)}"
+                        } else {
+                            "${line} · ${esc_html(n)}"
+                        }
+                    }
+                }
+                tlines.push(line)
+            }
+            parts.push("<b>Targets</b>\n${std.text.join(tlines, "}\n")}")
+        }
+    }
+
+    if !open.is_empty() {
+        let lim = if open.len() < 6u64 { open.len() } else { 6u64 }
+        let olines: Vec<str> = []
+        for i in 0u64..lim {
+            olines.push(format_line(open[i]))
+        }
+        if open.len() > 6u64 {
+            olines.push("…and ${open.len() - 6u64} more")
+        }
+        parts.push("<b>Open (${open.len()})</b>\n${std.text.join(olines, "}\n")}")
+    }
+
+    if report_url is .Some(u) {
+        if !u.is_empty() {
+            parts.push("<a href=\"${esc_html(u)}\">Open report</a>")
+        }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+pub fn send_telegram(env: sec_config.EnvStore, html: str) -> bool needs { http.Client, std.sys.Env, std.sys.Stdio } fails { Error } {
+    let token = env.get_trimmed("TELEGRAM_BOT_TOKEN")
+    let chat = env.get_trimmed("TELEGRAM_CHAT_ID")
+    if token.is_empty() || chat.is_empty() {
+        let _ = try {
+            std.sys.Stdio.write_out("[telegram not configured] would send:\n${strip_tags(html)}\n")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        return false
+    }
+    for chunk in split_chunks(html) {
+        let body = std.json.object()
+        body.push("chat_id", sec_model.jstr(chat))
+        body.push("text", sec_model.jstr(chunk))
+        body.push("parse_mode", sec_model.jstr("HTML"))
+        body.push("disable_web_page_preview", sec_model.jbool(true))
+        let req = try {
+            http.ClientRequest.post("https://api.telegram.org/bot${token}/sendMessage")
+                .with_header("content-type", "application/json")?
+                .with_json_body(std.json.Value.encode(body.finish()))
+                .with_timeout(http.ClientTimeout { connect_ms: 10_000u64, headers_ms: 20_000u64, total_ms: 20_000u64, idle_ms: 20_000u64 })
+        } catch {
+            err => fail Error { message: "telegram: invalid request" },
+        }
+        let resp = try {
+            http.Client.execute(req)?
+        } catch {
+            err => fail Error { message: "telegram: transport error" },
+        }
+        if !resp.is_ok() {
+            let txt = (try resp.text()).ok() ?? "(unreadable body)"
+            fail Error { message: "telegram: HTTP ${resp.status} ${txt}" }
+        }
+    }
+    true
+}
+
+pub fn telegram_chats(env: sec_config.EnvStore) -> Vec<str> needs { http.Client, std.sys.Env } fails { Error } {
+    let token = env.get_trimmed("TELEGRAM_BOT_TOKEN")
+    if token.is_empty() {
+        fail Error { message: "TELEGRAM_BOT_TOKEN not set" }
+    }
+    let req = http.ClientRequest.get("https://api.telegram.org/bot${token}/getUpdates")
+        .with_timeout(http.ClientTimeout { connect_ms: 10_000u64, headers_ms: 20_000u64, total_ms: 20_000u64, idle_ms: 20_000u64 })
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        err => fail Error { message: "telegram: transport error" },
+    }
+    let txt = resp.text() catch { err => fail Error { message: "telegram: unreadable response" } }
+    let body = try {
+        std.json.Value.parse(txt)?
+    } catch {
+        std.json.Bad { .. } => fail Error { message: "telegram: invalid JSON response" },
+    }
+    let chats = Map.new<i64, str>()
+    if body.get_view("result") is .Some(arr) {
+        if arr.is_array() {
+            for i in 0u64..arr.len() {
+                let .Some(u) = arr.at_view(i) else { continue }
+                if u.get_view("message") is .Some(msg) {
+                    if msg.get_view("chat") is .Some(c) {
+                        if sec_model.get_i64(c, "id") is .Some(id) {
+                            let ctype = sec_model.get_str_or(c, "type", "")
+                            let uname = sec_model.get_str(c, "username") ?? sec_model.get_str_or(c, "first_name", "")
+                            chats.insert(id, "${id}  ${ctype} ${uname}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let out: Vec<str> = []
+    let ks = chats.keys_view()
+    for i in 0u64..ks.len() {
+        if chats.get_view(ks[i]) is .Some(v) { out.push(v.to_owned()) }
+    }
+    out
+}

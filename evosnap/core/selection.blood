@@ -1,0 +1,162 @@
+namespace evosnap_core
+
+priv const DRAG_THRESHOLD_PX: i64 = 4
+priv const HUD_FLIP_Y_PX: i64 = 72
+
+@derive(Eq, Show)
+pub enum SnapOutcome {
+    Continue
+    Cancel
+    Capture { rect: Rect, label: str }
+}
+
+pub struct SelectionState {
+    pub mon_w: i64,
+    pub mon_h: i64,
+    pub windows: Vec<WindowRect>,
+    pub pointer_x: i64,
+    pub pointer_y: i64,
+    pub has_pointer: bool,
+    pub pressed: bool,
+    pub dragging: bool,
+    pub down_x: i64,
+    pub down_y: i64,
+    pub hovered_idx: Option<u64>,
+}
+
+pub fn SelectionState.new(mon_w: i64, mon_h: i64, move windows: Vec<WindowRect>) -> SelectionState {
+    SelectionState {
+        mon_w,
+        mon_h,
+        windows,
+        pointer_x: 0,
+        pointer_y: 0,
+        has_pointer: false,
+        pressed: false,
+        dragging: false,
+        down_x: 0,
+        down_y: 0,
+        hovered_idx: .None,
+    }
+}
+
+pub fn SelectionState.hud_at_bottom(s: SelectionState) -> bool {
+    match s.active_rect() {
+        .Some(r) => r.y < HUD_FLIP_Y_PX,
+        .None => s.has_pointer && s.pointer_y < HUD_FLIP_Y_PX,
+    }
+}
+
+/// Updates pointer position and returns `true` only when the rendered overlay visuals changed.
+pub fn SelectionState.on_move(mut s: SelectionState, x: i64, y: i64) -> bool {
+    let cx = std.num.clamp(x, 0, s.mon_w)
+    let cy = std.num.clamp(y, 0, s.mon_h)
+    let prev_px = s.pointer_x
+    let prev_py = s.pointer_y
+    let prev_dragging = s.dragging
+    let prev_hovered = s.hovered_idx
+    let prev_bottom = s.hud_at_bottom()
+    s.pointer_x = cx
+    s.pointer_y = cy
+    s.has_pointer = true
+    if s.pressed {
+        let dx = if cx >= s.down_x { cx - s.down_x } else { s.down_x - cx }
+        let dy = if cy >= s.down_y { cy - s.down_y } else { s.down_y - cy }
+        if dx >= DRAG_THRESHOLD_PX || dy >= DRAG_THRESHOLD_PX {
+            s.dragging = true
+        }
+    } else {
+        s.hovered_idx = window_index_at_point(s.windows, cx, cy)
+    }
+    if s.dragging {
+        return !prev_dragging || cx != prev_px || cy != prev_py
+    }
+    s.hovered_idx != prev_hovered || s.hud_at_bottom() != prev_bottom
+}
+
+/// Begins a press/drag gesture and returns `true` only when the rendered overlay visuals changed.
+pub fn SelectionState.on_down(mut s: SelectionState, x: i64, y: i64) -> bool {
+    let cx = std.num.clamp(x, 0, s.mon_w)
+    let cy = std.num.clamp(y, 0, s.mon_h)
+    let prev_dragging = s.dragging
+    let prev_hovered = s.hovered_idx
+    let prev_bottom = s.hud_at_bottom()
+    s.pointer_x = cx
+    s.pointer_y = cy
+    s.has_pointer = true
+    s.pressed = true
+    s.dragging = false
+    s.down_x = cx
+    s.down_y = cy
+    s.hovered_idx = window_index_at_point(s.windows, cx, cy)
+    prev_dragging || s.hovered_idx != prev_hovered || s.hud_at_bottom() != prev_bottom
+}
+
+pub fn SelectionState.on_up(mut s: SelectionState, x: i64, y: i64) -> SnapOutcome {
+    if !s.pressed {
+        return .Continue
+    }
+    let cx = std.num.clamp(x, 0, s.mon_w)
+    let cy = std.num.clamp(y, 0, s.mon_h)
+    s.pointer_x = cx
+    s.pointer_y = cy
+    let was_dragging = s.dragging
+    s.pressed = false
+    s.dragging = false
+    if was_dragging {
+        let r = Rect.from_points(s.down_x, s.down_y, cx, cy, s.mon_w, s.mon_h)
+        if r.w >= 2 && r.h >= 2 {
+            return .Capture { rect: r, label: "region" }
+        }
+        return .Continue
+    }
+    if s.hovered_idx is .Some(idx) && idx < s.windows.len() {
+        let w = s.windows[idx]
+        let lbl = if !w.class_name.is_empty() { w.class_name.clone() } else { "window" }
+        return .Capture { rect: w.rect, label: lbl }
+    }
+    s.on_full()
+}
+
+pub fn SelectionState.on_full(s: SelectionState) -> SnapOutcome {
+    .Capture {
+        rect: Rect { x: 0, y: 0, w: s.mon_w, h: s.mon_h },
+        label: "monitor",
+    }
+}
+
+pub fn SelectionState.on_confirm(s: SelectionState) -> SnapOutcome {
+    if s.hovered_idx is .Some(idx) && idx < s.windows.len() {
+        let w = s.windows[idx]
+        let lbl = if !w.class_name.is_empty() { w.class_name.clone() } else { "window" }
+        return .Capture { rect: w.rect, label: lbl }
+    }
+    s.on_full()
+}
+
+pub fn SelectionState.active_rect(s: SelectionState) -> Option<Rect> {
+    if s.dragging {
+        let r = Rect.from_points(s.down_x, s.down_y, s.pointer_x, s.pointer_y, s.mon_w, s.mon_h)
+        if r.w > 0 && r.h > 0 {
+            return .Some(r)
+        }
+        return .None
+    }
+    if s.hovered_idx is .Some(idx) && idx < s.windows.len() {
+        return .Some(s.windows[idx].rect)
+    }
+    .None
+}
+
+pub fn SelectionState.hud_label(s: SelectionState) -> str {
+    if s.dragging {
+        let r = Rect.from_points(s.down_x, s.down_y, s.pointer_x, s.pointer_y, s.mon_w, s.mon_h)
+        return "${r.w} × ${r.h} · region"
+    }
+    if s.hovered_idx is .Some(idx) && idx < s.windows.len() {
+        let w = s.windows[idx]
+        let who = if !w.class_name.is_empty() { w.class_name } else { "window" }
+        return "${w.rect.w} × ${w.rect.h} · ${who}"
+    }
+    "Click screen/window · Drag region · Esc cancel"
+}

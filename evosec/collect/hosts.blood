@@ -1,0 +1,201 @@
+namespace sec_collect
+
+pub struct HostCollection {
+    pub docs: Vec<sec_rules.CollectorDoc>,
+    pub error: Option<str>,
+    pub no_data: bool,
+    pub consumed: Vec<str>,
+}
+
+priv fn exit_ok(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+priv fn run_cmd(program: str, args: Vec<str>, limit: u64, timeout_ns: u64) -> (bool, str, str) needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    cmd.timeout_ns = timeout_ns
+    let out_opt: Option<std.sys.BytesOutput> = try {
+        .Some(std.sys.run_bytes(cmd, limit)?)
+    } catch {
+        std.sys.IoError { kind, .. } => return (false, "", kind.message()),
+    }
+    let .Some(out) = out_opt else { return (false, "", "command failed") }
+    let stdout = std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move out.stdout))
+    let stderr = std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move out.stderr))
+    if out.timed_out {
+        return (false, stdout, "collector timed out")
+    }
+    let ok = exit_ok(out.status)
+    if !ok && stderr.trim().is_empty() {
+        return (false, stdout, "command exited with non-zero status")
+    }
+    (ok, stdout, stderr)
+}
+
+priv fn last_stderr_lines(stderr: str, max_lines: u64) -> str {
+    let ls = sec_rules.non_empty_lines(stderr)
+    if ls.is_empty() { return "" }
+    let start = if ls.len() > max_lines { ls.len() - max_lines } else { 0u64 }
+    std.text.join(ls.slice(start, ls.len()), " ")
+}
+
+pub fn parse_collector_doc(text: str) -> Result<sec_rules.CollectorDoc, str> {
+    let v = try {
+        std.json.Value.parse(text)?
+    } catch {
+        e => return .Err("invalid collector JSON: ${e.format()}"),
+    }
+    if !v.is_object() {
+        return .Err("collector output is not a JSON object")
+    }
+    let err = sec_model.get_str(v, "error")
+    if err is .Some(em) {
+        if !em.is_empty() {
+            return .Ok(sec_rules.CollectorDoc {
+                version: sec_model.get_i64_or(v, "version", 1),
+                run_id: sec_model.get_str_or(v, "run_id", ""),
+                collected_at: sec_model.get_str_or(v, "collected_at", ""),
+                sections: Map.new(),
+                error: .Some(em),
+            })
+        }
+    }
+    let run_id = sec_model.get_str_or(v, "run_id", "")
+    let sections = sec_model.get_str_map(v, "sections")
+    if run_id.is_empty() || sections.len() == 0u64 {
+        return .Err("collector output has no sections")
+    }
+    .Ok(sec_rules.CollectorDoc {
+        version: sec_model.get_i64_or(v, "version", 1),
+        run_id,
+        collected_at: sec_model.get_str_or(v, "collected_at", ""),
+        sections,
+        error: .None,
+    })
+}
+
+pub fn collect_host(host: sec_config.HostTarget, settings: sec_config.Config) -> HostCollection needs { std.sys.Fs, std.sys.Process } {
+    let cfg = settings
+    if host.mode == "push" {
+        return read_inbox(host, cfg)
+    }
+    let prog = ""
+    let args: Vec<str> = []
+    if host.mode == "local" {
+        prog = "sudo"
+        args = ["-n", cfg.collector_path.clone()]
+    } else {
+        let .Some(ssh) = host.ssh else {
+            return HostCollection { docs: [], error: .Some("host ${host.name} has mode ssh but no ssh settings"), no_data: false, consumed: [] }
+        }
+        prog = "ssh"
+        args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=yes", "-o", "ServerAliveInterval=30"]
+        if ssh.identity_file is .Some(id) {
+            if !id.is_empty() {
+                args.push("-i")
+                args.push(id.clone())
+                args.push("-o")
+                args.push("IdentitiesOnly=yes")
+            }
+        }
+        if ssh.known_hosts_file is .Some(kh) {
+            if !kh.is_empty() {
+                args.push("-o")
+                args.push("UserKnownHostsFile=${kh}")
+            }
+        }
+        args.push(ssh.destination.clone())
+    }
+    let (ok, stdout, stderr) = run_cmd(prog, args, 64u64 * 1024u64 * 1024u64, 600_000_000_000u64)
+    if !ok {
+        let msg = last_stderr_lines(stderr, 3u64)
+        return HostCollection {
+            docs: [],
+            error: .Some(if msg.is_empty() { "collector command failed" } else { msg }),
+            no_data: false,
+            consumed: [],
+        }
+    }
+    match parse_collector_doc(stdout) {
+        .Err(e) => HostCollection { docs: [], error: .Some(e), no_data: false, consumed: [] },
+        .Ok(doc) => {
+            if doc.error is .Some(de) {
+                HostCollection { docs: [], error: .Some(de.clone()), no_data: false, consumed: [] }
+            } else {
+                HostCollection { docs: [move doc], error: .None, no_data: false, consumed: [] }
+            }
+        },
+    }
+}
+
+priv fn read_inbox(host: sec_config.HostTarget, cfg: sec_config.Config) -> HostCollection needs { std.sys.Fs } {
+    let dir = cfg.inbox_dir
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => return HostCollection {
+            docs: [],
+            error: .Some("can't read inbox ${dir}: ${kind.message()}"),
+            no_data: false,
+            consumed: [],
+        },
+    }
+    let prefix = "${host.name}."
+    let files: Vec<str> = []
+    for e in entries {
+        if e.name.starts_with(prefix) && e.name.ends_with(".json") {
+            files.push(e.name.clone())
+        }
+    }
+    if files.is_empty() {
+        return HostCollection { docs: [], error: .None, no_data: true, consumed: [] }
+    }
+    files.sort_by { a, b => sec_model.str_cmp(a, b) }
+    let docs: Vec<sec_rules.CollectorDoc> = []
+    let errors: Vec<str> = []
+    let consumed: Vec<str> = []
+    for f in files {
+        let full = std.path.join(dir, f)
+        consumed.push(full.clone())
+        let text_opt: Option<str> = try {
+            let raw = std.sys.Fs.read(full)?
+            .Some(std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move raw)))
+        } catch {
+            std.sys.IoError { kind, .. } => { errors.push("${f}: ${kind.message()}"); .None },
+        }
+        let .Some(text) = text_opt else { continue }
+        match parse_collector_doc(text) {
+            .Err(e) => errors.push("${f}: ${e}"),
+            .Ok(doc) => {
+                if doc.error is .Some(de) {
+                    errors.push(de.clone())
+                } else {
+                    docs.push(move doc)
+                }
+            },
+        }
+    }
+    docs.sort_by { a, b => sec_model.str_cmp(a.collected_at, b.collected_at) }
+    let err_out: Option<str> = if !docs.is_empty() {
+        .None
+    } else if !errors.is_empty() {
+        .Some(std.text.join(errors, "; "))
+    } else {
+        .Some("no valid snapshot")
+    }
+    HostCollection { docs, error: err_out, no_data: false, consumed }
+}
+
+pub fn consume(files: Vec<str>) needs { std.sys.Fs } {
+    for f in files {
+        let _ = try { std.sys.Fs.remove(f)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}

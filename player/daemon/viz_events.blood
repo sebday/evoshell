@@ -1,0 +1,106 @@
+namespace player_daemon
+
+
+priv fn viz_refresh(mut s: Server) needs { std.sys.Fs } {
+    let path = s.player.path_view().to_owned()
+    if path.len() == 0u64 || (!s.player.is_playing() && !s.player.is_paused()) {
+        reset_viz(mut s.viz)
+        s.viz.track = ""
+        s.viz.last = viz_zeros()
+        return
+    }
+    if s.player.is_playing() {
+        ensure_viz_config(mut s)
+        if s.viz.ring.len() >= 256u64 {
+            let ring_view = std.mem.take(mut s.viz.ring)
+            viz_compute_into(mut s.viz, path, ring_view.view_of())
+            s.viz.ring = ring_view
+        } else {
+            if s.viz.track != path || s.viz.prev.len() != 100u64 {
+                reset_viz(mut s.viz)
+                s.viz.track = path
+            }
+            decay_viz(mut s.viz)
+        }
+        return
+    }
+    if s.viz.track != path || s.viz.prev.len() != 100u64 {
+        reset_viz(mut s.viz)
+        s.viz.track = path
+    }
+    decay_viz(mut s.viz)
+}
+
+@derive(std.Json)
+priv struct VizEventData {
+    levels: Vec<f64>,
+    sequence: u64,
+    generation: u64,
+}
+
+@derive(std.Json)
+priv struct VizEventFrame {
+    event: str,
+    data: VizEventData,
+}
+
+@derive(std.Json)
+priv struct StateEventFrame {
+    event: str,
+    data: player_playback.Status,
+}
+
+priv fn round_viz_levels(levels: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(levels.len())
+    for level in levels {
+        out.push(std.f64.round(level * 10000.0) / 10000.0)
+    }
+    out
+}
+
+priv fn viz_levels_json(levels: Vec<f64>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.with_capacity(levels.len())
+    for level in levels {
+        let rounded = std.f64.round(level * 10000.0) / 10000.0
+        items.push(std.json.Value.from_f64(rounded))
+    }
+    std.json.Value.List { items: items.items }
+}
+
+priv fn viz_payload(levels: Vec<f64>, seq: u64, generation: u64) -> std.json.Value {
+    let o = std.json.object()
+    o.push("ok", std.json.Value.Bool(true))
+    o.push("levels", viz_levels_json(levels))
+    o.push("sequence", std.json.Value.from_u64(seq))
+    o.push("generation", std.json.Value.from_u64(generation))
+    o.finish()
+}
+
+priv fn encode_viz_event_line(levels: Vec<f64>, seq: u64, generation: u64) -> str {
+    std.json.encode(VizEventFrame {
+        event: "viz",
+        data: VizEventData {
+            levels: round_viz_levels(levels),
+            sequence: seq,
+            generation: generation,
+        },
+    })
+}
+
+priv fn encode_state_event_line(move snap: player_playback.Status) -> str {
+    std.json.encode(StateEventFrame {
+        event: "state",
+        data: move snap,
+    })
+}
+
+priv fn viz_json(mut s: Server) -> std.json.Value needs { std.sys.Fs } {
+    if s.player.is_playing() {
+        if s.viz.last.len() != 100u64 {
+            viz_refresh(mut s)
+        }
+        return viz_payload(s.viz.last, s.viz.seq, s.viz.gen)
+    }
+    viz_refresh(mut s)
+    viz_payload(s.viz.last, s.viz.seq, s.viz.gen)
+}

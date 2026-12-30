@@ -8,22 +8,9 @@
  *     -Ibridges/protocols -o .build/evo-clip-bridge $(pkg-config --cflags --libs wayland-client)
  */
 #include "clip_internal.h"
+#include "bridge.h"
 
-static volatile sig_atomic_t g_stop = 0;
-
-static void on_sig(int sig) {
-    (void)sig;
-    g_stop = 1;
-}
-
-static int setup_signalfd(void) {
-    sigset_t mask;
-    sigemptyset(&mask);
-    sigaddset(&mask, SIGINT);
-    sigaddset(&mask, SIGTERM);
-    if (sigprocmask(SIG_BLOCK, &mask, NULL) != 0) return -1;
-    return signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
-}
+static volatile sig_atomic_t g_clip_finished = 0;
 
 /* ---- Wayland ext_data_control_source_v1 (selection ownership) ---- */
 
@@ -304,7 +291,7 @@ static void on_dev_primary_selection(void *data, struct ext_data_control_device_
 
 static void on_dev_finished(void *data, struct ext_data_control_device_v1 *dev) {
     (void)data; (void)dev;
-    g_stop = 1;
+    g_clip_finished = 1;
 }
 
 static const struct ext_data_control_device_v1_listener g_dev_listener = {
@@ -559,14 +546,8 @@ static int open_listen_socket(const char *path) {
     return fd;
 }
 
-int main(void) {
-    signal(SIGPIPE, SIG_IGN);
-    prctl(PR_SET_PDEATHSIG, SIGTERM);
-    int sig_fd = setup_signalfd();
-    if (sig_fd < 0) {
-        signal(SIGINT, on_sig);
-        signal(SIGTERM, on_sig);
-    }
+int evo_clip_bridge_run(void) {
+    int stop_fd = evo_bridge_stop_fd();
 
     const char *home = getenv("HOME");
     if (!home || !home[0]) {
@@ -636,7 +617,7 @@ int main(void) {
     }
 
     int wl_fd = wl_display_get_fd(ctx.dpy);
-    while (!g_stop) {
+    while (!g_evo_bridge_stop && !g_clip_finished) {
         while (wl_display_prepare_read(ctx.dpy) != 0) {
             if (wl_display_dispatch_pending(ctx.dpy) < 0) goto done;
         }
@@ -647,16 +628,13 @@ int main(void) {
         struct pollfd pfds[3] = {
             { .fd = wl_fd, .events = POLLIN },
             { .fd = ctx.sock_fd, .events = POLLIN },
-            { .fd = sig_fd, .events = POLLIN },
+            { .fd = stop_fd, .events = POLLIN },
         };
-        nfds_t nfds = sig_fd >= 0 ? 3 : 2;
-        int timeout_ms = sig_fd >= 0 ? -1 : 500;
+        nfds_t nfds = stop_fd >= 0 ? 3 : 2;
+        int timeout_ms = stop_fd >= 0 ? -1 : 500;
         int r = poll(pfds, nfds, timeout_ms);
-        if (sig_fd >= 0 && r > 0 && (pfds[2].revents & POLLIN)) {
-            struct signalfd_siginfo si;
-            (void)read(sig_fd, &si, sizeof(si));
+        if (stop_fd >= 0 && r > 0 && (pfds[2].revents & POLLIN)) {
             wl_display_cancel_read(ctx.dpy);
-            g_stop = 1;
             break;
         }
         if (r > 0 && (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))) {
@@ -681,7 +659,6 @@ int main(void) {
     }
 
 done:
-    if (sig_fd >= 0) close(sig_fd);
     offer_destroy_all(&ctx);
     if (ctx.sock_fd >= 0) {
         close(ctx.sock_fd);

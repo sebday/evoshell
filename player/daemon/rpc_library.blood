@@ -1,0 +1,722 @@
+namespace player_daemon
+
+@derive(Copy)
+priv enum DbLookup<T> {
+    Found(T),
+    Missing,
+    Failed,
+}
+
+priv fn meta_lookup(db_path: str, path: str) -> DbLookup<player_library.Track> needs { std.sys.Fs } {
+    let res = try {
+        try {
+            Option.Some(player_library.meta(db_path, path)?)
+        } catch {
+            player_library.Missing { .. } => Option<player_library.Track>.None,
+            e => fail e,
+        }
+    }
+    match move res {
+        .Ok(.Some(v)) => DbLookup.Found(v),
+        .Ok(.None) => DbLookup.Missing,
+        .Err(_) => DbLookup.Failed,
+    }
+}
+
+priv fn meta_or_file_lookup(db_path: str, likes_file: str, path: str) -> DbLookup<player_library.Track> needs { std.sys.Fs, std.sys.Process } {
+    let res = try {
+        try {
+            Option.Some(player_library.meta_or_file(db_path, likes_file, path)?)
+        } catch {
+            player_library.Missing { .. } => Option<player_library.Track>.None,
+            e => fail e,
+        }
+    }
+    match move res {
+        .Ok(.Some(v)) => DbLookup.Found(v),
+        .Ok(.None) => DbLookup.Missing,
+        .Err(_) => DbLookup.Failed,
+    }
+}
+
+priv fn tags_get_lookup(db_path: str, path: str) -> DbLookup<std.json.Value> needs { std.sys.Fs, std.sys.Process } {
+    let res = try {
+        try {
+            Option.Some(player_library.tags_get(db_path, path)?)
+        } catch {
+            player_library.Missing { .. } => Option<std.json.Value>.None,
+            e => fail e,
+        }
+    }
+    match move res {
+        .Ok(.Some(v)) => DbLookup.Found(v),
+        .Ok(.None) => DbLookup.Missing,
+        .Err(_) => DbLookup.Failed,
+    }
+}
+
+priv fn tags_set_db_only_lookup(db_path: str, path: str, tags: player_library.TrackTags, tags_list: Option<str>) -> DbLookup<player_library.Track> needs { std.sys.Fs } {
+    let res = try {
+        try {
+            Option.Some(player_library.tags_set_db_only(db_path, path, tags, tags_list)?)
+        } catch {
+            player_library.Missing { .. } => Option<player_library.Track>.None,
+            e => fail e,
+        }
+    }
+    match move res {
+        .Ok(.Some(v)) => DbLookup.Found(v),
+        .Ok(.None) => DbLookup.Missing,
+        .Err(_) => DbLookup.Failed,
+    }
+}
+
+priv fn tags_set_sync_all_lookup(db_path: str, path: str, tags: player_library.TrackTags, tags_list: Option<str>) -> DbLookup<player_library.Track> needs { std.sys.Fs, std.sys.Process } {
+    let res = try {
+        try {
+            let track = player_library.tags_set_db_only(db_path, path, tags, tags_list)?
+            player_library.write_file_tags_and_stat(db_path, path, tags, tags_list)?
+            DbLookup.Found(track)
+        } catch {
+            player_library.Missing { .. } => DbLookup<player_library.Track>.Missing,
+            std.sys.IoError { .. } => DbLookup<player_library.Track>.Failed,
+            e => fail e,
+        }
+    }
+    match move res {
+        .Ok(v) => v,
+        .Err(_) => DbLookup.Failed,
+    }
+}
+
+priv fn track_tags_from_params(params: std.json.Value) -> player_library.TrackTags {
+    player_library.TrackTags {
+        title: param_str(params, "title"),
+        artist: param_str(params, "artist"),
+        album: param_str(params, "album"),
+        year: param_str(params, "year"),
+        genre: param_str(params, "genre"),
+        label: param_str(params, "label"),
+    }
+}
+
+priv fn replace_track_tags_quiet(db_path: str, path: str, tags: str) -> bool needs { std.sys.Fs } {
+    let res = try {
+        player_library.replace_track_tags(db_path, path, tags)?
+        true
+    }
+    res.ok() ?? false
+}
+
+priv fn tags_set_many_db_only_res(db_path: str, paths: Vec<str>, album: str, year: str) -> Option<i64> needs { std.sys.Fs } {
+    let res = try {
+        try {
+            Option.Some(player_library.tags_set_many_db_only(db_path, paths, album, year)?)
+        } catch {
+            std.sys.IoError { .. } => Option<i64>.None,
+            e => fail e,
+        }
+    }
+    res.ok() ?? .None
+}
+
+priv fn tags_set_field_db_only_res(db_path: str, field: str, value: str, paths: Vec<str>) -> Option<i64> needs { std.sys.Fs } {
+    let res = try {
+        try {
+            Option.Some(player_library.tags_set_field_db_only(db_path, field, value, paths)?)
+        } catch {
+            std.sys.IoError { .. } => Option<i64>.None,
+            e => fail e,
+        }
+    }
+    res.ok() ?? .None
+}
+
+priv fn write_track_tags_quiet(db_path: str, path: str, tags: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let res = try {
+        try {
+            player_library.replace_track_tags(db_path, path, tags)?
+            player_library.write_file_tags_list(path, tags)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+            e => fail e,
+        }
+    }
+    res.ok() ?? false
+}
+
+priv fn tags_set_many_res(db_path: str, paths: Vec<str>, album: str, year: str) -> Option<i64> needs { std.sys.Fs, std.sys.Process } {
+    let res = try {
+        try {
+            Option.Some(player_library.tags_set_many_cache(db_path, paths, album, year)?)
+        } catch {
+            std.sys.IoError { .. } => Option<i64>.None,
+            e => fail e,
+        }
+    }
+    res.ok() ?? .None
+}
+
+priv fn tags_set_field_res(db_path: str, field: str, value: str, paths: Vec<str>) -> Option<i64> needs { std.sys.Fs, std.sys.Process } {
+    let res = try {
+        try {
+            Option.Some(player_library.tags_set_field_cache(db_path, field, value, paths)?)
+        } catch {
+            std.sys.IoError { .. } => Option<i64>.None,
+            e => fail e,
+        }
+    }
+    res.ok() ?? .None
+}
+
+priv fn delete_track_lookup(s: Server, path: str) -> DbLookup<str> needs { std.sys.Fs } {
+    let res = try {
+        try {
+            DbLookup.Found(player_library.delete_track(server_lib_paths(s), path)?)
+        } catch {
+            player_library.Missing { path: _ } => DbLookup<str>.Missing,
+            std.sys.IoError { kind: _, path: _ } => DbLookup<str>.Failed,
+            e => fail e,
+        }
+    }
+    match move res {
+        .Ok(v) => v,
+        .Err(_) => DbLookup.Failed,
+    }
+}
+
+priv fn track_genre(s: Server, path: str) -> str needs { std.sys.Fs } {
+    match meta_lookup(s.library_db, path) {
+        .Found(track) => track.genre,
+        .Missing | .Failed => "",
+    }
+}
+
+priv fn track_genres(s: Server, paths: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for path in paths {
+        let genre = track_genre(s, path)
+        if genre.len() > 0u64 && !names.contains(genre) {
+            names.push(genre)
+        }
+    }
+    names
+}
+
+priv fn dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        Option.Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => Option<std.sys.Stat>.None,
+    }
+    match st {
+        .Some(info) => info.kind is .Dir,
+        .None => false,
+    }
+}
+
+priv fn playlist_known(s: Server, name: str) -> bool needs { std.sys.Fs } {
+    let trimmed = name.trim()
+    if trimmed.len() == 0u64 {
+        return false
+    }
+    if trimmed == "current" || trimmed == "all" || trimmed == "mixes" {
+        return true
+    }
+    let safe = player_library.safe_playlist_name(trimmed)
+    let playlist_dir = std.path.join(s.state_dir, "playlists")
+    let m3u = std.path.join(playlist_dir, "$trimmed.m3u")
+    let genre_paths = player_library.liked_paths_for_genre(s.library_db, trimmed) ?? []
+    if genre_paths.len() > 0u64 || (safe && ((std.sys.Fs.exists(m3u) ?? false) || dir_exists(std.path.join(s.music_root, trimmed)))) {
+        return true
+    }
+    let liked = player_library.liked_only(s.state_dir)
+    let tag_paths = player_library.paths_for_tag(s.library_db, trimmed, liked) ?? []
+    if tag_paths.len() > 0u64 {
+        return true
+    }
+    if player_library.starred(s.state_dir, "artist", trimmed) {
+        let paths = player_library.paths_for_artist(s.library_db, trimmed, liked) ?? []
+        if paths.len() > 0u64 {
+            return true
+        }
+    }
+    if player_library.starred(s.state_dir, "album", trimmed) {
+        let paths = player_library.paths_for_album(s.library_db, trimmed, liked) ?? []
+        if paths.len() > 0u64 {
+            return true
+        }
+    }
+    if player_library.starred(s.state_dir, "label", trimmed) {
+        let paths = player_library.paths_for_label(s.library_db, trimmed, liked) ?? []
+        if paths.len() > 0u64 {
+            return true
+        }
+    }
+    safe && (std.sys.Fs.exists(m3u) ?? false)
+}
+
+priv fn job_log_path(s: Server) -> str {
+    if s.state_dir.len() == 0u64 {
+        ""
+    } else {
+        std.path.join(s.state_dir, "job-blood.log")
+    }
+}
+
+priv fn job_started(s: Server, name: str) -> player_ipc.Outcome {
+    let o = std.json.object()
+    o.push("id", std.json.Value.Str(s.job.id.clone()))
+    o.push("status", std.json.Value.Str("running"))
+    o.push("name", std.json.Value.Str(name.clone()))
+    o.push("started_at", std.json.Value.Str(s.job.started.clone()))
+    player_ipc.Outcome.ok(o.finish())
+}
+
+priv fn job_busy_fail(s: Server) -> player_ipc.Outcome {
+    let msg = "job already running"
+    if s.job.name.len() > 0u64 {
+        msg.push(": ")
+        msg.push(s.job.name)
+    }
+    player_ipc.Outcome.fail(player_ipc.CODE_UNAVAILABLE, msg)
+}
+
+priv fn job_json(s: Server) -> std.json.Value needs { std.sys.Fs } {
+    let o = std.json.object()
+    if s.job.status == "idle" && s.job.id.len() == 0u64 {
+        o.push("status", std.json.Value.Str("idle"))
+        return o.finish()
+    }
+    if s.job.id.len() > 0u64 {
+        o.push("id", std.json.Value.Str(s.job.id.clone()))
+    }
+    o.push("status", std.json.Value.Str(s.job.status.clone()))
+    if s.job.name.len() > 0u64 {
+        o.push("name", std.json.Value.Str(s.job.name.clone()))
+    }
+    if s.job.error.len() > 0u64 {
+        o.push("error", std.json.Value.Str(s.job.error.clone()))
+    }
+    if s.job.started.len() > 0u64 {
+        o.push("started_at", std.json.Value.Str(s.job.started.clone()))
+    }
+    if s.job.ended.len() > 0u64 {
+        o.push("ended_at", std.json.Value.Str(s.job.ended.clone()))
+    }
+    let log = player_jobs.Worker.log_text(job_log_path(s))
+    if log.len() > 0u64 {
+        o.push("log", std.json.Value.Str(log.clone()))
+        let lines = log.lines()
+        if lines.len() > 0u64 {
+            let last = lines[lines.len() - 1u64].trim()
+            let progress = std.json.object()
+            progress.push("phase", std.json.Value.Str(last.clone()))
+            o.push("progress", progress.finish())
+            let parsed = std.json.Value.parse(last) ?? std.json.Value.Null
+            if parsed.is_object() {
+                o.push("result", parsed)
+            }
+        }
+    } else if s.job.status == "running" && s.job.name.len() > 0u64 {
+        let progress = std.json.object()
+        progress.push("phase", std.json.Value.Str(s.job.name.clone()))
+        o.push("progress", progress.finish())
+    }
+    o.finish()
+}
+
+priv fn annotate_link(s: Server, data: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let tracks = match data.get_view("tracks") {
+        .Some(list) => list.to_owned(),
+        .None => return data.clone(),
+    }
+    if !tracks.is_array() {
+        return data.clone()
+    }
+    let next_tracks: Vec<std.json.Value> = Vec.with_capacity(tracks.len())
+    for i in 0..tracks.len() {
+        if tracks.at_view(i) is .Some(item) {
+            let owned = item.to_owned()
+            let artist = match owned.get_view("artist") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let title = match owned.get_view("title") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let path = player_library.find_imported(s.library_db, artist, title)
+            let row = std.json.object()
+            match owned {
+                .Object { keys, values } => {
+                    for k in 0..keys.len() {
+                        row.push(keys[k].clone(), values[k].clone())
+                    }
+                },
+                _ => {},
+            }
+            if path.len() > 0u64 {
+                row.push("path", std.json.Value.Str(path.clone()))
+                if meta_lookup(s.library_db, path) is .Found(track) {
+                    if track.liked {
+                        row.push("liked", std.json.Value.Bool(true))
+                    }
+                }
+            }
+            next_tracks.push(row.finish())
+        }
+    }
+    let o = std.json.object()
+    match data {
+        .Object { keys, values } => {
+            for k in 0..keys.len() {
+                if keys[k] != "tracks" {
+                    o.push(keys[k].clone(), values[k].clone())
+                }
+            }
+        },
+        _ => {},
+    }
+    o.push("tracks", std.json.Value.List { items: next_tracks.items })
+    o.finish()
+}
+
+priv fn play_preview_path(mut s: Server, id_text: str, path: str) -> player_ipc.Outcome needs { std.sys.Fs } {
+    s.player.play_detached(path)
+    server_enrich(mut s)
+    let o = std.json.object()
+    o.push("id", std.json.Value.Str(id_text.clone()))
+    o.push("path", std.json.Value.Str(path.clone()))
+    player_ipc.Outcome.ok(o.finish())
+}
+
+priv fn play_or_preview(mut s: Server, method: str, params: std.json.Value) -> player_ipc.Outcome needs { std.sys.Fs, std.sys.Clock } {
+    if method == "discover.preview" {
+        let id = param_i64(params, "id", 0)
+        if id == 0 {
+            return player_ipc.Outcome.fail(player_ipc.CODE_INVALID_PARAMS, "id required")
+        }
+        let path = player_remote.sc_preview_path(server_cache_dir(s), id)
+        let id_text = ""
+        std.text.push_i64(mut id_text, id)
+        if player_library.file_ready(path) {
+            return play_preview_path(mut s, id_text, path)
+        }
+        if !server_queue_pending(mut s, "discover-preview", ["discover-preview", id_text.clone()]) {
+            return job_busy_fail(s)
+        }
+        s.job.pending_play = path
+        return job_started(s, "discover-preview")
+    }
+    let source = std.text.lower(param_str(params, "source").trim())
+    let id = param_str(params, "id")
+    let url = param_str(params, "url")
+    if source == "soundcloud" {
+        let n = try { std.num.parse_i64(id.trim())? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        if n == 0 {
+            return player_ipc.Outcome.fail(player_ipc.CODE_INVALID_PARAMS, "id required")
+        }
+        let nested = std.json.object()
+        nested.push("id", std.json.Value.from_i64(n))
+        return play_or_preview(mut s, "discover.preview", nested.finish())
+    }
+    if source == "youtube" {
+        let page = if url.len() > 0u64 { url } else if id.len() > 0u64 {
+            let built = "https://www.youtube.com/watch?v="
+            built.push(id)
+            built
+        } else {
+            ""
+        }
+        let vid = if id.len() > 0u64 { id } else { player_remote.youtube_id(page) }
+        if vid.len() == 0u64 || page.len() == 0u64 {
+            return player_ipc.Outcome.fail(player_ipc.CODE_INVALID_PARAMS, "youtube url required")
+        }
+        let path = player_remote.yt_preview_path(server_cache_dir(s), vid)
+        if player_library.file_ready(path) {
+            return play_preview_path(mut s, vid, path)
+        }
+        if !server_queue_pending(mut s, "youtube-preview", ["youtube-preview", page]) {
+            return job_busy_fail(s)
+        }
+        s.job.pending_play = path
+        return job_started(s, "link-play")
+    }
+    player_ipc.Outcome.fail(player_ipc.CODE_INVALID_PARAMS, "source required")
+}
+
+priv fn like_link(mut s: Server, params: std.json.Value) -> player_ipc.Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let source = std.text.lower(param_str(params, "source").trim())
+    let id = param_str(params, "id")
+    let url = param_str(params, "url")
+    let artist = param_str(params, "artist")
+    let title = param_str(params, "title")
+    let folder = param_str(params, "folder")
+    let genre = if folder.len() > 0u64 { folder } else { param_str(params, "genre") }
+    let want = param_bool(params, "like", true)
+    if source != "soundcloud" && source != "youtube" {
+        return player_ipc.Outcome.fail(player_ipc.CODE_INVALID_PARAMS, "source required")
+    }
+    if source == "soundcloud" {
+        let n = try { std.num.parse_i64(id.trim())? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        if n == 0 {
+            return player_ipc.Outcome.fail(player_ipc.CODE_INVALID_PARAMS, "id required")
+        }
+        if artist.trim().len() == 0u64 || title.trim().len() == 0u64 || url.trim().len() == 0u64 {
+            let (permalink, got_artist, got_title) = player_remote.track_info(s.music_config, n)
+            if artist.trim().len() == 0u64 {
+                artist = got_artist
+            }
+            if title.trim().len() == 0u64 {
+                title = got_title
+            }
+            if url.trim().len() == 0u64 {
+                url = permalink
+            }
+        }
+    }
+    let imported = player_library.find_imported(s.library_db, artist, title)
+    if imported.len() > 0u64 {
+        let liked = try {
+            player_library.set_favorite(s.library_db, s.likes_file, imported, want)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let o = std.json.object()
+        o.push("id", std.json.Value.Str(id.clone()))
+        o.push("path", std.json.Value.Str(imported))
+        o.push("liked", std.json.Value.Bool(liked && want))
+        o.push("imported", std.json.Value.Bool(false))
+        if source == "youtube" {
+            o.push("source", std.json.Value.Str("youtube"))
+        }
+        return player_ipc.Outcome.ok(o.finish())
+    }
+    if !want {
+        let o = std.json.object()
+        o.push("id", std.json.Value.Str(id.clone()))
+        o.push("liked", std.json.Value.Bool(false))
+        o.push("imported", std.json.Value.Bool(false))
+        return player_ipc.Outcome.ok(o.finish())
+    }
+    if !server_queue_pending(mut s, "like-link", ["like-link", source, id, url, artist, title, genre]) {
+        return job_busy_fail(s)
+    }
+    job_started(s, "like-link")
+}
+
+priv fn handle_job(mut s: Server, method: str, params: std.json.Value) -> player_ipc.Outcome needs { std.sys.Fs, std.sys.Clock } {
+    if method == "job.status" {
+        return player_ipc.Outcome.ok(job_json(s))
+    }
+    if method == "job.cancel" {
+        s.job.cancel = true
+        let o = std.json.object()
+        o.push("cancelled", std.json.Value.Bool(s.job.status == "running"))
+        o.push("name", std.json.Value.Str(s.job.name.clone()))
+        return player_ipc.Outcome.ok(o.finish())
+    }
+    if method == "job.import" {
+        if !server_queue_pending(mut s, "import", ["import-incoming"]) {
+            return job_busy_fail(s)
+        }
+        return job_started(s, "import")
+    }
+    if method == "job.cache" {
+        let args: Vec<str> = ["cache"]
+        if param_bool(params, "force", false) {
+            args.push("--force")
+        }
+        let genre = param_str(params, "genre")
+        if genre.len() > 0u64 {
+            args.push("--genre")
+            args.push(genre)
+        }
+        if !server_queue_pending(mut s, "cache", args) {
+            return job_busy_fail(s)
+        }
+        return job_started(s, "cache")
+    }
+    if method == "job.likes_sync" {
+        let args: Vec<str> = ["soundcloud-download"]
+        if param_bool(params, "import", false) {
+            args.push("--import")
+        }
+        if !server_queue_pending(mut s, "download", args) {
+            return job_busy_fail(s)
+        }
+        return job_started(s, "download")
+    }
+    if method == "job.download" {
+        let url = param_str(params, "url")
+        if url.len() == 0u64 {
+            return player_ipc.Outcome.fail(player_ipc.CODE_INVALID_PARAMS, "url required")
+        }
+        let likes = player_remote.classify_url(url) == "sc-likes"
+        let args: Vec<str> = if likes { ["soundcloud-download"] } else { ["download-url", url.clone()] }
+        let do_import = param_bool(params, "import", true)
+        if do_import {
+            args.push("--import")
+        }
+        let name = if likes { "download" } else { "download-url" }
+        if !server_queue_pending(mut s, name, args) {
+            return job_busy_fail(s)
+        }
+        return job_started(s, name)
+    }
+    if method == "job.art_maintain" {
+        if !server_queue_pending(mut s, "art-maintain", ["art-maintain"]) {
+            return job_busy_fail(s)
+        }
+        return job_started(s, "art-maintain")
+    }
+    player_ipc.Outcome.unknown(method)
+}
+
+priv fn handle_config(mut s: Server, method: str, params: std.json.Value) -> player_ipc.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if method != "config.set" {
+        return player_ipc.Outcome.unknown(method)
+    }
+    let section = param_str(params, "section")
+    let key = param_str(params, "key")
+    let value = param_str(params, "value")
+    if section.len() == 0u64 || key.len() == 0u64 {
+        return player_ipc.Outcome.fail(player_ipc.CODE_INVALID_PARAMS, "section and key required")
+    }
+    if section == "soundcloud" && key == "oauth_token" {
+        let _ = try {
+            let _ = player_config.set(s.music_config, player_config.Key { section: section.clone(), key: key.clone() }, value)?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+        return player_ipc.Outcome.fail(player_ipc.CODE_INVALID_PARAMS, "evoplayer: soundcloud oauth is not stored in music.toml (browser cookie or pass)")
+    }
+    if section == "paths" && key == "root" {
+        let root = value.trim()
+        if root.ends_with("/") && root.len() > 1u64 {
+            root = root[0..root.len() - 1u64].clone()
+        }
+        let dir_ok = try {
+            let st = std.sys.Fs.stat(root)?
+            st.kind is .Dir
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+        if !dir_ok {
+            return player_ipc.Outcome.fail(player_ipc.CODE_INVALID_PARAMS, "evoplayer: music library not found: $root")
+        }
+        let wrote_root = try {
+            let _ = player_config.set(s.music_config, player_config.Key { section: section, key: key }, root)?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+        if !wrote_root {
+            return player_ipc.Outcome.fail(player_ipc.CODE_UNAVAILABLE, "config set failed")
+        }
+        s.music_root = root
+        s.incoming_dir = std.path.join(std.path.join(s.music_root, ".evoplayer"), "incoming")
+        s.watch.reattach = true
+        return player_ipc.Outcome.ok(player_config.json_view(s.music_config, s.music_root, player_config.oauth_source()))
+    }
+    let write_err: Option<std.sys.IoKind> = try {
+        let _ = player_config.set(s.music_config, player_config.Key { section: section.clone(), key: key.clone() }, value)?
+        .None
+    } catch {
+        std.sys.IoError { kind, path: _ } => .Some(kind),
+    }
+    match write_err {
+        .Some(kind) => {
+            if kind is .Invalid {
+                return player_ipc.Outcome.fail(player_ipc.CODE_INVALID_PARAMS, "invalid config section or key")
+            }
+            return player_ipc.Outcome.fail(player_ipc.CODE_UNAVAILABLE, "config set failed")
+        },
+        .None => {},
+    }
+    if section == "eq" {
+        s.eq.loaded = false
+    }
+    player_ipc.Outcome.ok(player_config.json_view(s.music_config, s.music_root, player_config.oauth_source()))
+}
+
+priv fn handle_scrobble(mut s: Server, method: str, params: std.json.Value) -> player_ipc.Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    if method == "scrobble.now_playing" {
+        let meta = current_scrobble_track(s)
+        let enriched = enrich_scrobble(s, move meta)
+        if enriched.path.len() == 0u64 || enriched.artist.len() == 0u64 || enriched.title.len() == 0u64 {
+            return player_ipc.Outcome.ok_null()
+        }
+        let key = "track.updateNowPlaying:"
+        key.push(enriched.artist)
+        key.push(":")
+        key.push(enriched.title)
+        if scrobble_duplicate(mut s.scrobble, key, wall_unix()) {
+            return player_ipc.Outcome.ok_null()
+        }
+        if !player_remote.scrobble_now_playing(enriched.artist, enriched.title, enriched.album, enriched.duration) {
+            return player_ipc.Outcome.fail(player_ipc.CODE_UNAVAILABLE, "last.fm now playing failed")
+        }
+        player_library.record_scrobble(
+            std.path.join(s.state_dir, "scrobble.jsonl"),
+            "nowplaying",
+            player_library.ScrobbleTrack { path: enriched.path, artist: enriched.artist, title: enriched.title, album: enriched.album },
+            0,
+        )
+        return player_ipc.Outcome.ok_null()
+    }
+    if method == "scrobble.submit" {
+        let meta = current_scrobble_track(s)
+        let enriched = enrich_scrobble(s, move meta)
+        if enriched.path.len() == 0u64 || enriched.artist.len() == 0u64 || enriched.title.len() == 0u64 {
+            return player_ipc.Outcome.ok_null()
+        }
+        if enriched.duration > 0.0 && enriched.duration <= 30.0 {
+            return player_ipc.Outcome.ok_null()
+        }
+        let started = param_i64(params, "started", 0)
+        let started_at = if started > 0 { started } else { wall_unix() }
+        let key = "track.scrobble:"
+        key.push(enriched.artist)
+        key.push(":")
+        key.push(enriched.title)
+        if scrobble_duplicate(mut s.scrobble, key, wall_unix()) {
+            return player_ipc.Outcome.ok_null()
+        }
+        let code = player_remote.scrobble_submit(enriched.artist, enriched.title, enriched.album, enriched.duration, started_at)
+        if code != 1 {
+            if code == 0 {
+                queue_pending_scrobble_in(s.state_dir, enriched, started_at)
+            }
+            return player_ipc.Outcome.fail(player_ipc.CODE_UNAVAILABLE, "last.fm scrobble failed")
+        }
+        player_library.record_scrobble(
+            std.path.join(s.state_dir, "scrobble.jsonl"),
+            "submit",
+            player_library.ScrobbleTrack { path: enriched.path, artist: enriched.artist, title: enriched.title, album: enriched.album },
+            started_at,
+        )
+        s.scrobble.flush_at = flush_pending_scrobbles_in(s.state_dir, s.scrobble.flush_at)
+        return player_ipc.Outcome.ok_null()
+    }
+    player_ipc.Outcome.unknown(method)
+}
+
+priv fn current_scrobble_track(s: Server) -> ScrobbleTrack {
+    match s.live_playing_override {
+        .Some(info) => ScrobbleTrack {
+            path: info.path.clone(),
+            artist: info.artist.clone(),
+            title: info.title.clone(),
+            album: info.album.clone(),
+            duration: info.duration,
+        },
+        .None => {
+            let snap = s.player.snapshot()
+            ScrobbleTrack {
+                path: snap.path,
+                artist: snap.artist,
+                title: snap.title,
+                album: snap.album,
+                duration: snap.duration,
+            }
+        },
+    }
+}

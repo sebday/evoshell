@@ -1,0 +1,142 @@
+namespace player_playback
+
+
+test "stop clears the queue" {
+    let p = Player.new()
+    p.replace_queue(["/music/a.mp3", "/music/b.mp3"], "/music/a.mp3")
+    p.stop()
+    assert p.snapshot().state == "stopped"
+    assert p.transport() == .Stopped
+    assert p.snapshot().path == ""
+    assert p.snapshot().playlist_count == 0
+}
+
+test "replace_queue empty clears all track metadata" {
+    let p = Player.new()
+    p.replace_queue(["/music/a.mp3", "/music/b.mp3"], "/music/b.mp3")
+    p.apply_meta(TrackMeta {
+        title: "Track B",
+        artist: "Artist",
+        genre: "Synth",
+        album: "Album",
+        year: "2026",
+        label: "Label",
+        art: "/art.png",
+        waveform: "0,1",
+        duration: 180.0,
+        liked: true,
+    })
+    p.replace_queue([], "")
+    let snap = p.snapshot()
+    assert snap.state == "stopped"
+    assert snap.path == ""
+    assert snap.title == ""
+    assert snap.artist == ""
+    assert snap.genre == ""
+    assert snap.album == ""
+    assert snap.year == ""
+    assert snap.label == ""
+    assert snap.art == ""
+    assert snap.waveform == ""
+    assert snap.duration == 0.0
+    assert snap.position == 0.0
+    assert !snap.liked
+    assert snap.playlist_pos == 0
+}
+
+test "next and prev wrap the queue" {
+    let p = Player.new()
+    p.replace_queue(["/music/a.mp3", "/music/b.mp3"], "/music/b.mp3")
+    p.next()
+    assert p.snapshot().path == "/music/a.mp3"
+    p.prev()
+    assert p.snapshot().path == "/music/b.mp3"
+}
+
+test "shuffle walks a permutation that keeps the current track first" {
+    let p = Player.new()
+    p.replace_queue(["/music/a.mp3", "/music/b.mp3", "/music/c.mp3"], "/music/b.mp3")
+    p.set_shuffle(true, 7)
+    assert p.shuffle_ord.len() == 3
+    assert p.shuffle_ord[0] == 1
+    let first = p.snapshot().path
+    p.next()
+    assert p.snapshot().path != first
+    p.next()
+    p.next()
+    assert p.snapshot().path == first
+}
+
+test "drop path removes the queued file" {
+    let p = Player.new()
+    p.replace_queue(["/music/a.mp3", "/music/b.mp3", "/music/c.mp3"], "/music/b.mp3")
+    p.drop_path("/music/a.mp3")
+    assert p.snapshot().playlist_count == 2
+    assert p.snapshot().path == "/music/b.mp3"
+    assert p.snapshot().playlist_pos == 0
+}
+
+test "at_queue_end uses shuffle_ord position when shuffle is enabled" {
+    let p = Player.new()
+    assert p.at_queue_end()
+    p.replace_queue(["/music/a.mp3", "/music/b.mp3", "/music/c.mp3"], "/music/c.mp3")
+    assert p.at_queue_end()
+    p.set_shuffle(true, 7)
+    assert p.snapshot().playlist_pos == 2
+    assert !p.at_queue_end()
+    p.next()
+    assert !p.at_queue_end()
+    p.next()
+    assert p.at_queue_end()
+}
+
+test "pause clears ended state without dropping the queue" {
+    let p = Player.new()
+    p.replace_queue(["/music/a.mp3"], "/music/a.mp3")
+    p.apply_meta(TrackMeta { duration: 10.0 })
+    p.seek(10.0)
+    assert p.ended()
+    p.pause()
+    assert !p.ended()
+    assert p.snapshot().state == "paused"
+    assert p.snapshot().playlist_count == 1
+}
+
+test "NaN and Inf do not trap quantize_duration, format_time, seek, or restore_paused" {
+    assert quantize_duration(std.f64.NAN) == 0.0
+    assert quantize_duration(std.f64.INFINITY) == 0.0
+    assert quantize_duration(std.f64.NEG_INFINITY) == 0.0
+    assert format_time(std.f64.NAN) == "0:00"
+    assert format_time(std.f64.INFINITY) == "0:00"
+    assert format_time(std.f64.NEG_INFINITY) == "0:00"
+    let p = Player.new()
+    p.replace_queue(["/music/a.mp3"], "/music/a.mp3")
+    p.seek(std.f64.NAN)
+    assert p.position() == 0.0
+    p.seek(std.f64.INFINITY)
+    assert p.position() == 0.0
+    p.seek(1e20)
+    assert p.position() == MAX_SECONDS
+    p.restore_paused(["/music/a.mp3"], "/music/a.mp3", 1e20, 50)
+    assert p.position() == MAX_SECONDS
+    assert p.volume() == 50
+    p.append(["/music/b.mp3", "/music/c.mp3"])
+    assert p.snapshot().playlist_count == 3
+}
+
+test "adjust_volume and move_index guard extreme i64 overflow" {
+    let p = Player.new()
+    p.replace_queue(["/music/a.mp3", "/music/b.mp3"], "/music/a.mp3")
+    p.set_volume(50)
+    p.adjust_volume(std.i64.MAX)
+    assert p.volume() == 100
+    p.adjust_volume(std.i64.MIN)
+    assert p.volume() == 0
+    assert !p.move_index(1, std.i64.MAX)
+    assert !p.move_index(0, std.i64.MIN)
+    assert !p.move_index(std.i64.MAX, 1)
+    assert !p.move_index(std.i64.MIN, -1)
+    assert p.move_index(0, 1)
+    assert p.queue_view()[0] == "/music/b.mp3"
+    assert p.queue_view()[1] == "/music/a.mp3"
+}

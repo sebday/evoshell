@@ -1,0 +1,67 @@
+namespace sec_collect
+
+test "read_inbox tolerates invalid UTF-8 bytes in pushed host snapshots" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("evosec-inbox-test")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let snap_path = std.path.join(dir, "workstation.20261221.json")
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("{\"version\":1,\"run_id\":\"r1\",\"collected_at\":\"2026-12-21T22:00:00Z\",\"sections\":{\"meta\":\"now=1766354400\\nboot_time=1766350000\\n\",\"journal\":\"bad")
+        buf.push_byte(255u8)
+        buf.push_str("byte\"}}")
+        std.sys.Fs.write(snap_path, std.bytes.Bytes.into_vec(move buf))?
+
+        let host = sec_config.HostTarget {
+            name: "workstation",
+            mode: "push",
+            ssh: .None,
+            stale_after_minutes: .Some(60),
+            failures_before_high: .None,
+            allowed_login_ips: [],
+            exposed_ports: [],
+            expect: sec_config.HostExpect { firewall: true, fail2ban: false, steam: false },
+            cpu_allowlist: [],
+            expected_sudo_users: [],
+            ignore_listeners: [],
+        }
+        let cfg = sec_config.Config {
+            state_dir: dir.clone(),
+            report_url: .None,
+            hosts: [host.clone()],
+            cloudflare: .None,
+            network: .None,
+            bitcoin: .None,
+            audit: .None,
+            notify: sec_config.NotifyConfig { immediate_min: .High, attack_renotify_hours: 6 },
+            mute: [],
+            severity_overrides: Map.new(),
+            collector_path: "/usr/local/sbin/evosec-collect",
+            netscan_path: "/usr/local/sbin/evosec-netscan",
+            inbox_dir: dir,
+        }
+        let res = collect_host(host, cfg)
+        assert !res.no_data
+        assert res.error.is_none()
+        assert res.docs.len() == 1u64
+        assert res.docs[0u64].run_id == "r1"
+        assert res.docs[0u64].sections.lookup("journal").is_some()
+    }
+}
+
+test "compute_cf_windows separates cf.window and cf.rest_window without 5-minute overlap" {
+    let cursors = sec_model.Cursors.empty()
+    let t1 = sec_model.parse_iso_ms("2026-12-21T10:15:00Z") ?? 0
+    let w1 = compute_cf_windows(cursors, t1)
+    assert w1.window_end_ms == (sec_model.parse_iso_ms("2026-12-21T10:10:00Z") ?? 0)
+    assert w1.rest_end_ms == t1
+    cursors.since.insert("cf.window", w1.window_end.clone())
+    cursors.since.insert("cf.rest_window", w1.rest_end.clone())
+
+    let t2 = sec_model.parse_iso_ms("2026-12-21T10:30:00Z") ?? 0
+    let w2 = compute_cf_windows(cursors, t2)
+    assert w2.window_start_ms == w1.window_end_ms
+    assert w2.window_end_ms == (sec_model.parse_iso_ms("2026-12-21T10:25:00Z") ?? 0)
+    assert w2.rest_start_ms == w1.rest_end_ms
+    assert w2.rest_end_ms == t2
+}

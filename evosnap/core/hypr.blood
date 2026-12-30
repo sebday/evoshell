@@ -1,0 +1,180 @@
+namespace evosnap_core
+
+priv fn cursor_i64_field(cur: std.json.Cursor, key: str, fallback: i64) -> i64 {
+    match try cur.opt_i64(key) {
+        .Ok(.Some(v)) => v,
+        _ => fallback,
+    }
+}
+
+priv fn cursor_f64_field(cur: std.json.Cursor, key: str, fallback: f64) -> f64 {
+    match try cur.opt_f64(key) {
+        .Ok(.Some(v)) => v,
+        _ => fallback,
+    }
+}
+
+priv fn cursor_bool_field(cur: std.json.Cursor, key: str, fallback: bool) -> bool {
+    match try cur.opt_bool(key) {
+        .Ok(.Some(v)) => v,
+        _ => fallback,
+    }
+}
+
+priv fn cursor_str_field(cur: std.json.Cursor, key: str, fallback: str) -> str {
+    match try cur.opt_str(key) {
+        .Ok(.Some(v)) => v,
+        _ => fallback.clone(),
+    }
+}
+
+priv fn cursor_pair_i64(cur: std.json.Cursor, key: str) -> Option<(i64, i64)> {
+    try {
+        let arr = cur.field(key)?
+        if !(arr.kind()? is .Array) { return .None }
+        let it = arr
+        let .Some(e0) = it.next_elem()? else { return .None }
+        let .Some(e1) = it.next_elem()? else { return .None }
+        .Some((e0.as_i64()?, e1.as_i64()?))
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Parses `hyprctl monitors -j` using zero-alloc `std.json.Cursor`.
+pub fn parse_monitors(raw: str) -> Vec<Monitor> fails { SnapError } {
+    let out: Vec<Monitor> = []
+    let cur = std.json.Cursor.new(raw)
+    let ok_arr = match try cur.kind() {
+        .Ok(.Array) => true,
+        _ => false,
+    }
+    if !ok_arr { fail SnapError { message: "hyprctl monitors JSON is not an array" } }
+    let it = cur
+    loop {
+        let .Ok(.Some(el)) = try it.next_elem() else { break }
+        let is_obj = match try el.kind() {
+            .Ok(.Object) => true,
+            _ => false,
+        }
+        if !is_obj { continue }
+        let name = cursor_str_field(el, "name", "")
+        if name.is_empty() { continue }
+        let ws_id = match try el.field("activeWorkspace") {
+            .Ok(ws) => cursor_i64_field(ws, "id", 0),
+            .Err(_) => 0,
+        }
+        let special = match try el.field("specialWorkspace") {
+            .Ok(ws) => cursor_str_field(ws, "name", ""),
+            .Err(_) => "",
+        }
+        out.push(Monitor {
+            id: cursor_i64_field(el, "id", 0),
+            name,
+            x: cursor_i64_field(el, "x", 0),
+            y: cursor_i64_field(el, "y", 0),
+            width: cursor_i64_field(el, "width", 0),
+            height: cursor_i64_field(el, "height", 0),
+            scale: cursor_f64_field(el, "scale", 1.0),
+            transform: cursor_i64_field(el, "transform", 0),
+            active_workspace_id: ws_id,
+            special_workspace: special,
+            focused: cursor_bool_field(el, "focused", false),
+        })
+    }
+    out
+}
+
+pub fn pick_monitor(monitors: Vec<Monitor>, wanted: Option<str>) -> Option<Monitor> {
+    if wanted is .Some(name) {
+        for m in monitors {
+            if m.name == name { return .Some(m.clone()) }
+        }
+        return .None
+    }
+    for m in monitors {
+        if m.focused { return .Some(m.clone()) }
+    }
+    if !monitors.is_empty() {
+        return .Some(monitors[0].clone())
+    }
+    .None
+}
+
+/// Parses `hyprctl clients -j` and returns visible windows on `mon`'s active workspace,
+/// translated into monitor-local logical coordinates and sorted topmost-first.
+pub fn parse_windows_for_monitor(raw: str, mon: Monitor) -> Vec<WindowRect> {
+    let out: Vec<WindowRect> = []
+    let (lw, lh) = mon.logical_size()
+    let cur = std.json.Cursor.new(raw)
+    let ok_arr = match try cur.kind() {
+        .Ok(.Array) => true,
+        _ => false,
+    }
+    if !ok_arr { return out }
+    let it = cur
+    loop {
+        let .Ok(.Some(el)) = try it.next_elem() else { break }
+        let is_obj = match try el.kind() {
+            .Ok(.Object) => true,
+            _ => false,
+        }
+        if !is_obj { continue }
+        let mapped = cursor_bool_field(el, "mapped", false)
+        let hidden = cursor_bool_field(el, "hidden", false)
+        if !mapped || hidden { continue }
+        let pinned = cursor_bool_field(el, "pinned", false)
+        let ws_id = match try el.field("workspace") {
+            .Ok(ws) => cursor_i64_field(ws, "id", -1),
+            .Err(_) => -1,
+        }
+        let ws_name = match try el.field("workspace") {
+            .Ok(ws) => cursor_str_field(ws, "name", ""),
+            .Err(_) => "",
+        }
+        let on_special = !mon.special_workspace.is_empty() && ws_name == mon.special_workspace
+        let on_active = ws_id >= 0 && ws_id == mon.active_workspace_id
+        if !pinned && !on_active && !on_special { continue }
+        let win_mon = cursor_i64_field(el, "monitor", -1)
+        if win_mon >= 0 && win_mon != mon.id { continue }
+        let .Some((gx, gy)) = cursor_pair_i64(el, "at") else { continue }
+        let .Some((gw, gh)) = cursor_pair_i64(el, "size") else { continue }
+        let local = Rect.clamp(Rect { x: gx - mon.x, y: gy - mon.y, w: gw, h: gh }, lw, lh)
+        if local.w < 4 || local.h < 4 { continue }
+        out.push(WindowRect {
+            rect: local,
+            title: cursor_str_field(el, "title", ""),
+            class_name: cursor_str_field(el, "class", ""),
+            floating: cursor_bool_field(el, "floating", false),
+            pinned,
+            special: on_special,
+            focus_history_id: cursor_i64_field(el, "focusHistoryID", 9999),
+        })
+    }
+    // Special-workspace windows sit above pinned/floating windows; lower focusHistoryID is more recently focused.
+    out.sort_by { a, b =>
+        if a.special != b.special {
+            if a.special { .Less } else { .Greater }
+        } else if a.pinned != b.pinned {
+            if a.pinned { .Less } else { .Greater }
+        } else if a.floating != b.floating {
+            if a.floating { .Less } else { .Greater }
+        } else if a.focus_history_id < b.focus_history_id {
+            .Less
+        } else if a.focus_history_id > b.focus_history_id {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    out
+}
+
+pub fn window_index_at_point(windows: Vec<WindowRect>, px: i64, py: i64) -> Option<u64> {
+    for i in 0u64..windows.len() {
+        if windows[i].rect.contains(px, py) {
+            return .Some(i)
+        }
+    }
+    .None
+}

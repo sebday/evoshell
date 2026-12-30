@@ -1,0 +1,137 @@
+namespace player_library
+
+
+priv fn infer_music_root(hint: str) -> str needs { std.sys.Fs } {
+    let cur = if is_dir(hint) { hint.clone() } else { parent_dir(hint) }
+    loop {
+        if cur.len() == 0 {
+            break ""
+        }
+        if is_dir(std.path.join(cur, ".evoplayer")) {
+            break cur.clone()
+        }
+        let parent = parent_dir(cur)
+        if parent.len() == 0 || parent == cur {
+            break ""
+        }
+        cur = parent
+    }
+}
+
+priv fn embed_folder_art(paths: Paths, dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !is_dir(dir) {
+        fail std.sys.io(std.sys.IoKind.NotFound, dir)
+    }
+    let files = list_audio_dir(dir)
+    if files.len() == 0 || paths.music_root.len() == 0 {
+        return
+    }
+    let allowed = folder_art_allowed_db_path(paths.db, dir) ?? folder_art_allowed(files[0])
+    if !allowed {
+        return
+    }
+    let art = art_folder_path(paths.cache_dir, paths.music_root, files[0])
+    if !file_ready(art) {
+        return
+    }
+    for file in files {
+        let _ = try {
+            embed_art(file, art)?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+    }
+}
+
+priv fn meta_art_opt(move db_opt: Option<bsqlite.Database>, path: str) -> (str, Option<bsqlite.Database>) needs { std.sys.Fs } {
+    match move db_opt {
+        .Some(db) => {
+            let stored = match (try meta_from_db_with(mut db, path)).ok() {
+                .Some(.Some(t)) => t.art,
+                .Some(.None) | .None => "",
+            }
+            (stored, .Some(db))
+        },
+        .None => ("", .None),
+    }
+}
+
+/// Embeds cached covers listed in art-dirty.json.
+pub fn art_maintain(db_path: str) -> i64 needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let cache = parent_dir(db_path)
+    if cache.len() == 0 {
+        return 0
+    }
+    let dirty_path = std.path.join(cache, "art-dirty.json")
+    let text = std.sys.Fs.read_text(dirty_path) ?? ""
+    if text.trim().len() == 0 {
+        return 0
+    }
+    let parsed = std.json.Value.parse(text) ?? std.json.Value.Null
+    let kept_dirs = std.json.object()
+    let kept = std.json.object()
+    let done: i64 = 0
+    if parsed.get_view("dirs") is .Some(dirs) {
+        match dirs.to_owned() {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let dir = keys[i].clone()
+                    let music_root = infer_music_root(dir)
+                    let ok = try {
+                        embed_folder_art(Paths { db: db_path.clone(), cache_dir: cache.clone(), music_root: music_root.clone() }, dir)?
+                        true
+                    } catch {
+                        std.sys.IoError { kind: _, path: _ } => false,
+                    }
+                    if ok {
+                        done += 1
+                    } else if i < values.len() {
+                        kept_dirs.push(dir, values[i].clone())
+                    } else {
+                        kept_dirs.push(dir, std.json.Value.Bool(true))
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if parsed.get_view("tracks") is .Some(tracks) {
+        match tracks.to_owned() {
+            .Object { keys, values: _ } => {
+                let db_opt = open_db_opt(db_path)
+                for i in 0..keys.len() {
+                    let path = keys[i].clone()
+                    let (stored, next_db) = meta_art_opt(move db_opt, path)
+                    db_opt = next_db
+                    let music_root = infer_music_root(path)
+                    let art = if file_ready(stored) {
+                        stored
+                    } else if music_root.len() > 0 {
+                        resolve_art(Paths { db: db_path.clone(), cache_dir: cache.clone(), music_root: music_root.clone() }, path, stored)
+                    } else {
+                        stored
+                    }
+                    let ok = try {
+                        embed_art(path, art)?
+                        true
+                    } catch {
+                        std.sys.IoError { kind: _, path: _ } => false,
+                    }
+                    if ok {
+                        done += 1
+                    } else {
+                        kept.push(path, std.json.Value.Bool(true))
+                    }
+                }
+                close_db_opt(move db_opt)
+            },
+            _ => {},
+        }
+    }
+    let out = std.json.object()
+    out.push("dirs", kept_dirs.finish())
+    out.push("tracks", kept.finish())
+    write_atomic_text(dirty_path, out.finish().encode())?
+    done
+}

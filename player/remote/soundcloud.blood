@@ -1,0 +1,750 @@
+namespace player_remote
+
+// SoundCloud API client, pagination, track search, matching/scoring, discovery, and link resolution.
+
+priv const MAX_SC_PAGES: u64 = 100
+
+priv struct ScPager {
+    next_url: str,
+    cid: str,
+    visited: Set<str>,
+    pages: u64,
+    max_pages: u64,
+}
+
+priv fn sc_pager_new(first_url: str, cid: str, max_pages: u64) -> ScPager {
+    ScPager {
+        next_url: first_url.trim(),
+        cid: cid.clone(),
+        visited: Set.new(),
+        pages: 0,
+        max_pages: max_pages,
+    }
+}
+
+priv fn sc_pager_next_url(mut pager: ScPager) -> Option<str> {
+    if pager.pages >= pager.max_pages || pager.next_url.len() == 0 {
+        return .None
+    }
+    let url = pager.next_url.clone()
+    pager.next_url = ""
+    if !is_soundcloud_api_v2_url(url) || pager.visited.contains(url) {
+        return .None
+    }
+    let _ = pager.visited.insert(url.clone())
+    pager.pages += 1
+    .Some(url)
+}
+
+priv fn sc_pager_advance(mut pager: ScPager, parsed: std.json.Value) {
+    let href = json_str(parsed, "next_href")
+    pager.next_url = sc_next_url(href, pager.cid)
+}
+
+priv fn take_alnum(text: str, start: u64) -> str {
+    let bytes: [u8] = text
+    let end = for i in start..bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !ok {
+            break i
+        }
+    } else {
+        bytes.len()
+    }
+    text[start..end].clone()
+}
+
+priv fn extract_after(text: str, marker: str, from: u64) -> (str, u64) {
+    let at = std.text.find_from(text, marker, from) ?? text.len()
+    if at >= text.len() {
+        return ("", text.len())
+    }
+    let id = take_alnum(text, at + marker.len())
+    (id, at + marker.len())
+}
+
+priv fn extract_client_id(text: str) -> str {
+    let found = ""
+    let from: u64 = 0
+    loop {
+        let (quoted, next) = extract_after(text, "client_id:\"", from)
+        if quoted.len() >= 16 {
+            found = quoted
+            break
+        }
+        if next >= text.len() {
+            break
+        }
+        from = next
+        continue
+    }
+    if found.len() > 0 {
+        return found
+    }
+    let from: u64 = 0
+    loop {
+        let (plain, next) = extract_after(text, "client_id=", from)
+        if plain.len() >= 16 {
+            break plain
+        }
+        if next >= text.len() {
+            break ""
+        }
+        from = next
+        continue
+    }
+}
+
+priv fn script_urls(page: str) -> Vec<str> {
+    let marker = "https://a-v2.sndcdn.com/assets/"
+    let bytes: [u8] = page
+    let out: Vec<str> = []
+    let from: u64 = 0
+    loop {
+        let at = std.text.find_from(page, marker, from) ?? bytes.len()
+        if at >= bytes.len() {
+            break out
+        }
+        let end = for j in at..bytes.len() {
+            let b = bytes[j]
+            if b == '"' || b == '\'' || b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '<' || b == '>' {
+                break j
+            }
+        } else {
+            bytes.len()
+        }
+        let url = page[at..end].clone()
+        if url.ends_with(".js") {
+            out.push(url)
+        }
+        from = if end > at { end } else { at + marker.len() }
+        continue
+    }
+}
+
+priv fn client_id(music_config: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let saved = player_config.get(music_config, player_config.Key { section: "soundcloud", key: "client_id" }, "")
+    if saved.len() > 0 {
+        return saved
+    }
+    let page = curl_get_opt("https://soundcloud.com/") ?? ""
+    let found = extract_client_id(page)
+    if found.len() > 0 {
+        return found
+    }
+    let scripts = script_urls(page)
+    for i in 0..scripts.len() {
+        let idx = scripts.len() - 1 - i
+        let js = curl_get_opt(scripts[idx]) ?? ""
+        let id = extract_client_id(js)
+        if id.len() > 0 {
+            return id
+        }
+    }
+    ""
+}
+
+priv fn sc_client_id_config() -> str needs { std.sys.Env, std.sys.Fs } {
+    player_config.get(music_config_path(), player_config.Key { section: "soundcloud", key: "client_id" }, "").trim()
+}
+
+priv fn api_url(path: str, cid: str) -> str {
+    let url = if path.starts_with("https://api-v2.soundcloud.com/") {
+        path.clone()
+    } else if path.starts_with("/") {
+        "https://api-v2.soundcloud.com$path"
+    } else {
+        "https://api-v2.soundcloud.com/$path"
+    }
+    if cid.len() == 0 || url.contains("client_id=") {
+        return url
+    }
+    let sep = if url.contains("?") { "&" } else { "?" }
+    "$url${sep}client_id=$cid"
+}
+
+priv fn sc_next_url(href: str, cid: str) -> str {
+    let next = href.trim()
+    if !is_soundcloud_api_v2_url(next) {
+        return ""
+    }
+    if cid.len() == 0 || next.contains("client_id=") {
+        return next
+    }
+    let sep = if next.contains("?") { "&" } else { "?" }
+    "$next${sep}client_id=$cid"
+}
+
+priv fn sc_api_body(url: str, token: str) -> str needs { std.sys.Process } {
+    if !is_soundcloud_auth_url(url) {
+        return ""
+    }
+    if token.len() > 0 {
+        let got = curl_auth_opt(url, token) ?? ""
+        if got.len() > 0 {
+            return got
+        }
+    }
+    curl_get_no_redir_opt(url) ?? ""
+}
+
+priv fn api_get_with(url: str, token: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    if !is_soundcloud_auth_url(url) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "non-soundcloud api url")
+    }
+    if token.len() > 0 {
+        curl_auth(url, token)?
+    } else {
+        curl_get_no_redir(url)?
+    }
+}
+
+priv fn api_get_with_opt(url: str, token: str) -> Option<str> needs { std.sys.Process } {
+    try {
+        .Some(api_get_with(url, token)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn sc_search_get(endpoint: str, cid: str, query: str, limit: i64) -> std.json.Value needs { std.sys.Process } {
+    if cid.len() == 0 {
+        return std.json.Value.Null
+    }
+    let args: Vec<str> = ["-fsS", "--proto", "=https", "--proto-redir", "=https", "-g", "-A", "Mozilla/5.0", "--max-time", "20", "-G"]
+    let trimmed = query.trim()
+    if trimmed.len() > 0 {
+        args.push("--data-urlencode")
+        args.push("q=$trimmed")
+    }
+    args.push("--data-urlencode")
+    args.push("client_id=$cid")
+    args.push("--data-urlencode")
+    args.push("limit=$limit")
+    args.push("--")
+    args.push(endpoint.clone())
+    let body = capture_opt("curl", args, 1000000) ?? ""
+    std.json.Value.parse(body) ?? std.json.Value.Null
+}
+
+priv fn track_view(item: std.json.Value) -> view std.json.Value {
+    if json_i64(item, "id") != 0 {
+        return item
+    }
+    match item.get_view("track") {
+        .Some(t) => t,
+        .None => item,
+    }
+}
+
+priv fn json_username(item: std.json.Value) -> str {
+    match item.get_view("user") {
+        .Some(u) => json_str(u, "username"),
+        .None => "",
+    }
+}
+
+/// SoundCloud track search results as JSON `{tracks:[...]}`.
+pub fn search_tracks(music_config: str, query: str, limit: i64) -> std.json.Value needs { std.sys.Fs, std.sys.Process } {
+    let cid = client_id(music_config)
+    if cid.len() == 0 || query.trim().len() == 0 {
+        let empty = std.json.object()
+        empty.push("tracks", empty_json_list())
+        return empty.finish()
+    }
+    let cap = if limit <= 0 { 12 } else { limit }
+    let parsed = sc_search_get("https://api-v2.soundcloud.com/search/tracks", cid, query, cap)
+    let tracks: Vec<std.json.Value> = []
+    let seen: Set<i64> = Set.new()
+    match parsed.get_view("collection") {
+        .Some(list) => {
+            for i in 0..list.len() {
+                match list.at_view(i) {
+                    .Some(item) => {
+                        let id = json_i64(item, "id")
+                        let permalink = json_str(item, "permalink_url").trim()
+                        if id != 0 && !seen.contains(id) && listable(item) && permalink.len() > 0 {
+                            let _ = seen.insert(id)
+                            tracks.push(similar_track(item))
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    let out = std.json.object()
+    out.push("tracks", json_list(move tracks))
+    out.finish()
+}
+
+priv fn first_artist_token(artist: str) -> str {
+    for part in move player_library.slugify(artist).split("_") {
+        if part.len() >= 3 && part != "and" && part != "the" && part != "feat" && part != "featuring" && part != "with" {
+            return part
+        }
+    }
+    ""
+}
+
+priv fn dotted_artist(artist: str) -> str {
+    if !artist.contains(".") {
+        return ""
+    }
+    let plain = artist.replace(".", " ")
+    let out = ""
+    for part in plain.trim().split(" ") {
+        let piece = part.trim()
+        if piece.len() > 0 {
+            if out.len() > 0 {
+                out.push(" ")
+            }
+            out.push(piece)
+        }
+    }
+    out
+}
+
+priv fn push_query(mut queries: Vec<str>, query: str) {
+    let text = query.trim()
+    if text.len() == 0 || queries.contains(text) {
+        return
+    }
+    queries.push(text)
+}
+
+priv fn match_queries(artist: str, title: str) -> Vec<str> {
+    let queries: Vec<str> = []
+    let artist_trim = artist.trim()
+    let title_trim = title.trim()
+    let full = if artist_trim.len() > 0 && title_trim.len() > 0 {
+        "$artist_trim $title_trim"
+    } else if title_trim.len() > 0 {
+        title_trim.clone()
+    } else {
+        artist_trim.clone()
+    }
+    push_query(mut queries, full)
+    if artist_trim.len() > 0 && title_trim.len() > 0 {
+        push_query(mut queries, "$artist_trim - $title_trim")
+        let token = first_artist_token(artist_trim)
+        if token.len() > 0 {
+            push_query(mut queries, "$title_trim $token")
+        }
+        let plain = dotted_artist(artist_trim)
+        if plain.len() > 0 && plain != artist_trim {
+            push_query(mut queries, "$plain $title_trim")
+        }
+        push_query(mut queries, title_trim)
+    } else if title_trim.len() > 0 {
+        push_query(mut queries, title_trim)
+    }
+    queries
+}
+
+priv fn search_collection(cid: str, query: str, limit: i64) -> Vec<std.json.Value> needs { std.sys.Process } {
+    let tracks: Vec<std.json.Value> = []
+    if cid.len() == 0 || query.trim().len() == 0 {
+        return tracks
+    }
+    let parsed = sc_search_get("https://api-v2.soundcloud.com/search/tracks", cid, query, limit)
+    match parsed.get_view("collection") {
+        .Some(list) => {
+            for i in 0..list.len() {
+                match list.at_view(i) {
+                    .Some(item) => tracks.push(item.to_owned()),
+                    .None => {},
+                }
+            }
+            tracks
+        },
+        .None => tracks,
+    }
+}
+
+priv fn strip_mix(title: str) -> str {
+    let bytes: [u8] = title
+    let out = ""
+    let skip = false
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if !skip && (b == '(' || b == '[') {
+            if start < i {
+                out.push(title[start..i])
+            }
+            skip = true
+        } else if skip && (b == ')' || b == ']') {
+            skip = false
+            start = i + 1
+        }
+    }
+    if !skip && start < bytes.len() {
+        out.push(title[start..bytes.len()])
+    }
+    out.trim()
+}
+
+priv fn overlap_text(want: str, got: str) -> i64 {
+    if want.len() == 0 || got.len() == 0 {
+        return 0
+    }
+    if want == got {
+        return 4
+    }
+    if got.contains(want) || want.contains(got) {
+        return 2
+    }
+    0
+}
+
+priv fn overlap_score(want: str, got: str) -> i64 {
+    let score = overlap_text(want, got)
+    if score > 0 {
+        return score
+    }
+    overlap_text(want.replace("_", ""), got.replace("_", ""))
+}
+
+priv fn affix_only(text: str) -> bool {
+    text.len() == 0 || text == "dj" || text == "mc" || text == "the" || text == "vs" || text == "and"
+}
+
+priv fn token_in_slug(slug: str, tok: str) -> bool {
+    if slug.len() == 0 || tok.len() < 3 {
+        return false
+    }
+    if "_${slug}_".contains("_${tok}_") {
+        return true
+    }
+    let flat = slug.replace("_", "")
+    let from: u64 = 0
+    loop {
+        let at = std.text.find_from(flat, tok, from) ?? flat.len()
+        if at >= flat.len() {
+            break false
+        }
+        if affix_only(flat[0..at].clone()) && affix_only(flat[at + tok.len()..flat.len()].clone()) {
+            break true
+        }
+        from = at + 1
+        continue
+    }
+}
+
+priv fn artist_stopword(tok: str) -> bool {
+    tok == "and" || tok == "the" || tok == "feat" || tok == "featuring" || tok == "vs" || tok == "with" || tok == "productions" || tok == "records" || tok == "recordings" || tok == "record" || tok == "music" || tok == "sound" || tok == "sounds" || tok == "audio" || tok == "digital" || tok == "official" || tok == "presents" || tok == "label"
+}
+
+priv fn artist_tokens(artist: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in move player_library.slugify(artist).split("_") {
+        if part.len() >= 3 && !artist_stopword(part) && !out.contains(part) {
+            out.push(move part)
+        }
+    }
+    out
+}
+
+priv fn duration_delta(item: std.json.Value, duration_sec: f64) -> f64 {
+    let got = json_f64(item, "duration") / 1000.0
+    if got > duration_sec { got - duration_sec } else { duration_sec - got }
+}
+
+priv fn score_match(item: std.json.Value, want_artist: str, want_title: str, duration_sec: f64) -> (i64, bool) {
+    let got_artist = player_library.slugify(json_username(item))
+    let got_title = player_library.slugify(strip_mix(json_str(item, "title")))
+    let title_score = overlap_score(want_title, got_title)
+    let artist_score = overlap_score(want_artist, got_artist)
+    let duration_known = duration_sec > 1.0 && json_f64(item, "duration") > 0.0
+    let duration_ok = false
+    if duration_known {
+        if duration_delta(item, duration_sec) > 5.0 {
+            return (0, false)
+        }
+        duration_ok = true
+    }
+    if want_title.len() > 0 && title_score < 2 {
+        return (0, false)
+    }
+    if want_artist.len() > 0 && artist_score < 2 {
+        return (0, false)
+    }
+    if title_score < 2 && artist_score < 2 {
+        return (0, false)
+    }
+    let score = title_score + artist_score
+    if duration_ok {
+        score += 3
+    }
+    (score, true)
+}
+
+priv fn pick_match(tracks: Vec<std.json.Value>, artist: str, title: str, duration_sec: f64) -> i64 {
+    let want_artist = player_library.slugify(artist)
+    let want_title = player_library.slugify(strip_mix(title))
+    if want_artist.len() == 0 && want_title.len() == 0 {
+        return 0
+    }
+    let best_id: i64 = 0
+    let best_score: i64 = 0
+    for item in tracks {
+        if listable(item) {
+            let (score, ok) = score_match(item, want_artist, want_title, duration_sec)
+            if ok && score > best_score {
+                best_score = score
+                best_id = json_i64(item, "id")
+            }
+        }
+    }
+    best_id
+}
+
+priv fn credited_tokens(tokens: Vec<str>, uploader: str, got_title: str) -> bool {
+    for tok in tokens {
+        if token_in_slug(uploader, tok) || token_in_slug(got_title, tok) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn score_loose_match(item: std.json.Value, tokens: Vec<str>, want_title: str, duration_sec: f64) -> (i64, bool) {
+    if json_f64(item, "duration") <= 0.0 || duration_delta(item, duration_sec) > 5.0 {
+        return (0, false)
+    }
+    let got_title = player_library.slugify(strip_mix(json_str(item, "title")))
+    let score: i64 = if got_title == want_title {
+        4
+    } else if "_${got_title}_".contains("_${want_title}_") {
+        2
+    } else {
+        return (0, false)
+    }
+    let uploader = player_library.slugify(json_username(item))
+    let credited = false
+    for tok in tokens {
+        if token_in_slug(uploader, tok) {
+            score += 2
+            credited = true
+        } else if token_in_slug(got_title, tok) {
+            score += 1
+            credited = true
+        }
+    }
+    if !credited {
+        return (0, false)
+    }
+    (score, true)
+}
+
+priv fn pick_loose_match(tracks: Vec<std.json.Value>, tokens: Vec<str>, title: str, duration_sec: f64) -> i64 {
+    let want_title = player_library.slugify(strip_mix(title))
+    if want_title.len() == 0 || tokens.len() == 0 || duration_sec <= 1.0 {
+        return 0
+    }
+    let best_id: i64 = 0
+    let best_score: i64 = 0
+    for item in tracks {
+        if listable(item) {
+            let (score, ok) = score_loose_match(item, tokens, want_title, duration_sec)
+            if ok && score > best_score {
+                best_score = score
+                best_id = json_i64(item, "id")
+            }
+        }
+    }
+    best_id
+}
+
+priv fn extra_title_parts(got_title: str, want_title: str, tokens: Vec<str>) -> i64 {
+    let wrapped_want = "_${want_title}_"
+    let extra: i64 = 0
+    for part in got_title.split("_") {
+        if part.len() >= 3 && !wrapped_want.contains("_${part}_") && !tokens.contains(part) {
+            extra += 1
+        }
+    }
+    extra
+}
+
+priv fn pick_fallback_match(tracks: Vec<std.json.Value>, tokens: Vec<str>, title: str, duration_sec: f64) -> i64 {
+    let want_title = player_library.slugify(strip_mix(title))
+    if want_title.len() == 0 || tokens.len() == 0 {
+        return 0
+    }
+    let needle = "_${want_title}_"
+    let best_id: i64 = 0
+    let best_score: i64 = -1
+    let best_delta = 1_000_000_000.0
+    for item in tracks {
+        if listable(item) {
+            let got_title = player_library.slugify(strip_mix(json_str(item, "title")))
+            if "_${got_title}_".contains(needle) {
+                let uploader = player_library.slugify(json_username(item))
+                if credited_tokens(tokens, uploader, got_title) {
+                    let score = 20 - extra_title_parts(got_title, want_title, tokens)
+                    let delta = if duration_sec > 1.0 && json_f64(item, "duration") > 0.0 {
+                        duration_delta(item, duration_sec)
+                    } else {
+                        1_000_000_000.0
+                    }
+                    if score > best_score || (score == best_score && delta < best_delta) {
+                        best_score = score
+                        best_delta = delta
+                        best_id = json_i64(item, "id")
+                    }
+                }
+            }
+        }
+    }
+    best_id
+}
+
+priv fn search_track_id_for_cid(cid: str, artist: str, title: str, duration_sec: f64) -> i64 needs { std.sys.Process } {
+    if cid.len() == 0 || (artist.trim().len() == 0 && title.trim().len() == 0) {
+        return 0
+    }
+    let queries = match_queries(artist, title)
+    let tokens = artist_tokens(artist)
+    let pool: Vec<std.json.Value> = []
+    for q in 0..queries.len() {
+        let tracks = search_collection(cid, queries[q], 20)
+        if q == 0 {
+            let matched = pick_match(tracks, artist, title, duration_sec)
+            if matched != 0 {
+                return matched
+            }
+        }
+        pool.append_move(move tracks)
+        let loose = pick_loose_match(pool, tokens, title, duration_sec)
+        if loose != 0 {
+            return loose
+        }
+    }
+    let fallback = pick_fallback_match(pool, tokens, title, duration_sec)
+    if fallback != 0 {
+        return fallback
+    }
+    match_artist_uploads(cid, artist, title, duration_sec)
+}
+
+/// Looks up a SoundCloud track id, preferring a duration match when known.
+pub fn search_track_id_for(music_config: str, artist: str, title: str, duration_sec: f64) -> i64 needs { std.sys.Fs, std.sys.Process } {
+    let cid = client_id(music_config)
+    search_track_id_for_cid(cid, artist, title, duration_sec)
+}
+
+priv fn name_overlap(want: str, got: str) -> i64 {
+    if want.len() == 0 || got.len() == 0 {
+        return 0
+    }
+    if want == got {
+        return 4
+    }
+    let flat_want = want.replace("_", "")
+    let flat_got = got.replace("_", "")
+    if flat_want == flat_got {
+        return 4
+    }
+    if got.contains(want) || want.contains(got) || flat_got.contains(flat_want) || flat_want.contains(flat_got) {
+        return 2
+    }
+    0
+}
+
+priv fn pick_artist_user(users: Vec<std.json.Value>, artist: str) -> i64 {
+    let want = player_library.slugify(artist)
+    let best_id: i64 = 0
+    let best_score: i64 = 0
+    let best_followers: i64 = 0
+    for user in users {
+        let score = name_overlap(want, player_library.slugify(json_str(user, "username")))
+        if score >= 4 {
+            let followers = json_i64(user, "followers_count")
+            if best_id == 0 || score > best_score || (score == best_score && followers > best_followers) {
+                best_score = score
+                best_followers = followers
+                best_id = json_i64(user, "id")
+            }
+        }
+    }
+    best_id
+}
+
+priv fn search_users(cid: str, query: str, limit: i64) -> Vec<std.json.Value> needs { std.sys.Process } {
+    let users: Vec<std.json.Value> = []
+    if cid.len() == 0 || query.trim().len() == 0 {
+        return users
+    }
+    let cap = if limit <= 0 || limit > 10 { 8 } else { limit }
+    let parsed = sc_search_get("https://api-v2.soundcloud.com/search/users", cid, query, cap)
+    match parsed.get_view("collection") {
+        .Some(list) => {
+            for i in 0..list.len() {
+                match list.at_view(i) {
+                    .Some(item) => users.push(item.to_owned()),
+                    .None => {},
+                }
+            }
+            users
+        },
+        .None => users,
+    }
+}
+
+priv fn user_tracks(cid: str, user_id: i64, query: str, limit: i64) -> Vec<std.json.Value> needs { std.sys.Process } {
+    let tracks: Vec<std.json.Value> = []
+    if cid.len() == 0 || user_id == 0 {
+        return tracks
+    }
+    let cap = if limit <= 0 { 20 } else { limit }
+    let parsed = sc_search_get("https://api-v2.soundcloud.com/users/$user_id/tracks", cid, query, cap)
+    match parsed.get_view("collection") {
+        .Some(list) => {
+            for i in 0..list.len() {
+                match list.at_view(i) {
+                    .Some(item) => tracks.push(track_view(item).to_owned()),
+                    .None => {},
+                }
+            }
+            tracks
+        },
+        .None => {
+            if parsed.is_array() {
+                for i in 0..parsed.len() {
+                    match parsed.at_view(i) {
+                        .Some(item) => tracks.push(track_view(item).to_owned()),
+                        .None => {},
+                    }
+                }
+            }
+            tracks
+        },
+    }
+}
+
+priv fn match_artist_uploads(cid: str, artist: str, title: str, duration_sec: f64) -> i64 needs { std.sys.Process } {
+    if artist.trim().len() == 0 {
+        return 0
+    }
+    let users = search_users(cid, artist, 8)
+    let user_id = pick_artist_user(users, artist)
+    if user_id == 0 {
+        return 0
+    }
+    let tracks = user_tracks(cid, user_id, title, 20)
+    let matched = pick_match(tracks, artist, title, duration_sec)
+    if matched != 0 {
+        return matched
+    }
+    let tokens = artist_tokens(artist)
+    let loose = pick_loose_match(tracks, tokens, title, duration_sec)
+    if loose != 0 {
+        return loose
+    }
+    pick_fallback_match(tracks, tokens, title, duration_sec)
+}

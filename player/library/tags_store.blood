@@ -1,0 +1,595 @@
+namespace player_library
+
+
+priv fn track_tag_list_with(mut db: bsqlite.Database, path: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT tag FROM track_tags WHERE path=? ORDER BY rowid", [bsqlite.OwnedVal.text(path)])?
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        match rows.get(i) {
+            .Some(row) => {
+                let tag = cell_str(row, 0).trim()
+                if tag.len() > 0 {
+                    out.push(tag)
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+/// Tag fields from the audio file, falling back to the SQLite cache.
+pub fn tags_get(db_path: str, path: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error, Missing } {
+    if path.len() == 0 {
+        fail Missing { path: path.clone() }
+    }
+    let db = open_db(db_path)?
+    defer bsqlite.Database.close(move db)
+    let track = match meta_from_db_with(mut db, path)? {
+        .Some(t) => t,
+        .None => {
+            if !(std.sys.Fs.exists(path) ?? false) {
+                fail Missing { path: path.clone() }
+            }
+            track_from_file_tags(path, "")
+        },
+    }
+    let tags = (try track_tag_list_with(mut db, path)).ok() ?? []
+    let probed = probe_tags(path)
+    let joined = std.text.join(tags, ", ")
+    let title = json_tag(probed, "title")
+    let artist = json_tag(probed, "artist")
+    let album = json_tag(probed, "album")
+    let year = json_tag(probed, "year")
+    let genre = json_tag(probed, "genre")
+    let label = json_tag(probed, "label")
+    let o = std.json.object()
+    o.push("title", std.json.Value.Str(if title.len() > 0 { title } else { track.title }))
+    o.push("artist", std.json.Value.Str(if artist.len() > 0 { artist } else { track.artist }))
+    o.push("album", std.json.Value.Str(if album.len() > 0 { album } else { track.album }))
+    o.push("year", std.json.Value.Str(if year.len() > 0 { year } else { track.year }))
+    o.push("genre", std.json.Value.Str(if genre.len() > 0 { genre } else { track.genre }))
+    o.push("label", std.json.Value.Str(if label.len() > 0 { label } else { track.label }))
+    o.push("tags", std.json.Value.Str(joined))
+    o.finish()
+}
+
+priv fn tag_key(tag: str) -> str {
+    std.text.lower(collapse_spaces(tag))
+}
+
+priv fn parse_tag_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let unified = raw.replace(";", ",")
+    for part in unified.split(",") {
+        let tag = collapse_spaces(part)
+        if tag.len() > 0 {
+            if seen.insert(tag_key(tag)) {
+                out.push(tag)
+            }
+        }
+    }
+    out
+}
+
+priv fn replace_track_tags_tx(mut tx: bsqlite.Database, path: str, raw: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let tags = parse_tag_list(raw)
+    let _ = tx.exec_params("DELETE FROM track_tags WHERE path=?", [bsqlite.OwnedVal.text(path)])?
+    for tag in tags {
+        let _ = tx.exec_params(
+            "INSERT INTO track_tags(path, tag, tag_key) VALUES(?,?,?)",
+            [bsqlite.OwnedVal.text(path), bsqlite.OwnedVal.text(tag), bsqlite.OwnedVal.text(tag_key(tag))],
+        )?
+    }
+}
+
+priv fn replace_track_tags_with(mut db: bsqlite.Database, path: str, raw: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate({ mut tx =>
+        replace_track_tags_tx(mut tx, path, raw)?
+    })?
+}
+
+/// Replaces the free-form tag list stored for one track in a single transaction.
+pub fn replace_track_tags(db_path: str, path: str, raw: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    replace_track_tags_with(mut db, path, raw)?
+}
+
+/// Updates cached tag columns (and optional track_tags) immediately in SQLite without blocking on ffmpeg.
+pub fn tags_set_db_only(db_path: str, path: str, tags: TrackTags, tags_list: Option<str>) -> Track needs { std.sys.Fs } fails { bsqlite.Error, Missing } {
+    if path.len() == 0 {
+        fail Missing { path: path.clone() }
+    }
+    let db = open_rw_existing(db_path)?
+    defer bsqlite.Database.close(move db)
+    let exists_row = meta_from_db_with(mut db, path)?
+    if exists_row is .None && !(std.sys.Fs.exists(path) ?? false) {
+        fail Missing { path: path.clone() }
+    }
+    db.transaction_immediate({ mut tx =>
+        exec_sql_with(
+            mut tx,
+            "UPDATE tracks SET title=?, artist=?, album=?, year=?, genre=?, label=? WHERE path=?",
+            [
+                bsqlite.OwnedVal.text(tags.title),
+                bsqlite.OwnedVal.text(tags.artist),
+                bsqlite.OwnedVal.text(tags.album),
+                bsqlite.OwnedVal.text(tags.year),
+                bsqlite.OwnedVal.text(tags.genre),
+                bsqlite.OwnedVal.text(tags.label),
+                bsqlite.OwnedVal.text(path),
+            ],
+        )?
+        sync_fts_track_with(mut tx, path)
+        if tags_list is .Some(raw) {
+            replace_track_tags_tx(mut tx, path, raw)?
+        }
+    })?
+    match meta_from_db_with(mut db, path)? {
+        .Some(t) => t,
+        .None => {
+            if !(std.sys.Fs.exists(path) ?? false) {
+                fail Missing { path: path.clone() }
+            }
+            track_from_file_tags(path, "")
+        },
+    }
+}
+
+/// Writes embedded file tags in a single ffmpeg pass and refreshes cached mtime/size in SQLite.
+pub fn write_file_tags_and_stat(db_path: str, path: str, tags: TrackTags, tags_list: Option<str>) needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error, std.sys.IoError } {
+    write_file_tags_all(path, tags, tags_list)?
+    let (mtime, size) = file_stat(path)
+    exec_sql(
+        db_path,
+        "UPDATE tracks SET mtime=?, size=? WHERE path=?",
+        [
+            bsqlite.OwnedVal.Int(mtime),
+            bsqlite.OwnedVal.Int(size),
+            bsqlite.OwnedVal.text(path),
+        ],
+    )?
+}
+
+pub fn shared_tags(db_path: str, paths: Vec<str>) -> (str, bool) needs { std.sys.Fs } {
+    if paths.len() == 0 {
+        return ("", true)
+    }
+    let .Some(db) = open_db_opt(db_path) else {
+        return ("", paths.len() <= 1)
+    }
+    defer bsqlite.Database.close(move db)
+    let first = std.text.join((try track_tag_list_with(mut db, paths[0])).ok() ?? [], ", ")
+    for i in 1..paths.len() {
+        let next = std.text.join((try track_tag_list_with(mut db, paths[i])).ok() ?? [], ", ")
+        if next != first {
+            break ("", false)
+        }
+    } else {
+        (first, true)
+    }
+}
+
+/// Updates cached album and year columns in SQLite without blocking on ffmpeg.
+pub fn tags_set_many_db_only(db_path: str, paths: Vec<str>, album: str, year: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    if paths.len() == 0 {
+        return 0
+    }
+    for p in paths {
+        if p.len() == 0 || !(std.sys.Fs.exists(p) ?? false) {
+            fail std.sys.io(std.sys.IoKind.NotFound, p)
+        }
+    }
+    let db = open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate({ mut tx =>
+        for p in paths {
+            exec_sql_with(
+                mut tx,
+                "UPDATE tracks SET album=?, year=? WHERE path=?",
+                [
+                    bsqlite.OwnedVal.text(album),
+                    bsqlite.OwnedVal.text(year),
+                    bsqlite.OwnedVal.text(p),
+                ],
+            )?
+            sync_fts_track_with(mut tx, p)
+        }
+    })?
+    paths.len().to_i64()
+}
+
+/// Updates one cached tag column in SQLite without blocking on ffmpeg.
+pub fn tags_set_field_db_only(db_path: str, field: str, value: str, paths: Vec<str>) -> i64 needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let sql = if field == "artist" {
+        "UPDATE tracks SET artist=? WHERE path=?"
+    } else if field == "album" {
+        "UPDATE tracks SET album=? WHERE path=?"
+    } else if field == "label" {
+        "UPDATE tracks SET label=? WHERE path=?"
+    } else if field == "genre" {
+        "UPDATE tracks SET genre=? WHERE path=?"
+    } else if field == "year" {
+        "UPDATE tracks SET year=? WHERE path=?"
+    } else if field == "title" {
+        "UPDATE tracks SET title=? WHERE path=?"
+    } else {
+        ""
+    }
+    if sql.len() == 0 || paths.len() == 0 {
+        return 0
+    }
+    for p in paths {
+        if p.len() == 0 || !(std.sys.Fs.exists(p) ?? false) {
+            fail std.sys.io(std.sys.IoKind.NotFound, p)
+        }
+    }
+    let db = open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate({ mut tx =>
+        for p in paths {
+            exec_sql_with(
+                mut tx,
+                sql,
+                [
+                    bsqlite.OwnedVal.text(value),
+                    bsqlite.OwnedVal.text(p),
+                ],
+            )?
+            sync_fts_track_with(mut tx, p)
+        }
+    })?
+    paths.len().to_i64()
+}
+
+pub fn tags_set_many_cache(db_path: str, paths: Vec<str>, album: str, year: str) -> i64 needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error, std.sys.IoError } {
+    if paths.len() == 0 {
+        return 0
+    }
+    let written: Vec<(str, i64, i64)> = Vec.with_capacity(paths.len())
+    for p in paths {
+        write_file_tag_patch(p, .None, .None, .Some(album.clone()), .Some(year.clone()), .None, .None)?
+        let (mtime, size) = file_stat(p)
+        written.push((p.clone(), mtime, size))
+    }
+    let db = open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate({ mut tx =>
+        for item in written {
+            exec_sql_with(
+                mut tx,
+                "UPDATE tracks SET album=?, year=?, mtime=?, size=? WHERE path=?",
+                [
+                    bsqlite.OwnedVal.text(album),
+                    bsqlite.OwnedVal.text(year),
+                    bsqlite.OwnedVal.Int(item.1),
+                    bsqlite.OwnedVal.Int(item.2),
+                    bsqlite.OwnedVal.text(item.0),
+                ],
+            )?
+            sync_fts_track_with(mut tx, item.0)
+        }
+    })?
+    written.len().to_i64()
+}
+
+pub fn tags_set_field_cache(db_path: str, field: str, value: str, paths: Vec<str>) -> i64 needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error, std.sys.IoError } {
+    let sql = if field == "artist" {
+        "UPDATE tracks SET artist=?, mtime=?, size=? WHERE path=?"
+    } else if field == "album" {
+        "UPDATE tracks SET album=?, mtime=?, size=? WHERE path=?"
+    } else if field == "label" {
+        "UPDATE tracks SET label=?, mtime=?, size=? WHERE path=?"
+    } else if field == "genre" {
+        "UPDATE tracks SET genre=?, mtime=?, size=? WHERE path=?"
+    } else if field == "year" {
+        "UPDATE tracks SET year=?, mtime=?, size=? WHERE path=?"
+    } else if field == "title" {
+        "UPDATE tracks SET title=?, mtime=?, size=? WHERE path=?"
+    } else {
+        ""
+    }
+    if sql.len() == 0 || paths.len() == 0 {
+        return 0
+    }
+    let written: Vec<(str, i64, i64)> = Vec.with_capacity(paths.len())
+    for p in paths {
+        let title = if field == "title" { Option.Some(value.clone()) } else { Option<str>.None }
+        let artist = if field == "artist" { Option.Some(value.clone()) } else { Option<str>.None }
+        let album = if field == "album" { Option.Some(value.clone()) } else { Option<str>.None }
+        let year = if field == "year" { Option.Some(value.clone()) } else { Option<str>.None }
+        let genre = if field == "genre" { Option.Some(value.clone()) } else { Option<str>.None }
+        let label = if field == "label" { Option.Some(value.clone()) } else { Option<str>.None }
+        write_file_tag_patch(p, title, artist, album, year, genre, label)?
+        let (mtime, size) = file_stat(p)
+        written.push((p.clone(), mtime, size))
+    }
+    let db = open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate({ mut tx =>
+        for item in written {
+            exec_sql_with(
+                mut tx,
+                sql,
+                [
+                    bsqlite.OwnedVal.text(value),
+                    bsqlite.OwnedVal.Int(item.1),
+                    bsqlite.OwnedVal.Int(item.2),
+                    bsqlite.OwnedVal.text(item.0),
+                ],
+            )?
+            sync_fts_track_with(mut tx, item.0)
+        }
+    })?
+    written.len().to_i64()
+}
+
+priv fn parse_filename_artist_title(stem: str) -> (str, str) {
+    let trimmed = stem.trim()
+    if trimmed.contains(" - ") {
+        let parts = trimmed.split(" - ")
+        if parts.len() >= 2 {
+            return (parts[0].trim(), parts[1].trim())
+        }
+    }
+    if trimmed.contains("-") {
+        let parts = trimmed.split("-")
+        if parts.len() >= 2 {
+            let title = ""
+            for i in 1..parts.len() {
+                if i > 1 {
+                    title.push("-")
+                }
+                title.push(parts[i])
+            }
+            return (parts[0].replace("_", " ").trim(), title.replace("_", " ").trim())
+        }
+    }
+    ("", trimmed)
+}
+
+priv fn known_year(path: str) -> i64 {
+    let base = basename(path)
+    let stem = stem_of(path)
+    if base == "bailey_gq-metalheadz_history_sessions_phonox-05-04-24" || stem == "bailey_gq-metalheadz_history_sessions_phonox-05-04-24" {
+        return 2024
+    }
+    if stem == "future_beats_radio_show_04-06-15" {
+        return 2015
+    }
+    if stem == "future_beats_radio_show_04-04-13" {
+        return 2013
+    }
+    0
+}
+
+priv fn resolve_year(music_root: str, path: str, tagged: str) -> i64 {
+    let known = known_year(path)
+    if known > 0 {
+        return known
+    }
+    let from_path = year_from_text(path)
+    if from_path > 0 {
+        return from_path
+    }
+    let from_tag = year_from_text(tagged)
+    if from_tag > 0 {
+        return from_tag
+    }
+    let _ = music_root
+    0
+}
+
+priv fn is_cat_token(raw: str) -> bool {
+    let tok = std.text.upper(raw.trim())
+    if tok.len() < 3 || tok.len() > 16 {
+        return false
+    }
+    let b: [u8] = tok
+    if b.len() == 4 && (tok.starts_with("19") || tok.starts_with("20")) {
+        let yearish = for i in 0..b.len() {
+            if b[i] < '0' || b[i] > '9' {
+                break false
+            }
+        } else {
+            true
+        }
+        if yearish {
+            return false
+        }
+    }
+    let letter = false
+    let digit = false
+    for i in 0..b.len() {
+        let ch = b[i]
+        if ch >= 'A' && ch <= 'Z' {
+            letter = true
+        } else if ch >= '0' && ch <= '9' {
+            digit = true
+        } else {
+            return false
+        }
+    }
+    letter && digit
+}
+
+priv fn cat_score(tok: str) -> i64 {
+    let b: [u8] = tok
+    let digits: i64 = 0
+    for i in 0..b.len() {
+        if b[i] >= '0' && b[i] <= '9' {
+            digits += 1
+        }
+    }
+    digits * 10 + b.len().to_i64()
+}
+
+priv fn vinyl_catalog_from_folder(release: str) -> str {
+    let first = release.clone()
+    let rb: [u8] = release
+    for i in 0..rb.len() {
+        if rb[i] == '-' {
+            first = release[0..i].clone()
+            break
+        }
+    }
+    if is_cat_token(first) {
+        return std.text.upper(first)
+    }
+    let candidates: Vec<str> = []
+    if first.contains("_") {
+        let fb: [u8] = first
+        let tail = first.clone()
+        for i in 0..fb.len() {
+            if fb[i] == '_' {
+                tail = first[i + 1..fb.len()].clone()
+            }
+        }
+        let tb: [u8] = tail
+        let digits: i64 = 0
+        for i in 0..tb.len() {
+            if tb[i] >= '0' && tb[i] <= '9' {
+                digits += 1
+            }
+        }
+        if is_cat_token(tail) && digits >= 2 {
+            candidates.push(std.text.upper(tail))
+        }
+    }
+    for tok in release.replace("-", "_").split("_") {
+        if is_cat_token(tok) {
+            candidates.push(std.text.upper(tok))
+        }
+    }
+    if candidates.len() == 0 {
+        return ""
+    }
+    let best = candidates[0].clone()
+    let best_score = cat_score(best)
+    for i in 1..candidates.len() {
+        let score = cat_score(candidates[i])
+        if score > best_score {
+            best = candidates[i].clone()
+            best_score = score
+        }
+    }
+    best
+}
+
+priv fn vinyl_from_path(music_root: str, path: str) -> (str, str, str) {
+    let .Some(rel) = rel_under(path, music_root) else { return ("", "", "") }
+    let parts = rel.split("/")
+    if parts.len() < 4 || parts[0].len() == 0 || parts[0].starts_with(".") || std.text.lower(parts[1]) != "vinyl" {
+        return ("", "", "")
+    }
+    if parts[2] == "_misc" {
+        return ("", "", "")
+    }
+    let label = title_words(parts[2])
+    if label.len() == 0 {
+        return ("", "", "")
+    }
+    let cat = vinyl_catalog_from_folder(parts[3])
+    (if cat.len() > 0 { cat.clone() } else { "" }, label, cat)
+}
+
+priv fn write_catalog_number(path: str, catalog: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if catalog.len() == 0 {
+        return
+    }
+    let args: Vec<str> = ["-y", "-hide_banner", "-loglevel", "error", "-i", path.clone(), "-c", "copy", "-map", "0"]
+    push_meta(mut args, "catalognumber", catalog)
+    run_ffmpeg_inplace(path, "evo-cat", move args)?
+}
+
+priv fn standardize_file(music_root: str, path: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process } {
+    let tags = probe_tags(path)
+    let stem = stem_of(path)
+    let (fn_artist, fn_title) = parse_filename_artist_title(stem)
+    let tag_artist = json_tag(tags, "artist")
+    let artist = if fn_artist.len() > 0 && (tag_artist.trim().len() == 0 || std.text.eq_fold(tag_artist.trim(), fn_title)) {
+        fn_artist.clone()
+    } else {
+        tag_artist
+    }
+    let tag_title = json_tag(tags, "title")
+    let title = if tag_title.len() == 0 || tag_title == stem { if fn_title.len() > 0 { fn_title.clone() } else { stem.clone() } } else { tag_title.clone() }
+    let genre = genre_from_path(music_root, path)
+    let tag_year = json_tag(tags, "year")
+    let year_n = resolve_year(music_root, path, tag_year)
+    let year = if year_n > 0 {
+        let text = ""
+        std.text.push_i64(mut text, year_n)
+        text
+    } else {
+        tag_year.clone()
+    }
+    let (vinyl_album, vinyl_label, vinyl_cat) = vinyl_from_path(music_root, path)
+    let tag_album = json_tag(tags, "album")
+    let tag_label = json_tag(tags, "label")
+    let tag_cat = json_tag(tags, "catalog_number")
+    let tag_genre = json_tag(tags, "genre")
+    let album = if vinyl_album.len() > 0 { vinyl_album } else { tag_album.clone() }
+    let label = if vinyl_label.len() > 0 { vinyl_label } else { tag_label.clone() }
+    let catalog = if vinyl_cat.len() > 0 { vinyl_cat } else { tag_cat.clone() }
+    let changed = title != tag_title || artist != json_tag(tags, "artist") || (genre.len() > 0 && genre != tag_genre) || (year.len() > 0 && year != tag_year) || (album.len() > 0 && album != tag_album) || (label.len() > 0 && label != tag_label) || (catalog.len() > 0 && catalog != tag_cat)
+    let wrote = if changed {
+        try {
+            write_file_tags(path, TrackTags { title: title.clone(), artist: artist.clone(), album: album.clone(), year: year.clone(), genre: if genre.len() > 0 { genre.clone() } else { tag_genre }, label: label.clone() })?
+            if catalog.len() > 0 && catalog != tag_cat {
+                write_catalog_number(path, catalog)?
+            }
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+    } else {
+        true
+    }
+    let o = std.json.object()
+    o.push("path", std.json.Value.Str(path.clone()))
+    o.push("changed", std.json.Value.Bool(changed && wrote))
+    o.push("error", std.json.Value.Bool(changed && !wrote))
+    o.push("title", std.json.Value.Str(title))
+    o.push("artist", std.json.Value.Str(artist))
+    o.push("genre", std.json.Value.Str(genre))
+    o.push("year", std.json.Value.Str(year))
+    o.push("album", std.json.Value.Str(album))
+    o.push("label", std.json.Value.Str(label))
+    o.push("catalog_number", std.json.Value.Str(catalog))
+    o.finish()
+}
+
+/// Standardizes tags on one audio file or every audio file under a folder.
+pub fn standardize_path(music_root: str, target: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(target)?
+    if st.kind is .Dir {
+        let files = walk_audio(target, [])
+        let changed: i64 = 0
+        let failed: i64 = 0
+        for file in files {
+            let row = standardize_file(music_root, file)
+            let err = match row.get_view("error") {
+                .Some(v) => v.as_bool() ?? false,
+                .None => false,
+            }
+            let did = match row.get_view("changed") {
+                .Some(v) => v.as_bool() ?? false,
+                .None => false,
+            }
+            if err {
+                failed += 1
+            } else if did {
+                changed += 1
+            }
+        }
+        let o = std.json.object()
+        o.push("root", std.json.Value.Str(target.clone()))
+        o.push("changed_files", std.json.Value.from_i64(changed))
+        o.push("failed", std.json.Value.from_i64(failed))
+        return o.finish()
+    }
+    standardize_file(music_root, target)
+}

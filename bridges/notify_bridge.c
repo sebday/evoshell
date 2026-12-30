@@ -15,28 +15,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/prctl.h>
-#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include "bridge.h"
 
-static volatile sig_atomic_t g_stop = 0;
 static uint32_t g_next_id = 1;
-
-static void on_sig(int sig) {
-    (void)sig;
-    g_stop = 1;
-}
-
-static int setup_signalfd(void) {
-    sigset_t mask;
-    sigemptyset(&mask);
-    sigaddset(&mask, SIGINT);
-    sigaddset(&mask, SIGTERM);
-    if (sigprocmask(SIG_BLOCK, &mask, NULL) != 0) return -1;
-    return signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
-}
 
 static void json_append_str(char *dst, size_t cap, size_t *pos, const char *s) {
     if (!s || cap == 0 || *pos >= cap - 1) return;
@@ -311,23 +295,15 @@ static DBusHandlerResult handle_message(DBusConnection *conn, DBusMessage *msg, 
     return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
 }
 
-int main(void) {
-    signal(SIGPIPE, SIG_IGN);
-    /* Auto-exit when parent evodesk exits */
-    prctl(PR_SET_PDEATHSIG, SIGTERM);
-    int sig_fd = setup_signalfd();
-    if (sig_fd < 0) {
-        signal(SIGINT, on_sig);
-        signal(SIGTERM, on_sig);
-    }
+int evo_notify_bridge_run(void) {
+    int stop_fd = evo_bridge_stop_fd();
 
     DBusError err;
     dbus_error_init(&err);
-    DBusConnection *conn = dbus_bus_get(DBUS_BUS_SESSION, &err);
+    DBusConnection *conn = dbus_bus_get_private(DBUS_BUS_SESSION, &err);
     if (!conn || dbus_error_is_set(&err)) {
         fprintf(stderr, "evo-notify-bridge: dbus connect failed: %s\n", err.message ? err.message : "unknown");
         dbus_error_free(&err);
-        if (sig_fd >= 0) close(sig_fd);
         return 1;
     }
 
@@ -336,7 +312,8 @@ int main(void) {
     if (dbus_error_is_set(&err) || (rc != DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER && rc != DBUS_REQUEST_NAME_REPLY_ALREADY_OWNER)) {
         fprintf(stderr, "evo-notify-bridge: name request failed (rc=%d): %s\n", rc, err.message ? err.message : "busy");
         dbus_error_free(&err);
-        if (sig_fd >= 0) close(sig_fd);
+        dbus_connection_close(conn);
+        dbus_connection_unref(conn);
         return 1;
     }
 
@@ -348,14 +325,15 @@ int main(void) {
 
     int dbus_fd = -1;
     if (!dbus_connection_get_unix_fd(conn, &dbus_fd) || dbus_fd < 0) {
-        while (!g_stop) {
+        while (!g_evo_bridge_stop) {
             if (!dbus_connection_read_write_dispatch(conn, 250)) break;
         }
-        if (sig_fd >= 0) close(sig_fd);
+        dbus_connection_close(conn);
+        dbus_connection_unref(conn);
         return 0;
     }
 
-    while (!g_stop) {
+    while (!g_evo_bridge_stop) {
         while (dbus_connection_get_dispatch_status(conn) == DBUS_DISPATCH_DATA_REMAINS) {
             dbus_connection_dispatch(conn);
         }
@@ -364,19 +342,16 @@ int main(void) {
 
         struct pollfd pfds[2] = {
             { .fd = dbus_fd, .events = POLLIN },
-            { .fd = sig_fd, .events = POLLIN },
+            { .fd = stop_fd, .events = POLLIN },
         };
-        nfds_t nfds = sig_fd >= 0 ? 2 : 1;
-        int timeout_ms = sig_fd >= 0 ? -1 : 250;
+        nfds_t nfds = stop_fd >= 0 ? 2 : 1;
+        int timeout_ms = stop_fd >= 0 ? -1 : 250;
         int r = poll(pfds, nfds, timeout_ms);
         if (r < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        if (sig_fd >= 0 && r > 0 && (pfds[1].revents & POLLIN)) {
-            struct signalfd_siginfo si;
-            (void)read(sig_fd, &si, sizeof(si));
-            g_stop = 1;
+        if (stop_fd >= 0 && r > 0 && (pfds[1].revents & POLLIN)) {
             break;
         }
         if (r > 0 && (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))) {
@@ -386,6 +361,7 @@ int main(void) {
             if (!dbus_connection_read_write(conn, 0)) break;
         }
     }
-    if (sig_fd >= 0) close(sig_fd);
+    dbus_connection_close(conn);
+    dbus_connection_unref(conn);
     return 0;
 }

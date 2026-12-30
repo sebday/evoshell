@@ -1,0 +1,181 @@
+namespace sec_collect
+
+priv fn empty_net_scan(now: str, error: str) -> sec_rules.NetworkScanData {
+    sec_rules.NetworkScanData {
+        collected_at: now.clone(),
+        scanner: "scanner",
+        self_ip: .None,
+        self_mac: .None,
+        hosts: [],
+        radios: [],
+        upstream_online: false,
+        router_probe: sec_rules.RouterProbe { online: false, wan_online: .None, wan_ip: .None, software_version: .None, uptime_sec: .None },
+        hub_client_probes: [],
+        error: .Some(error.clone()),
+    }
+}
+
+priv fn probe_host_online(ip: str) -> bool needs { std.sys.Process } {
+    let (ok, _, _) = run_cmd("ping", ["-c", "1", "-W", "2", ip.clone()], 4096u64, 4_000_000_000u64)
+    ok
+}
+
+priv fn http_get_json_quick(url: str) -> Option<std.json.Value> needs { http.Client } {
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 2500, headers_ms: 3000, total_ms: 3500, idle_ms: 3000 })
+        .with_max_response_bytes(1048576)
+    let .Ok(resp) = try http.Client.execute(req) else { return .None }
+    if !resp.is_ok() { return .None }
+    let .Ok(text) = try resp.text() else { return .None }
+    match try std.json.Value.parse(text) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn probe_router(ip: str, status_url: Option<str>) -> sec_rules.RouterProbe needs { http.Client, std.sys.Process } {
+    if status_url is .Some(url) {
+        if !url.is_empty() {
+            if http_get_json_quick(url) is .Some(body) {
+                let wan_online: Option<bool> = match body.get_view("wan") {
+                    .Some(w) => sec_model.get_bool(w, "online"),
+                    .None => .None,
+                }
+                let wan_ip: Option<str> = match body.get_view("wan") {
+                    .Some(w) => sec_model.get_str(w, "localIpAddress"),
+                    .None => .None,
+                }
+                let sw: Option<str> = match body.get_view("software") {
+                    .Some(s) => sec_model.get_str(s, "softwareVersion"),
+                    .None => .None,
+                }
+                let uptime: Option<i64> = match body.get_view("system") {
+                    .Some(s) => sec_model.get_i64(s, "uptime"),
+                    .None => .None,
+                }
+                return sec_rules.RouterProbe {
+                    online: true,
+                    wan_online,
+                    wan_ip,
+                    software_version: sw,
+                    uptime_sec: uptime,
+                }
+            }
+        }
+    }
+    sec_rules.RouterProbe {
+        online: probe_host_online(ip),
+        wan_online: .None,
+        wan_ip: .None,
+        software_version: .None,
+        uptime_sec: .None,
+    }
+}
+
+priv fn probe_hub_client(ip: str, status_url: Option<str>) -> sec_rules.HubClientProbe needs { http.Client, std.sys.Process } {
+    if status_url is .Some(url) {
+        if !url.is_empty() {
+            if http_get_json_quick(url) is .Some(body) {
+                let raw_mac = sec_model.get_str_or(body, "mac", "")
+                let nm = sec_net.normalize_mac(raw_mac)
+                return sec_rules.HubClientProbe {
+                    ip: ip.clone(),
+                    online: true,
+                    model: sec_model.get_str(body, "modelid"),
+                    mac: if nm.is_empty() { .None } else { .Some(nm) },
+                }
+            }
+        }
+    }
+    sec_rules.HubClientProbe {
+        ip: ip.clone(),
+        online: probe_host_online(ip),
+        model: .None,
+        mac: .None,
+    }
+}
+
+pub fn collect_network(target: sec_config.NetworkTarget, full_cfg: sec_config.Config, now: str) -> sec_rules.NetworkScanData needs { http.Client, std.sys.Process, std.tasks.Tasks } {
+    let cfg = target
+    let (ok, stdout, stderr) = run_cmd("sudo", ["-n", full_cfg.netscan_path.clone()], 8u64 * 1024u64 * 1024u64, 60_000_000_000u64)
+    if !ok {
+        let msg = last_stderr_lines(stderr, 2u64)
+        return empty_net_scan(now, if msg.is_empty() { "netscan failed" } else { msg })
+    }
+    let doc = try {
+        std.json.Value.parse(stdout)?
+    } catch {
+        e => return empty_net_scan(now, "invalid netscan JSON: ${e.format()}"),
+    }
+    if sec_model.get_str(doc, "error") is .Some(err) {
+        if !err.is_empty() { return empty_net_scan(now, err) }
+    }
+    let sections = sec_model.get_str_map(doc, "sections")
+    let self_kv = sec_rules.parse_kv(sections.lookup("self") ?? "")
+    let scanner = self_kv.lookup("hostname") ?? sec_model.get_str_or(doc, "scanner", "scanner")
+    let raw_ip = self_kv.lookup("lan_ip") ?? ""
+    let self_ip_str = match sec_rules.find_str(raw_ip, "/") {
+        .Some(i) => raw_ip[0u64..i].clone(),
+        .None => raw_ip,
+    }
+    let self_ip: Option<str> = if self_ip_str.is_empty() { .None } else { .Some(self_ip_str.clone()) }
+    let self_mac_str = sec_net.normalize_mac(self_kv.lookup("lan_mac") ?? "")
+    let self_mac: Option<str> = if self_mac_str.is_empty() { .None } else { .Some(self_mac_str.clone()) }
+
+    let by_mac = Map.new<str, sec_rules.ScannedHost>()
+    if !self_ip_str.is_empty() && !self_mac_str.is_empty() {
+        by_mac.insert(self_mac_str.clone(), sec_rules.ScannedHost { ip: self_ip_str, mac: self_mac_str })
+    }
+    for h in sec_rules.parse_arp_scan(sections.lookup("arp") ?? "") {
+        by_mac.insert(h.mac.clone(), h.clone())
+    }
+    for h in sec_rules.parse_ip_neigh(sections.lookup("neigh") ?? "") {
+        if !by_mac.contains(h.mac) {
+            by_mac.insert(h.mac.clone(), h.clone())
+        }
+    }
+    let hosts: Vec<sec_rules.ScannedHost> = []
+    let hks = by_mac.keys_view()
+    for i in 0u64..hks.len() {
+        if by_mac.get_view(hks[i]) is .Some(h) {
+            hosts.push(h.to_owned())
+        }
+    }
+
+    let collected_at = sec_model.get_str_or(doc, "collected_at", now)
+    let radios = sec_rules.parse_wifi_scan(sections.lookup("wifi") ?? "", scanner, collected_at)
+
+    let upstream_online = false
+    let router_probe = sec_rules.RouterProbe { online: false, wan_online: .None, wan_ip: .None, software_version: .None, uptime_sec: .None }
+    let hub_client_probes: Vec<sec_rules.HubClientProbe> = []
+    scope {
+        let up_ip = cfg.upstream.ip.clone()
+        let t_up = fork { probe_host_online(up_ip) }
+        let rt_ip = cfg.router.ip.clone()
+        let rt_url = cfg.router.http_status_url.clone()
+        let t_rt = fork { probe_router(rt_ip, rt_url) }
+        let hub_tasks: Vec<std.tasks.Task<sec_rules.HubClientProbe, std.tasks.NoError>> = []
+        for i in 0u64..cfg.hub_clients.len() {
+            let idx = i
+            hub_tasks.push(fork { probe_hub_client(cfg.hub_clients[idx].ip, cfg.hub_clients[idx].http_status_url) })
+        }
+        upstream_online = std.tasks.Task.join_ok(move t_up)
+        router_probe = std.tasks.Task.join_ok(move t_rt)
+        std.Vec.drain_with(move hub_tasks) { move ht =>
+            hub_client_probes.push(std.tasks.Task.join_ok(move ht))
+        }
+    }
+
+    sec_rules.NetworkScanData {
+        collected_at,
+        scanner,
+        self_ip,
+        self_mac,
+        hosts,
+        radios,
+        upstream_online,
+        router_probe,
+        hub_client_probes,
+        error: .None,
+    }
+}

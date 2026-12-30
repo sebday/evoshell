@@ -133,7 +133,8 @@ local TUI_POPOUT_W_40 = tui_cols_w(40)   -- 40 cols (432px)
 
 local function shell_bar_is_top()
 	local home = os.getenv("HOME") or ""
-	local f = io.open(home .. "/.config/evoshell/shell.json", "r")
+	local cfg = os.getenv("EVOSHELL_CONFIG") or (home .. "/.config/evoshell")
+	local f = io.open(cfg .. "/host.json", "r")
 	if not f then
 		return false
 	end

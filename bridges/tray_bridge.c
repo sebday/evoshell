@@ -17,11 +17,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/prctl.h>
-#include <sys/signalfd.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include "bridge.h"
 
 #define MAX_TRAY_ITEMS 32
 #define MAX_DBUS_TIMEOUTS 64
@@ -41,22 +40,10 @@ typedef struct {
 static TrayItem g_items[MAX_TRAY_ITEMS];
 static int g_count = 0;
 static int g_tray_dirty = 0;
-static volatile sig_atomic_t g_stop = 0;
 static char g_out_path[256] = "";
 static char g_tmp_path[272] = "";
 static TimeoutSlot g_timeouts[MAX_DBUS_TIMEOUTS];
 static int g_timeout_count = 0;
-
-static void on_sig(int sig) { (void)sig; g_stop = 1; }
-
-static int setup_signalfd(void) {
-    sigset_t mask;
-    sigemptyset(&mask);
-    sigaddset(&mask, SIGINT);
-    sigaddset(&mask, SIGTERM);
-    if (sigprocmask(SIG_BLOCK, &mask, NULL) != 0) return -1;
-    return signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
-}
 
 static int64_t mono_ms(void) {
     struct timespec ts;
@@ -458,14 +445,8 @@ static DBusHandlerResult handle_filter(DBusConnection *conn, DBusMessage *msg, v
     return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
 }
 
-int main(void) {
-    signal(SIGPIPE, SIG_IGN);
-    prctl(PR_SET_PDEATHSIG, SIGTERM);
-    int sig_fd = setup_signalfd();
-    if (sig_fd < 0) {
-        signal(SIGINT, on_sig);
-        signal(SIGTERM, on_sig);
-    }
+int evo_tray_bridge_run(void) {
+    int stop_fd = evo_bridge_stop_fd();
 
     const char *rt = getenv("XDG_RUNTIME_DIR");
     char dir[256];
@@ -480,10 +461,9 @@ int main(void) {
 
     DBusError err;
     dbus_error_init(&err);
-    DBusConnection *conn = dbus_bus_get(DBUS_BUS_SESSION, &err);
+    DBusConnection *conn = dbus_bus_get_private(DBUS_BUS_SESSION, &err);
     if (!conn || dbus_error_is_set(&err)) {
         dbus_error_free(&err);
-        if (sig_fd >= 0) close(sig_fd);
         return 1;
     }
 
@@ -492,7 +472,8 @@ int main(void) {
     if (dbus_error_is_set(&err) || (rc != DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER && rc != DBUS_REQUEST_NAME_REPLY_ALREADY_OWNER)) {
         fprintf(stderr, "evo-tray-bridge: name request failed (rc=%d): %s\n", rc, err.message ? err.message : "busy");
         dbus_error_free(&err);
-        if (sig_fd >= 0) close(sig_fd);
+        dbus_connection_close(conn);
+        dbus_connection_unref(conn);
         return 1;
     }
     dbus_error_free(&err);
@@ -510,18 +491,19 @@ int main(void) {
 
     int dbus_fd = -1;
     if (!dbus_connection_get_unix_fd(conn, &dbus_fd) || dbus_fd < 0) {
-        while (!g_stop) {
+        while (!g_evo_bridge_stop) {
             if (!dbus_connection_read_write_dispatch(conn, 250)) break;
             if (g_tray_dirty) {
                 write_tray_json();
                 g_tray_dirty = 0;
             }
         }
-        if (sig_fd >= 0) close(sig_fd);
+        dbus_connection_close(conn);
+        dbus_connection_unref(conn);
         return 0;
     }
 
-    while (!g_stop) {
+    while (!g_evo_bridge_stop) {
         while (dbus_connection_get_dispatch_status(conn) == DBUS_DISPATCH_DATA_REMAINS) {
             dbus_connection_dispatch(conn);
         }
@@ -533,22 +515,19 @@ int main(void) {
         if (!dbus_connection_get_is_connected(conn)) break;
 
         int poll_ms = compute_timeout_poll_ms();
-        if (sig_fd < 0 && (poll_ms < 0 || poll_ms > 250)) poll_ms = 250;
+        if (stop_fd < 0 && (poll_ms < 0 || poll_ms > 250)) poll_ms = 250;
 
         struct pollfd pfds[2] = {
             { .fd = dbus_fd, .events = POLLIN },
-            { .fd = sig_fd, .events = POLLIN },
+            { .fd = stop_fd, .events = POLLIN },
         };
-        nfds_t nfds = sig_fd >= 0 ? 2 : 1;
+        nfds_t nfds = stop_fd >= 0 ? 2 : 1;
         int r = poll(pfds, nfds, poll_ms);
         if (r < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        if (sig_fd >= 0 && r > 0 && (pfds[1].revents & POLLIN)) {
-            struct signalfd_siginfo si;
-            (void)read(sig_fd, &si, sizeof(si));
-            g_stop = 1;
+        if (stop_fd >= 0 && r > 0 && (pfds[1].revents & POLLIN)) {
             break;
         }
         if (r > 0 && (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))) {
@@ -559,6 +538,7 @@ int main(void) {
         }
         fire_expired_timeouts();
     }
-    if (sig_fd >= 0) close(sig_fd);
+    dbus_connection_close(conn);
+    dbus_connection_unref(conn);
     return 0;
 }

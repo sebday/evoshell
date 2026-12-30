@@ -1,0 +1,287 @@
+namespace player_remote
+
+// Shared constants, JSON/time/path/filesystem helpers for the remote package.
+
+priv const MIN_UNIX_TS: i64 = 1
+priv const MAX_UNIX_TS: i64 = 4_102_444_800
+priv const WEEK_SECS: i64 = 7 * 86_400
+priv const NS_PER_SEC: i64 = 1_000_000_000
+
+priv struct ScAuth {
+    cid: str,
+    token: str,
+    resolved: bool,
+}
+
+priv fn parse_i64_opt(raw: str) -> Option<i64> {
+    try {
+        .Some(std.num.parse_i64(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn utf8_opt(bytes: [u8]) -> Option<str> {
+    try {
+        .Some(std.bytes.to_str(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn leading_4_digit_year(raw: str) -> i64 {
+    let bytes: [u8] = raw
+    if bytes.len() < 4 {
+        return 0
+    }
+    let a = bytes[0]
+    let b = bytes[1]
+    let c = bytes[2]
+    let d = bytes[3]
+    if a >= '0' && a <= '9' && b >= '0' && b <= '9' && c >= '0' && c <= '9' && d >= '0' && d <= '9' {
+        ((a - '0').to_i64() * 1000) + ((b - '0').to_i64() * 100) + ((c - '0').to_i64() * 10) + (d - '0').to_i64()
+    } else {
+        0
+    }
+}
+
+priv fn year_from_text(text: str) -> i64 {
+    let bytes: [u8] = text
+    if bytes.len() < 4 {
+        return 0
+    }
+    for i in 0..(bytes.len() - 3) {
+        let a = bytes[i]
+        let b = bytes[i + 1]
+        let c = bytes[i + 2]
+        let d = bytes[i + 3]
+        let digits = a >= '0' && a <= '9' && b >= '0' && b <= '9' && c >= '0' && c <= '9' && d >= '0' && d <= '9'
+        if digits && ((a == '1' && b == '9') || (a == '2' && b == '0')) {
+            let year = ((a - '0').to_i64() * 1000) + ((b - '0').to_i64() * 100) + ((c - '0').to_i64() * 10) + (d - '0').to_i64()
+            if year >= 1985 && year <= 2027 {
+                return year
+            }
+        }
+    }
+    0
+}
+
+priv fn parent_opt(path: str) -> Option<str> {
+    try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        std.NotFound {} => .None,
+    }
+}
+
+priv fn valid_unix_ts(ts: i64) -> bool {
+    ts >= MIN_UNIX_TS && ts <= MAX_UNIX_TS
+}
+
+priv fn clamp_unix_ts(ts: i64) -> i64 {
+    std.num.clamp(ts, MIN_UNIX_TS, MAX_UNIX_TS)
+}
+
+priv fn local_time_or_utc(stamp: std.time.Timestamp) -> std.time.DateTime needs { std.sys.Clock } {
+    try {
+        std.time.local(stamp)?
+    } catch {
+        std.sys.IoError { .. } => std.time.utc(stamp),
+    }
+}
+
+priv fn load_json_opt(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    try {
+        .Some(std.json.Value.parse(std.sys.Fs.read_text(path)?)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn meta_opt(db_path: str, path: str) -> Option<player_library.Track> needs { std.sys.Fs } {
+    try {
+        .Some(player_library.meta(db_path, path)?)
+    } catch {
+        player_library.Missing { .. } => .None,
+        bsqlite.Error.Io
+        | bsqlite.Error.Truncated
+        | bsqlite.Error.Corrupt
+        | bsqlite.Error.InvalidHeader
+        | bsqlite.Error.Unsupported
+        | bsqlite.Error.Sql { .. }
+        | bsqlite.Error.NotFound
+        | bsqlite.Error.Usage
+        | bsqlite.Error.Ambiguous
+        | bsqlite.Error.IntegerOverflow
+        | bsqlite.Error.ResourceLimit
+        | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe
+        | bsqlite.Error.Busy
+        | bsqlite.Error.Constraint
+        | bsqlite.Error.Mismatch
+        | bsqlite.Error.Transaction => .None,
+    }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    if path.len() == 0 {
+        return
+    }
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    if path.len() == 0 {
+        return
+    }
+    let _ = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn write_text_atomic(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if parent_opt(path) is .Some(parent) {
+        if parent.len() > 0 {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    std.sys.Fs.write_atomic(path, text)?
+}
+
+priv fn file_len(path: str) -> u64 needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match st {
+        .Some(info) => info.len,
+        .None => 0,
+    }
+}
+
+priv fn library_ready(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match st {
+        .Some(info) => info.kind is .File && info.len > 0,
+        .None => false,
+    }
+}
+
+priv fn music_config_path() -> str needs { std.sys.Env } {
+    let from_env = std.sys.Env.var("EVOPLAYER_MUSIC_CONFIG") ?? ""
+    if from_env.len() > 0 {
+        return from_env
+    }
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if xdg.len() > 0 {
+        return std.path.join(xdg, "evoplayer/music.toml")
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    std.path.join(home, ".config/evoplayer/music.toml")
+}
+
+priv fn default_music_root() -> str needs { std.sys.Env, std.sys.Fs } {
+    let configured = std.sys.Env.var("EVOPLAYER_ROOT") ?? ""
+    if configured.len() > 0 {
+        return configured
+    }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let lower = std.path.join(home, "music")
+    if std.sys.Fs.exists(lower) ?? false {
+        return lower
+    }
+    let upper = std.path.join(home, "Music")
+    if std.sys.Fs.exists(upper) ?? false {
+        return upper
+    }
+    lower
+}
+
+priv fn default_state_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let from_env = std.sys.Env.var("EVO_PLAYER_MUSIC_STATE") ?? ""
+    if from_env.len() > 0 {
+        return from_env
+    }
+    std.path.join(default_music_root(), ".evoplayer")
+}
+
+priv fn config_dir() -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if xdg.len() > 0 {
+        return xdg
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    std.path.join(home, ".config")
+}
+
+priv fn empty_json_list() -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    std.json.Value.List { items: items.items }
+}
+
+priv fn json_list(move items: Vec<std.json.Value>) -> std.json.Value {
+    std.json.Value.List { items: items.items }
+}
+
+priv fn json_str(data: std.json.Value, key: str) -> str {
+    match data.get_view(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn json_i64(data: std.json.Value, key: str) -> i64 {
+    match data.get_view(key) {
+        .Some(v) => v.as_i64() ?? 0,
+        .None => 0,
+    }
+}
+
+priv fn json_f64(data: std.json.Value, key: str) -> f64 {
+    match data.get_view(key) {
+        .Some(v) => v.as_f64() ?? (v.as_i64() ?? 0).to_f64(),
+        .None => 0.0,
+    }
+}
+
+priv fn json_count(data: std.json.Value, key: str) -> i64 {
+    match data.get_view(key) {
+        .Some(v) => v.as_i64() ?? (parse_i64_opt(v.as_str() ?? "0") ?? (v.as_f64() ?? 0.0).to_i64()),
+        .None => 0,
+    }
+}
+
+priv fn json_obj_set(move obj: std.json.Value, key: str, move val: std.json.Value) -> std.json.Value {
+    match move obj {
+        .Object { keys, values } => {
+            let ks: Vec<str> = Vec { items: keys }
+            let vs: Vec<std.json.Value> = Vec { items: values }
+            for i in 0..ks.len() {
+                if ks[i] == key {
+                    let _ = std.Vec.replace(mut vs, i, move val) ?? std.json.Value.Null
+                    return std.json.Value.Object { keys: ks.items, values: vs.items }
+                }
+            }
+            ks.push(key.clone())
+            vs.push(move val)
+            std.json.Value.Object { keys: ks.items, values: vs.items }
+        },
+        other => other,
+    }
+}

@@ -1,0 +1,108 @@
+namespace evosnap
+
+priv const TYPE_HUD: f32 = 12.0
+priv const RADIUS_HUD: f32 = 8.0
+priv const PAD_HUD_X: f32 = 12.0
+priv const PAD_HUD_Y: f32 = 6.0
+priv const PAD_HUD_EDGE: f32 = 18.0
+priv const BORDER_HUD: f32 = 1.0
+priv const BORDER_FRAME: f32 = 2.0
+
+@derive(Copy, Eq)
+pub enum OverlayMsg {
+    Noop
+}
+
+pub struct OverlayViewModel {
+    pub mon_w: f32,
+    pub mon_h: f32,
+    pub img_id: ui.ImageId,
+    pub pal: evosnap_core.SnapPalette,
+    pub sel: evosnap_core.SelectionState,
+}
+
+priv fn fill_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, color: ui.Color) {
+    if w <= 0.0 || h <= 0.0 { return }
+    let p0 = ui.canvas.Pt { x, y }
+    let p1 = ui.canvas.Pt { x: x + w, y }
+    let p2 = ui.canvas.Pt { x: x + w, y: y + h }
+    let p3 = ui.canvas.Pt { x, y: y + h }
+    c.tri_solid(p0, p1, p2, color, 0u32)
+    c.tri_solid(p0, p2, p3, color, 0u32)
+}
+
+/// Pure GPU view for the fullscreen freeze-frame selection overlay (zero host/FFI calls).
+pub fn draw_overlay(vm: OverlayViewModel, mut v: ui.View<OverlayMsg>) {
+    let mw = vm.mon_w
+    let mh = vm.mon_h
+    let scrim = ui.Color.from_rgb(vm.pal.bg, 0.72)
+    let accent = ui.Color.from_rgb(vm.pal.accent, 0.96)
+    let pill_bg = ui.Color.from_rgb(vm.pal.bg, 0.92)
+    let pill_border = ui.Color.from_rgb(vm.pal.border, 0.9)
+    let pill_fg = ui.Color.from_rgb(vm.pal.fg, 1.0)
+    let active_rect = vm.sel.active_rect()
+    let hud_text = vm.sel.hud_label()
+    let bottom_hud = vm.sel.hud_at_bottom()
+
+    let pill_st = v.style(ui.Style {
+        bg: .Some(pill_bg),
+        border: .Some(pill_border),
+        border_w: BORDER_HUD,
+        radius: RADIUS_HUD,
+        pad: ui.Insets.xy(PAD_HUD_X, PAD_HUD_Y),
+    })
+    let text_st = v.style(ui.Style {
+        color: .Some(pill_fg),
+        font: ui.Font { size_pt: TYPE_HUD, tabular_digits: true },
+    })
+
+    let hud_pad = if bottom_hud {
+        ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: PAD_HUD_EDGE, specified: true }
+    } else {
+        ui.Insets { left: 0.0, top: PAD_HUD_EDGE, right: 0.0, bottom: 0.0, specified: true }
+    }
+
+    v.stack("evosnap_root", ui.Box { w: .Fixed { pt: mw }, h: .Fixed { pt: mh } }) { mut v =>
+        v.image("frozen_bg", ui.Size { w: mw, h: mh }, vm.img_id)
+
+        v.canvas_static("scrim_and_frame", ui.Size { w: mw, h: mh }) { mut c =>
+            match active_rect {
+                .Some(r) => {
+                    let rx = r.x.to_f32()
+                    let ry = r.y.to_f32()
+                    let rw = r.w.to_f32()
+                    let rh = r.h.to_f32()
+                    // 4 dimmed scrim panels leaving the selection crisp.
+                    fill_rect(mut c, 0.0, 0.0, mw, ry, scrim)
+                    fill_rect(mut c, 0.0, ry + rh, mw, mh - (ry + rh), scrim)
+                    fill_rect(mut c, 0.0, ry, rx, rh, scrim)
+                    fill_rect(mut c, rx + rw, ry, mw - (rx + rw), rh, scrim)
+                    // 2px crisp accent border around selection.
+                    let bw: f32 = BORDER_FRAME
+                    fill_rect(mut c, rx, ry, rw, bw, accent)
+                    fill_rect(mut c, rx, ry + rh - bw, rw, bw, accent)
+                    fill_rect(mut c, rx, ry, bw, rh, accent)
+                    fill_rect(mut c, rx + rw - bw, ry, bw, rh, accent)
+                },
+                .None => {
+                    fill_rect(mut c, 0.0, 0.0, mw, mh, scrim)
+                },
+            }
+        }
+
+        v.col(
+            "hud_col",
+            ui.Box {
+                w: .Fill,
+                h: .Fill,
+                justify: if bottom_hud { .End } else { .Start },
+                align: .Center,
+                pad: hud_pad,
+            },
+        ) { mut v =>
+            v.row("hud_pill", ui.Box { style: pill_st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                v.text("hud_txt", hud_text, text_st)
+            }
+        }
+    }
+}

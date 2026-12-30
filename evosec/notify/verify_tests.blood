@@ -1,0 +1,143 @@
+namespace sec_notify
+
+test "format_alerts omits command details and evidence, escapes HTML" {
+    let f = sec_model.Finding {
+        fingerprint: "hub:test",
+        target: "hub",
+        severity: .High,
+        kind: .Posture,
+        title: "Bad <script>&",
+        detail: "Run `evosec baseline accept hub sudoers` or `sudo apt upgrade`.",
+        evidence: ["before: foo", "now: bar"],
+        count: .None,
+        quiet_resolve: false,
+    }
+    let rec = sec_model.FindingRecord {
+        finding: f,
+        first_seen: "2026-10-19T10:00:00.000Z",
+        last_seen: "2026-10-19T10:00:00.000Z",
+        status: "open",
+        resolved_at: .None,
+        notified_at: .None,
+        notified_severity: .None,
+        muted: false,
+        resolved_notified: false,
+    }
+    let msg = format_alerts([rec.clone()], [], .Some("https://monitor.example.com/security"))
+    assert msg.is_some()
+    let t = msg ?? ""
+    assert t.contains("&lt;script&gt;&amp;")
+    assert t.contains("Open report")
+    assert !t.contains("evosec baseline accept")
+    assert !t.contains("<code>")
+}
+
+test "format_digest_overview renders dashboard target summary and skips dismissed items" {
+    let f = sec_model.new_finding("hub:test", "hub", .High, .Posture, "Exposed port", "Close it")
+    let rec = sec_model.FindingRecord {
+        finding: f,
+        first_seen: "2026-10-19T10:00:00.000Z",
+        last_seen: "2026-10-19T10:00:00.000Z",
+        status: "open",
+        resolved_at: .None,
+        notified_at: .None,
+        notified_severity: .None,
+        muted: false,
+        resolved_notified: false,
+    }
+    let recs = Map.new<str, sec_model.FindingRecord>()
+    recs.insert("hub:test", rec)
+
+    let ctx = DigestContext {
+        targets: [
+            TargetOverview { name: "hub", failures: 0, note: .None },
+            TargetOverview { name: "network", failures: 0, note: .Some("14/16 online · 3 radios") },
+        ],
+        attacks_24h: 42,
+    }
+    let d1 = format_digest_overview(recs, .Some("https://monitor.example.com/security"), [], .Some(ctx))
+    assert d1.contains("evosec daily overview")
+    assert d1.contains("1 high")
+    assert d1.contains("42 attacks/24h")
+    assert d1.contains("hub · 1 high")
+    assert d1.contains("network · 14/16 online · 3 radios")
+    assert !d1.contains("Close it")
+
+    let d2 = format_digest_overview(recs, .None, [sec_model.Dismissal { fingerprint: "hub:test", first_seen: "2026-10-19T10:00:00.000Z" }], .None)
+    assert d2.contains("All clear")
+}
+
+test "property: format_alerts escapes arbitrary HTML characters in titles" {
+    verify.property(.{ name: "telegram_html_escaping", seed: 902u64, trials: 150u64 }) { mut t =>
+        let raw_title = t.ascii(40u64)
+        let injected = "<script>${raw_title}&\"</script>"
+        let f = sec_model.new_finding("hub:pbt", "hub", .High, .Posture, injected, "detail")
+        let rec = sec_model.FindingRecord {
+            finding: f,
+            first_seen: "2026-10-19T10:00:00.000Z",
+            last_seen: "2026-10-19T10:00:00.000Z",
+            status: "open",
+            resolved_at: .None,
+            notified_at: .None,
+            notified_severity: .None,
+            muted: false,
+            resolved_notified: false,
+        }
+        let msg = format_alerts([rec], [], .None) ?? ""
+        !msg.contains("<script>") && !msg.contains("</script>") && msg.contains("&lt;script&gt;") && msg.contains("&quot;")
+    }
+}
+
+test "esc_html escapes double quotes and split_chunks preserves oversized blocks cleanly" {
+    assert esc_html("a&b<c>\"d\"") == "a&amp;b&lt;c&gt;&quot;d&quot;"
+    let f = sec_model.new_finding("hub:q", "hub", .High, .Posture, "Quote \"test\"", "detail")
+    let rec = sec_model.FindingRecord {
+        finding: f,
+        first_seen: "2026-10-19T10:00:00.000Z",
+        last_seen: "2026-10-19T10:00:00.000Z",
+        status: "open",
+        resolved_at: .None,
+        notified_at: .None,
+        notified_severity: .None,
+        muted: false,
+        resolved_notified: false,
+    }
+    let msg = format_alerts([rec], [], .Some("https://example.com/?a=1\"b=2")) ?? ""
+    assert msg.contains("href=\"https://example.com/?a=1&quot;b=2\"")
+
+    // Oversized single block with 120 newline-separated HTML lines (~6 KB)
+    let lines: Vec<str> = []
+    for i in 0u64..120u64 {
+        lines.push("🟠 <b>HIGH</b> host-${i} — Alert &quot;item ${i}&quot; detected on system")
+    }
+    let big_block = std.text.join(lines, "\n")
+    let chunks = split_chunks("<b>Header</b>\n\n${big_block}\n\n<b>Footer</b>")
+    assert chunks.len() >= 2u64
+    let joined = std.text.join(chunks, "\n")
+    assert joined.contains("host-0")
+    assert joined.contains("host-119")
+    assert joined.contains("<b>Footer</b>")
+    for ch in chunks {
+        assert ch.len() <= 3900u64
+        assert !ch.ends_with("&")
+        assert !ch.ends_with("&qu")
+        assert !ch.ends_with("<b")
+    }
+
+    // Oversized single line wrapped in <b>...</b> with entities near boundary
+    let body = std.bytes.Bytes.new()
+    body.push_str("<b>")
+    for _ in 0u64..800u64 {
+        body.push_str("abc&quot;")
+    }
+    body.push_str("</b>")
+    let huge_line = std.bytes.Bytes.into_str_lossy(move body)
+    let lchunks = split_chunks(huge_line)
+    assert lchunks.len() >= 2u64
+    for ch in lchunks {
+        assert ch.len() <= 3900u64
+        assert ch.starts_with("<b>")
+        assert ch.ends_with("</b>")
+        assert !ch.contains("&qu</b>")
+    }
+}

@@ -4,7 +4,7 @@ hl.env("GTK_THEME", "current")
 
 local function evoshell_looks()
 	local home = os.getenv("HOME") or ""
-	local path = (os.getenv("EVOSHELL_CONFIG") or (home .. "/.config/evoshell")) .. "/hypr-looks.json"
+	local path = (os.getenv("EVOSHELL_CONFIG") or (home .. "/.config/evoshell")) .. "/host.json"
 	local looks = {
 		rounding = 7,
 		gaps_in = 8,

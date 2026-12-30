@@ -1,0 +1,297 @@
+namespace evosnap
+
+priv fn sock_send_two(fd: std.os.Fd, a: [u8], b: [u8], timeout_ns: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    if a.len() == 0u64 && b.len() == 0u64 {
+        return true
+    }
+    let poller_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let poller = match move poller_opt {
+        .Some(p) => move p,
+        .None => return false,
+    }
+    defer {
+        let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let reg_ok = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg_ok { return false }
+
+    let sent_a: u64 = 0u64
+    let sent_b: u64 = 0u64
+    let pevs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let deadline = std.sys.Clock.now().wrapping_add(timeout_ns)
+    while sent_a < a.len() || sent_b < b.len() {
+        let sa = a[sent_a..a.len()]
+        let sb = b[sent_b..b.len()]
+        let step: i64 = try {
+            std.sys.Net.send_vectored2(fd, sa, sb)?.to_i64()
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .WouldBlock => -1,
+                .Other { code } => if code == std.os.EINTR { -1 } else { -2 },
+                _ => -2,
+            },
+        }
+        if step == -2 || step == 0 {
+            return false
+        }
+        if step > 0 {
+            let n = step.to_u64()
+            let rem_a = a.len() - sent_a
+            if n <= rem_a {
+                sent_a += n
+            } else {
+                sent_a = a.len()
+                sent_b += n - rem_a
+            }
+            continue
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return false }
+        pevs.clear()
+        let got = try {
+            std.sys.Poll.wait(mut poller, mut pevs, .Some(deadline - now))?
+        } catch {
+            std.sys.IoError { .. } => return false,
+        }
+        if got == 0u64 { return false }
+    }
+    true
+}
+
+priv fn sock_read_until(fd: std.os.Fd, max_bytes: u64, timeout_ns: u64, stop_on_newline: bool) -> (bool, std.bytes.Bytes)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let init_cap = if max_bytes < 4096u64 { max_bytes } else { 4096u64 }
+    let out = std.bytes.Bytes.with_capacity(init_cap)
+    let poller_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let poller = match move poller_opt {
+        .Some(p) => move p,
+        .None => return (false, move out),
+    }
+    defer {
+        let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let reg_ok = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg_ok { return (false, move out) }
+
+    let pevs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let deadline = std.sys.Clock.now().wrapping_add(timeout_ns)
+    while out.len() < max_bytes {
+        let prev_len = out.len()
+        let rem = max_bytes - prev_len
+        let chunk = if rem > 65536u64 { 65536u64 } else { rem }
+        let step: i64 = try {
+            std.sys.Net.recv_upto(fd, mut out, chunk)?.to_i64()
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .WouldBlock => -1,
+                .Other { code } => if code == std.os.EINTR { -1 } else { -2 },
+                _ => -2,
+            },
+        }
+        if step == 0 {
+            return (true, move out)
+        }
+        if step == -2 {
+            return (false, move out)
+        }
+        if step > 0 {
+            if stop_on_newline {
+                let v = out.view_of()
+                let nl = std.bytes.find_byte(v, prev_len, v.len(), 10u8)
+                if nl < v.len() {
+                    return (true, move out)
+                }
+            }
+            continue
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return (out.len() > 0u64, move out)
+        }
+        pevs.clear()
+        let got = try {
+            std.sys.Poll.wait(mut poller, mut pevs, .Some(deadline - now))?
+        } catch {
+            std.sys.IoError { .. } => return (false, move out),
+        }
+        if got == 0u64 {
+            return (out.len() > 0u64, move out)
+        }
+    }
+    (true, move out)
+}
+
+priv fn hypr_socket_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(rt) = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") else { return .None }
+    let .Some(sig) = std.sys.Env.var_non_empty("HYPRLAND_INSTANCE_SIGNATURE") else { return .None }
+    .Some("${rt}/hypr/${sig}/.socket.sock")
+}
+
+/// Sends a single Hyprland IPC command over `.socket.sock`; returns `.None` if env unset or socket unavailable.
+pub fn hypr_socket_roundtrip(cmd: str, max_bytes: u64, timeout_ns: u64) -> Option<str>
+    needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let .Some(sock_path) = hypr_socket_path() else { return .None }
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Unix.connect(sock_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let fd = match move fd_opt {
+        .Some(f) => move f,
+        .None => return .None,
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let nb_ok = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+    if !nb_ok { return .None }
+
+    let cb: [u8] = cmd
+    let empty: [u8] = []
+    if !sock_send_two(fd, cb, empty, timeout_ns) {
+        return .None
+    }
+    let (ok, resp) = sock_read_until(fd, max_bytes, timeout_ns, false)
+    if !ok || resp.len() == 0u64 {
+        return .None
+    }
+    .Some(std.bytes.Bytes.into_str_lossy(move resp))
+}
+
+priv fn clip_socket_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(rt) && rt.starts_with("/") {
+        return "${rt}/evoshell/clip.sock"
+    }
+    if std.sys.Env.var_non_empty("EVOSHELL_STATE") is .Some(st) && st.starts_with("/") {
+        return "${st}/clipboard/clip.sock"
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? "."
+    "${home}/.local/state/evoshell/clipboard/clip.sock"
+}
+
+/// Copies `payload` directly over `clip.sock` with zero extra copies.
+/// Returns `.Ok(true)` if copied, `.Ok(false)` if socket unreachable (caller should fall back), or `.Err(msg)`.
+pub fn clip_socket_copy(mime: str, payload: [u8]) -> Result<bool, str>
+    needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let sock_path = clip_socket_path()
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Unix.connect(sock_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let fd = match move fd_opt {
+        .Some(f) => move f,
+        .None => return .Ok(false),
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let nb_ok = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+    if !nb_ok { return .Ok(false) }
+
+    let hdr = "COPY ${mime} ${payload.len()}\n"
+    let hb: [u8] = hdr
+    if !sock_send_two(fd, hb, payload, 5_000_000_000u64) {
+        return .Err("clip.sock write failed")
+    }
+    let (ok, resp) = sock_read_until(fd, 256u64, 5_000_000_000u64, true)
+    if !ok {
+        return .Err("clip.sock read failed")
+    }
+    let txt = std.bytes.Bytes.into_str_lossy(move resp)
+    if txt.starts_with("OK") {
+        return .Ok(true)
+    }
+    .Err("clip.sock: ${txt.trim()}")
+}
+
+priv fn ipc_socket_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("EVOSHELL_IPC_SOCK") is .Some(v) {
+        return v
+    }
+    if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(rt) && rt.starts_with("/") {
+        return "${rt}/evoshell/ipc.sock"
+    }
+    if std.sys.Env.var_non_empty("XDG_STATE_HOME") is .Some(st) && st.starts_with("/") {
+        return "${st}/evoshell/ipc.sock"
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(h) && h.starts_with("/") {
+        return "${h}/.local/state/evoshell/ipc.sock"
+    }
+    ""
+}
+
+priv fn encode_bash_exec_argv(cmd: str) -> str {
+    let argv: Vec<str> = ["bash", "-c", cmd.clone()]
+    std.json.encode(argv)
+}
+
+/// Sends a notification toast directly to `evodesk` over `ipc.sock`; returns `false` if unreachable.
+pub fn notify_socket_send(spec: NotifySpec) -> bool
+    needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let sock_path = ipc_socket_path()
+    if sock_path.is_empty() { return false }
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Unix.connect(sock_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let fd = match move fd_opt {
+        .Some(f) => move f,
+        .None => return false,
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let nb_ok = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+    if !nb_ok { return false }
+
+    let id = std.sys.Clock.wall().ns / 1_000_000
+    let timeout_ms: i64 = if spec.timeout_ms > 0u64 { spec.timeout_ms.to_i64() } else { 5000 }
+    let w = std.json.Writer.with_capacity(256u64 + spec.summary.len() + spec.body.len())
+    w.begin_object()
+    w.field_str("cmd", "notify")
+    w.field_i64("id", id)
+    w.field_str("app", "evosnap")
+    w.field_str("summary", spec.summary)
+    w.field_str("body", spec.body)
+    if !spec.image_path.is_empty() {
+        w.field_str("image", spec.image_path)
+    }
+    w.field_i64("urgency", 1)
+    w.field_i64("timeout", timeout_ms)
+    if !spec.exec_cmd.is_empty() {
+        w.field_str("exec_argv", encode_bash_exec_argv(spec.exec_cmd))
+    }
+    if !spec.right_exec_cmd.is_empty() {
+        w.field_str("right_exec_argv", encode_bash_exec_argv(spec.right_exec_cmd))
+    }
+    w.end_object()
+    w.newline()
+    let line = w.finish()
+    let lb: [u8] = line
+    let empty: [u8] = []
+    if !sock_send_two(fd, lb, empty, 300_000_000u64) {
+        return false
+    }
+    let _ = sock_read_until(fd, 256u64, 300_000_000u64, true)
+    true
+}

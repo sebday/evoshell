@@ -1,0 +1,753 @@
+namespace player_library
+
+priv struct FileTrackMeta {
+    path: str,
+    likes_file: str,
+    title: str,
+    artist: str,
+    album: str,
+    year: str,
+    genre: str,
+    label: str,
+    duration: f64,
+}
+
+priv fn track_from_file(m: FileTrackMeta) -> Track needs { std.sys.Fs } {
+    Track {
+        path: m.path.clone(),
+        genre: m.genre.clone(),
+        title: title_fallback(m.path, if m.title.trim().len() > 0 { m.title.trim() } else { stem_of(m.path) }),
+        artist: m.artist.trim(),
+        album: m.album.trim(),
+        year: m.year.trim(),
+        label: m.label.trim(),
+        duration: m.duration,
+        art: "",
+        thumb: "",
+        waveform: "",
+        liked: if m.likes_file.len() > 0 { likes_liked(m.likes_file, m.path) } else { false },
+        playlist: "",
+    }
+}
+
+priv fn track_from_file_tags(path: str, likes_file: str) -> Track needs { std.sys.Fs } {
+    let tags = file_tags(path)
+    track_from_file(FileTrackMeta {
+        path: path.clone(),
+        likes_file: likes_file.clone(),
+        title: json_tag(tags, "title"),
+        artist: json_tag(tags, "artist"),
+        album: json_tag(tags, "album"),
+        year: json_tag(tags, "year"),
+        genre: json_tag(tags, "genre"),
+        label: json_tag(tags, "label"),
+        duration: 0.0,
+    })
+}
+
+priv fn empty_tags_json() -> std.json.Value {
+    let o = std.json.object()
+    o.push("title", std.json.Value.Str(""))
+    o.push("artist", std.json.Value.Str(""))
+    o.push("album", std.json.Value.Str(""))
+    o.push("year", std.json.Value.Str(""))
+    o.push("genre", std.json.Value.Str(""))
+    o.push("label", std.json.Value.Str(""))
+    o.finish()
+}
+
+priv fn tags_json_fields(tags: TrackTags) -> std.json.Value {
+    let out = std.json.object()
+    out.push("title", std.json.Value.Str(tags.title.clone()))
+    out.push("artist", std.json.Value.Str(tags.artist.clone()))
+    out.push("album", std.json.Value.Str(tags.album.clone()))
+    out.push("year", std.json.Value.Str(tags.year.clone()))
+    out.push("genre", std.json.Value.Str(tags.genre.clone()))
+    out.push("label", std.json.Value.Str(tags.label.clone()))
+    out.finish()
+}
+
+priv fn latin1_text(bytes: Vec<u8>, start: u64, end: u64) -> str {
+    let raw: Vec<u8> = []
+    for i in start..end {
+        if i >= bytes.len() || bytes[i] == 0 {
+            break
+        }
+        if bytes[i] < 128 {
+            raw.push(bytes[i])
+        } else {
+            raw.push(0xC0 | (bytes[i] >> 6))
+            raw.push(0x80 | (bytes[i] & 0x3F))
+        }
+    }
+    std.text.from_utf8(raw) ?? ""
+}
+
+priv fn utf16_text(bytes: Vec<u8>, start: u64, end: u64, be: bool) -> str {
+    let raw: Vec<u8> = []
+    let i: u64 = start
+    loop {
+        if i + 1 >= end || i + 1 >= bytes.len() {
+            break
+        }
+        let unit = if be {
+            (bytes[i].to_u32() << 8) | bytes[i + 1].to_u32()
+        } else {
+            bytes[i].to_u32() | (bytes[i + 1].to_u32() << 8)
+        }
+        if unit == 0 {
+            break
+        }
+        if unit >= 0xD800 && unit <= 0xDBFF && i + 3 < end && i + 3 < bytes.len() {
+            let low = if be {
+                (bytes[i + 2].to_u32() << 8) | bytes[i + 3].to_u32()
+            } else {
+                bytes[i + 2].to_u32() | (bytes[i + 3].to_u32() << 8)
+            }
+            if low >= 0xDC00 && low <= 0xDFFF {
+                let cp = 0x10000 + (((unit - 0xD800) << 10) | (low - 0xDC00))
+                raw.push((0xF0 | (cp >> 18)).to_u8())
+                raw.push((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+                raw.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+                raw.push((0x80 | (cp & 0x3F)).to_u8())
+                i += 4
+                continue
+            }
+        }
+        if unit >= 0xD800 && unit <= 0xDFFF {
+            i += 2
+            continue
+        }
+        if unit < 0x80 {
+            raw.push(unit.to_u8())
+        } else if unit < 0x800 {
+            raw.push((0xC0 | (unit >> 6)).to_u8())
+            raw.push((0x80 | (unit & 0x3F)).to_u8())
+        } else {
+            raw.push((0xE0 | (unit >> 12)).to_u8())
+            raw.push((0x80 | ((unit >> 6) & 0x3F)).to_u8())
+            raw.push((0x80 | (unit & 0x3F)).to_u8())
+        }
+        i += 2
+    }
+    std.text.from_utf8(raw) ?? ""
+}
+
+priv fn id3_text(bytes: Vec<u8>, start: u64, end: u64, encoding: u8) -> str {
+    if encoding == 3 {
+        let raw: Vec<u8> = []
+        for i in start..end {
+            if i >= bytes.len() || bytes[i] == 0 {
+                break
+            }
+            raw.push(bytes[i])
+        }
+        return std.text.from_utf8(raw) ?? latin1_text(bytes, start, end)
+    }
+    if encoding == 1 {
+        if start + 1 < end && start + 1 < bytes.len() && bytes[start] == 0xFF && bytes[start + 1] == 0xFE {
+            return utf16_text(bytes, start + 2, end, false)
+        }
+        if start + 1 < end && start + 1 < bytes.len() && bytes[start] == 0xFE && bytes[start + 1] == 0xFF {
+            return utf16_text(bytes, start + 2, end, true)
+        }
+        return utf16_text(bytes, start, end, false)
+    }
+    if encoding == 2 {
+        return utf16_text(bytes, start, end, true)
+    }
+    latin1_text(bytes, start, end)
+}
+
+priv fn id3_frame_text(bytes: Vec<u8>, start: u64, end: u64) -> str {
+    if start >= end || start >= bytes.len() {
+        return ""
+    }
+    id3_text(bytes, start + 1, end, bytes[start])
+}
+
+priv fn ascii_frame_id(bytes: Vec<u8>, at: u64) -> str {
+    if at + 3 >= bytes.len() {
+        return ""
+    }
+    let out = ""
+    for i in 0..4 {
+        let b = bytes[at + i]
+        if b < 32 || b >= 127 {
+            return ""
+        }
+        std.text.push_byte(mut out, b)
+    }
+    out
+}
+
+priv fn syncsafe(bytes: Vec<u8>, at: u64) -> u64 {
+    if at + 3 >= bytes.len() {
+        return 0
+    }
+    ((bytes[at].to_u64() & 0x7f) << 21) | ((bytes[at + 1].to_u64() & 0x7f) << 14) | ((bytes[at + 2].to_u64() & 0x7f) << 7) | (bytes[at + 3].to_u64() & 0x7f)
+}
+
+priv fn be32(bytes: Vec<u8>, at: u64) -> u64 {
+    if at + 3 >= bytes.len() {
+        return 0
+    }
+    (bytes[at].to_u64() << 24) | (bytes[at + 1].to_u64() << 16) | (bytes[at + 2].to_u64() << 8) | bytes[at + 3].to_u64()
+}
+
+priv fn le32(bytes: Vec<u8>, at: u64) -> u64 {
+    if at + 3 >= bytes.len() {
+        return 0
+    }
+    bytes[at].to_u64() | (bytes[at + 1].to_u64() << 8) | (bytes[at + 2].to_u64() << 16) | (bytes[at + 3].to_u64() << 24)
+}
+
+priv fn read_id3_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return [],
+    }
+    if st.len < 10 {
+        return []
+    }
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return [],
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = try {
+        std.sys.Fs.read_exact_at(fd, 0, 10)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return [],
+    }
+    if head.len() < 10 || head[0] != 'I' || head[1] != 'D' || head[2] != '3' {
+        return []
+    }
+    let tag_n = 10 + syncsafe(head, 6)
+    let cap: u64 = 4194304
+    let take0 = if tag_n < st.len { tag_n } else { st.len }
+    let take = if take0 < cap { take0 } else { cap }
+    try {
+        std.sys.Fs.read_exact_at(fd, 0, take)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => [],
+    }
+}
+
+/// ID3 COMM text when the file has an ID3v2.3/2.4 header. `.None` means no supported ID3 header.
+priv fn id3_comment_bytes(bytes: Vec<u8>) -> Option<str> {
+    if bytes.len() < 10 || bytes[0] != 'I' || bytes[1] != 'D' || bytes[2] != '3' {
+        return .None
+    }
+    let ver = bytes[3]
+    if ver < 3 || (bytes[5] & 0x80) != 0 {
+        return .None
+    }
+    let tag_size = syncsafe(bytes, 6)
+    let limit = if 10 + tag_size < bytes.len() { 10 + tag_size } else { bytes.len() }
+    let start_at: u64 = 10
+    if (bytes[5] & 0x40) != 0 && start_at + 4 <= limit {
+        let ext_size = if ver >= 4 { syncsafe(bytes, start_at) } else { be32(bytes, start_at) + 4 }
+        start_at += ext_size
+    }
+    let comment = ""
+    loop (at: u64 = start_at) {
+        if at + 10 > limit || bytes[at] == 0 {
+            break .Some(comment)
+        }
+        let id = ascii_frame_id(bytes, at)
+        if id.len() != 4 {
+            break .Some(comment)
+        }
+        let size = if ver >= 4 { syncsafe(bytes, at + 4) } else { be32(bytes, at + 4) }
+        let body = at + 10
+        let next = body + size
+        if size == 0 || next > limit {
+            break .Some(comment)
+        }
+        if id == "COMM" && size > 4 {
+            let encoding = bytes[body]
+            let text_at = body + 4
+            if encoding == 1 || encoding == 2 {
+                loop (i: u64 = text_at) {
+                    if i + 1 >= next {
+                        break
+                    }
+                    if bytes[i] == 0 && bytes[i + 1] == 0 {
+                        comment = id3_text(bytes, i + 2, next, encoding)
+                        break
+                    }
+                    continue(i + 2)
+                }
+            } else {
+                for i in text_at..next {
+                    if bytes[i] == 0 {
+                        comment = id3_text(bytes, i + 1, next, encoding)
+                        break
+                    }
+                }
+            }
+        }
+        continue(next)
+    }
+}
+
+priv fn id3_comment(path: str) -> Option<str> needs { std.sys.Fs } {
+    id3_comment_bytes(read_id3_bytes(path))
+}
+
+priv fn id3_tags(bytes: Vec<u8>) -> std.json.Value {
+    if bytes.len() < 10 || bytes[0] != 'I' || bytes[1] != 'D' || bytes[2] != '3' {
+        return empty_tags_json()
+    }
+    let ver = bytes[3]
+    if ver < 3 || (bytes[5] & 0x80) != 0 {
+        return empty_tags_json()
+    }
+    let tag_size = syncsafe(bytes, 6)
+    let limit = if 10 + tag_size < bytes.len() { 10 + tag_size } else { bytes.len() }
+    let start_at: u64 = 10
+    if (bytes[5] & 0x40) != 0 && start_at + 4 <= limit {
+        let ext_size = if ver >= 4 { syncsafe(bytes, start_at) } else { be32(bytes, start_at) + 4 }
+        start_at += ext_size
+    }
+    let title = ""
+    let artist = ""
+    let album = ""
+    let year = ""
+    let genre = ""
+    let label = ""
+    loop (at: u64 = start_at) {
+        if at + 10 > limit || bytes[at] == 0 {
+            break
+        }
+        let id = ascii_frame_id(bytes, at)
+        if id.len() != 4 {
+            break
+        }
+        let size = if ver >= 4 { syncsafe(bytes, at + 4) } else { be32(bytes, at + 4) }
+        let body = at + 10
+        let next = body + size
+        if size == 0 || next > limit {
+            break
+        }
+        if id == "TIT2" && title.len() == 0 {
+            title = id3_frame_text(bytes, body, next)
+        } else if id == "TPE1" && artist.len() == 0 {
+            artist = id3_frame_text(bytes, body, next)
+        } else if id == "TALB" && album.len() == 0 {
+            album = id3_frame_text(bytes, body, next)
+        } else if (id == "TDRC" || id == "TYER") && year.len() == 0 {
+            year = id3_frame_text(bytes, body, next)
+        } else if id == "TCON" && genre.len() == 0 {
+            genre = id3_frame_text(bytes, body, next)
+        } else if id == "TPUB" && label.len() == 0 {
+            label = id3_frame_text(bytes, body, next)
+        }
+        continue(next)
+    }
+    tags_json_fields(TrackTags { title: title, artist: artist, album: album, year: year, genre: genre, label: label })
+}
+
+priv fn parse_vorbis_comment_block(bytes: Vec<u8>) -> std.json.Value {
+    let title = ""
+    let artist = ""
+    let album = ""
+    let year = ""
+    let genre = ""
+    let label = ""
+    if bytes.len() < 8 {
+        return empty_tags_json()
+    }
+    let vendor = le32(bytes, 0)
+    let count_at = 4 + vendor
+    if count_at + 4 > bytes.len() {
+        return empty_tags_json()
+    }
+    let count = le32(bytes, count_at)
+    let at: u64 = count_at + 4
+    loop (n: u64 = 0) {
+        if n >= count || at + 4 > bytes.len() {
+            break
+        }
+        let len = le32(bytes, at)
+        let start = at + 4
+        let stop = start + len
+        if stop > bytes.len() {
+            break
+        }
+        let comment = std.text.from_utf8_slice(bytes.view_of()[start..stop]) ?? ""
+        let eq_pos = std.text.find(comment, "=") ?? comment.len()
+        if eq_pos < comment.len() {
+            let key = std.text.lower(comment[0..eq_pos].clone())
+            let value = comment[eq_pos + 1..comment.len()].clone()
+            if key == "title" && title.len() == 0 { title = value }
+            else if key == "artist" && artist.len() == 0 { artist = value }
+            else if key == "album" && album.len() == 0 { album = value }
+            else if (key == "date" || key == "year") && year.len() == 0 { year = value }
+            else if key == "genre" && genre.len() == 0 { genre = value }
+            else if (key == "label" || key == "organization" || key == "publisher") && label.len() == 0 { label = value }
+        }
+        at = stop
+        continue(n + 1)
+    }
+    tags_json_fields(TrackTags { title: title, artist: artist, album: album, year: year, genre: genre, label: label })
+}
+
+priv fn flac_tags_fd(fd: std.os.Fd, file_len: u64) -> std.json.Value needs { std.sys.Fs } {
+    let pos: u64 = 4
+    loop {
+        if pos + 4 > file_len {
+            break empty_tags_json()
+        }
+        let hdr = try {
+            std.sys.Fs.read_exact_at(fd, pos, 4)?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => break empty_tags_json(),
+        }
+        if hdr.len() < 4 {
+            break empty_tags_json()
+        }
+        let last = (hdr[0] & 0x80) != 0
+        let kind = hdr[0] & 0x7F
+        let size = (hdr[1].to_u64() << 16) | (hdr[2].to_u64() << 8) | hdr[3].to_u64()
+        let body = pos + 4
+        let next = body + size
+        if next > file_len {
+            break empty_tags_json()
+        }
+        if kind == 4 && size <= 2097152 {
+            let block = try {
+                std.sys.Fs.read_exact_at(fd, body, size)?
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => break empty_tags_json(),
+            }
+            break parse_vorbis_comment_block(block)
+        }
+        pos = next
+        if last {
+            break empty_tags_json()
+        }
+    }
+}
+
+priv fn file_tags(path: str) -> std.json.Value needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return empty_tags_json(),
+    }
+    if st.len < 4 {
+        return empty_tags_json()
+    }
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return empty_tags_json(),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let head_n = if st.len < 10 { st.len } else { 10 }
+    let head = try {
+        std.sys.Fs.read_exact_at(fd, 0, head_n)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return empty_tags_json(),
+    }
+    if head.len() >= 4 && head[0] == 'f' && head[1] == 'L' && head[2] == 'a' && head[3] == 'C' {
+        return flac_tags_fd(fd, st.len)
+    }
+    if head.len() >= 10 && head[0] == 'I' && head[1] == 'D' && head[2] == '3' {
+        let tag_n = 10 + syncsafe(head, 6)
+        let cap: u64 = 4194304
+        let take0 = if tag_n < st.len { tag_n } else { st.len }
+        let take = if take0 < cap { take0 } else { cap }
+        let bytes = try {
+            std.sys.Fs.read_exact_at(fd, 0, take)?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => return empty_tags_json(),
+        }
+        return id3_tags(bytes)
+    }
+    empty_tags_json()
+}
+
+priv fn file_album(path: str) -> str needs { std.sys.Fs } {
+    json_tag(file_tags(path), "album").trim()
+}
+
+priv struct ProbedMedia {
+    tags: std.json.Value,
+    duration: f64,
+}
+
+/// Reads tags and duration in a single `ffprobe` call.
+priv fn probe_media(path: str) -> ProbedMedia needs { std.sys.Fs, std.sys.Process } {
+    let body = capture_opt(
+        "ffprobe",
+        [
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration:format_tags=title,artist,album,album_artist,date,year,genre,publisher,label,catalog_number,catalognumber,comment,soundcloud_id,purl",
+            "-of",
+            "json",
+            path.clone(),
+        ],
+        65536,
+    ) ?? ""
+    let parsed = std.json.Value.parse(body) ?? std.json.Value.Null
+    let duration = match parsed.get_view("format") {
+        .Some(fmt) => match fmt.get_view("duration") {
+            .Some(v) => v.as_f64() ?? (try {
+                std.num.parse_f64(v.as_str() ?? "0")?
+            } catch {
+                std.Malformed { .. } => 0.0,
+            }),
+            .None => 0.0,
+        },
+        .None => 0.0,
+    }
+    let title = match parsed.get_view("format") {
+        .Some(fmt) => match fmt.get_view("tags") { .Some(tags) => json_tag(tags, "title"), .None => "" },
+        .None => "",
+    }
+    let artist = match parsed.get_view("format") {
+        .Some(fmt) => match fmt.get_view("tags") { .Some(tags) => json_tag(tags, "artist"), .None => "" },
+        .None => "",
+    }
+    let genre = match parsed.get_view("format") {
+        .Some(fmt) => match fmt.get_view("tags") { .Some(tags) => json_tag(tags, "genre"), .None => "" },
+        .None => "",
+    }
+    let album = match parsed.get_view("format") {
+        .Some(fmt) => match fmt.get_view("tags") { .Some(tags) => json_tag(tags, "album"), .None => "" },
+        .None => "",
+    }
+    let album_artist = match parsed.get_view("format") {
+        .Some(fmt) => match fmt.get_view("tags") { .Some(tags) => json_tag(tags, "album_artist"), .None => "" },
+        .None => "",
+    }
+    let year = match parsed.get_view("format") {
+        .Some(fmt) => match fmt.get_view("tags") {
+            .Some(tags) => {
+                let d = json_tag(tags, "date")
+                if d.len() > 0 { d } else { json_tag(tags, "year") }
+            },
+            .None => "",
+        },
+        .None => "",
+    }
+    let label = match parsed.get_view("format") {
+        .Some(fmt) => match fmt.get_view("tags") {
+            .Some(tags) => {
+                let p = json_tag(tags, "publisher")
+                if p.len() > 0 { p } else { json_tag(tags, "label") }
+            },
+            .None => "",
+        },
+        .None => "",
+    }
+    let catalog = match parsed.get_view("format") {
+        .Some(fmt) => match fmt.get_view("tags") {
+            .Some(tags) => {
+                let c = json_tag(tags, "catalog_number")
+                if c.len() > 0 { c } else { json_tag(tags, "catalognumber") }
+            },
+            .None => "",
+        },
+        .None => "",
+    }
+    let sc_id = match parsed.get_view("format") {
+        .Some(fmt) => match fmt.get_view("tags") {
+            .Some(tags) => {
+                let s = json_tag(tags, "soundcloud_id")
+                if s.len() > 0 { s } else { json_tag(tags, "purl") }
+            },
+            .None => "",
+        },
+        .None => "",
+    }
+    let comment_tag = match parsed.get_view("format") {
+        .Some(fmt) => match fmt.get_view("tags") { .Some(tags) => json_tag(tags, "comment"), .None => "" },
+        .None => "",
+    }
+    let comment = match id3_comment(path) {
+        .Some(text) => text,
+        .None => comment_tag,
+    }
+    let o = std.json.object()
+    o.push("title", std.json.Value.Str(title))
+    o.push("artist", std.json.Value.Str(artist))
+    o.push("genre", std.json.Value.Str(genre))
+    o.push("album", std.json.Value.Str(album))
+    o.push("album_artist", std.json.Value.Str(album_artist))
+    o.push("year", std.json.Value.Str(year))
+    o.push("label", std.json.Value.Str(label))
+    o.push("catalog_number", std.json.Value.Str(catalog))
+    o.push("comment", std.json.Value.Str(comment))
+    o.push("soundcloud_id", std.json.Value.Str(sc_id))
+    ProbedMedia { tags: o.finish(), duration: duration }
+}
+
+/// Reads title/artist/album/year/genre/label from the audio file.
+pub fn probe_tags(path: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process } {
+    probe_media(path).tags
+}
+
+priv fn push_meta(mut args: Vec<str>, key: str, value: str) {
+    args.push("-metadata")
+    args.push("${key}=${value}")
+}
+
+/// Runs `ffmpeg` writing to a unique sibling temp file with the original extension, then renames into place.
+priv fn run_ffmpeg_inplace(path: str, prefix: str, move args: Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if path.len() == 0 || !(std.sys.Fs.exists(path) ?? false) {
+        fail std.sys.io(std.sys.IoKind.NotFound, path)
+    }
+    let dir = parent_dir(path)
+    let tmp_base = unique_temp_path(if dir.len() > 0 { dir } else { "." }, prefix)
+    let ext = file_ext(path)
+    let tmp = if ext.len() > 0 { "${tmp_base}${ext}" } else { tmp_base }
+    errdefer { std.sys.Fs.remove(tmp) ?? () }
+    args.push(tmp.clone())
+    player_proc.run("ffmpeg", args)?
+    std.sys.Fs.rename(tmp, path)?
+}
+
+/// Writes common tags (and optional TAGS user frame) onto the audio file in a single ffmpeg stream copy.
+priv fn write_file_tags_all(path: str, tags: TrackTags, tags_list: Option<str>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let args: Vec<str> = ["-y", "-hide_banner", "-loglevel", "error", "-i", path.clone(), "-c", "copy", "-map", "0"]
+    push_meta(mut args, "title", tags.title)
+    push_meta(mut args, "artist", tags.artist)
+    push_meta(mut args, "album", tags.album)
+    push_meta(mut args, "date", tags.year)
+    push_meta(mut args, "genre", tags.genre)
+    push_meta(mut args, "publisher", tags.label)
+    match tags_list {
+        .Some(raw) => push_meta(mut args, "TAGS", raw),
+        .None => {},
+    }
+    run_ffmpeg_inplace(path, "evo-tag", move args)?
+}
+
+/// Writes common tags onto the audio file with ffmpeg stream copy.
+pub fn write_file_tags(path: str, tags: TrackTags) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    write_file_tags_all(path, tags, .None)?
+}
+
+/// Writes only the provided tag fields and leaves the others unchanged.
+priv fn write_file_tag_patch(path: str, title: Option<str>, artist: Option<str>, album: Option<str>, year: Option<str>, genre: Option<str>, label: Option<str>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let args: Vec<str> = ["-y", "-hide_banner", "-loglevel", "error", "-i", path.clone(), "-c", "copy", "-map", "0"]
+    if title is .Some(value) { push_meta(mut args, "title", value) }
+    if artist is .Some(value) { push_meta(mut args, "artist", value) }
+    if album is .Some(value) { push_meta(mut args, "album", value) }
+    if year is .Some(value) { push_meta(mut args, "date", value) }
+    if genre is .Some(value) { push_meta(mut args, "genre", value) }
+    if label is .Some(value) { push_meta(mut args, "publisher", value) }
+    run_ffmpeg_inplace(path, "evo-tag", move args)?
+}
+
+priv fn proc_env(name: str) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read("/proc/self/environ") ?? []
+    let prefix = "${name}="
+    let start: u64 = 0
+    for i in 0..(bytes.len() + 1) {
+        if i == bytes.len() || bytes[i] == 0 {
+            if i > start {
+                let text = std.text.from_utf8_lossy(bytes.view_of()[start..i])
+                if text.starts_with(prefix) {
+                    break text[prefix.len()..text.len()].clone()
+                }
+            }
+            start = i + 1
+        }
+    } else {
+        ""
+    }
+}
+
+priv fn default_music_config() -> str needs { std.sys.Fs } {
+    let from_env = proc_env("EVOPLAYER_MUSIC_CONFIG")
+    if from_env.len() > 0 {
+        return from_env
+    }
+    let xdg = proc_env("XDG_CONFIG_HOME")
+    if xdg.len() > 0 {
+        return std.path.join(xdg, "evoplayer/music.toml")
+    }
+    let home = proc_env("HOME")
+    if home.len() > 0 {
+        return std.path.join(home, ".config/evoplayer/music.toml")
+    }
+    ""
+}
+
+priv fn youtube_default_genre(music_config: str) -> str needs { std.sys.Fs } {
+    if music_config.len() == 0 {
+        return ""
+    }
+    player_config.get(music_config, player_config.Key { section: "download", key: "youtube_genre" }, "").trim()
+}
+
+priv fn youtube_year(title: str, upload_date: str, tagged: str) -> str {
+    let found = year_from_text(title)
+    if found > 0 {
+        let year = ""
+        std.text.push_i64(mut year, found)
+        return year
+    }
+    let stamp = upload_date.trim()
+    if ascii_4_digits_at(stamp, 0) {
+        return stamp[0..4].clone()
+    }
+    tagged.trim()
+}
+
+/// Writes YouTube download tags: comment source:youtube plus artist, title, year, and download.youtube_genre when set.
+pub fn tag_youtube_download(path: str) needs { std.sys.Fs, std.sys.Process } {
+    tag_youtube_download_with(path, default_music_config(), "")
+}
+
+/// Same as tag_youtube_download, with an explicit music config and yt-dlp upload_date.
+pub fn tag_youtube_download_with(path: str, music_config: str, upload_date: str) needs { std.sys.Fs, std.sys.Process } {
+    if path.len() == 0 || !(std.sys.Fs.exists(path) ?? false) {
+        return
+    }
+    let tags = probe_tags(path)
+    let title = json_tag(tags, "title")
+    let artist = json_tag(tags, "artist")
+    if title.len() == 0 || artist.len() == 0 {
+        let (file_artist, file_title) = parse_filename_artist_title(stem_of(path))
+        if artist.len() == 0 {
+            artist = file_artist
+        }
+        if title.len() == 0 {
+            title = file_title
+        }
+    }
+    let year = youtube_year(title, upload_date, json_tag(tags, "year"))
+    let genre = youtube_default_genre(music_config)
+    let args: Vec<str> = ["-y", "-hide_banner", "-loglevel", "error", "-i", path.clone(), "-c", "copy", "-map", "0"]
+    if artist.len() > 0 {
+        push_meta(mut args, "artist", artist)
+    }
+    if title.len() > 0 {
+        push_meta(mut args, "title", title)
+    }
+    if year.len() > 0 {
+        push_meta(mut args, "date", year)
+    }
+    if genre.len() > 0 {
+        push_meta(mut args, "genre", genre)
+    }
+    push_meta(mut args, "comment", "source:youtube")
+    let _ = (try run_ffmpeg_inplace(path, "evo-yt", move args)).is_ok()
+}
+
+/// Writes the TAGS user frame and leaves the other file tags unchanged.
+pub fn write_file_tags_list(path: str, raw: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let args: Vec<str> = ["-y", "-hide_banner", "-loglevel", "error", "-i", path.clone(), "-c", "copy", "-map", "0"]
+    push_meta(mut args, "TAGS", raw)
+    run_ffmpeg_inplace(path, "evo-tag", move args)?
+}

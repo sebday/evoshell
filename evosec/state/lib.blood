@@ -1,0 +1,257 @@
+namespace sec_state
+
+pub struct State {
+    pub dir: str,
+}
+
+pub fn State.open(dir: str) -> State needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.make_dir_all(std.path.join(dir, "baselines"))?
+    std.sys.Fs.make_dir_all(std.path.join(dir, "latest"))?
+    std.sys.Fs.make_dir_all(std.path.join(dir, "report"))?
+    State { dir: dir.clone() }
+}
+
+priv fn safe_name(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 46u8 || b == 95u8 || b == 45u8
+        if ok { out.push_byte(b) } else { out.push_byte(95u8) }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn write_atomic(path: str, contents: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let pid = std.sys.Process.pid()
+    let tmp = "${path}.${pid}.tmp"
+    std.sys.write_text(tmp, contents)?
+    std.sys.Fs.rename(tmp, path)?
+}
+
+priv fn State.read_json_checked(s: State, rel: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let p = std.path.join(s.dir, rel)
+    if !(std.sys.Fs.exists(p) ?? false) { return .None }
+    let text = try {
+        std.sys.Fs.read_text(p)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    try {
+        .Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn State.read_json(s: State, rel: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let p = std.path.join(s.dir, rel)
+    let text = try {
+        std.sys.Fs.read_text(p)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    try {
+        .Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn State.write_json(s: State, rel: str, v: std.json.Value) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let raw = std.json.Value.encode(v)
+    let pretty = try {
+        std.json.format_pretty(raw)?
+    } catch {
+        std.json.Bad { .. } => raw,
+    }
+    write_atomic(std.path.join(s.dir, rel), pretty)?
+}
+
+pub fn State.write_json_compact(s: State, rel: str, v: std.json.Value) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    write_atomic(std.path.join(s.dir, rel), std.json.Value.encode(v))?
+}
+
+pub fn State.baseline(s: State, target: str) -> Option<sec_model.Facts> needs { std.sys.Fs } {
+    let v = s.read_json("baselines/${safe_name(target)}.json")?
+    .Some(sec_model.facts_from_json(v))
+}
+
+pub fn State.set_baseline(s: State, target: str, facts: sec_model.Facts) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    s.write_json("baselines/${safe_name(target)}.json", sec_model.facts_to_json(facts))?
+}
+
+pub fn State.latest(s: State, target: str) -> Option<sec_model.Facts> needs { std.sys.Fs } {
+    let v = s.read_json("latest/${safe_name(target)}.json")?
+    .Some(sec_model.facts_from_json(v))
+}
+
+pub fn State.set_latest(s: State, target: str, facts: sec_model.Facts) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    s.write_json_compact("latest/${safe_name(target)}.json", sec_model.facts_to_json(facts))?
+}
+
+pub fn State.network(s: State) -> Option<sec_model.NetworkSnapshot> needs { std.sys.Fs } {
+    let v = s.read_json("network.json")?
+    sec_model.network_snapshot_from_json(v)
+}
+
+pub fn State.set_network(s: State, snap: sec_model.NetworkSnapshot) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    s.write_json("network.json", sec_model.network_snapshot_to_json(snap))?
+}
+
+pub fn State.bitcoin(s: State) -> Option<sec_model.BitcoinNodeSnapshot> needs { std.sys.Fs } {
+    let v = s.read_json("bitcoin.json")?
+    sec_model.bitcoin_snapshot_from_json(v)
+}
+
+pub fn State.set_bitcoin(s: State, snap: sec_model.BitcoinNodeSnapshot) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    s.write_json("bitcoin.json", sec_model.bitcoin_snapshot_to_json(snap))?
+}
+
+pub fn State.audit(s: State) -> Option<sec_model.AuditSnapshot> needs { std.sys.Fs } {
+    let v = s.read_json("audit.json")?
+    sec_model.audit_snapshot_from_json(v)
+}
+
+pub fn State.set_audit(s: State, snap: sec_model.AuditSnapshot) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    s.write_json("audit.json", sec_model.audit_snapshot_to_json(snap))?
+}
+
+pub fn State.findings(s: State) -> Map<str, sec_model.FindingRecord> needs { std.sys.Fs } {
+    match s.read_json_checked("findings.json") {
+        .Some(v) => sec_model.findings_map_from_json(v),
+        .None => Map.new(),
+    }
+}
+
+pub fn State.try_load_findings(s: State) -> Option<Map<str, sec_model.FindingRecord>> needs { std.sys.Fs } {
+    let p = std.path.join(s.dir, "findings.json")
+    if !(std.sys.Fs.exists(p) ?? false) {
+        return .Some(Map.new())
+    }
+    match s.read_json_checked("findings.json") {
+        .Some(v) => .Some(sec_model.findings_map_from_json(v)),
+        .None => .None,
+    }
+}
+
+pub fn State.set_findings(s: State, recs: Map<str, sec_model.FindingRecord>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    s.write_json_compact("findings.json", sec_model.findings_map_to_json(recs))?
+}
+
+pub fn State.dismissals(s: State) -> Vec<sec_model.Dismissal> needs { std.sys.Fs } {
+    match s.read_json("dismissals.json") {
+        .Some(v) => sec_model.dismissals_from_json(v),
+        .None => [],
+    }
+}
+
+pub fn State.set_dismissals(s: State, rows: Vec<sec_model.Dismissal>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    s.write_json("dismissals.json", sec_model.dismissals_to_json(rows))?
+}
+
+pub fn State.cursors(s: State) -> sec_model.Cursors needs { std.sys.Fs } {
+    match s.read_json("cursors.json") {
+        .Some(v) => sec_model.cursors_from_json(v),
+        .None => sec_model.Cursors.empty(),
+    }
+}
+
+pub fn State.set_cursors(s: State, c: sec_model.Cursors) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    s.write_json("cursors.json", sec_model.cursors_to_json(c))?
+}
+
+pub fn State.analytics_posted(s: State) -> Map<str, sec_model.AnalyticsMark> needs { std.sys.Fs } {
+    match s.read_json("analytics.json") {
+        .Some(v) => sec_model.analytics_marks_from_json(v),
+        .None => Map.new(),
+    }
+}
+
+pub fn State.set_analytics_posted(s: State, m: Map<str, sec_model.AnalyticsMark>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    s.write_json_compact("analytics.json", sec_model.analytics_marks_to_json(m))?
+}
+
+pub fn State.append_timeline(s: State, findings: Vec<sec_model.Finding>, at: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lines_buf = std.bytes.Bytes.new()
+    for f in findings {
+        if f.kind == .Attack {
+            if f.count is .Some(c) {
+                let ev = sec_model.TimelineEvent {
+                    at: at.clone(),
+                    target: f.target.clone(),
+                    fingerprint: f.fingerprint.clone(),
+                    severity: f.severity,
+                    title: f.title.clone(),
+                    count: c,
+                }
+                lines_buf.push_str(std.json.Value.encode(sec_model.timeline_event_to_json(ev)))
+                lines_buf.push_byte('\n')
+            }
+        }
+    }
+    if lines_buf.is_empty() {
+        return
+    }
+    let p = std.path.join(s.dir, "timeline.jsonl")
+    let fd = std.sys.Fs.open(p, std.sys.OpenHow.Append)?
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, lines_buf.view_of())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+    match write_res {
+        .Ok(_) => {},
+        .Err(e) => fail e,
+    }
+}
+
+pub fn State.timeline(s: State, since_ms: i64) -> Vec<sec_model.TimelineEvent> needs { std.sys.Fs } {
+    let p = std.path.join(s.dir, "timeline.jsonl")
+    let text = try {
+        std.sys.Fs.read_text(p)?
+    } catch {
+        std.sys.IoError { .. } => return [],
+        std.Malformed { .. } => return [],
+    }
+    let out: Vec<sec_model.TimelineEvent> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let parsed: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(trimmed)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if parsed is .Some(v) {
+            if sec_model.timeline_event_from_json(v) is .Some(ev) {
+                if sec_model.parse_iso_ms(ev.at) is .Some(ms) {
+                    if ms >= since_ms {
+                        out.push(ev)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn State.compact_timeline(s: State, now_ms: i64) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let p = std.path.join(s.dir, "timeline.jsonl")
+    if !std.sys.Fs.exists(p)? { return }
+    let cutoff = now_ms - 30 * 86400 * 1000
+    let keep = s.timeline(cutoff)
+    let buf = std.bytes.Bytes.new()
+    for ev in keep {
+        buf.push_str(std.json.Value.encode(sec_model.timeline_event_to_json(ev)))
+        buf.push_byte('\n')
+    }
+    write_atomic(p, std.bytes.Bytes.into_str_lossy(move buf))?
+}

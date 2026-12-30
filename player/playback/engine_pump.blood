@@ -1,0 +1,705 @@
+namespace player_playback
+
+
+/// Computes the next paced write size so complete writes always land on a 4-byte stereo s16le
+/// frame boundary, even after an earlier non-4-byte-aligned partial `write_some`.
+priv fn pace_write_want(avail: u64, bytes_fed: u64, budget: u64) -> u64 {
+    if avail == 0 || budget == 0 {
+        return 0
+    }
+    let rem = bytes_fed & 3
+    let align = if rem == 0 { 0 } else { 4 - rem }
+    if align > avail {
+        return avail
+    }
+    let aligned_avail = align + ((avail - align) / 4) * 4
+    let lim = if budget < aligned_avail { budget } else { aligned_avail }
+    let capped = if lim > 4096 { 4096 } else { lim }
+    if capped < align {
+        return align
+    }
+    align + ((capped - align) / 4) * 4
+}
+
+/// Drains paced PCM to `sink`. Returns `false` if the sink pipe broke (`BrokenPipe` or fatal I/O error).
+priv fn drain_pending_paced(
+    mut out: std.sys.IoChild,
+    mut s: EngineState,
+    max_bytes: u64,
+) -> bool {
+    let budget = max_bytes
+    for _ in 0..8 {
+        let avail = pending_avail(s.pending, s.pending_head)
+        let want = pace_write_want(avail, s.bytes_fed, budget)
+        if want == 0 {
+            break
+        }
+        let head = s.pending_head
+        let view = s.pending.view_range(head, head + want)
+        let step: WriteStep = try {
+            let n = std.sys.IoChild.write_some(mut out, view)?
+            if n == 0 { WriteStep.WouldBlock } else { WriteStep.Wrote(n) }
+        } catch {
+            std.sys.IoError { kind, path: _ } => {
+                match kind {
+                    std.sys.IoKind.WouldBlock | std.sys.IoKind.TimedOut => WriteStep.WouldBlock,
+                    _ => {
+                        if kind.is_interrupted() {
+                            WriteStep.WouldBlock
+                        } else {
+                            WriteStep.Broken
+                        }
+                    },
+                }
+            },
+        }
+        match step {
+            WriteStep.WouldBlock => break,
+            WriteStep.Broken => return false,
+            WriteStep.Wrote(wrote) => {
+                let written = s.pending.view_range(head, head + wrote)
+                push_pcm_to_ring_aligned(mut s.ring, mut s.ring_pos, mut s.ring_len, mut s.ring_carry, written)
+                s.bytes_fed += wrote
+                budget = if budget > wrote { budget - wrote } else { 0 }
+                s.pending_head += wrote
+                if s.pending_head >= s.pending.len() {
+                    s.pending.clear()
+                    s.pending_head = 0
+                    break
+                }
+                if s.pending_head >= PENDING_COMPACT_THRESH {
+                    s.pending.consume(s.pending_head)
+                    s.pending_head = 0
+                }
+            },
+        }
+    }
+    true
+}
+
+priv fn drain_decoder_eof(
+    mut held: std.sys.IoChild,
+    mut s: EngineState,
+) -> bool {
+    for _ in 0..4 {
+        s.read_buf.clear()
+        let res: i64 = try {
+            let n = std.sys.IoChild.read_stdout_within(mut held, mut s.read_buf, 5000000)?
+            if n == 0 { -1 } else { n.to_i64() }
+        } catch {
+            std.sys.IoError { kind, path: _ } => {
+                match kind {
+                    std.sys.IoKind.TimedOut | std.sys.IoKind.WouldBlock => 0,
+                    _ => -1,
+                }
+            },
+        }
+        if res < 0 {
+            return true
+        }
+        if res == 0 {
+            return false
+        }
+        s.produced_pcm = true
+        s.carry = process_frames_only(mut s.dsp, s.volume, s.carry, s.read_buf.view_of(), mut s.pending)
+    }
+    false
+}
+
+priv fn sync_pace_anchor(cur_pos: f64, mut start_pos: f64, bytes_fed: u64, avail: u64) {
+    if bytes_fed == 0 {
+        if avail > 0 {
+            start_pos = cur_pos
+        }
+        return
+    }
+    // If a CPU stall or suspend jumped cur_pos far ahead of bytes_fed, re-anchor
+    // start_pos so pace_budget never dumps a huge catch-up burst into pacat's pipe.
+    let fed_sec = bytes_fed.to_f64() / BYTES_PER_SEC
+    let elapsed = cur_pos - start_pos
+    if elapsed > fed_sec + PACE_STALL_SEC {
+        start_pos = cur_pos - fed_sec
+    }
+}
+
+priv fn pace_budget(cur_pos: f64, start_pos: f64, bytes_fed: u64, decoder_eof: bool, avail: u64) -> u64 {
+    if decoder_eof {
+        return avail
+    }
+    let elapsed = cur_pos - start_pos
+    let lead = (if elapsed < 0.0 { 0.0 } else { elapsed }) + PACE_LEAD_SEC
+    let target = ((lead * BYTES_PER_SEC).to_u64() / 4) * 4
+    if target > bytes_fed { target - bytes_fed } else { 0 }
+}
+
+priv fn Engine.pump(move e: Engine, cur_pos: f64) -> Engine needs { std.sys.Process } {
+    let Engine { pipe, state } = move e
+    if state.paused {
+        return Engine { pipe, state }
+    }
+    match move pipe {
+        .Idle => Engine { pipe: .Idle, state },
+        .Direct { decoder } => Engine { pipe: .Direct { decoder }, state },
+        .Pcm { decoder, sink, decoder_eof, sink_closed_stdin } => {
+            let s = state
+            let mut_eof = decoder_eof
+            let mut_closed_stdin = sink_closed_stdin
+            let out = sink
+
+            // First drain paced PCM to pacat so the kernel pipe never fills to 64 KB (341ms bloat).
+            let avail1 = pending_avail(s.pending, s.pending_head)
+            sync_pace_anchor(cur_pos, mut s.start_pos, s.bytes_fed, avail1)
+            let b1 = pace_budget(cur_pos, s.start_pos, s.bytes_fed, mut_eof, avail1)
+            if !drain_pending_paced(mut out, mut s, b1) {
+                abort_child(move decoder)
+                std.sys.IoChild.abort(move out)
+                if s.bytes_fed == 0 {
+                    s.mark_failed()
+                }
+                s.reset_stream(false)
+                return Engine { pipe: .Idle, state: s }
+            }
+
+            // Backpressure: only read from ffmpeg while unread pending < PENDING_LOW_WATER.
+            let next_decoder = match move decoder {
+                .None => Option<std.sys.IoChild>.None,
+                .Some(held) => {
+                    if !mut_eof {
+                        for _ in 0..4 {
+                            if pending_avail(s.pending, s.pending_head) >= PENDING_LOW_WATER {
+                                break
+                            }
+                            s.read_buf.clear()
+                            let read_res: i64 = try {
+                                let got = std.sys.IoChild.read_stdout_within(mut held, mut s.read_buf, 1000000)?
+                                if got == 0 { -1 } else { got.to_i64() }
+                            } catch {
+                                std.sys.IoError { kind, path: _ } => {
+                                    match kind {
+                                        std.sys.IoKind.TimedOut | std.sys.IoKind.WouldBlock => 0,
+                                        _ => -1,
+                                    }
+                                },
+                            }
+                            if read_res < 0 {
+                                mut_eof = true
+                                break
+                            }
+                            if read_res == 0 {
+                                break
+                            }
+                            s.produced_pcm = true
+                            s.carry = process_frames_only(mut s.dsp, s.volume, s.carry, s.read_buf.view_of(), mut s.pending)
+                        }
+                    }
+                    Option.Some(held)
+                },
+            }
+
+            // Push newly decoded PCM up to the real-time pace budget; close stdin on EOF once drained.
+            let avail2 = pending_avail(s.pending, s.pending_head)
+            sync_pace_anchor(cur_pos, mut s.start_pos, s.bytes_fed, avail2)
+            let b2 = pace_budget(cur_pos, s.start_pos, s.bytes_fed, mut_eof, avail2)
+            if !drain_pending_paced(mut out, mut s, b2) {
+                abort_child(move next_decoder)
+                std.sys.IoChild.abort(move out)
+                if s.bytes_fed == 0 {
+                    s.mark_failed()
+                }
+                s.reset_stream(false)
+                return Engine { pipe: .Idle, state: s }
+            }
+            if mut_eof && pending_avail(s.pending, s.pending_head) == 0 && !mut_closed_stdin {
+                std.sys.IoChild.close_stdin(mut out)
+                mut_closed_stdin = true
+            }
+            Engine {
+                pipe: .Pcm {
+                    decoder: next_decoder,
+                    sink: out,
+                    decoder_eof: mut_eof,
+                    sink_closed_stdin: mut_closed_stdin,
+                },
+                state: s,
+            }
+        },
+    }
+}
+
+/// Stops any active decoder/sink and parks the engine idle, reusing its buffers.
+pub fn Engine.halt(move e: Engine) -> Engine needs { std.sys.Process } {
+    let Engine { pipe, state } = move e
+    abort_pipe(move pipe)
+    let s = state
+    s.path = ""
+    s.paused = true
+    s.seek_gen = 0
+    s.clear_failed()
+    s.reset_stream(true)
+    Engine { pipe: .Idle, state: s }
+}
+
+/// Stops any live decoder and releases the engine with zero allocations.
+pub fn Engine.close(move e: Engine) needs { std.sys.Process } {
+    let Engine { pipe, state: _ } = move e
+    abort_pipe(move pipe)
+}
+
+priv fn exit_is_ok(exit: std.sys.Exit) -> bool {
+    exit is std.sys.Exit.Code { code: 0u8 }
+}
+
+priv fn Engine.reap(move e: Engine) -> (Engine, SyncStatus) needs { std.sys.Process } {
+    let Engine { pipe, state } = move e
+    match move pipe {
+        .Idle => (Engine { pipe: .Idle, state }, SyncStatus.Running),
+        .Direct { decoder } => {
+            let s = state
+            let waited: Option<std.sys.Exit> = try {
+                std.sys.IoChild.try_wait(mut decoder)?
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => .None,
+            }
+            match waited {
+                .Some(exit) => {
+                    let final_exit = try {
+                        std.sys.IoChild.close_exit(move decoder)?
+                    } catch {
+                        std.sys.IoError { kind: _, path: _ } => exit,
+                    }
+                    s.paused = true
+                    s.reset_stream(false)
+                    if !exit_is_ok(final_exit) {
+                        s.mark_failed()
+                        return (Engine { pipe: .Idle, state: s }, SyncStatus.Failed)
+                    }
+                    (Engine { pipe: .Idle, state: s }, SyncStatus.Ended)
+                },
+                .None => (Engine { pipe: .Direct { decoder }, state: s }, SyncStatus.Running),
+            }
+        },
+        .Pcm { decoder, sink, decoder_eof, sink_closed_stdin } => {
+            let s = state
+            let mut_eof = decoder_eof
+            let mut_closed_stdin = sink_closed_stdin
+            let decoder_failed = false
+
+            let next_decoder = match move decoder {
+                .None => Option<std.sys.IoChild>.None,
+                .Some(held) => {
+                    if mut_eof {
+                        let final_exit = try {
+                            std.sys.IoChild.close_exit(move held)?
+                        } catch {
+                            std.sys.IoError { kind: _, path: _ } => std.sys.Exit.Unknown,
+                        }
+                        if !exit_is_ok(final_exit) && !s.produced_pcm && s.bytes_fed == 0 && pending_avail(s.pending, s.pending_head) == 0 {
+                            decoder_failed = true
+                        }
+                        Option<std.sys.IoChild>.None
+                    } else {
+                        let waited: Option<std.sys.Exit> = try {
+                            std.sys.IoChild.try_wait(mut held)?
+                        } catch {
+                            std.sys.IoError { kind: _, path: _ } => .None,
+                        }
+                        match waited {
+                            .Some(exit) => {
+                                if s.paused {
+                                    Option.Some(held)
+                                } else {
+                                    // Drain remaining buffered PCM in bounded chunks (<= 4 per tick)
+                                    // before closing so the track tail is not truncated and reap never stalls.
+                                    let reached_eof = drain_decoder_eof(mut held, mut s)
+                                    if reached_eof {
+                                        let final_exit = try {
+                                            std.sys.IoChild.close_exit(move held)?
+                                        } catch {
+                                            std.sys.IoError { kind: _, path: _ } => exit,
+                                        }
+                                        mut_eof = true
+                                        if !exit_is_ok(final_exit) && !s.produced_pcm && s.bytes_fed == 0 && pending_avail(s.pending, s.pending_head) == 0 {
+                                            decoder_failed = true
+                                        }
+                                        Option<std.sys.IoChild>.None
+                                    } else {
+                                        Option.Some(held)
+                                    }
+                                }
+                            },
+                            .None => Option.Some(held),
+                        }
+                    }
+                },
+            }
+
+            if decoder_failed {
+                abort_child(move next_decoder)
+                std.sys.IoChild.abort(move sink)
+                s.paused = true
+                s.mark_failed()
+                s.reset_stream(false)
+                return (Engine { pipe: .Idle, state: s }, SyncStatus.Failed)
+            }
+
+            // Always poll sink so a dead pacat never freezes playback waiting on pending bytes.
+            let drained = mut_eof && pending_avail(s.pending, s.pending_head) == 0
+            if drained && !mut_closed_stdin {
+                std.sys.IoChild.close_stdin(mut sink)
+                mut_closed_stdin = true
+            }
+            let sink_done: Option<std.sys.Exit> = try {
+                std.sys.IoChild.try_wait(mut sink)?
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => .None,
+            }
+            match sink_done {
+                .Some(_) => {
+                    abort_child(move next_decoder)
+                    let _ = try {
+                        std.sys.IoChild.close_exit(move sink)?
+                    } catch {
+                        std.sys.IoError { kind: _, path: _ } => std.sys.Exit.Unknown,
+                    }
+                    if drained {
+                        s.paused = true
+                        s.reset_stream(false)
+                        return (Engine { pipe: .Idle, state: s }, SyncStatus.Ended)
+                    }
+                    // Sink died prematurely while track still had audio to play.
+                    let failed = s.bytes_fed == 0
+                    if failed {
+                        s.mark_failed()
+                    }
+                    s.reset_stream(false)
+                    (Engine { pipe: .Idle, state: s }, if failed { SyncStatus.Failed } else { SyncStatus.Running })
+                },
+                .None => {
+                    (Engine {
+                        pipe: .Pcm {
+                            decoder: next_decoder,
+                            sink,
+                            decoder_eof: mut_eof,
+                            sink_closed_stdin: mut_closed_stdin,
+                        },
+                        state: s,
+                    }, SyncStatus.Running)
+                },
+            }
+        },
+    }
+}
+
+/// Follows the in-memory player without allocating a visualizer ring copy.
+pub fn Engine.sync_step(move e: Engine, status: Status, seek_gen: u64, eq_filter: str) -> (Engine, SyncStatus) needs { std.sys.Process } {
+    let (live, reap_status) = Engine.reap(move e)
+    if reap_status != SyncStatus.Running {
+        return (live, reap_status)
+    }
+    let want_play = status.path.len() > 0 && status.state == "playing"
+    let want_pause = status.path.len() > 0 && status.state == "paused"
+    if status.path.len() == 0 || status.state == "stopped" {
+        return (Engine.halt(move live), SyncStatus.Running)
+    }
+    let Engine { pipe, state } = move live
+    let s = state
+    let is_pcm = pipe is Pipe.Pcm { .. }
+    let is_live = !(pipe is Pipe.Idle)
+    let eq_changed = s.eq_filter != eq_filter
+    // In PCM mode, volume and EQ changes apply in-process without restarting ffmpeg/pacat.
+    let same = if is_pcm {
+        s.path == status.path && s.seek_gen == seek_gen
+    } else {
+        s.path == status.path && s.seek_gen == seek_gen && s.volume == status.volume && !eq_changed
+    }
+    if eq_changed {
+        eq_dsp_update(mut s.dsp, eq_filter)
+        s.eq_filter = eq_filter.clone()
+    }
+    if same && is_live {
+        if want_pause && !s.paused {
+            signal_pipe(pipe, std.os.SIGSTOP)
+        }
+        if want_play && s.paused {
+            signal_pipe(pipe, std.os.SIGCONT)
+        }
+        s.paused = want_pause
+        s.volume = status.volume
+        let pumped = Engine.pump(Engine { pipe, state: s }, status.position)
+        let st = if pumped.state.start_failed { SyncStatus.Failed } else { SyncStatus.Running }
+        return (pumped, st)
+    }
+
+    // Track/seek/direct-filter changed, or pipe is idle: abort any old pipe and start or park.
+    abort_pipe(move pipe)
+    let clear_ring = !same || want_play
+    if s.start_failed && (s.failed_path != status.path || s.failed_seek_gen != seek_gen) {
+        s.clear_failed()
+    }
+    s.path = status.path.clone()
+    s.seek_gen = seek_gen
+    s.volume = status.volume
+
+    if want_play {
+        if s.start_failed && s.failed_path == status.path && s.failed_seek_gen == seek_gen {
+            s.paused = true
+            return (Engine { pipe: .Idle, state: s }, SyncStatus.Failed)
+        }
+        s.reset_stream(clear_ring)
+        s.start_pos = status.position
+        let started = start_pipe(status.path, status.position, status.volume, eq_filter)
+        match move started {
+            .Idle => {
+                s.paused = true
+                s.mark_failed()
+                return (Engine { pipe: .Idle, state: s }, SyncStatus.Failed)
+            },
+            live_pipe => {
+                s.paused = false
+                let pumped = Engine.pump(Engine { pipe: live_pipe, state: s }, status.position)
+                let st = if pumped.state.start_failed { SyncStatus.Failed } else { SyncStatus.Running }
+                return (pumped, st)
+            },
+        }
+    }
+
+    s.paused = true
+    if !same {
+        s.reset_stream(true)
+    }
+    (Engine { pipe: .Idle, state: s }, SyncStatus.Running)
+}
+
+test "pace_write_want and push_pcm_to_ring_aligned preserve 4-byte s16le framing across arbitrary partial writes" {
+    let raw = std.bytes.Bytes.new()
+    let oracle: Vec<f64> = []
+    for i in 0..32u64 {
+        let lf = (i.to_f64() - 16.0) / 32.0
+        let rf = (16.0 - i.to_f64()) / 32.0
+        push_s16le(mut raw, lf)
+        push_s16le(mut raw, rf)
+        oracle.push((lf + rf) * 0.5)
+    }
+    let pending = std.bytes.Bytes.new()
+    pending.push_bytes(raw.view_of())
+    let pending_head: u64 = 0
+    let delivered = std.bytes.Bytes.new()
+    let ring = make_ring()
+    let ring_pos: u64 = 0
+    let ring_len: u64 = 0
+    let ring_carry = frame_carry_empty()
+    let bytes_fed: u64 = 0
+    // Simulate adversarial partial writes: 1, 2, 3, 5, 7, 1, 3 bytes...
+    let splits: Vec<u64> = [1, 2, 3, 5, 7, 1, 3, 2, 9, 13, 64, 64]
+    let si: u64 = 0
+    loop {
+        let avail = pending_avail(pending, pending_head)
+        if avail == 0 {
+            break
+        }
+        let want = pace_write_want(avail, bytes_fed, avail)
+        assert want > 0
+        // Complete write must always land on a 4-byte frame boundary.
+        assert (bytes_fed + want) % 4 == 0
+        let cap = if si < splits.len() { splits[si] } else { want }
+        si += 1
+        let wrote = if cap < want { cap } else { want }
+        let slice = pending.view_range(pending_head, pending_head + wrote)
+        delivered.push_bytes(slice)
+        push_pcm_to_ring_aligned(mut ring, mut ring_pos, mut ring_len, mut ring_carry, slice)
+        bytes_fed += wrote
+        pending_head += wrote
+    }
+    assert bytes_fed == raw.len()
+    assert frame_carry_len(ring_carry) == 0
+    assert delivered.view_of() == raw.view_of()
+    let snap = ring_chronological(ring, ring_pos, ring_len)
+    assert snap.len() == oracle.len()
+    for i in 0..oracle.len() {
+        let diff = snap[i] - oracle[i]
+        assert diff > -0.001 && diff < 0.001
+    }
+}
+
+test "Engine.reap drains exited PCM decoder stdout to EOF before closing" {
+    provide { std.sys.Host } {
+        // Spawn a fast child that writes 4096 bytes of s16le PCM to stdout and exits immediately.
+        let cmd = std.sys.command("head")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "4096")
+        std.sys.arg(mut cmd, "/dev/zero")
+        let opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let child = std.sys.spawn_io(cmd, opts)?
+        errdefer std.sys.IoChild.abort(move child)
+        // Keep a live dummy sink reading stdin until closed.
+        let sink_cmd = std.sys.command("cat")
+        let sink_opts = std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let sink = std.sys.spawn_io(sink_cmd, sink_opts)?
+        // Wait until the child has actually exited while its 4096 bytes sit unread in the pipe.
+        loop (tries: u64 = 0) {
+            let waited = std.sys.IoChild.try_wait(mut child) ?? .None
+            if waited is .Some(_) || tries >= 200000 {
+                break
+            }
+            continue(tries + 1)
+        }
+        let s = EngineState.idle_with(100, "")
+        s.path = "/tmp/test.wav"
+        s.paused = false
+        s.seek_gen = 1
+        let e = Engine {
+            pipe: .Pcm {
+                decoder: .Some(child),
+                sink: sink,
+                decoder_eof: false,
+                sink_closed_stdin: false,
+            },
+            state: s,
+        }
+        let (after, st) = Engine.reap(move e)
+        // Pending must have received all 4096 bytes (not truncated), so track has NOT ended yet.
+        assert st == SyncStatus.Running
+        assert after.pipe is Pipe.Pcm { decoder_eof: true, .. }
+        assert pending_avail(after.state.pending, after.state.pending_head) == 4096
+        Engine.close(move after)
+    }
+}
+
+test "Engine.reap tears down cleanly when sink exits prematurely" {
+    provide { std.sys.Host } {
+        let dec_cmd = std.sys.command("sleep")
+        std.sys.arg(mut dec_cmd, "10")
+        let dec_opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let dec = std.sys.spawn_io(dec_cmd, dec_opts)?
+        errdefer std.sys.IoChild.abort(move dec)
+        let sink_cmd = std.sys.command("true")
+        let sink_opts = std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let sink = std.sys.spawn_io(sink_cmd, sink_opts)?
+        loop (tries: u64 = 0) {
+            let waited = std.sys.IoChild.try_wait(mut sink) ?? .None
+            if waited is .Some(_) || tries >= 200000 {
+                break
+            }
+            continue(tries + 1)
+        }
+        let s = EngineState.idle_with(100, "")
+        s.path = "/tmp/test.wav"
+        s.paused = false
+        s.seek_gen = 1
+        s.pending.push_bytes([1u8, 2u8, 3u8, 4u8])
+        let e = Engine {
+            pipe: .Pcm {
+                decoder: .Some(dec),
+                sink: sink,
+                decoder_eof: false,
+                sink_closed_stdin: false,
+            },
+            state: s,
+        }
+        let (after, st) = Engine.reap(move e)
+        assert st == SyncStatus.Failed
+        assert after.pipe is Pipe.Idle
+        assert after.state.start_failed
+        Engine.close(move after)
+    }
+}
+
+test "Engine.reap skips draining decoder while paused" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("head")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "4096")
+        std.sys.arg(mut cmd, "/dev/zero")
+        let opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let child = std.sys.spawn_io(cmd, opts)?
+        errdefer std.sys.IoChild.abort(move child)
+        let sink_cmd = std.sys.command("cat")
+        let sink_opts = std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let sink = std.sys.spawn_io(sink_cmd, sink_opts)?
+        loop (tries: u64 = 0) {
+            let waited = std.sys.IoChild.try_wait(mut child) ?? .None
+            if waited is .Some(_) || tries >= 200000 {
+                break
+            }
+            continue(tries + 1)
+        }
+        let s = EngineState.idle_with(100, "")
+        s.path = "/tmp/test.wav"
+        s.paused = true
+        s.seek_gen = 1
+        let e = Engine {
+            pipe: .Pcm {
+                decoder: .Some(child),
+                sink: sink,
+                decoder_eof: false,
+                sink_closed_stdin: false,
+            },
+            state: s,
+        }
+        let (after, st) = Engine.reap(move e)
+        assert st == SyncStatus.Running
+        assert pending_avail(after.state.pending, after.state.pending_head) == 0
+        Engine.close(move after)
+    }
+}
+
+test "circular ring preserves chronological sample order and copy_ring_into reuses buffer" {
+    let ring = make_ring()
+    let pos: u64 = 0
+    let len: u64 = 0
+    let ring_carry = frame_carry_empty()
+    let dsp = eq_dsp_flat()
+    let chunk = std.bytes.Bytes.new()
+    // 2 stereo frames: (0.5, 0.5) and (-0.5, -0.5)
+    push_s16le(mut chunk, 0.5)
+    push_s16le(mut chunk, 0.5)
+    push_s16le(mut chunk, -0.5)
+    push_s16le(mut chunk, -0.5)
+    let out = std.bytes.Bytes.new()
+    let rest = process_frames_only(mut dsp, 100, frame_carry_empty(), chunk.view_of(), mut out)
+    push_pcm_to_ring_aligned(mut ring, mut pos, mut len, mut ring_carry, out.view_of())
+    assert frame_carry_len(rest) == 0
+    assert out.len() == 8
+    assert len == 2
+    let dst: Vec<f64> = [99.0, 99.0, 99.0]
+    copy_ring_slices(ring, pos, len, mut dst)
+    assert dst.len() == 2
+    assert dst[0] > 0.49 && dst[0] < 0.51
+    assert dst[1] < -0.49 && dst[1] > -0.51
+}

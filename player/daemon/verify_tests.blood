@@ -1,0 +1,622 @@
+namespace player_daemon
+
+/// Finite-state model of the panel's list pagination, keyboard selection (`sel`),
+/// active playing track (`playing`), auto-follow (`queue_top`), and navigation stack.
+/// Proves selection never points out of bounds, `sel == -1` stays distinct from `playing`,
+/// and `follow_queue` always keeps the active track visible in the current viewport.
+priv const PAGE_SIZE: u8 = 3u8
+priv const MAX_TRACKS: u8 = 7u8
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct ViewNavState {
+    total: u8,     // 0..=MAX_TRACKS
+    playing: i8,   // -1 or 0..total
+    sel: i8,       // -1 (no keyboard cursor) or 0..total
+    page: u8,      // 0..=max_page
+    depth: u8,     // navigation stack depth 0..=3
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ViewNavAct {
+    SelectNext,
+    SelectPrev,
+    PageNext,
+    PagePrev,
+    ClickTrack { idx: u8 },
+    FollowPlaying,
+    PushView,
+    Back,
+}
+
+priv fn max_page_for(total: u8) -> u8 {
+    if total == 0u8 { 0u8 } else { (total - 1u8) / PAGE_SIZE }
+}
+
+@derive(Copy)
+priv struct ViewNavModel {}
+
+impl verify.Named<ViewNavAct> for ViewNavModel {
+    fn action_name(_m: Self, a: ViewNavAct) -> str {
+        match a {
+            ViewNavAct.SelectNext => "select_next",
+            ViewNavAct.SelectPrev => "select_prev",
+            ViewNavAct.PageNext => "page_next",
+            ViewNavAct.PagePrev => "page_prev",
+            ViewNavAct.ClickTrack { idx } => "click_${idx}",
+            ViewNavAct.FollowPlaying => "follow_playing",
+            ViewNavAct.PushView => "push_view",
+            ViewNavAct.Back => "back",
+        }
+    }
+}
+
+impl verify.Model<ViewNavState, ViewNavAct> for ViewNavModel {
+    fn init(_m: Self, mut out: Vec<ViewNavState>) {
+        out.push(ViewNavState { total: MAX_TRACKS, playing: 5i8, sel: -1i8, page: 1u8, depth: 0u8 })
+    }
+
+    fn actions(_m: Self, s: ViewNavState, mut out: Vec<ViewNavAct>) {
+        out.push(ViewNavAct.SelectNext)
+        out.push(ViewNavAct.SelectPrev)
+        out.push(ViewNavAct.PageNext)
+        out.push(ViewNavAct.PagePrev)
+        out.push(ViewNavAct.FollowPlaying)
+        if s.total > 0u8 {
+            out.push(ViewNavAct.ClickTrack { idx: 0u8 })
+            out.push(ViewNavAct.ClickTrack { idx: s.total - 1u8 })
+        }
+        if s.depth < 2u8 {
+            out.push(ViewNavAct.PushView)
+        }
+        if s.depth > 0u8 {
+            out.push(ViewNavAct.Back)
+        }
+    }
+
+    fn step(_m: Self, s: ViewNavState, a: ViewNavAct) -> Option<ViewNavState> {
+        let mp = max_page_for(s.total)
+        match a {
+            ViewNavAct.SelectNext => {
+                if s.total == 0u8 { return .Some(s) }
+                let ns = if s.sel < 0i8 {
+                    (s.page * PAGE_SIZE).to_i8()
+                } else if s.sel + 1i8 < s.total.to_i8() {
+                    s.sel + 1i8
+                } else {
+                    s.sel
+                }
+                let np = (ns.to_u8()) / PAGE_SIZE
+                .Some(ViewNavState { sel: ns, page: np, ..s })
+            },
+            ViewNavAct.SelectPrev => {
+                if s.total == 0u8 { return .Some(s) }
+                let ns = if s.sel < 0i8 {
+                    (s.page * PAGE_SIZE).to_i8()
+                } else if s.sel > 0i8 {
+                    s.sel - 1i8
+                } else {
+                    0i8
+                }
+                let np = (ns.to_u8()) / PAGE_SIZE
+                .Some(ViewNavState { sel: ns, page: np, ..s })
+            },
+            ViewNavAct.PageNext => {
+                let np = if s.page < mp { s.page + 1u8 } else { mp }
+                let ns = if s.sel >= 0i8 { (np * PAGE_SIZE).to_i8() } else { -1i8 }
+                .Some(ViewNavState { sel: ns, page: np, ..s })
+            },
+            ViewNavAct.PagePrev => {
+                let np = if s.page > 0u8 { s.page - 1u8 } else { 0u8 }
+                let ns = if s.sel >= 0i8 { (np * PAGE_SIZE).to_i8() } else { -1i8 }
+                .Some(ViewNavState { sel: ns, page: np, ..s })
+            },
+            ViewNavAct.ClickTrack { idx } => {
+                if idx >= s.total { return .None }
+                let np = idx / PAGE_SIZE
+                .Some(ViewNavState { playing: idx.to_i8(), sel: -1i8, page: np, ..s })
+            },
+            ViewNavAct.FollowPlaying => {
+                if s.playing < 0i8 || s.playing >= s.total.to_i8() { return .Some(s) }
+                let np = s.playing.to_u8() / PAGE_SIZE
+                let ns = if np != s.page { -1i8 } else { s.sel }
+                .Some(ViewNavState { sel: ns, page: np, ..s })
+            },
+            ViewNavAct.PushView => {
+                if s.depth >= 2u8 { return .None }
+                .Some(ViewNavState { sel: -1i8, page: 0u8, depth: s.depth + 1u8, ..s })
+            },
+            ViewNavAct.Back => {
+                if s.depth == 0u8 { return .None }
+                .Some(ViewNavState { sel: -1i8, page: 0u8, depth: s.depth - 1u8, ..s })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: ViewNavState, mut broken: Vec<verify.FailureId>) {
+        let mp = max_page_for(s.total)
+        if s.page > mp {
+            broken.push(verify.FailureId.invariant("page", verify.FailureKind.Custom("page-oob")))
+        }
+        if s.sel >= 0i8 {
+            if s.sel >= s.total.to_i8() {
+                broken.push(verify.FailureId.invariant("sel", verify.FailureKind.Custom("sel-oob")))
+            }
+            let min_vis = (s.page * PAGE_SIZE).to_i8()
+            let max_vis = min_vis + PAGE_SIZE.to_i8() - 1i8
+            if s.sel < min_vis || s.sel > max_vis {
+                broken.push(verify.FailureId.invariant("sel", verify.FailureKind.Custom("sel-off-page")))
+            }
+        }
+        if s.playing >= s.total.to_i8() {
+            broken.push(verify.FailureId.invariant("playing", verify.FailureKind.Custom("playing-oob")))
+        }
+    }
+}
+
+test "model check proves panel pagination, selection, and navigation invariants" {
+    let sp = verify.spec<ViewNavModel, ViewNavState, ViewNavAct>(ViewNavModel {})
+    let space = sp.explore(.{ name: "panel_view_nav", max_states: .Some(2048u64), deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() > 10u64
+}
+
+test "property: viz_compute_samples produces 100 finite bars in 0..=1 for arbitrary PCM" {
+    provide { std.sys.Host } {
+        verify.property(.{ name: "daemon_viz_bounds", seed: 501u64, trials: 30u64 }) { mut t =>
+            let s = server_new()
+            s.viz.config_loaded = true
+            let snap = s.player.snapshot()
+            snap.path = "/music/test.mp3"
+            snap.state = "playing"
+            let amp = t.int_span(0, 100).to_f64() / 100.0
+            let freq = t.int_span(40, 8000).to_f64()
+            let samples: Vec<f64> = Vec.with_capacity(512u64)
+            for i in 0..512u64 {
+                samples.push(amp * std.f64.sin(2.0 * std.f64.PI * freq * i.to_f64() / 48000.0))
+            }
+            let levels = viz_compute_samples(mut s, snap, samples)
+            if levels.len() != 100u64 {
+                false
+            } else {
+                let finite_bounded = true
+                for v in levels {
+                    if !std.f64.is_finite(v) || v < 0.0 || v > 1.0 {
+                        finite_bounded = false
+                        break
+                    }
+                }
+                finite_bounded
+            }
+        }
+    }
+}
+
+test "property: virtualized list window and follow math always keep rows in bounds" {
+    verify.property(.{ name: "vlist_window_bounds", seed: 502u64, trials: 300u64 }) { mut t =>
+        let pitch = 65.0
+        let total = t.uint_span(1u64, 5000u64)
+        let view_h = t.int_span(160, 1440).to_f64()
+        let raw_y = t.int_span(-500, 400000).to_f64()
+        let total_h = total.to_f64() * pitch
+        let max_s = if total_h > view_h { total_h - view_h } else { 0.0 }
+        let sy = if raw_y < 0.0 { 0.0 } else if raw_y > max_s { max_s } else { raw_y }
+        let anchor_i = (sy / pitch).to_i64()
+        let max_idx = total.to_i64() - 1
+        let anchor = (if anchor_i < 0 { 0 } else if anchor_i > max_idx { max_idx } else { anchor_i }).to_u64()
+        let within = sy - anchor.to_f64() * pitch
+        let first = if anchor > 2u64 { anchor - 2u64 } else { 0u64 }
+        let vis_rows = ((view_h / pitch).to_i64() + 5).to_u64()
+        let end_raw = anchor + vis_rows
+        let end = if end_raw > total { total } else { end_raw }
+        let ok_bounds = first <= anchor && anchor < end && end <= total
+        let ok_within = within >= -0.001 && within < pitch + 0.001
+        // Verify follow target brings an arbitrary playing track into [sy2, sy2 + view_h].
+        let play_at = t.uint_span(0u64, total - 1u64)
+        let rtop = play_at.to_f64() * pitch
+        let rbot = rtop + pitch
+        let sy2 = if rtop >= sy && rbot <= sy + view_h {
+            sy
+        } else if rtop < sy {
+            if play_at > 1u64 { (play_at - 1u64).to_f64() * pitch } else { 0.0 }
+        } else {
+            rbot - view_h + pitch
+        }
+        let sy2_clamped = if sy2 < 0.0 { 0.0 } else if sy2 > max_s { max_s } else { sy2 }
+        let ok_follow = rtop >= sy2_clamped - 0.001 && rbot <= sy2_clamped + view_h + 0.001
+        ok_bounds && ok_within && ok_follow
+    }
+}
+
+test "deterministic concurrency: bounded worker channel pipeline and virtual-time debounce" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let req = std.sync.Channel.new<str>(8u64)
+        let res = std.sync.Channel.new<str>(8u64)
+        let items: Vec<str> = [
+            "/music/Jungle/a.flac",
+            "/music/Jungle/cover.jpg",
+            "/music/DnB/b.mp3",
+            "/music/DnB/c.opus",
+            "/music/DnB/notes.txt",
+        ]
+        // Enqueue before forking so inline deterministic execution never blocks on empty recv().
+        for item in items {
+            let _ = req.send(item.clone())
+        }
+        std.sync.Channel.close(req)
+        scope {
+            let worker = fork {
+                loop {
+                    let path = try {
+                        req.recv()?
+                    } catch {
+                        std.sync.ChannelClosed {} => break,
+                    }
+                    if is_audio_ext(path) {
+                        let _ = res.send(move path)
+                    }
+                    continue
+                }
+            }
+            std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.close(res)
+        let kept: Vec<str> = []
+        loop {
+            match res.try_recv() {
+                .Ok(p) => kept.push(p),
+                .Err(_) => break,
+            }
+            continue
+        }
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+        assert kept.len() == 3u64
+        assert kept[0] == "/music/Jungle/a.flac"
+        assert kept[1] == "/music/DnB/b.mp3"
+        assert kept[2] == "/music/DnB/c.opus"
+        std.tasks.sleep(std.time.millis(4000))?
+        assert is_audio_ext("/music/Track.FLAC")
+        assert !is_audio_ext("/music/cover.png")
+    }
+}
+
+test "precomputed FFT plan matches viz_fft_centered within 1e-9 for 2048 and 4096" {
+    let samples: Vec<f64> = Vec.with_capacity(8192u64)
+    for i in 0..8192u64 {
+        let t = i.to_f64() / 48000.0
+        let v = 0.6 * std.f64.sin(2.0 * std.f64.PI * 110.0 * t)
+            + 0.3 * std.f64.cos(2.0 * std.f64.PI * 880.0 * t)
+            + 0.1 * std.f64.sin(2.0 * std.f64.PI * 4400.0 * t)
+        samples.push(v)
+    }
+    let center = 4096u64
+    let sizes: [u64; 2] = [2048u64, 4096u64]
+    for sz in sizes {
+        let (ref_re, ref_im) = viz_fft_centered(samples, center, sz)
+        let plan = build_fft_plan(sz)
+        let plan_re: Vec<f64> = Vec.with_capacity(sz)
+        let plan_im: Vec<f64> = Vec.with_capacity(sz)
+        for _i in 0..sz {
+            plan_re.push(0.0)
+            plan_im.push(0.0)
+        }
+        fft_with_plan(plan, samples.view_of(), center, mut plan_re, mut plan_im)
+        let max_err = 0.0
+        for i in 0..sz {
+            let er = std.f64.abs(ref_re[i] - plan_re[i])
+            let ei = std.f64.abs(ref_im[i] - plan_im[i])
+            if er > max_err { max_err = er }
+            if ei > max_err { max_err = ei }
+        }
+        assert max_err < 0.000000001
+    }
+}
+
+test "bounded outbox caps at 4 MiB and conn_interest preserves Writable" {
+    let outbox = std.bytes.Bytes.new()
+    assert conn_interest(0u64) == std.sys.Interest.of(.Readable)
+    assert conn_interest(12u64) == std.sys.Interest.of(.Readable).with(.Writable)
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    for _i in 0..65535u64 {
+        chunk.push_byte('a')
+    }
+    let line = std.bytes.Bytes.into_str(move chunk)?
+    let pushed: u64 = 0u64
+    for _i in 0..100u64 {
+        if push_line_bounded(mut outbox, line) {
+            pushed += 1u64
+        }
+    }
+    assert pushed == 64u64
+    assert outbox.len() == MAX_OUTBOX_BYTES
+    assert !push_line_bounded(mut outbox, "overflow")
+}
+
+test "tag_writer resolves latest SQLite tags instead of stale queued job values" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-tag-order")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "library.sqlite3")
+        let track_path = std.path.join(dir.path(), "song.mp3")
+        std.sys.write_text(track_path, "dummy")?
+        {
+            let db = bsqlite.Database.open_rw(db_path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE tracks (path TEXT PRIMARY KEY, genre TEXT, title TEXT, artist TEXT, album TEXT, year TEXT, label TEXT, duration REAL, mtime INTEGER, size INTEGER, art TEXT, waveform TEXT, liked INTEGER)")?
+            let _ = db.exec("CREATE TABLE track_tags (path TEXT NOT NULL, tag TEXT NOT NULL, tag_key TEXT NOT NULL)")?
+            let _ = db.exec_params(
+                "INSERT INTO tracks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                [
+                    bsqlite.OwnedVal.text(track_path),
+                    bsqlite.OwnedVal.text("DnB"),
+                    bsqlite.OwnedVal.text("Version 2"),
+                    bsqlite.OwnedVal.text("Artist B"),
+                    bsqlite.OwnedVal.text("Album B"),
+                    bsqlite.OwnedVal.text("2025"),
+                    bsqlite.OwnedVal.text("Label B"),
+                    bsqlite.OwnedVal.Real(180.0),
+                    bsqlite.OwnedVal.Int(1),
+                    bsqlite.OwnedVal.Int(5),
+                    bsqlite.OwnedVal.text(""),
+                    bsqlite.OwnedVal.text(""),
+                    bsqlite.OwnedVal.Int(0),
+                ],
+            )?
+            let _ = db.exec_params(
+                "INSERT INTO track_tags VALUES (?,?,?)",
+                [bsqlite.OwnedVal.text(track_path), bsqlite.OwnedVal.text("liquid"), bsqlite.OwnedVal.text("liquid")],
+            )?
+        }
+        let stale_job = TagWriteJob {
+            db_path: db_path,
+            path: track_path,
+            tags: player_library.TrackTags {
+                title: "Version 1 (stale)",
+                artist: "Artist A",
+                album: "Album A",
+                year: "2020",
+                genre: "Jungle",
+                label: "Label A",
+            },
+            tags_list: .Some("oldtag"),
+        }
+        let (resolved_tags, resolved_list) = resolve_latest_tag_job(stale_job)
+        assert resolved_tags.title == "Version 2"
+        assert resolved_tags.artist == "Artist B"
+        assert resolved_tags.genre == "DnB"
+        assert resolved_list == .Some("liquid")
+    }
+}
+
+priv fn test_init_db_track(db_path: str, track_path: str, genre: str, title: str, artist: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS tracks (path TEXT PRIMARY KEY NOT NULL, genre TEXT NOT NULL DEFAULT '', parent_dir TEXT NOT NULL DEFAULT '', title TEXT, artist TEXT, album TEXT, year TEXT, label TEXT, duration REAL DEFAULT 0, art TEXT DEFAULT '', waveform TEXT DEFAULT '', liked INTEGER DEFAULT 0, mtime INTEGER NOT NULL DEFAULT 0, size INTEGER NOT NULL DEFAULT 0)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS track_tags (path TEXT NOT NULL, tag TEXT NOT NULL, tag_key TEXT NOT NULL, PRIMARY KEY (path, tag_key))")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS waveforms (path TEXT PRIMARY KEY NOT NULL, mtime INTEGER NOT NULL DEFAULT 0, peaks TEXT NOT NULL)")?
+    let _ = db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(title, artist, album, genre, year, label)")?
+    let _ = db.exec_params(
+        "INSERT INTO tracks(path, genre, parent_dir, title, artist, album, year, label, duration, liked, mtime, size) VALUES(?,?,?,?,?,'OldAlbum','2020','OldLabel',180.0,0,1,5)",
+        [
+            bsqlite.OwnedVal.text(track_path),
+            bsqlite.OwnedVal.text(genre),
+            bsqlite.OwnedVal.text(std.path.parent(track_path) ?? ""),
+            bsqlite.OwnedVal.text(title),
+            bsqlite.OwnedVal.text(artist),
+        ],
+    )?
+}
+
+priv fn test_env_in(dir: str, music: str, db: str, likes: str) -> player_paths.Env {
+    player_paths.Env {
+        music_root: music.clone(),
+        state_dir: dir.clone(),
+        cache_dir: dir.clone(),
+        socket_path: "",
+        library_db: db.clone(),
+        player_state: "",
+        likes_file: likes.clone(),
+        playlist_dir: std.path.join(dir, "playlists"),
+        incoming_dir: std.path.join(dir, "incoming"),
+        music_config: "",
+        blood_bin: "",
+    }
+}
+
+test "bulk tag updates serialize file rewrites via tag_ch instead of racing ffmpeg" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-bulk-tag-ch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "library.sqlite3")
+        let track_path = std.path.join(dir.path(), "song.mp3")
+        std.sys.write_text(track_path, "dummy-not-valid-mp3")?
+        test_init_db_track(db_path, track_path, "DnB", "Original", "OldArtist")?
+        let env = test_env_in(dir.path(), dir.path(), db_path, "")
+        let tag_ch = std.sync.Channel.new<TagWriteJob>(16u64)
+        let shared_discover = std.sync.Shared.new_mutex(discover_cache_new(default_sip_key()))
+        defer std.sync.Shared.release_mutex(move shared_discover)
+
+        let p_many = std.json.Value.parse("{\"paths\":[\"${track_path}\"],\"album\":\"NewAlbum\",\"year\":\"2025\"}") ?? std.json.Value.Null
+        let out_many = slow_handle_async(env, SlowJob { fd: 1, conn_id: 1u64, id: 1, method: "library.track.tags.set_many", params: p_many.encode(), queue_paths: .None, playing: .None }, p_many, tag_ch, shared_discover)
+        assert out_many.ok
+
+        let p_field = std.json.Value.parse("{\"paths\":[\"${track_path}\"],\"field\":\"artist\",\"value\":\"NewArtist\",\"tags\":\"deep, dark\"}") ?? std.json.Value.Null
+        let out_field = slow_handle_async(env, SlowJob { fd: 1, conn_id: 1u64, id: 2, method: "library.track.tags.set_field", params: p_field.encode(), queue_paths: .None, playing: .None }, p_field, tag_ch, shared_discover)
+        assert out_field.ok
+
+        let p_album = std.json.Value.parse("{\"paths\":[\"${track_path}\"],\"label\":\"NewLabel\",\"tags\":\"roller\"}") ?? std.json.Value.Null
+        let out_album = slow_handle_async(env, SlowJob { fd: 1, conn_id: 1u64, id: 3, method: "library.track.tags.set_album", params: p_album.encode(), queue_paths: .None, playing: .None }, p_album, tag_ch, shared_discover)
+        assert out_album.ok
+
+        // All 3 updates queued onto tag_ch without invoking ffmpeg on the dummy file.
+        let j1 = tag_ch.try_recv()
+        let j2 = tag_ch.try_recv()
+        let j3 = tag_ch.try_recv()
+        assert j1 is .Ok(_) && j2 is .Ok(_) && j3 is .Ok(_)
+        if j3 is .Ok(job) {
+            let (resolved, tags_list) = resolve_latest_tag_job(job)
+            assert resolved.artist == "NewArtist"
+            assert resolved.album == "NewAlbum"
+            assert resolved.year == "2025"
+            assert resolved.label == "NewLabel"
+            assert tags_list == .Some("roller")
+        }
+        std.sync.Channel.release(move tag_ch)
+    }
+}
+
+test "dispatch_pending_slow routes scrobble RPCs to bg_ch and slow_read offloads blocking methods" {
+    provide { std.sys.Host } {
+        assert slow_read("library.link.resolve", std.json.Value.Null)
+        assert slow_read("library.warm.waveform", std.json.Value.Null)
+        assert slow_read("discover.keep", std.json.Value.Null)
+        assert slow_read("library.link.like", std.json.Value.Null)
+        let s = server_new()
+        s.pending_slow.push(SlowReq { fd: 5, conn_id: 1u64, id: 10, method: "scrobble.submit", params: std.json.Value.Null })
+        s.pending_slow.push(SlowReq { fd: 5, conn_id: 1u64, id: 11, method: "library.index", params: std.json.Value.Null })
+        let jobs_ch = std.sync.Channel.new<SlowJob>(8u64)
+        let bg_ch = std.sync.Channel.new<BgJob>(8u64)
+        dispatch_pending_slow(mut s, jobs_ch, bg_ch)
+        assert bg_ch.try_recv() is .Ok(BgJob.ScrobbleRpc { id: 10, .. })
+        assert bg_ch.try_recv() is .Err(_)
+        assert jobs_ch.try_recv() is .Ok(_)
+        assert jobs_ch.try_recv() is .Err(_)
+        std.sync.Channel.release(move jobs_ch)
+        std.sync.Channel.release(move bg_ch)
+
+        let shared = std.sync.Shared.new_mutex(bg_scrobble_state_new())
+        defer std.sync.Shared.release_mutex(move shared)
+        assert !shared_scrobble_duplicate(shared, "track.scrobble:A:T", 1000)
+        assert shared_scrobble_duplicate(shared, "track.scrobble:A:T", 1001)
+        assert !shared_scrobble_duplicate(shared, "track.scrobble:A:T", 1004)
+    }
+}
+
+test "viz_refresh decays without spawning ffmpeg when PCM ring is empty" {
+    provide { std.sys.Host } {
+        let s = server_new()
+        s.viz.config_loaded = true
+        s.player.replace_queue(["/nonexistent/no-ffmpeg.mp3"], "/nonexistent/no-ffmpeg.mp3")
+        assert s.player.is_playing()
+        assert s.viz.ring.len() == 0u64
+        viz_refresh(mut s)
+        assert s.viz.last.len() == 100u64
+        assert s.viz.last[0] == 0.0
+    }
+}
+
+test "continue_follow broadcasts on ready preview and advances past stalled preview after deadline" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-follow-timeout")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = std.path.join(dir.path(), "state")
+        std.sys.Fs.make_dir_all(state)?
+        let p_missing = std.path.join(dir.path(), "1001.mp3")
+        let p_ready = std.path.join(dir.path(), "1002.mp3")
+        std.sys.write_text(p_ready, "audio")?
+        let s = server_from_paths(ServerPaths {
+            music_root: dir.path(),
+            state_dir: state.clone(),
+            blood_bin: "/nonexistent/evoplayer",
+        })
+        let slot = conn_slot_new(9, 1u64)
+        slot.subscribed = true
+        s.conns.push(slot)
+        s.follow.paths = [p_missing.clone(), p_ready.clone()]
+        play_follow(mut s, 0)
+        assert s.follow.wait == 0
+        assert s.follow.wait_deadline > 0
+        // Simulate deadline expiry for missing preview 1001.mp3 -> should skip to ready 1002.mp3 and broadcast.
+        s.follow.wait_deadline = 1
+        continue_follow(mut s)
+        assert s.follow.wait == -1
+        assert s.player.path_view() == p_ready
+        assert s.player.is_playing()
+        assert s.conns[0].outbox.len() > 0u64
+        assert std.sys.Fs.exists(std.path.join(state, "player-blood.json")) ?? false
+    }
+}
+
+test "library.track.delete returns canonical path in SlowDone so reply_slow drops it from queue" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-delete-canon")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let music = std.path.join(dir.path(), "music")
+        let sub = std.path.join(music, "Dubstep")
+        std.sys.Fs.make_dir_all(sub)?
+        let db = std.path.join(dir.path(), "library.sqlite3")
+        let likes = std.path.join(dir.path(), "likes.json")
+        std.sys.write_text(likes, "{}")?
+        let canonical = std.path.join(sub, "dropme.mp3")
+        std.sys.write_text(canonical, "audio")?
+        test_init_db_track(db, canonical, "Dubstep", "Drop Me", "Art")?
+        let unclean = "${music}//Dubstep/./dropme.mp3"
+        let env = test_env_in(dir.path(), music, db, likes)
+        let tag_ch = std.sync.Channel.new<TagWriteJob>(4u64)
+        let shared_discover = std.sync.Shared.new_mutex(discover_cache_new(default_sip_key()))
+        defer std.sync.Shared.release_mutex(move shared_discover)
+        let params = std.json.object()
+        params.push("path", std.json.Value.Str(unclean))
+        let done = run_slow_job_async(env, SlowJob { fd: 7, conn_id: 1u64, id: 99, method: "library.track.delete", params: params.finish().encode(), queue_paths: .None, playing: .None }, tag_ch, shared_discover)
+        std.sync.Channel.release(move tag_ch)
+        assert done.ok
+        assert done.path == canonical
+        let s = server_from_env(env)
+        let slot = conn_slot_new(7, 1u64)
+        slot.subscribed = true
+        s.conns.push(slot)
+        s.player.replace_queue([canonical.clone()], canonical)
+        assert s.player.path_view() == canonical
+        reply_slow(mut s, done)
+        assert s.player.path_view().len() == 0u64
+        assert s.player.queue_paths().len() == 0u64
+    }
+}
+
+test "blocking RPCs route through slow_read and reply_slow applies config.set and like.toggle state" {
+    provide { std.sys.Host } {
+        let cur_params = std.json.Value.parse("{\"name\":\"current\",\"limit\":50}") ?? std.json.Value.Null
+        assert slow_read("library.playlist.tracks", cur_params)
+        assert slow_read("library.track.get", std.json.Value.Null)
+        assert slow_read("config.set", std.json.Value.Null)
+        assert slow_read("library.track.tags.paths", std.json.Value.Null)
+        assert slow_read("library.track.tags.shared", std.json.Value.Null)
+        assert slow_read("library.like.toggle", std.json.Value.Null)
+        assert slow_read("library.waveform.get", std.json.Value.Null)
+        assert slow_read("queue.up_next", std.json.Value.Null)
+
+        let s = server_new()
+        let slot = conn_slot_new(8, 1u64)
+        slot.subscribed = true
+        s.conns.push(slot)
+        s.eq.loaded = true
+        s.player.replace_queue(["/music/a.mp3"], "/music/a.mp3")
+
+        reply_slow(mut s, SlowDone {
+            fd: 8,
+            conn_id: 1u64,
+            id: 1,
+            method: "config.set",
+            path: "",
+            ok: true,
+            line: "{\"id\":1,\"ok\":true}",
+            new_music_root: "/new/music",
+            reload_eq: true,
+        })
+        assert s.music_root == "/new/music"
+        assert s.watch.reattach
+        assert !s.eq.loaded
+
+        reply_slow(mut s, SlowDone {
+            fd: 8,
+            conn_id: 1u64,
+            id: 2,
+            method: "library.like.toggle",
+            path: "/music/a.mp3",
+            ok: true,
+            line: "{\"id\":2,\"ok\":true}",
+            liked_opt: .Some(true),
+        })
+        assert s.player.snapshot().liked
+    }
+}

@@ -426,8 +426,11 @@ static void evo_polkit_listener_init(EvoPolkitListener *self) {
     (void)self;
 }
 
+#include "bridge.h"
+
 static gboolean on_unix_sig(gpointer user_data) {
     (void)user_data;
+    evo_bridge_request_stop();
     if (g_loop) g_main_loop_quit(g_loop);
     return G_SOURCE_REMOVE;
 }
@@ -499,9 +502,7 @@ static gchar *lookup_display_session_id(void) {
     return sid_out;
 }
 
-int main(void) {
-    prctl(PR_SET_PDEATHSIG, SIGTERM);
-    signal(SIGPIPE, SIG_IGN);
+int evo_polkit_bridge_run(void) {
 
     const char *rt = getenv("XDG_RUNTIME_DIR");
     if (!rt || rt[0] != '/') {

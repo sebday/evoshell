@@ -39,86 +39,24 @@ priv fn hj_f64(node: std.json.DocNode, key: str) -> f64 {
     }
 }
 
-priv fn hj_bool(node: std.json.DocNode, key: str) -> bool {
-    match node.get(key) {
-        .Some(v) => v.as_bool() ?? false,
-        .None => false,
-    }
-}
-
-priv fn h_parse_2d(s: str, off: u64) -> i64 {
-    if off + 2u64 > s.len() { return -1 }
-    let a = s.byte(off)
-    let b = s.byte(off + 1u64)
-    if a < 48u8 || a > 57u8 || b < 48u8 || b > 57u8 { return -1 }
-    (a - 48u8).to_i64() * 10 + (b - 48u8).to_i64()
-}
-
-priv fn h_parse_4d(s: str, off: u64) -> i64 {
-    if off + 4u64 > s.len() { return -1 }
-    let acc: i64 = 0
-    for i in 0u64..4u64 {
-        let b = s.byte(off + i)
-        if b < 48u8 || b > 57u8 { return -1 }
-        acc = acc * 10 + (b - 48u8).to_i64()
-    }
-    acc
-}
-
 priv fn h_iso_short_date(iso: str) -> str {
-    if iso.len() < 10u64 { return "" }
-    let m = h_parse_2d(iso, 5u64)
-    let d = h_parse_2d(iso, 8u64)
-    if m < 1 || m > 12 || d <= 0 { return "" }
-    "${home_month_short(m)} ${d}"
+    feeds.iso_short_date(iso)
 }
 
 priv fn h_iso_wday_short(iso: str) -> str {
-    if iso.len() < 10u64 { return "" }
-    let y = h_parse_4d(iso, 0u64)
-    let m = h_parse_2d(iso, 5u64)
-    let d = h_parse_2d(iso, 8u64)
-    if y <= 0 || m < 1 || m > 12 || d <= 0 { return "" }
-    let days = home_days_from_civil(y, m, d)
-    "${home_wday_short(home_monday_wday(days))} ${d}"
+    feeds.iso_wday_day(iso)
 }
 
 priv fn h_iso_hhmm(iso: str) -> str {
-    if iso.len() < 16u64 { return "" }
-    let hh = h_parse_2d(iso, 11u64)
-    let mm = h_parse_2d(iso, 14u64)
-    if hh < 0 || hh > 23 || mm < 0 || mm > 59 { return "" }
-    "${home_pad2(hh)}:${home_pad2(mm)}"
+    feeds.iso_hhmm(iso)
 }
 
 priv fn h_weather_cond(wmo: i64) -> str {
-    if wmo == 0 { return "Clear" }
-    if wmo == 1 { return "Mainly clear" }
-    if wmo == 2 { return "Partly cloudy" }
-    if wmo == 3 { return "Overcast" }
-    if wmo == 45 || wmo == 48 { return "Fog" }
-    if wmo >= 51 && wmo <= 55 { return "Drizzle" }
-    if wmo == 56 || wmo == 57 { return "Freezing drizzle" }
-    if wmo == 61 { return "Light rain" }
-    if wmo == 63 { return "Rain" }
-    if wmo == 65 { return "Heavy rain" }
-    if wmo == 66 || wmo == 67 { return "Freezing rain" }
-    if wmo >= 71 && wmo <= 77 { return "Snow" }
-    if wmo >= 80 && wmo <= 82 { return "Showers" }
-    if wmo == 85 || wmo == 86 { return "Snow showers" }
-    if wmo == 95 || wmo == 96 || wmo == 99 { return "Thunderstorm" }
-    "Cloudy"
+    feeds.weather_condition(wmo)
 }
 
 priv fn h_weather_glyph(wmo: i64, is_day: bool) -> str {
-    if wmo == 0 { return if is_day { "" } else { "" } }
-    if wmo == 1 || wmo == 2 { return if is_day { "" } else { "" } }
-    if wmo == 3 { return "" }
-    if wmo == 45 || wmo == 48 { return if is_day { "" } else { "" } }
-    if (wmo >= 51 && wmo <= 67) || (wmo >= 80 && wmo <= 82) { return "" }
-    if (wmo >= 71 && wmo <= 77) || wmo == 85 || wmo == 86 { return "" }
-    if wmo == 95 || wmo == 96 || wmo == 99 { return "" }
-    ""
+    feeds.weather_glyph(wmo, is_day)
 }
 
 // ---- Pure Parsers ----
@@ -255,41 +193,8 @@ pub fn parse_home_market(raw: str, news_raw: str, is_btc: bool) -> HomeMarketDat
 }
 
 pub fn parse_home_radar(raw: str, fb_lat: f64, fb_lon: f64) -> HomeRadarData {
-    let empty = HomeRadarData { lat: fb_lat, lon: fb_lon }
-    let trimmed = std.text.trim_view(raw)
-    if trimmed.len() == 0u64 { return empty }
-    let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
-    let .Some(d) = d_opt else { return empty }
-    let doc = d.root()
-    if !hj_bool(doc, "ok") { return empty }
-    let grid = hj_i64(doc, "grid")
-    if grid < 16 || grid > 64 { return empty }
-    let zoom_raw = hj_i64(doc, "zoom")
-    let zoom = if zoom_raw >= 3 && zoom_raw <= 8 { zoom_raw } else { 7 }
-    let lat = match doc.get("lat") { .Some(v) => v.as_f64() ?? fb_lat, .None => fb_lat }
-    let lon = match doc.get("lon") { .Some(v) => v.as_f64() ?? fb_lon, .None => fb_lon }
-    let time = hj_i64(doc, "time")
-    let expected = (grid * grid).to_u64()
-    let cells: Vec<u32> = Vec.with_capacity<u32>(expected)
-    if doc.get("cells") is .Some(arr) && arr.is_array() && arr.len() == expected {
-        let it = arr.elems()
-        while it.next(arr) is .Some(c) {
-            let packed: u32 = 0u32
-            if c.is_array() && c.len() >= 4u64 {
-                let cit = c.elems()
-                let r = match cit.next(c) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
-                let g = match cit.next(c) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
-                let b = match cit.next(c) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
-                let a = match cit.next(c) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
-                if a > 0 && r >= 0 && r <= 255 && g >= 0 && g <= 255 && b >= 0 && b <= 255 && a <= 255 {
-                    packed = (r.to_u32() << 24u32) | (g.to_u32() << 16u32) | (b.to_u32() << 8u32) | a.to_u32()
-                }
-            }
-            cells.push(packed)
-        }
-        return HomeRadarData { ok: true, time, grid, zoom, lat, lon, cells }
-    }
-    empty
+    let r = feeds.parse_radar_json(raw, fb_lat, fb_lon)
+    HomeRadarData { ok: r.ok, time: r.time, grid: r.grid, zoom: r.zoom, lat: r.lat, lon: r.lon, cells: r.cells }
 }
 
 pub struct HomeWeatherRaw {
@@ -530,7 +435,7 @@ pub fn spawn_home_refreshes(s: HomeState, force_radar: bool) needs { std.sys.Pro
     let rad_args: Vec<str> = ["weather-radar", "${s.weather.lat}", "${s.weather.lon}"]
     if force_radar { rad_args.push("--force") }
     proc.spawn_detached(coll, rad_args)
-    let url = "https://api.open-meteo.com/v1/forecast?latitude=${s.weather.lat}&longitude=${s.weather.lon}&hourly=temperature_2m,precipitation_probability,uv_index&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,uv_index_max,sunrise,sunset&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code,is_day&forecast_days=7&timezone=auto"
+    let url = feeds.open_meteo_forecast_url(s.weather.lat, s.weather.lon)
     let dest = "${s.paths.cache_dir}/weather/hourly.json"
     proc.spawn_detached("/usr/bin/bash", [
         "-c",

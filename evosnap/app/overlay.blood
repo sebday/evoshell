@@ -1,0 +1,145 @@
+namespace evosnap
+
+pub fn is_cancel_host_event(ev: ui.engine.HostEvent) -> bool {
+    if ev.kind == ui.engine.EV_QUIT || ev.kind == ui.engine.EV_MENU {
+        return true
+    }
+    if ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP {
+        return ui.engine.button_from_mods(ev.mods) == ui.Button.Right
+    }
+    false
+}
+
+pub fn is_ignored_pointer_event(ev: ui.engine.HostEvent) -> bool {
+    if ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP {
+        return ui.engine.button_from_mods(ev.mods) != ui.Button.Left
+    }
+    false
+}
+
+/// Runs the interactive fullscreen layer-shell selector on `mon` over the frozen screenshot.
+pub fn run_selector_overlay(
+    mon: evosnap_core.Monitor,
+    frozen: image.Image,
+    move windows: Vec<evosnap_core.WindowRect>,
+    pal: evosnap_core.SnapPalette,
+    output: Option<u32>,
+) -> evosnap_core.SnapOutcome
+    needs { ui.WindowHost, ui.WaylandHost }
+    fails { evosnap_core.SnapError }
+{
+    let .Some(output_index) = output else {
+        fail evosnap_core.SnapError { message: "could not resolve Wayland output ${mon.name}" }
+    }
+    let (lw, lh) = mon.logical_size()
+    let mw = lw.to_f32()
+    let mh = lh.to_f32()
+    let opts = ui.WaylandOptions {
+        layer: .Some(.Overlay),
+        top: .Some(0),
+        bottom: .Some(0),
+        left: .Some(0),
+        right: .Some(0),
+        exclusive_zone: -1,
+        keyboard: .Exclusive,
+        output: .Some(output_index),
+    }
+    let win = ui.Window.open_layer(mw, mh, "evosnap", .Dark, .FloatingPanel { focus: ui.PanelFocus.Activating }, opts)
+    if !win.is_open() {
+        fail evosnap_core.SnapError { message: "could not open snap overlay on ${mon.name}" }
+    }
+    defer win.close()
+    let _ = win.set_cursor(.Pointer)
+
+    let img_id = win.upload_image(frozen.pixels.view_of(), frozen.w.to_u64(), frozen.h.to_u64())
+    defer win.release_image(img_id)
+
+    let scene = ui.Scene.open<OverlayMsg>(64, mw, mh)
+    let vm = OverlayViewModel {
+        mon_w: mw,
+        mon_h: mh,
+        img_id,
+        pal,
+        sel: evosnap_core.SelectionState.new(lw, lh, move windows),
+    }
+
+    let evs: Vec<ui.engine.HostEvent> = []
+    for _ in 0..32 {
+        evs.push(ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    }
+
+    let ptr_x: f32 = 0.0
+    let ptr_y: f32 = 0.0
+    let outcome = evosnap_core.SnapOutcome.Continue
+    let dirty = true
+
+    while win.is_open() && outcome == .Continue {
+        if dirty {
+            scene.invalidate()
+            dirty = false
+        }
+        let fk = scene.step_host_with(vm, mut win, draw_overlay)
+        if !(fk is ui.engine.FrameKind.Idle) {
+            let _ = ui.Window.present(mut win, mut scene, fk, false)
+        }
+        let n = win.poll(1000, mut evs)
+        while n > 0 && outcome == .Continue {
+            for i in 0..n {
+                let ev = evs[i]
+                if is_cancel_host_event(ev) {
+                    outcome = .Cancel
+                    break
+                }
+                if is_ignored_pointer_event(ev) {
+                    continue
+                }
+                if ev.kind == ui.engine.EV_MOVE && (i + 1) < n && evs[i + 1].kind == ui.engine.EV_MOVE {
+                    continue
+                }
+                if win.event_input(ev, ptr_x, ptr_y) is .Some(inp) {
+                    match inp {
+                        .Move { x, y } => {
+                            ptr_x = x
+                            ptr_y = y
+                            if vm.sel.on_move(x.to_i64(), y.to_i64()) {
+                                dirty = true
+                            }
+                        },
+                        .Down { x, y } => {
+                            ptr_x = x
+                            ptr_y = y
+                            if vm.sel.on_down(x.to_i64(), y.to_i64()) {
+                                dirty = true
+                            }
+                        },
+                        .Up { x, y } => {
+                            ptr_x = x
+                            ptr_y = y
+                            let was_dragging = vm.sel.dragging
+                            outcome = vm.sel.on_up(x.to_i64(), y.to_i64())
+                            if was_dragging {
+                                dirty = true
+                            }
+                        },
+                        .Key { key, .. } => match key {
+                            .Escape => { outcome = .Cancel },
+                            .Enter | .Space => { outcome = vm.sel.on_confirm() },
+                            .Char { ch } if ch == 'f' || ch == 'F' => { outcome = vm.sel.on_full() },
+                            .Char { ch } if ch == 'q' || ch == 'Q' => { outcome = .Cancel },
+                            _ => {},
+                        },
+                        .Cancel => { outcome = .Cancel },
+                        _ => {},
+                    }
+                }
+                if !(outcome == .Continue) {
+                    break
+                }
+            }
+            if outcome == .Continue {
+                n = win.poll(0, mut evs)
+            }
+        }
+    }
+    if outcome == .Continue { .Cancel } else { outcome }
+}

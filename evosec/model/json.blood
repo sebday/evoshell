@@ -1,0 +1,686 @@
+namespace sec_model
+
+pub fn jstr(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+pub fn jbool(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+pub fn ji64(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+pub fn jf64(n: f64) -> std.json.Value {
+    std.json.Value.from_f64(n)
+}
+
+pub fn jlist(move items: Vec<std.json.Value>) -> std.json.Value {
+    std.json.Value.List { items: items.items }
+}
+
+pub fn jstr_list(xs: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = Vec.with_capacity(xs.len())
+    for x in xs {
+        out.push(jstr(x))
+    }
+    jlist(move out)
+}
+
+pub fn get_str(v: view std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(child) {
+        child.as_str()
+    } else {
+        .None
+    }
+}
+
+pub fn get_str_or(v: view std.json.Value, key: str, fallback: str) -> str {
+    get_str(v, key) ?? fallback.clone()
+}
+
+pub fn get_bool(v: view std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(child) {
+        child.as_bool()
+    } else {
+        .None
+    }
+}
+
+pub fn get_bool_or(v: view std.json.Value, key: str, fallback: bool) -> bool {
+    get_bool(v, key) ?? fallback
+}
+
+pub fn get_i64(v: view std.json.Value, key: str) -> Option<i64> {
+    if v.get_view(key) is .Some(child) {
+        if child.as_i64() is .Some(n) {
+            return .Some(n)
+        }
+        if child.as_f64() is .Some(f) {
+            return .Some(f.to_i64())
+        }
+    }
+    .None
+}
+
+pub fn get_i64_or(v: view std.json.Value, key: str, fallback: i64) -> i64 {
+    get_i64(v, key) ?? fallback
+}
+
+pub fn get_f64(v: view std.json.Value, key: str) -> Option<f64> {
+    if v.get_view(key) is .Some(child) {
+        if child.as_f64() is .Some(f) {
+            return .Some(f)
+        }
+        if child.as_i64() is .Some(n) {
+            return .Some(n.to_f64())
+        }
+    }
+    .None
+}
+
+pub fn get_str_vec(v: view std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(arr) {
+        if arr.is_array() {
+            for i in 0u64..arr.len() {
+                if arr.at_view(i) is .Some(el) {
+                    if el.as_str() is .Some(s) {
+                        out.push(s)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn get_str_map(v: view std.json.Value, key: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    if v.get_view(key) is .Some(obj) {
+        match obj {
+            .Object { keys, values } => {
+                for i in 0u64..keys.len() {
+                    if values[i].as_str() is .Some(s) {
+                        out.insert(keys[i].clone(), s)
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn facts_to_json(f: Facts) -> std.json.Value {
+    let root = std.json.object()
+    let fkeys = f.facets.keys_view()
+    for i in 0u64..fkeys.len() {
+        let fname = fkeys[i]
+        if f.facets.get_view(fname) is .Some(inner) {
+            let sub = std.json.object()
+            let ikeys = inner.keys_view()
+            for j in 0u64..ikeys.len() {
+                let k = ikeys[j]
+                if inner.get_view(k) is .Some(val) {
+                    sub.push(k.clone(), jstr(val.to_owned()))
+                }
+            }
+            root.push(fname, sub.finish())
+        }
+    }
+    root.finish()
+}
+
+pub fn facts_from_json(v: std.json.Value) -> Facts {
+    let out = Facts.new()
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let fname = keys[i]
+                match values[i] {
+                    .Object { keys: ikeys, values: ivals } => {
+                        let m = Map.new<str, str>()
+                        for j in 0u64..ikeys.len() {
+                            if ivals[j].as_str() is .Some(s) {
+                                m.insert(ikeys[j].clone(), s)
+                            }
+                        }
+                        out.facets.insert(fname.clone(), move m)
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub fn finding_to_json(f: Finding) -> std.json.Value {
+    let o = std.json.object()
+    o.push("fingerprint", jstr(f.fingerprint))
+    o.push("target", jstr(f.target))
+    o.push("severity", jstr(severity_str(f.severity)))
+    o.push("kind", jstr(kind_str(f.kind)))
+    o.push("title", jstr(f.title))
+    o.push("detail", jstr(f.detail))
+    if !f.evidence.is_empty() {
+        o.push("evidence", jstr_list(f.evidence))
+    }
+    if f.count is .Some(c) {
+        o.push("count", ji64(c))
+    }
+    if f.quiet_resolve {
+        o.push("quietResolve", jbool(true))
+    }
+    o.finish()
+}
+
+pub fn finding_from_json(v: view std.json.Value) -> Option<Finding> {
+    let fp = get_str(v, "fingerprint")?
+    let target = get_str(v, "target")?
+    let sev = parse_severity(get_str_or(v, "severity", "info")) ?? .Info
+    let kind = parse_kind(get_str_or(v, "kind", "posture"))
+    let title = get_str_or(v, "title", "")
+    let detail = get_str_or(v, "detail", "")
+    let evidence = get_str_vec(v, "evidence")
+    let count = get_i64(v, "count")
+    let quiet_resolve = get_bool_or(v, "quietResolve", false)
+    .Some(Finding {
+        fingerprint: fp,
+        target,
+        severity: sev,
+        kind,
+        title,
+        detail,
+        evidence,
+        count,
+        quiet_resolve,
+    })
+}
+
+pub fn finding_record_to_json(r: FindingRecord) -> std.json.Value {
+    let o = std.json.object()
+    o.push("finding", finding_to_json(r.finding))
+    o.push("firstSeen", jstr(r.first_seen))
+    o.push("lastSeen", jstr(r.last_seen))
+    o.push("status", jstr(r.status))
+    if r.resolved_at is .Some(v) { o.push("resolvedAt", jstr(v)) }
+    if r.notified_at is .Some(v) { o.push("notifiedAt", jstr(v)) }
+    if r.notified_severity is .Some(s) { o.push("notifiedSeverity", jstr(severity_str(s))) }
+    if r.muted { o.push("muted", jbool(true)) }
+    if r.status == "resolved" { o.push("resolvedNotified", jbool(r.resolved_notified)) }
+    o.finish()
+}
+
+pub fn finding_record_from_json(v: view std.json.Value) -> Option<FindingRecord> {
+    let fval = v.get_view("finding")?
+    let f = finding_from_json(fval)?
+    let first_seen = get_str_or(v, "firstSeen", "")
+    let last_seen = get_str_or(v, "lastSeen", "")
+    let status = get_str_or(v, "status", "open")
+    let resolved_at = get_str(v, "resolvedAt")
+    let notified_at = get_str(v, "notifiedAt")
+    let notified_severity: Option<Severity> = match get_str(v, "notifiedSeverity") {
+        .Some(s) => parse_severity(s),
+        .None => .None,
+    }
+    let muted = get_bool_or(v, "muted", false)
+    let resolved_notified = get_bool_or(v, "resolvedNotified", status == "resolved")
+    .Some(FindingRecord {
+        finding: f,
+        first_seen,
+        last_seen,
+        status,
+        resolved_at,
+        notified_at,
+        notified_severity,
+        muted,
+        resolved_notified,
+    })
+}
+
+pub fn findings_map_to_json(m: Map<str, FindingRecord>) -> std.json.Value {
+    let o = std.json.object()
+    let ks = m.keys_view()
+    for i in 0u64..ks.len() {
+        let k = ks[i]
+        if m.get_view(k) is .Some(rec) {
+            o.push(k, finding_record_to_json(rec.to_owned()))
+        }
+    }
+    o.finish()
+}
+
+pub fn findings_map_from_json(v: std.json.Value) -> Map<str, FindingRecord> {
+    let out = Map.new<str, FindingRecord>()
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if finding_record_from_json(values[i]) is .Some(rec) {
+                    out.insert(keys[i].clone(), move rec)
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub fn dismissals_to_json(rows: Vec<Dismissal>) -> std.json.Value {
+    let out: Vec<std.json.Value> = Vec.with_capacity(rows.len())
+    for d in rows {
+        let o = std.json.object()
+        o.push("fingerprint", jstr(d.fingerprint))
+        o.push("firstSeen", jstr(d.first_seen))
+        out.push(o.finish())
+    }
+    jlist(move out)
+}
+
+pub fn dismissals_from_json(v: view std.json.Value) -> Vec<Dismissal> {
+    let out: Vec<Dismissal> = []
+    if !v.is_array() { return out }
+    for i in 0u64..v.len() {
+        if v.at_view(i) is .Some(el) {
+            if get_str(el, "fingerprint") is .Some(fp) {
+                if get_str(el, "firstSeen") is .Some(fs) {
+                    out.push(Dismissal { fingerprint: fp, first_seen: fs })
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn cursors_to_json(c: Cursors) -> std.json.Value {
+    let root = std.json.object()
+    let t_obj = std.json.object()
+    let tkeys = c.targets.keys_view()
+    for i in 0u64..tkeys.len() {
+        let k = tkeys[i]
+        if c.targets.lookup(k) is .Some(st) {
+            let so = std.json.object()
+            if st.last_attempt is .Some(v) { so.push("lastAttempt", jstr(v)) }
+            if st.last_success is .Some(v) { so.push("lastSuccess", jstr(v)) }
+            so.push("consecutiveFailures", ji64(st.consecutive_failures))
+            if st.last_error is .Some(v) { so.push("lastError", jstr(v)) }
+            if st.last_run_id is .Some(v) { so.push("lastRunId", jstr(v)) }
+            t_obj.push(k, so.finish())
+        }
+    }
+    root.push("targets", t_obj.finish())
+    let s_obj = std.json.object()
+    let skeys = c.since.keys_view()
+    for i in 0u64..skeys.len() {
+        let k = skeys[i]
+        if c.since.get_view(k) is .Some(val) {
+            s_obj.push(k.clone(), jstr(val.to_owned()))
+        }
+    }
+    root.push("since", s_obj.finish())
+    if c.last_digest is .Some(v) {
+        root.push("lastDigest", jstr(v))
+    }
+    root.finish()
+}
+
+pub fn cursors_from_json(v: std.json.Value) -> Cursors {
+    let out = Cursors.empty()
+    if v.get_view("targets") is .Some(tobj) {
+        match tobj {
+            .Object { keys, values } => {
+                for i in 0u64..keys.len() {
+                    let st = TargetStatus {
+                        last_attempt: get_str(values[i], "lastAttempt"),
+                        last_success: get_str(values[i], "lastSuccess"),
+                        consecutive_failures: get_i64_or(values[i], "consecutiveFailures", 0),
+                        last_error: get_str(values[i], "lastError"),
+                        last_run_id: get_str(values[i], "lastRunId"),
+                    }
+                    out.targets.insert(keys[i].clone(), move st)
+                }
+            },
+            _ => {},
+        }
+    }
+    out.since = get_str_map(v, "since")
+    out.last_digest = get_str(v, "lastDigest")
+    out
+}
+
+pub fn timeline_event_to_json(e: TimelineEvent) -> std.json.Value {
+    let o = std.json.object()
+    o.push("at", jstr(e.at))
+    o.push("target", jstr(e.target))
+    o.push("fingerprint", jstr(e.fingerprint))
+    o.push("severity", jstr(severity_str(e.severity)))
+    o.push("title", jstr(e.title))
+    o.push("count", ji64(e.count))
+    o.finish()
+}
+
+pub fn timeline_event_from_json(v: std.json.Value) -> Option<TimelineEvent> {
+    let at = get_str(v, "at")?
+    let target = get_str(v, "target")?
+    let fp = get_str(v, "fingerprint")?
+    let sev = parse_severity(get_str_or(v, "severity", "info")) ?? .Info
+    let title = get_str_or(v, "title", "")
+    let count = get_i64_or(v, "count", 1)
+    .Some(TimelineEvent { at, target, fingerprint: fp, severity: sev, title, count })
+}
+
+pub fn network_snapshot_to_json(s: NetworkSnapshot) -> std.json.Value {
+    let o = std.json.object()
+    o.push("collectedAt", jstr(s.collected_at))
+    o.push("subnet", jstr(s.subnet))
+    o.push("scanner", jstr(s.scanner))
+
+    let up = std.json.object()
+    up.push("name", jstr(s.upstream.name))
+    up.push("ip", jstr(s.upstream.ip))
+    up.push("mac", jstr(s.upstream.mac))
+    up.push("online", jbool(s.upstream.online))
+    if s.upstream.note is .Some(n) { up.push("note", jstr(n)) }
+    o.push("upstream", up.finish())
+
+    let rt = std.json.object()
+    rt.push("name", jstr(s.router.name))
+    rt.push("ip", jstr(s.router.ip))
+    rt.push("mac", jstr(s.router.mac))
+    rt.push("wanIp", jstr(s.router.wan_ip))
+    if s.router.wan_mac is .Some(v) { rt.push("wanMac", jstr(v)) }
+    if s.router.ssid is .Some(v) { rt.push("ssid", jstr(v)) }
+    rt.push("online", jbool(s.router.online))
+    if s.router.wan_online is .Some(v) { rt.push("wanOnline", jbool(v)) }
+    if s.router.software_version is .Some(v) { rt.push("softwareVersion", jstr(v)) }
+    if s.router.uptime_sec is .Some(v) { rt.push("uptimeSec", ji64(v)) }
+    o.push("router", rt.finish())
+
+    let hcs: Vec<std.json.Value> = []
+    for c in s.hub_clients {
+        let co = std.json.object()
+        co.push("name", jstr(c.name))
+        co.push("ip", jstr(c.ip))
+        co.push("mac", jstr(c.mac))
+        if c.port is .Some(v) { co.push("port", jstr(v)) }
+        co.push("online", jbool(c.online))
+        if c.model is .Some(v) { co.push("model", jstr(v)) }
+        if !c.children.is_empty() { co.push("children", jstr_list(c.children)) }
+        hcs.push(co.finish())
+    }
+    o.push("hubClients", jlist(move hcs))
+
+    let devs: Vec<std.json.Value> = []
+    for d in s.devices {
+        let dov = std.json.object()
+        dov.push("mac", jstr(d.mac))
+        dov.push("ip", jstr(d.ip))
+        dov.push("name", jstr(d.name))
+        dov.push("group", jstr(d.group))
+        dov.push("online", jbool(d.online))
+        dov.push("known", jbool(d.known))
+        dov.push("lastSeen", jstr(d.last_seen))
+        if d.note is .Some(v) { dov.push("note", jstr(v)) }
+        devs.push(dov.finish())
+    }
+    o.push("devices", jlist(move devs))
+
+    let rads: Vec<std.json.Value> = []
+    for r in s.radios {
+        let ro = std.json.object()
+        ro.push("bssid", jstr(r.bssid))
+        ro.push("ssid", jstr(r.ssid))
+        ro.push("signalDbm", ji64(r.signal_dbm))
+        ro.push("freqMhz", ji64(r.freq_mhz))
+        ro.push("security", jstr(r.security))
+        ro.push("category", jstr(r.category))
+        ro.push("source", jstr(r.source))
+        ro.push("lastSeen", jstr(r.last_seen))
+        rads.push(ro.finish())
+    }
+    o.push("radios", jlist(move rads))
+
+    let sm = std.json.object()
+    sm.push("online", ji64(s.summary.online))
+    sm.push("known", ji64(s.summary.known))
+    sm.push("knownOnline", ji64(s.summary.known_online))
+    sm.push("unknown", ji64(s.summary.unknown))
+    sm.push("total", ji64(s.summary.total))
+    sm.push("meshOnline", ji64(s.summary.mesh_online))
+    sm.push("meshTotal", ji64(s.summary.mesh_total))
+    sm.push("wiredOnline", ji64(s.summary.wired_online))
+    sm.push("wiredTotal", ji64(s.summary.wired_total))
+    sm.push("wifiOnline", ji64(s.summary.wifi_online))
+    sm.push("wifiTotal", ji64(s.summary.wifi_total))
+    sm.push("hubOnline", jbool(s.summary.hub_online))
+    sm.push("routerOnline", jbool(s.summary.router_online))
+    sm.push("hueOnline", jbool(s.summary.hue_online))
+    sm.push("radioCount", ji64(s.summary.radio_count))
+    sm.push("neighbourRadioCount", ji64(s.summary.neighbour_radio_count))
+    o.push("summary", sm.finish())
+    o.finish()
+}
+
+pub fn network_snapshot_from_json(v: view std.json.Value) -> Option<NetworkSnapshot> {
+    let collected_at = get_str(v, "collectedAt")?
+    let subnet = get_str_or(v, "subnet", "")
+    let scanner = get_str_or(v, "scanner", "")
+    let up_v = v.get_view("upstream")?
+    let upstream = NetworkUpstream {
+        name: get_str_or(up_v, "name", ""),
+        ip: get_str_or(up_v, "ip", ""),
+        mac: get_str_or(up_v, "mac", ""),
+        online: get_bool_or(up_v, "online", false),
+        note: get_str(up_v, "note"),
+    }
+    let rt_v = v.get_view("router")?
+    let router = NetworkRouter {
+        name: get_str_or(rt_v, "name", ""),
+        ip: get_str_or(rt_v, "ip", ""),
+        mac: get_str_or(rt_v, "mac", ""),
+        wan_ip: get_str_or(rt_v, "wanIp", ""),
+        wan_mac: get_str(rt_v, "wanMac"),
+        ssid: get_str(rt_v, "ssid"),
+        online: get_bool_or(rt_v, "online", false),
+        wan_online: get_bool(rt_v, "wanOnline"),
+        software_version: get_str(rt_v, "softwareVersion"),
+        uptime_sec: get_i64(rt_v, "uptimeSec"),
+    }
+    let hub_clients: Vec<NetworkHubClient> = []
+    if v.get_view("hubClients") is .Some(arr) {
+        if arr.is_array() {
+            for i in 0u64..arr.len() {
+                if arr.at_view(i) is .Some(c) {
+                    hub_clients.push(NetworkHubClient {
+                        name: get_str_or(c, "name", ""),
+                        ip: get_str_or(c, "ip", ""),
+                        mac: get_str_or(c, "mac", ""),
+                        port: get_str(c, "port"),
+                        online: get_bool_or(c, "online", false),
+                        model: get_str(c, "model"),
+                        children: get_str_vec(c, "children"),
+                    })
+                }
+            }
+        }
+    }
+    let devices: Vec<NetworkDevice> = []
+    if v.get_view("devices") is .Some(arr) {
+        if arr.is_array() {
+            for i in 0u64..arr.len() {
+                if arr.at_view(i) is .Some(c) {
+                    devices.push(NetworkDevice {
+                        mac: get_str_or(c, "mac", ""),
+                        ip: get_str_or(c, "ip", ""),
+                        name: get_str_or(c, "name", ""),
+                        group: get_str_or(c, "group", "unknown"),
+                        online: get_bool_or(c, "online", false),
+                        known: get_bool_or(c, "known", false),
+                        last_seen: get_str_or(c, "lastSeen", ""),
+                        note: get_str(c, "note"),
+                    })
+                }
+            }
+        }
+    }
+    let radios: Vec<NetworkRadio> = []
+    if v.get_view("radios") is .Some(arr) {
+        if arr.is_array() {
+            for i in 0u64..arr.len() {
+                if arr.at_view(i) is .Some(c) {
+                    radios.push(NetworkRadio {
+                        bssid: get_str_or(c, "bssid", ""),
+                        ssid: get_str_or(c, "ssid", ""),
+                        signal_dbm: get_i64_or(c, "signalDbm", -100),
+                        freq_mhz: get_i64_or(c, "freqMhz", 0),
+                        security: get_str_or(c, "security", "Open"),
+                        category: get_str_or(c, "category", "other"),
+                        source: get_str_or(c, "source", ""),
+                        last_seen: get_str_or(c, "lastSeen", ""),
+                    })
+                }
+            }
+        }
+    }
+    let empty_sm = std.json.object().finish()
+    let summary = match v.get_view("summary") {
+        .Some(sm_v) => NetworkSummary {
+            online: get_i64_or(sm_v, "online", 0),
+            known: get_i64_or(sm_v, "known", 0),
+            known_online: get_i64_or(sm_v, "knownOnline", 0),
+            unknown: get_i64_or(sm_v, "unknown", 0),
+            total: get_i64_or(sm_v, "total", 0),
+            mesh_online: get_i64_or(sm_v, "meshOnline", 0),
+            mesh_total: get_i64_or(sm_v, "meshTotal", 0),
+            wired_online: get_i64_or(sm_v, "wiredOnline", 0),
+            wired_total: get_i64_or(sm_v, "wiredTotal", 0),
+            wifi_online: get_i64_or(sm_v, "wifiOnline", 0),
+            wifi_total: get_i64_or(sm_v, "wifiTotal", 0),
+            hub_online: get_bool_or(sm_v, "hubOnline", false),
+            router_online: get_bool_or(sm_v, "routerOnline", false),
+            hue_online: get_bool_or(sm_v, "hueOnline", true),
+            radio_count: get_i64_or(sm_v, "radioCount", 0),
+            neighbour_radio_count: get_i64_or(sm_v, "neighbourRadioCount", 0),
+        },
+        .None => NetworkSummary {
+            online: get_i64_or(empty_sm, "online", 0),
+            known: 0,
+            known_online: 0,
+            unknown: 0,
+            total: 0,
+            mesh_online: 0,
+            mesh_total: 0,
+            wired_online: 0,
+            wired_total: 0,
+            wifi_online: 0,
+            wifi_total: 0,
+            hub_online: false,
+            router_online: false,
+            hue_online: true,
+            radio_count: 0,
+            neighbour_radio_count: 0,
+        },
+    }
+    .Some(NetworkSnapshot {
+        collected_at,
+        subnet,
+        scanner,
+        upstream,
+        router,
+        hub_clients,
+        devices,
+        radios,
+        summary,
+    })
+}
+
+pub fn bitcoin_snapshot_to_json(s: BitcoinNodeSnapshot) -> std.json.Value {
+    let o = std.json.object()
+    o.push("collectedAt", jstr(s.collected_at))
+    o.push("ok", jbool(s.ok))
+    if s.error is .Some(v) { o.push("error", jstr(v)) }
+    if s.wallet is .Some(v) { o.push("wallet", jstr(v)) }
+    o.push("loaded", jbool(s.loaded))
+    o.push("ibd", jbool(s.ibd))
+    if s.blocks is .Some(v) { o.push("blocks", ji64(v)) }
+    if s.headers is .Some(v) { o.push("headers", ji64(v)) }
+    if s.progress is .Some(v) { o.push("progress", jf64(v)) }
+    o.finish()
+}
+
+pub fn bitcoin_snapshot_from_json(v: std.json.Value) -> Option<BitcoinNodeSnapshot> {
+    let collected_at = get_str(v, "collectedAt")?
+    .Some(BitcoinNodeSnapshot {
+        collected_at,
+        ok: get_bool_or(v, "ok", false),
+        error: get_str(v, "error"),
+        wallet: get_str(v, "wallet"),
+        loaded: get_bool_or(v, "loaded", false),
+        ibd: get_bool_or(v, "ibd", false),
+        blocks: get_i64(v, "blocks"),
+        headers: get_i64(v, "headers"),
+        progress: get_f64(v, "progress"),
+    })
+}
+
+pub fn audit_snapshot_to_json(s: AuditSnapshot) -> std.json.Value {
+    let o = std.json.object()
+    o.push("auditedAt", jstr(s.audited_at))
+    o.push("model", jstr(s.model))
+    o.push("ok", jbool(s.ok))
+    if s.error is .Some(v) { o.push("error", jstr(v)) }
+    o.push("summary", jstr(s.summary))
+    o.push("findingCount", ji64(s.finding_count))
+    if s.duration_ms is .Some(v) { o.push("durationMs", ji64(v)) }
+    o.push("targetsAudited", jstr_list(s.targets_audited))
+    o.finish()
+}
+
+pub fn audit_snapshot_from_json(v: std.json.Value) -> Option<AuditSnapshot> {
+    let audited_at = get_str(v, "auditedAt")?
+    .Some(AuditSnapshot {
+        audited_at,
+        model: get_str_or(v, "model", ""),
+        ok: get_bool_or(v, "ok", false),
+        error: get_str(v, "error"),
+        summary: get_str_or(v, "summary", ""),
+        finding_count: get_i64_or(v, "findingCount", 0),
+        duration_ms: get_i64(v, "durationMs"),
+        targets_audited: get_str_vec(v, "targetsAudited"),
+    })
+}
+
+pub fn analytics_marks_to_json(m: Map<str, AnalyticsMark>) -> std.json.Value {
+    let o = std.json.object()
+    let ks = m.keys_view()
+    for i in 0u64..ks.len() {
+        let k = ks[i]
+        if m.lookup(k) is .Some(mk) {
+            let mo = std.json.object()
+            mo.push("status", jstr(mk.status))
+            mo.push("at", jstr(mk.at))
+            o.push(k, mo.finish())
+        }
+    }
+    o.finish()
+}
+
+pub fn analytics_marks_from_json(v: std.json.Value) -> Map<str, AnalyticsMark> {
+    let out = Map.new<str, AnalyticsMark>()
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if get_str(values[i], "status") is .Some(st) {
+                    if get_str(values[i], "at") is .Some(at) {
+                        out.insert(keys[i].clone(), AnalyticsMark { status: st, at })
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}

@@ -1,0 +1,103 @@
+namespace sec_rules
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+pub fn is_valid_first_seen(s: str) -> bool {
+    // ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$
+    let n = s.len()
+    if n < 20u64 || n > 24u64 { return false }
+    if s.byte(n - 1u64) != 90u8 { return false } // 'Z'
+    if s.byte(4u64) != 45u8 || s.byte(7u64) != 45u8 || s.byte(10u64) != 84u8 || s.byte(13u64) != 58u8 || s.byte(16u64) != 58u8 {
+        return false
+    }
+    let dig_pos: Vec<u64> = [0u64, 1u64, 2u64, 3u64, 5u64, 6u64, 8u64, 9u64, 11u64, 12u64, 14u64, 15u64, 17u64, 18u64]
+    for p in dig_pos {
+        if !is_digit_byte(s.byte(p)) { return false }
+    }
+    if n == 20u64 { return true }
+    if s.byte(19u64) != 46u8 { return false } // '.'
+    let frac_len = n - 21u64
+    if frac_len < 1u64 || frac_len > 3u64 { return false }
+    for i in 20u64..(n - 1u64) {
+        if !is_digit_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn dismissal_set(rows: Vec<sec_model.Dismissal>) -> Set<str> {
+    let out = Set.new<str>()
+    for d in rows {
+        out.insert("${d.fingerprint}\n${d.first_seen}")
+    }
+    out
+}
+
+pub fn is_dismissed_in(fingerprint: str, first_seen: str, index: Set<str>) -> bool {
+    if index.len() == 0u64 { return false }
+    index.contains("${fingerprint}\n${first_seen}")
+}
+
+pub fn merge_dismissals(
+    records: Map<str, sec_model.FindingRecord>,
+    existing: Vec<sec_model.Dismissal>,
+    incoming: Vec<sec_model.Dismissal>,
+) -> Vec<sec_model.Dismissal> {
+    let kept = Map.new<str, sec_model.Dismissal>()
+    for d in existing {
+        add_if_valid_dismissal(records, mut kept, d)
+    }
+    for d in incoming {
+        add_if_valid_dismissal(records, mut kept, d)
+    }
+    let out: Vec<sec_model.Dismissal> = []
+    let ks = kept.keys_view()
+    for i in 0u64..ks.len() {
+        if kept.get_view(ks[i]) is .Some(d) {
+            out.push(d.to_owned())
+        }
+    }
+    out
+}
+
+priv fn add_if_valid_dismissal(
+    records: Map<str, sec_model.FindingRecord>,
+    mut kept: Map<str, sec_model.Dismissal>,
+    d: sec_model.Dismissal,
+) {
+    if d.fingerprint.is_empty() || d.fingerprint.len() > 500u64 || !is_valid_first_seen(d.first_seen) {
+        return
+    }
+    let .Some(rec) = records.get_view(d.fingerprint) else { return }
+    if rec.status != "open" || rec.first_seen != d.first_seen {
+        return
+    }
+    kept.insert("${d.fingerprint}\n${d.first_seen}", sec_model.Dismissal {
+        fingerprint: d.fingerprint.clone(),
+        first_seen: d.first_seen.clone(),
+    })
+}
+
+pub fn parse_hide_items(text: str) -> Option<Vec<sec_model.Dismissal>> {
+    let v = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if !v.is_object() { return .None }
+    let .Some(arr) = v.get_view("items") else { return .None }
+    if !arr.is_array() || arr.len() > 200u64 { return .None }
+    let out: Vec<sec_model.Dismissal> = []
+    for i in 0u64..arr.len() {
+        let .Some(el) = arr.at_view(i) else { return .None }
+        if !el.is_object() { return .None }
+        let .Some(fp) = sec_model.get_str(el, "fingerprint") else { return .None }
+        let .Some(fs) = sec_model.get_str(el, "firstSeen") else { return .None }
+        if fp.is_empty() || fp.len() > 500u64 || !is_valid_first_seen(fs) {
+            return .None
+        }
+        out.push(sec_model.Dismissal { fingerprint: fp, first_seen: fs })
+    }
+    .Some(out)
+}

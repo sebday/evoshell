@@ -1,0 +1,755 @@
+namespace sec_cli
+
+priv fn print_out(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("${s}\n")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn print_raw(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(s)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn print_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let buf = std.bytes.Bytes.with_capacity(width)
+    buf.push_str(s)
+    for _ in s.len()..width { buf.push_byte(32u8) }
+    std.bytes.Bytes.into_str_lossy(move buf)
+}
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if a == flag { return true }
+    }
+    false
+}
+
+priv fn flag_value(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag {
+            return .Some(args[i + 1u64].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn read_stdin_limit(limit: u64) -> Result<str, str> needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        chunk.clear()
+        let n = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err(kind.message()),
+        }
+        if n == 0u64 { break }
+        if buf.len() + chunk.len() > limit {
+            return .Err("input body too large")
+        }
+        buf.push_bytes(chunk.view_of())
+    }
+    .Ok(std.bytes.Bytes.into_str_lossy(move buf))
+}
+
+priv fn dismissals_same(a: Vec<sec_model.Dismissal>, b: Vec<sec_model.Dismissal>) -> bool {
+    if a.len() != b.len() { return false }
+    let idx = sec_rules.dismissal_set(a)
+    for d in b {
+        if !sec_rules.is_dismissed_in(d.fingerprint, d.first_seen, idx) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn visible_open(st: sec_state.State) -> Vec<sec_model.FindingRecord> needs { std.sys.Fs } {
+    let hidden_idx = sec_rules.dismissal_set(st.dismissals())
+    let recs = st.findings()
+    let out: Vec<sec_model.FindingRecord> = []
+    let ks = recs.keys_view()
+    for i in 0u64..ks.len() {
+        let .Some(r) = recs.get_view(ks[i]) else { continue }
+        if r.status == "open" && !sec_rules.is_dismissed_in(r.finding.fingerprint, r.first_seen, hidden_idx) {
+            out.push(r.to_owned())
+        }
+    }
+    out
+}
+
+priv fn cmd_status_json(cfg: sec_config.Config, st: sec_state.State, targets: Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let cursors = st.cursors()
+    let raw_open = visible_open(st)
+    let open: Vec<sec_model.FindingRecord> = []
+    for r in raw_open {
+        if !r.muted { open.push(r.clone()) }
+    }
+    let counts = std.json.object()
+    for s in sec_model.all_severities() {
+        let n: i64 = 0
+        for r in open {
+            if r.finding.severity == s { n += 1 }
+        }
+        counts.push(sec_model.severity_str(s), sec_model.ji64(n))
+    }
+    let now_ms = sec_model.now_ms()
+    let day = st.timeline(now_ms - 86400 * 1000)
+    let attacks24h: i64 = 0
+    for e in day {
+        if e.severity != .Info { attacks24h += e.count }
+    }
+
+    let app_hostnames: Vec<str> = []
+    if cfg.cloudflare is .Some(cf) {
+        for ah in cf.app_hosts { app_hostnames.push(ah.hostname.clone()) }
+    }
+    let app_sum = sec_rules.summarize_app_hosts(app_hostnames, open)
+    let app_hosts_arr: Vec<std.json.Value> = []
+    for ah in app_sum.hosts {
+        let ao = std.json.object()
+        ao.push("name", sec_model.jstr(ah.name))
+        ao.push("hostname", sec_model.jstr(ah.hostname))
+        ao.push("open", sec_model.ji64(ah.open))
+        ao.push("worst", sec_model.jstr(sec_model.severity_str(ah.worst)))
+        app_hosts_arr.push(ao.finish())
+    }
+    let apps_obj = std.json.object()
+    apps_obj.push("open", sec_model.ji64(app_sum.open))
+    apps_obj.push("worst", sec_model.jstr(sec_model.severity_str(app_sum.worst)))
+    apps_obj.push("hosts", sec_model.jlist(move app_hosts_arr))
+
+    let t_arr: Vec<std.json.Value> = []
+    for t in targets {
+        let tst = cursors.targets.lookup(t) ?? sec_model.TargetStatus.empty()
+        let open_n: i64 = 0
+        let worst: sec_model.Severity = .Info
+        let changes: i64 = 0
+        let change_prefix = "${t}:change:"
+        for r in open {
+            if r.finding.target == t && r.finding.severity != .Info {
+                open_n += 1
+                worst = sec_model.max_severity(worst, r.finding.severity)
+            }
+            if r.finding.fingerprint.starts_with(change_prefix) {
+                changes += 1
+            }
+        }
+        let to = std.json.object()
+        to.push("name", sec_model.jstr(t))
+        to.push("lastSuccess", match tst.last_success { .Some(v) => sec_model.jstr(v), .None => std.json.Value.Null })
+        to.push("failures", sec_model.ji64(tst.consecutive_failures))
+        to.push("error", match tst.last_error { .Some(v) => sec_model.jstr(v), .None => std.json.Value.Null })
+        to.push("open", sec_model.ji64(open_n))
+        to.push("worst", sec_model.jstr(sec_model.severity_str(worst)))
+        to.push("changes", sec_model.ji64(changes))
+        t_arr.push(to.finish())
+    }
+
+    let non_info: Vec<sec_model.FindingRecord> = []
+    for r in open {
+        if r.finding.severity != .Info { non_info.push(r.clone()) }
+    }
+    non_info.sort_by { a, b =>
+        let ra = sec_model.severity_rank(a.finding.severity)
+        let rb = sec_model.severity_rank(b.finding.severity)
+        if rb < ra { .Less }
+        else if rb > ra { .Greater }
+        else { sec_model.str_cmp(b.last_seen, a.last_seen) }
+    }
+    let f_arr: Vec<std.json.Value> = []
+    let flim = if non_info.len() < 40u64 { non_info.len() } else { 40u64 }
+    for i in 0u64..flim {
+        let r = non_info[i]
+        let fo = std.json.object()
+        fo.push("target", sec_model.jstr(r.finding.target))
+        fo.push("severity", sec_model.jstr(sec_model.severity_str(r.finding.severity)))
+        fo.push("kind", sec_model.jstr(sec_model.kind_str(r.finding.kind)))
+        fo.push("title", sec_model.jstr(r.finding.title))
+        fo.push("firstSeen", sec_model.jstr(r.first_seen))
+        fo.push("lastSeen", sec_model.jstr(r.last_seen))
+        fo.push("count", match r.finding.count { .Some(c) => sec_model.ji64(c), .None => std.json.Value.Null })
+        fo.push("fingerprint", sec_model.jstr(r.finding.fingerprint))
+        f_arr.push(fo.finish())
+    }
+
+    let out = std.json.object()
+    out.push("ok", sec_model.jbool(true))
+    out.push("generatedAt", sec_model.jstr(sec_model.now_iso()))
+    if cfg.report_url is .Some(u) { out.push("reportUrl", sec_model.jstr(u)) }
+    out.push("counts", counts.finish())
+    out.push("attacks24h", sec_model.ji64(attacks24h))
+    out.push("network", match st.network() { .Some(n) => sec_model.network_snapshot_to_json(n), .None => std.json.Value.Null })
+    out.push("bitcoin", match st.bitcoin() { .Some(b) => sec_model.bitcoin_snapshot_to_json(b), .None => std.json.Value.Null })
+    out.push("audit", match st.audit() { .Some(a) => sec_model.audit_snapshot_to_json(a), .None => std.json.Value.Null })
+    out.push("apps", apps_obj.finish())
+    out.push("targets", sec_model.jlist(move t_arr))
+    out.push("findings", sec_model.jlist(move f_arr))
+    print_out(std.json.Value.encode(out.finish()))
+}
+
+priv fn cmd_baseline(st: sec_state.State, targets: Vec<str>, args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        print_err("usage: evosec baseline show|accept <target> [facet...]")
+        return 1u8
+    }
+    let sub = args[0u64]
+    let target = args[1u64]
+    let valid_t = for t in targets {
+        if t == target { break true }
+    } else {
+        false
+    }
+    if !valid_t {
+        print_err("evosec: unknown target \"${target}\"; one of ${std.text.join(targets, "}, ")}")
+        return 1u8
+    }
+    let .Some(latest) = st.latest(target) else {
+        print_err("evosec: no snapshot for ${target} yet; run `evosec run` first")
+        return 1u8
+    }
+    let current = st.baseline(target)
+    if sub == "show" {
+        let diffs = match current {
+            .Some(b) => sec_rules.diff_baseline(target, b, latest, sec_rules.all_facets()),
+            .None => [],
+        }
+        if diffs.is_empty() {
+            print_out("${target}: no changes since the accepted baseline")
+            return 0u8
+        }
+        diffs.sort_by { a, b =>
+            let ra = sec_model.severity_rank(a.severity)
+            let rb = sec_model.severity_rank(b.severity)
+            if rb < ra { .Less } else if rb > ra { .Greater } else { .Equal }
+        }
+        for d in diffs {
+            let parts = d.fingerprint.split(":")
+            let facet = if parts.len() >= 3u64 { parts[2u64] } else { "" }
+            print_out("${pad_right(sec_model.severity_str(d.severity), 8u64)} ${pad_right(facet, 18u64)} ${d.title}")
+            for e in d.evidence {
+                print_out("         ${e}")
+            }
+        }
+        return 0u8
+    }
+    if sub == "accept" {
+        let facets: Vec<str> = []
+        for i in 2u64..args.len() { facets.push(args[i].clone()) }
+        let unknown: Vec<str> = []
+        for f in facets {
+            let in_latest = latest.facets.contains(f)
+            let in_cur = match current { .Some(b) => b.facets.contains(f), .None => false }
+            if !in_latest && !in_cur { unknown.push(f.clone()) }
+        }
+        if !unknown.is_empty() {
+            let known: Vec<str> = []
+            let lks = latest.facets.keys_view()
+            for i in 0u64..lks.len() {
+                if !lks[i].starts_with("_") { known.push(lks[i].clone()) }
+            }
+            print_err("evosec: unknown facet(s): ${std.text.join(unknown, "}, ")}; known: ${std.text.join(known, "}, ")}")
+            return 1u8
+        }
+        let next_base = sec_rules.accept_baseline(current, latest, facets)
+        let _ = try { st.set_baseline(target, next_base)?; true } catch { std.sys.IoError { .. } => { print_err("evosec: failed writing baseline"); return 1u8 } }
+        let records = st.findings()
+        let now = sec_model.now_iso()
+        let prefix = "${target}:change:"
+        let rks: Vec<str> = []
+        let kv = records.keys_view()
+        for i in 0u64..kv.len() { rks.push(kv[i].clone()) }
+        for fp in rks {
+            let .Some(r) = records.get_view(fp) else { continue }
+            if r.status != "open" || !fp.starts_with(prefix) { continue }
+            let parts = fp.split(":")
+            let facet = if parts.len() >= 3u64 { parts[2u64] } else { "" }
+            let matched = facets.is_empty()
+            if !matched {
+                for f in facets { if f == facet { matched = true; break } }
+            }
+            if matched {
+                let upd = r.to_owned()
+                upd.status = "resolved"
+                upd.resolved_at = .Some(now.clone())
+                records.insert(fp.clone(), move upd)
+            }
+        }
+        let findings_ok = try { st.set_findings(records)?; true } catch { std.sys.IoError { .. } => false }
+        if !findings_ok {
+            print_err("evosec: baseline accepted, but failed writing findings")
+            return 1u8
+        }
+        let dismiss_ok = try { st.set_dismissals(sec_rules.merge_dismissals(records, st.dismissals(), []))?; true } catch { std.sys.IoError { .. } => false }
+        if !dismiss_ok {
+            print_err("evosec: baseline accepted, but failed writing dismissals")
+            return 1u8
+        }
+        let lbl = if facets.is_empty() { "all facets" } else { std.text.join(facets, ", ") }
+        print_out("accepted ${lbl} for ${target}")
+        return 0u8
+    }
+    print_err("usage: evosec baseline show|accept <target> [facet...]")
+    1u8
+}
+
+priv fn cmd_audit_ingest(cfg: sec_config.Config, st: sec_state.State, env: sec_config.EnvStore, args: Vec<str>) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let no_notify = has_flag(args, "--no-notify")
+    let def_model = match cfg.audit { .Some(a) => a.model.clone(), .None => "grok-4.7" }
+    let model_name = flag_value(args, "--model") ?? def_model
+    let duration_ms: Option<i64> = match flag_value(args, "--duration-ms") {
+        .Some(ds) => sec_rules.parse_i64_opt(ds),
+        .None => .None,
+    }
+    let err_flag = flag_value(args, "--error")
+    let now = sec_model.now_iso()
+    let acfg = sec_analytics.load_config(env)
+    let audited_subjects: Vec<str> = []
+    for h in cfg.hosts { audited_subjects.push(h.name.clone()) }
+    if cfg.cloudflare.is_some() { audited_subjects.push(sec_rules.CF_TARGET.clone()) }
+    if cfg.network.is_some() { audited_subjects.push(sec_rules.NETWORK_TARGET.clone()) }
+
+    let .Some(records) = st.try_load_findings() else {
+        print_err("evosec: findings.json is unreadable; refusing to run audit")
+        return 1u8
+    }
+    let initial_dismissals = st.dismissals()
+    let dismissals = try {
+        sec_analytics.pull_dismissals(st, acfg, records, initial_dismissals)?
+    } catch {
+        e => {
+            print_err("evosec: dismissals not pulled (${e.message})")
+            initial_dismissals
+        },
+    }
+
+    let cursors = st.cursors()
+    let ast = cursors.targets.remove(sec_rules.AUDIT_TARGET) ?? sec_model.TargetStatus.empty()
+    ast.last_attempt = .Some(now.clone())
+
+    if err_flag is .Some(msg) {
+        return fail_audit(st, acfg, mut cursors, move ast, now, model_name, audited_subjects, duration_ms, msg)
+    }
+    let raw = match read_stdin_limit(256_000u64) {
+        .Ok(s) => s,
+        .Err(e) => return fail_audit(st, acfg, mut cursors, move ast, now, model_name, audited_subjects, duration_ms, e),
+    }
+    let max_f = match cfg.audit { .Some(a) => a.max_findings, .None => 8u64 }
+    let parsed_res: Result<sec_rules.ParsedAudit, sec_rules.AuditError> = try {
+        .Ok(sec_rules.parse_audit_output(raw, audited_subjects, max_f)?)
+    } catch {
+        e => .Err(e),
+    }
+    let parsed = match parsed_res {
+        .Ok(p) => p,
+        .Err(e) => return fail_audit(st, acfg, mut cursors, move ast, now, model_name, audited_subjects, duration_ms, e.message),
+    }
+
+    let obs = sec_rules.audit_to_observation(parsed, now)
+    let before_at = Map.new<str, Option<str>>()
+    let before_sev = Map.new<str, Option<sec_model.Severity>>()
+    let rks = records.keys_view()
+    for i in 0u64..rks.len() {
+        let fp = rks[i]
+        if records.get_view(fp) is .Some(r) {
+            if r.status == "open" {
+                before_at.insert(fp.clone(), r.notified_at.clone())
+                before_sev.insert(fp.clone(), r.notified_severity)
+            }
+        }
+    }
+    let rec_res = sec_engine.reconcile(mut records, [obs.clone()], cfg, now, dismissals, .None)
+    let notify_imm = match cfg.audit { .Some(a) => a.notify_immediate, .None => false }
+    if notify_imm && !no_notify && (!rec_res.alerts.is_empty() || !rec_res.resolved.is_empty()) {
+        let delivered = match sec_notify.format_alerts(rec_res.alerts, rec_res.resolved, cfg.report_url) {
+            .None => true,
+            .Some(msg) => try { sec_notify.send_telegram(env, msg)? } catch { e => { print_err(e.message); false } },
+        }
+        if !delivered {
+            sec_engine.rollback_delivery(mut records, rec_res, before_at, before_sev)
+        }
+    }
+
+    ast.consecutive_failures = 0
+    ast.last_error = .None
+    ast.last_success = .Some(now.clone())
+    cursors.targets.insert(sec_rules.AUDIT_TARGET.clone(), ast.clone())
+    let findings_ok = try { st.set_findings(records)?; true } catch { std.sys.IoError { .. } => false }
+    if !findings_ok {
+        return fail_audit(st, acfg, mut cursors, ast.clone(), now, model_name, audited_subjects, duration_ms, "failed writing findings")
+    }
+    let cursors_ok = try { st.set_cursors(cursors)?; true } catch { std.sys.IoError { .. } => false }
+    if !cursors_ok {
+        return fail_audit(st, acfg, mut cursors, ast.clone(), now, model_name, audited_subjects, duration_ms, "failed writing cursors")
+    }
+    let merged_dismissals = sec_rules.merge_dismissals(records, dismissals, [])
+    if !dismissals_same(dismissals, merged_dismissals) {
+        let dismiss_ok = try { st.set_dismissals(merged_dismissals)?; true } catch { std.sys.IoError { .. } => false }
+        if !dismiss_ok {
+            return fail_audit(st, acfg, mut cursors, ast.clone(), now, model_name, audited_subjects, duration_ms, "failed writing dismissals")
+        }
+    }
+
+    let snap = sec_rules.build_audit_snapshot(now, model_name, true, parsed.summary, parsed.findings.len().to_i64(), audited_subjects, duration_ms, .None)
+    let audit_ok = try { st.set_audit(snap)?; true } catch { std.sys.IoError { .. } => false }
+    if !audit_ok {
+        return fail_audit(st, acfg, mut cursors, ast.clone(), now, model_name, audited_subjects, duration_ms, "failed writing audit snapshot")
+    }
+    scope {
+        let t1 = fork {
+            let _ = try { sec_analytics.publish_run(st, acfg, records, merged_dismissals, [obs.clone()], now)?; true } catch { e => { print_err("evosec: audit findings not published (${e.message})"); false } }
+        }
+        let t2 = fork {
+            let _ = try { sec_analytics.publish_audit(acfg, snap)?; true } catch { e => { print_err("evosec: audit snapshot not published (${e.message})"); false } }
+        }
+        std.tasks.Task.join_ok(move t1)
+        std.tasks.Task.join_ok(move t2)
+    }
+    print_out("audit (${model_name}): ok, ${parsed.findings.len()} finding(s) — ${parsed.summary}")
+    0u8
+}
+
+priv fn fail_audit(
+    st: sec_state.State,
+    acfg: sec_analytics.Config,
+    mut cursors: sec_model.Cursors,
+    move ast: sec_model.TargetStatus,
+    now: str,
+    model_name: str,
+    audited_subjects: Vec<str>,
+    duration_ms: Option<i64>,
+    message: str,
+) -> u8 needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    ast.consecutive_failures += 1
+    ast.last_error = .Some(message.clone())
+    cursors.targets.insert(sec_rules.AUDIT_TARGET.clone(), move ast)
+    let _ = try { st.set_cursors(cursors)?; true } catch { std.sys.IoError { .. } => false }
+    let prev = st.audit()
+    let prev_sum = match prev {
+        .Some(p) if !p.summary.is_empty() => p.summary.clone(),
+        _ => "Audit failed before producing a summary.",
+    }
+    let prev_cnt = match prev { .Some(p) => p.finding_count, .None => 0 }
+    let snap = sec_rules.build_audit_snapshot(now, model_name, false, prev_sum, prev_cnt, audited_subjects, duration_ms, .Some(message.clone()))
+    let _ = try { st.set_audit(snap)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { sec_analytics.publish_audit(acfg, snap)?; true } catch { e => { print_err("evosec: audit snapshot not published (${e.message})"); false } }
+    print_err("evosec: audit-ingest: ${message}")
+    1u8
+}
+
+priv fn usage_text(targets: Vec<str>, state_dir: str) -> str {
+    let lines_out: Vec<str> = [
+        "evosec: homelab security monitor",
+        "",
+        "  evosec run [--no-notify]           collect from every target, evaluate, alert, publish analytics",
+        "  evosec publish                     publish current findings without collecting",
+        "  evosec digest                      send the daily Telegram digest",
+        "  evosec status [--all|--json]       print open findings (low and above; --all includes info)",
+        "  evosec baseline show <target>      list changes since the accepted baseline",
+        "  evosec baseline accept <target> [facet...]",
+        "                                     accept the latest snapshot as the new baseline",
+        "  evosec hide                        hide occurrences from JSON on stdin ({items:[{fingerprint,firstSeen}]})",
+        "  evosec audit-prompt                print the read-only AI security audit prompt + snapshot bundle",
+        "  evosec audit-ingest [--model M] [--duration-ms N] [--error MSG] [--no-notify]",
+        "                                     parse AI audit JSON from stdin, reconcile, and publish",
+        "  evosec telegram-chats              list chats that have messaged the bot",
+        "  evosec test-notify                 send a test Telegram message",
+        "",
+        "Targets: ${std.text.join(targets, "}, ")}",
+        "State: ${state_dir}",
+    ]
+    std.text.join(lines_out, "\n")
+}
+
+priv fn dispatch(args: Vec<str>) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let env = sec_config.load_env()
+    let cfg_res: Result<sec_config.Config, sec_config.Error> = try {
+        .Ok(sec_config.load_config(env)?)
+    } catch {
+        e => .Err(e),
+    }
+    let cfg = match cfg_res {
+        .Ok(c) => c,
+        .Err(e) => {
+            print_err("evosec: ${e.message}")
+            return 1u8
+        },
+    }
+    let st_res: Result<sec_state.State, std.sys.IoError> = try {
+        .Ok(sec_state.State.open(cfg.state_dir)?)
+    } catch {
+        e => .Err(e),
+    }
+    let st = match st_res {
+        .Ok(s) => s,
+        .Err(e) => {
+            print_err("evosec: cannot open state dir ${cfg.state_dir}: ${e.kind.message()}")
+            return 1u8
+        },
+    }
+    let targets = sec_config.all_target_names(cfg)
+    if args.is_empty() {
+        print_out(usage_text(targets, cfg.state_dir))
+        return 0u8
+    }
+    let cmd = args[0u64]
+    let rest: Vec<str> = []
+    for i in 1u64..args.len() { rest.push(args[i].clone()) }
+
+    if cmd == "run" {
+        let no_notify = has_flag(rest, "--no-notify")
+        let acfg = sec_analytics.load_config(env)
+        if acfg.ingest_secret.is_empty() {
+            print_err("evosec: analytics skipped, ANALYTICS_INGEST_SECRET is unset")
+        }
+        let .Some(initial_records) = st.try_load_findings() else {
+            print_err("evosec: findings.json is unreadable; refusing to overwrite stored findings")
+            return 1u8
+        }
+        let initial_dismissals = st.dismissals()
+        let dismissals = try {
+            sec_analytics.pull_dismissals(st, acfg, initial_records, initial_dismissals)?
+        } catch {
+            e => {
+                print_err("evosec: dismissals not pulled (${e.message})")
+                initial_dismissals
+            },
+        }
+        let result = sec_engine.run_once(cfg, st, env, no_notify, move initial_records, dismissals)
+        let merged_dismissals = sec_rules.merge_dismissals(result.records, dismissals, [])
+        if !dismissals_same(dismissals, merged_dismissals) {
+            let _ = try { st.set_dismissals(merged_dismissals)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        for o in result.observations {
+            let n: i64 = 0
+            for f in o.findings { if f.severity != .Info { n += 1 } }
+            if o.ok {
+                print_out("${o.target}: ok, ${n} finding(s)")
+            } else {
+                print_out("${o.target}: not collected (${o.error ?? "}unknown"})")
+            }
+        }
+        if !result.alerts.is_empty() || !result.resolved.is_empty() {
+            let tag = if result.delivered { "sent" } else { "not sent, kept pending:" }
+            print_out("${tag} ${result.alerts.len()} alert(s), ${result.resolved.len()} resolved")
+        }
+        let now = sec_model.now_iso()
+        scope {
+            let t_dm = fork {
+                sec_analytics.ping_deadman(acfg)
+            }
+            let t_run = fork {
+                let _ = try { sec_analytics.publish_run(st, acfg, result.records, merged_dismissals, result.observations, now)?; true } catch { e => { print_err("evosec: analytics not published (${e.message})"); false } }
+            }
+            let t_net = fork {
+                if result.network is .Some(ns) {
+                    let _ = try { sec_analytics.publish_network(acfg, ns)?; true } catch { e => { print_err("evosec: network snapshot not published (${e.message})"); false } }
+                }
+            }
+            let t_btc = fork {
+                if result.bitcoin is .Some(bs) {
+                    let _ = try { sec_analytics.publish_bitcoin(acfg, bs)?; true } catch { e => { print_err("evosec: bitcoin snapshot not published (${e.message})"); false } }
+                }
+            }
+            std.tasks.Task.join_ok(move t_dm)
+            std.tasks.Task.join_ok(move t_run)
+            std.tasks.Task.join_ok(move t_net)
+            std.tasks.Task.join_ok(move t_btc)
+        }
+        if !result.findings_written {
+            print_err("evosec: findings were not persisted")
+            return 1u8
+        }
+        return 0u8
+    }
+    if cmd == "publish" {
+        let acfg = sec_analytics.load_config(env)
+        if acfg.ingest_secret.is_empty() {
+            print_err("evosec: analytics publish skipped, ANALYTICS_INGEST_SECRET is unset")
+            return 1u8
+        }
+        let recs = st.findings()
+        let dis = st.dismissals()
+        let btc_opt = st.bitcoin()
+        let now = sec_model.now_iso()
+        let ok1 = false
+        let ok2 = true
+        scope {
+            let t1 = fork {
+                try { sec_analytics.publish_run(st, acfg, recs, dis, [], now)?; true } catch { e => { print_err("evosec: ${e.message}"); false } }
+            }
+            let t2 = fork {
+                if btc_opt is .Some(bs) {
+                    try { sec_analytics.publish_bitcoin(acfg, bs)?; true } catch { e => { print_err("evosec: ${e.message}"); false } }
+                } else {
+                    true
+                }
+            }
+            ok1 = std.tasks.Task.join_ok(move t1)
+            ok2 = std.tasks.Task.join_ok(move t2)
+        }
+        if !ok1 || !ok2 { return 1u8 }
+        print_out("published")
+        return 0u8
+    }
+    if cmd == "digest" {
+        let cursors = st.cursors()
+        let now_ms = sec_model.now_ms()
+        let day = st.timeline(now_ms - 86400 * 1000)
+        let attacks_24h: i64 = 0
+        for e in day {
+            if e.severity != .Info { attacks_24h += e.count }
+        }
+        let net_snap = st.network()
+        let audit_snap = st.audit()
+        let tovs: Vec<sec_notify.TargetOverview> = []
+        for t in targets {
+            let tst = cursors.targets.lookup(t) ?? sec_model.TargetStatus.empty()
+            let note: Option<str> = if t == sec_rules.NETWORK_TARGET {
+                match net_snap {
+                    .Some(ns) => .Some("${ns.summary.online}/${ns.summary.total} online · ${ns.summary.radio_count} radios"),
+                    .None => .None,
+                }
+            } else if t == sec_rules.AUDIT_TARGET {
+                match audit_snap {
+                    .Some(asnap) if !asnap.ok => .Some("last audit failed"),
+                    _ => .None,
+                }
+            } else {
+                .None
+            }
+            tovs.push(sec_notify.TargetOverview {
+                name: t.clone(),
+                failures: tst.consecutive_failures,
+                note,
+            })
+        }
+        let dctx = sec_notify.DigestContext { targets: move tovs, attacks_24h }
+        let msg = sec_notify.format_digest_overview(st.findings(), cfg.report_url, st.dismissals(), .Some(move dctx))
+        let ok = try { sec_notify.send_telegram(env, msg)?; true } catch { e => { print_err("evosec: ${e.message}"); false } }
+        if !ok { return 1u8 }
+        let c = st.cursors()
+        c.last_digest = .Some(sec_model.now_iso())
+        let _ = try { st.set_cursors(c)?; true } catch { std.sys.IoError { .. } => false }
+        return 0u8
+    }
+    if cmd == "status" {
+        if has_flag(rest, "--json") {
+            cmd_status_json(cfg, st, targets)
+            return 0u8
+        }
+        let min_sev: sec_model.Severity = if has_flag(rest, "--all") { .Info } else { .Low }
+        let open: Vec<sec_model.FindingRecord> = []
+        for r in visible_open(st) {
+            if sec_model.severity_rank(r.finding.severity) >= sec_model.severity_rank(min_sev) {
+                open.push(r.clone())
+            }
+        }
+        open.sort_by { a, b =>
+            match sec_model.str_cmp(a.finding.target, b.finding.target) {
+                .Equal => {
+                    let ra = sec_model.severity_rank(a.finding.severity)
+                    let rb = sec_model.severity_rank(b.finding.severity)
+                    if rb < ra { .Less } else if rb > ra { .Greater } else { .Equal }
+                },
+                other => other,
+            }
+        }
+        for r in open {
+            let mtag = if r.muted { "(muted) " } else { "" }
+            print_out("${pad_right(r.finding.target, 11u64)} ${pad_right(sec_model.severity_str(r.finding.severity), 8u64)} ${mtag}${r.finding.title}")
+        }
+        let sevs: Vec<sec_model.Severity> = [.Critical, .High, .Medium, .Low, .Info]
+        let parts: Vec<str> = []
+        for s in sevs {
+            let n: i64 = 0
+            for r in open { if r.finding.severity == s { n += 1 } }
+            parts.push("${n} ${sec_model.severity_str(s)}")
+        }
+        print_out("\n${open.len()} open: ${std.text.join(parts, "}, ")}")
+        return 0u8
+    }
+    if cmd == "baseline" {
+        return cmd_baseline(st, targets, rest)
+    }
+    if cmd == "hide" {
+        let raw = match read_stdin_limit(32_000u64) {
+            .Ok(s) => s,
+            .Err(e) => { print_err("evosec hide: ${e}"); return 1u8 },
+        }
+        let .Some(items) = sec_rules.parse_hide_items(raw) else {
+            print_err("evosec hide: expected JSON {items:[{fingerprint,firstSeen}]}")
+            return 1u8
+        }
+        if items.is_empty() {
+            print_err("evosec hide: expected JSON {items:[{fingerprint,firstSeen}]}")
+            return 1u8
+        }
+        let next = sec_rules.merge_dismissals(st.findings(), st.dismissals(), items)
+        let next_idx = sec_rules.dismissal_set(next)
+        for item in items {
+            if !sec_rules.is_dismissed_in(item.fingerprint, item.first_seen, next_idx) {
+                print_err("evosec: that occurrence is not open")
+                return 1u8
+            }
+        }
+        let _ = try { st.set_dismissals(next)?; true } catch { std.sys.IoError { .. } => { print_err("evosec: failed writing dismissals"); return 1u8 } }
+        let acfg = sec_analytics.load_config(env)
+        let _ = try { sec_analytics.publish_dismissals(st, acfg, items, sec_model.now_iso())?; true } catch { e => { print_err("evosec: hide not published (${e.message})"); false } }
+        return 0u8
+    }
+    if cmd == "audit-prompt" {
+        let (bundle, tgts) = sec_rules.build_audit_bundle_json(cfg, st, sec_model.now_iso())
+        let max_f = match cfg.audit { .Some(a) => a.max_findings, .None => 8u64 }
+        print_raw(sec_rules.build_audit_prompt(bundle, tgts, max_f))
+        return 0u8
+    }
+    if cmd == "audit-ingest" {
+        return cmd_audit_ingest(cfg, st, env, rest)
+    }
+    if cmd == "telegram-chats" {
+        let res: Result<Vec<str>, sec_notify.Error> = try {
+            .Ok(sec_notify.telegram_chats(env)?)
+        } catch {
+            e => .Err(e),
+        }
+        match res {
+            .Err(e) => { print_err("evosec: ${e.message}"); return 1u8 },
+            .Ok(chats) => {
+                if chats.is_empty() {
+                    print_out("No messages yet. Send the bot any message, then run this again.")
+                } else {
+                    print_out(std.text.join(chats, "\n"))
+                }
+                return 0u8
+            },
+        }
+    }
+    if cmd == "test-notify" {
+        let res: Result<bool, sec_notify.Error> = try {
+            .Ok(sec_notify.send_telegram(env, "<b>evosec</b> test message: notifications work.")?)
+        } catch {
+            e => .Err(e),
+        }
+        match res {
+            .Err(e) => { print_err("evosec: ${e.message}"); return 1u8 },
+            .Ok(true) => { print_out("sent"); return 0u8 },
+            .Ok(false) => return 0u8,
+        }
+    }
+    print_out(usage_text(targets, cfg.state_dir))
+    if cmd == "help" || cmd == "--help" || cmd == "-h" { 0u8 } else { 2u8 }
+}
+
+pub fn run_args(args: Vec<str>) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio,
+    std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Random,
+    std.tasks.Tasks, http.Client,
+} {
+    std.sys.Process.ignore_sigpipe()
+    dispatch(args)
+}

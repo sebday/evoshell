@@ -1,0 +1,141 @@
+namespace feeds
+
+// Single source of truth for weather location, WMO conditions/glyphs, Open-Meteo parsing,
+// and RainViewer radar grid decoding shared across bar, evopanel, and evodash.
+
+pub const DEFAULT_LAT: f64 = 52.92277
+pub const DEFAULT_LON: f64 = -1.47663
+pub const DEFAULT_LOCATION: str = "Derby"
+
+pub struct WeatherLocation {
+    pub name: str = DEFAULT_LOCATION,
+    pub lat: f64 = DEFAULT_LAT,
+    pub lon: f64 = DEFAULT_LON,
+    pub has_coords: bool = true,
+}
+
+pub struct RadarGrid {
+    pub ok: bool = false,
+    pub time: i64 = 0,
+    pub grid: i64 = 64,
+    pub zoom: i64 = 7,
+    pub lat: f64 = DEFAULT_LAT,
+    pub lon: f64 = DEFAULT_LON,
+    pub cells: Vec<u32> = [],
+}
+
+pub fn open_meteo_forecast_url(lat: f64, lon: f64) -> str {
+    "https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&hourly=temperature_2m,precipitation_probability,uv_index&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,uv_index_max,sunrise,sunset&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code,is_day&forecast_days=7&timezone=auto"
+}
+
+pub fn weather_condition(wmo: i64) -> str {
+    if wmo == 0 { return "Clear" }
+    if wmo == 1 { return "Mainly clear" }
+    if wmo == 2 { return "Partly cloudy" }
+    if wmo == 3 { return "Overcast" }
+    if wmo == 45 || wmo == 48 { return "Fog" }
+    if wmo >= 51 && wmo <= 55 { return "Drizzle" }
+    if wmo == 56 || wmo == 57 { return "Freezing drizzle" }
+    if wmo == 61 { return "Light rain" }
+    if wmo == 63 { return "Rain" }
+    if wmo == 65 { return "Heavy rain" }
+    if wmo == 66 || wmo == 67 { return "Freezing rain" }
+    if wmo >= 71 && wmo <= 77 { return "Snow" }
+    if wmo >= 80 && wmo <= 82 { return "Showers" }
+    if wmo == 85 || wmo == 86 { return "Snow showers" }
+    if wmo == 95 || wmo == 96 || wmo == 99 { return "Thunderstorm" }
+    "Cloudy"
+}
+
+pub fn weather_glyph(wmo: i64, is_day: bool) -> str {
+    if wmo == 0 { return if is_day { "" } else { "" } }
+    if wmo == 1 || wmo == 2 { return if is_day { "" } else { "" } }
+    if wmo == 3 { return "" }
+    if wmo == 45 || wmo == 48 { return if is_day { "" } else { "" } }
+    if (wmo >= 51 && wmo <= 67) || (wmo >= 80 && wmo <= 82) { return "" }
+    if (wmo >= 71 && wmo <= 77) || wmo == 85 || wmo == 86 { return "" }
+    if wmo == 95 || wmo == 96 || wmo == 99 { return "" }
+    ""
+}
+
+priv fn clean_label(raw: str, max_bytes: u64) -> str {
+    let s = raw.trim()
+    let buf = std.bytes.Bytes.with_capacity(if s.len() < max_bytes { s.len() } else { max_bytes })
+    let i: u64 = 0u64
+    while i < s.len() && buf.len() < max_bytes {
+        let b = s.byte(i)
+        if b >= 32u8 && b != 127u8 { buf.push_byte(b) }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move buf).trim()
+}
+
+pub fn parse_weather_location(raw: str) -> WeatherLocation {
+    let fallback = WeatherLocation {}
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return fallback }
+    let d = try { std.json.Doc.parse(trimmed)? } catch { std.json.Bad { .. } => return fallback }
+    let root = d.root()
+    if !root.is_object() { return fallback }
+    let name_raw = match root.get("name") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let name = clean_label(name_raw, 32u64)
+    let lat_opt: Option<f64> = match root.get("latitude") {
+        .Some(v) => v.as_f64(),
+        .None => match root.get("lat") { .Some(v) => v.as_f64(), .None => .None },
+    }
+    let lon_opt: Option<f64> = match root.get("longitude") {
+        .Some(v) => v.as_f64(),
+        .None => match root.get("lon") { .Some(v) => v.as_f64(), .None => .None },
+    }
+    match (lat_opt, lon_opt) {
+        (.Some(lat), .Some(lon)) => WeatherLocation {
+            name: if name.len() > 0u64 { name } else { "Local" },
+            lat,
+            lon,
+            has_coords: true,
+        },
+        _ => WeatherLocation {
+            name: if name.len() > 0u64 { name } else { fallback.name },
+            lat: fallback.lat,
+            lon: fallback.lon,
+            has_coords: true,
+        },
+    }
+}
+
+pub fn parse_radar_json(raw: str, fallback_lat: f64, fallback_lon: f64) -> RadarGrid {
+    let empty = RadarGrid { lat: fallback_lat, lon: fallback_lon }
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return empty }
+    let d = try { std.json.Doc.parse(trimmed)? } catch { std.json.Bad { .. } => return empty }
+    let doc = d.root()
+    let ok = match doc.get("ok") { .Some(v) => v.as_bool() ?? false, .None => false }
+    if !ok { return empty }
+    let grid = match doc.get("grid") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+    if grid < 16 || grid > 64 { return empty }
+    let zoom = match doc.get("zoom") { .Some(v) => v.as_i64() ?? 7, .None => 7 }
+    let z = if zoom >= 3 && zoom <= 8 { zoom } else { 7 }
+    let lat = match doc.get("lat") { .Some(v) => v.as_f64() ?? fallback_lat, .None => fallback_lat }
+    let lon = match doc.get("lon") { .Some(v) => v.as_f64() ?? fallback_lon, .None => fallback_lon }
+    let time = match doc.get("time") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+    let expected = (grid * grid).to_u64()
+    let out: Vec<u32> = Vec.with_capacity<u32>(expected)
+    let .Some(arr) = doc.get("cells") else { return empty }
+    if !arr.is_array() || arr.len() != expected { return empty }
+    let it = arr.elems()
+    while it.next(arr) is .Some(c) {
+        let packed: u32 = 0u32
+        if c.is_array() && c.len() >= 4u64 {
+            let cit = c.elems()
+            let r = match cit.next(c) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+            let g = match cit.next(c) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+            let b = match cit.next(c) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+            let a = match cit.next(c) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+            if a > 0 && r >= 0 && r <= 255 && g >= 0 && g <= 255 && b >= 0 && b <= 255 && a <= 255 {
+                packed = (r.to_u32() << 24u32) | (g.to_u32() << 16u32) | (b.to_u32() << 8u32) | a.to_u32()
+            }
+        }
+        out.push(packed)
+    }
+    RadarGrid { ok: true, time, grid, zoom: z, lat, lon, cells: out }
+}

@@ -1,0 +1,402 @@
+namespace evosnap
+
+priv const HYPRCTL_LIMIT: u64 = 4 * 1024 * 1024
+pub const TEMP_SNAP_DIR: str = "/tmp/evosnap"
+
+pub shareable extern service WlHost {
+    fn capture_begin(name: [u8], mut out_meta: [u32]) -> u64 = "evosnap_wl_capture_begin"
+    fn capture_read_rgba(handle: u64, mut dst: [u8]) -> u64 = "evosnap_wl_capture_read_rgba"
+    fn capture_free(handle: u64) = "evosnap_wl_capture_free"
+    fn convert_rgba(src: [u8], w: u32, h: u32, stride: u32, fmt: u32, transform: u32, mut dst: [u8]) -> u64 = "evosnap_wl_convert_rgba"
+}
+
+pub shareable extern service PngHost {
+    fn encode_begin(rgba: [u8], w: u32, h: u32, mut out_len: [u64]) -> u64 = "evosnap_png_encode_begin"
+    fn encode_read(handle: u64, mut dst: [u8]) -> u64 = "evosnap_png_encode_read"
+    fn encode_free(handle: u64) = "evosnap_png_encode_free"
+}
+
+priv fn exit_ok(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+priv fn run_capture(program: str, args: Vec<str>, limit: u64, timeout_ns: u64) -> Vec<u8>
+    needs { std.sys.Process }
+    fails { evosnap_core.SnapError }
+{
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    cmd.timeout_ns = timeout_ns
+    let out = std.sys.run_bytes(cmd, limit) catch {
+        std.sys.IoError { kind, .. } => fail evosnap_core.SnapError { message: "${program}: ${kind.message()}" },
+    }
+    if out.timed_out {
+        fail evosnap_core.SnapError { message: "${program} timed out" }
+    }
+    if !exit_ok(out.status) {
+        let err_s = std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move out.stderr)).trim()
+        let msg = if err_s.is_empty() { "${program} exited with non-zero status" } else { "${program}: ${err_s}" }
+        fail evosnap_core.SnapError { message: msg }
+    }
+    if out.truncated {
+        fail evosnap_core.SnapError { message: "${program} output exceeded capture limit" }
+    }
+    out.stdout
+}
+
+pub fn query_monitors() -> Vec<evosnap_core.Monitor>
+    needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
+    fails { evosnap_core.SnapError }
+{
+    if hypr_socket_roundtrip("j/monitors", HYPRCTL_LIMIT, 2_000_000_000u64) is .Some(text) {
+        return evosnap_core.parse_monitors(text)?
+    }
+    let bytes = run_capture("hyprctl", ["monitors", "-j"], HYPRCTL_LIMIT, 2_000_000_000u64)?
+    let text = std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move bytes))
+    evosnap_core.parse_monitors(text)?
+}
+
+pub fn query_windows(mon: evosnap_core.Monitor) -> Vec<evosnap_core.WindowRect>
+    needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
+    fails { evosnap_core.SnapError }
+{
+    if hypr_socket_roundtrip("j/clients", HYPRCTL_LIMIT, 2_000_000_000u64) is .Some(text) {
+        return evosnap_core.parse_windows_for_monitor(text, mon)
+    }
+    let bytes = run_capture("hyprctl", ["clients", "-j"], HYPRCTL_LIMIT, 2_000_000_000u64)?
+    let text = std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move bytes))
+    evosnap_core.parse_windows_for_monitor(text, mon)
+}
+
+pub fn capture_monitor_native(mon_name: str) -> (image.Image, u32)
+    needs { WlHost }
+    fails { evosnap_core.SnapError }
+{
+    if mon_name.len() == 0u64 || mon_name.len() >= 128u64 {
+        fail evosnap_core.SnapError { message: "invalid monitor name" }
+    }
+    let name_bytes: [u8] = mon_name
+    let meta: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let handle = WlHost.capture_begin(name_bytes, mut meta)
+    if handle == 0u64 {
+        fail evosnap_core.SnapError { message: "Wayland ext-image-copy-capture failed for ${mon_name}" }
+    }
+    let freed = false
+    defer {
+        if !freed {
+            WlHost.capture_free(handle)
+        }
+    }
+
+    let out_w = meta[0]
+    let out_h = meta[1]
+    let fmt_code = meta[3]
+    let output_index = meta[5]
+    if evosnap_core.ShmFormat.from_code(fmt_code).is_none() {
+        fail evosnap_core.SnapError { message: "unsupported Wayland shm format code ${fmt_code}" }
+    }
+    let out_bytes = out_w.to_u64() * out_h.to_u64() * 4u64
+    if out_w == 0u32 || out_h == 0u32 || out_bytes == 0u64 || out_bytes > 256u64 * 1024u64 * 1024u64 {
+        fail evosnap_core.SnapError { message: "invalid Wayland capture size ${out_w}x${out_h}" }
+    }
+    let pixels: Vec<u8> = Vec.filled(out_bytes, 0u8)
+    let got = WlHost.capture_read_rgba(handle, mut pixels)
+    WlHost.capture_free(handle)
+    freed = true
+    if got < out_bytes {
+        fail evosnap_core.SnapError { message: "short Wayland capture read (${got}/${out_bytes})" }
+    }
+    (image.Image { w: out_w, h: out_h, pixels }, output_index)
+}
+
+/// Streaming zlib PNG encoder (Sub filter + Z_BEST_SPEED) with pure-Blood fallback.
+pub fn encode_png_zlib(img: image.Image) -> Vec<u8>
+    needs { PngHost }
+    fails { evosnap_core.SnapError }
+{
+    let len_slot: Vec<u64> = [0u64]
+    let handle = PngHost.encode_begin(img.pixels.view_of(), img.w, img.h, mut len_slot)
+    if handle != 0u64 {
+        let out_len = len_slot[0]
+        if out_len > 0u64 {
+            let png: Vec<u8> = Vec.filled(out_len, 0u8)
+            let got = PngHost.encode_read(handle, mut png)
+            PngHost.encode_free(handle)
+            if got == out_len {
+                return png
+            }
+        } else {
+            PngHost.encode_free(handle)
+        }
+    }
+    evosnap_core.encode_png(img)?
+}
+
+priv fn read_optional_text(path: str) -> str needs { std.sys.Fs } {
+    (try std.sys.Fs.read_text(path)).ok() ?? ""
+}
+
+priv fn evoshell_state_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("EVOSHELL_STATE") {
+        .Some(p) => p,
+        .None => match std.sys.Env.var_non_empty("XDG_STATE_HOME") {
+            .Some(x) => "${x}/evoshell",
+            .None => match std.sys.Env.var_non_empty("HOME") {
+                .Some(h) => "${h}/.local/state/evoshell",
+                .None => "",
+            },
+        },
+    }
+}
+
+pub fn load_evoshell_palette() -> evosnap_core.SnapPalette
+    needs { std.sys.Env, std.sys.Fs }
+{
+    let state_dir = evoshell_state_dir()
+    if !state_dir.is_empty() {
+        let raw = read_optional_text("${state_dir}/theme.json")
+        if !raw.is_empty() {
+            return evosnap_core.parse_theme_json(raw)
+        }
+    }
+    let cfg_dir = std.sys.Env.var_non_empty("EVOSHELL_CONFIG") ?? match std.sys.Env.var_non_empty("HOME") {
+        .Some(h) => "${h}/.config/evoshell",
+        .None => return evosnap_core.SnapPalette.default_dark(),
+    }
+    evosnap_core.parse_theme_json(read_optional_text("${cfg_dir}/theme.json"))
+}
+
+pub fn temp_snap_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") {
+        .Some(rt) => "${rt}/evosnap",
+        .None => TEMP_SNAP_DIR,
+    }
+}
+
+pub fn default_output_path() -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { evosnap_core.SnapError }
+{
+    let dir = temp_snap_dir()
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { kind, .. } => fail evosnap_core.SnapError { message: "cannot create ${dir}: ${kind.message()}" },
+    }
+    let ms = std.sys.Clock.wall().ns / 1_000_000
+    "${dir}/evosnap-${ms}.png"
+}
+
+pub fn keep_screenshot_to_dir(src: str, tmp_dir: str, dest_dir: str) -> str
+    needs { std.sys.Fs }
+    fails { evosnap_core.SnapError }
+{
+    let leaf = evosnap_core.validate_temp_snap_name(src, tmp_dir)?
+    std.sys.Fs.make_dir_all(dest_dir) catch {
+        std.sys.IoError { kind, .. } => fail evosnap_core.SnapError { message: "cannot create ${dest_dir}: ${kind.message()}" },
+    }
+    let dest = "${dest_dir}/${leaf}"
+    let renamed = match try std.sys.Fs.rename(src, dest) {
+        .Ok(()) => true,
+        .Err(std.sys.IoError { .. }) => false,
+    }
+    if !renamed {
+        let data = std.sys.Fs.read(src) catch {
+            std.sys.IoError { kind, .. } => fail evosnap_core.SnapError { message: "read ${src}: ${kind.message()}" },
+        }
+        let stage = "${dest_dir}/.${leaf}.tmp"
+        std.sys.Fs.write(stage, data) catch {
+            std.sys.IoError { kind, .. } => fail evosnap_core.SnapError { message: "write ${stage}: ${kind.message()}" },
+        }
+        std.sys.Fs.rename(stage, dest) catch {
+            std.sys.IoError { kind, .. } => {
+                let _ = try { std.sys.Fs.remove(stage)?; true } catch { std.sys.IoError { .. } => false }
+                fail evosnap_core.SnapError { message: "rename ${dest}: ${kind.message()}" }
+            },
+        }
+        let _ = try { std.sys.Fs.remove(src)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    dest
+}
+
+pub fn keep_temp_screenshot(src: str) -> str
+    needs { std.sys.Env, std.sys.Fs }
+    fails { evosnap_core.SnapError }
+{
+    let home = std.sys.Env.var_non_empty("HOME") ?? "."
+    let dest_dir = "${home}/Pictures/Screenshots"
+    let rt_dir = temp_snap_dir()
+    if src.starts_with("${rt_dir}/") {
+        return keep_screenshot_to_dir(src, rt_dir, dest_dir)?
+    }
+    keep_screenshot_to_dir(src, TEMP_SNAP_DIR, dest_dir)?
+}
+
+pub fn spawn_photocraft(path: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/setsid")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, "/usr/bin/photocraft")
+    std.sys.arg(mut cmd, path)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child_opt: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match move child_opt {
+        .None => {},
+        .Some(child) => {
+            let _ = try {
+                let _ = std.sys.IoChild.close_exit(move child)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+    }
+}
+
+pub fn save_png(path: str, png: [u8])
+    needs { std.sys.Fs }
+    fails { evosnap_core.SnapError }
+{
+    let fd = std.sys.Fs.open(path, .Truncate) catch {
+        std.sys.IoError { kind, .. } => fail evosnap_core.SnapError { message: "open ${path}: ${kind.message()}" },
+    }
+    defer {
+        let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    std.sys.Fs.write_all(fd, png) catch {
+        std.sys.IoError { kind, .. } => fail evosnap_core.SnapError { message: "write ${path}: ${kind.message()}" },
+    }
+}
+
+priv fn copy_png_via(program: str, args: Vec<str>, png: [u8]) -> Result<(), str>
+    needs { std.sys.Process }
+{
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    cmd.timeout_ns = 3_000_000_000
+    let child = std.sys.spawn_stdin(cmd) catch {
+        std.sys.IoError { kind, .. } => return .Err("${program}: ${kind.message()}"),
+    }
+    child.write_all(png) catch {
+        std.sys.IoError { kind, .. } => {
+            child.abort()
+            return .Err("${program} write: ${kind.message()}")
+        },
+    }
+    child.close_stdin()
+    let status = child.close_exit() catch {
+        std.sys.IoError { kind, .. } => return .Err("${program} wait: ${kind.message()}"),
+    }
+    if !exit_ok(status) {
+        return .Err("${program} exited with non-zero status")
+    }
+    .Ok(())
+}
+
+pub fn copy_png_clipboard(png: [u8])
+    needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
+    fails { evosnap_core.SnapError }
+{
+    match clip_socket_copy("image/png", png) {
+        .Ok(true) => return,
+        .Ok(false) => {},
+        .Err(msg) => fail evosnap_core.SnapError { message: msg.clone() },
+    }
+    match copy_png_via("evo", ["clip", "copy", "-t", "image/png"], png) {
+        .Ok(()) => {},
+        .Err(msg) => fail evosnap_core.SnapError { message: msg },
+    }
+}
+
+pub struct NotifySpec {
+    pub summary: str,
+    pub body: str,
+    pub image_path: str,
+    pub exec_cmd: str,
+    pub right_exec_cmd: str,
+    pub timeout_ms: u64 = 0u64,
+}
+
+pub fn notify_saved(spec: NotifySpec)
+    needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+{
+    if notify_socket_send(spec) {
+        return
+    }
+    let evo_cmd = std.sys.command("evo")
+    std.sys.arg(mut evo_cmd, "notify")
+    std.sys.arg(mut evo_cmd, "send")
+    std.sys.arg(mut evo_cmd, "-a")
+    std.sys.arg(mut evo_cmd, "evosnap")
+    if spec.timeout_ms > 0u64 {
+        std.sys.arg(mut evo_cmd, "-t")
+        std.sys.arg(mut evo_cmd, "${spec.timeout_ms}")
+    }
+    if !spec.image_path.is_empty() {
+        std.sys.arg(mut evo_cmd, "-i")
+        std.sys.arg(mut evo_cmd, spec.image_path)
+    }
+    if !spec.exec_cmd.is_empty() {
+        std.sys.arg(mut evo_cmd, "--exec")
+        std.sys.arg(mut evo_cmd, spec.exec_cmd)
+    }
+    if !spec.right_exec_cmd.is_empty() {
+        std.sys.arg(mut evo_cmd, "--right-exec")
+        std.sys.arg(mut evo_cmd, spec.right_exec_cmd)
+    }
+    std.sys.arg(mut evo_cmd, spec.summary)
+    std.sys.arg(mut evo_cmd, spec.body)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child_opt: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(evo_cmd, opts)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("evosnap: evo notify send: ${kind.message()}")
+            .None
+        },
+    }
+    match move child_opt {
+        .None => {},
+        .Some(child) => {
+            let det = std.sys.IoChild.detach(move child)
+            match move det {
+                .Ok(_) => {},
+                .Err(std.sys.IoDetachError { child: rem, .. }) => {
+                    let _ = try {
+                        let _ = std.sys.IoChild.close_exit(move rem)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                },
+            }
+        },
+    }
+}

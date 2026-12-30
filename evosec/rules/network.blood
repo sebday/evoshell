@@ -1,0 +1,620 @@
+namespace sec_rules
+
+pub const NETWORK_TARGET: str = "network"
+priv const RADIO_RETENTION_MS: i64 = 24 * 3600 * 1000
+
+pub struct ScannedHost {
+    pub ip: str,
+    pub mac: str,
+}
+
+pub struct ScannedRadio {
+    pub bssid: str,
+    pub ssid: str,
+    pub signal_dbm: i64,
+    pub freq_mhz: i64,
+    pub security: str,
+    pub source: str,
+    pub seen_at: str,
+}
+
+pub struct RouterProbe {
+    pub online: bool,
+    pub wan_online: Option<bool>,
+    pub wan_ip: Option<str>,
+    pub software_version: Option<str>,
+    pub uptime_sec: Option<i64>,
+}
+
+pub struct HubClientProbe {
+    pub ip: str,
+    pub online: bool,
+    pub model: Option<str>,
+    pub mac: Option<str>,
+}
+
+pub struct NetworkScanData {
+    pub collected_at: str,
+    pub scanner: str,
+    pub self_ip: Option<str>,
+    pub self_mac: Option<str>,
+    pub hosts: Vec<ScannedHost>,
+    pub radios: Vec<ScannedRadio>,
+    pub upstream_online: bool,
+    pub router_probe: RouterProbe,
+    pub hub_client_probes: Vec<HubClientProbe>,
+    pub error: Option<str>,
+}
+
+pub struct NetworkEvaluation {
+    pub findings: Vec<sec_model.Finding>,
+    pub facts: sec_model.Facts,
+    pub snapshot: sec_model.NetworkSnapshot,
+}
+
+pub fn parse_arp_scan(text: str) -> Vec<ScannedHost> {
+    let out: Vec<ScannedHost> = []
+    for l in non_empty_lines(text) {
+        let parts = split_ws(l)
+        if parts.len() < 2u64 { continue }
+        let ip = parts[0u64].clone()
+        let mac = sec_net.normalize_mac(parts[1u64])
+        if sec_net.is_ipv4(ip) && !mac.is_empty() {
+            out.push(ScannedHost { ip, mac })
+        }
+    }
+    out
+}
+
+pub fn parse_ip_neigh(text: str) -> Vec<ScannedHost> {
+    let out: Vec<ScannedHost> = []
+    for l in non_empty_lines(text) {
+        let parts = split_ws(l)
+        if parts.len() < 5u64 { continue }
+        let ip = parts[0u64].clone()
+        if !sec_net.is_ipv4(ip) { continue }
+        let ll_idx: Option<u64> = .None
+        for i in 1u64..parts.len() {
+            if parts[i] == "lladdr" {
+                ll_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(li) = ll_idx else { continue }
+        if li + 2u64 >= parts.len() { continue }
+        let mac = sec_net.normalize_mac(parts[li + 1u64])
+        let st = sec_model.to_upper_ascii(parts[li + 2u64])
+        if st != "REACHABLE" && st != "DELAY" && st != "PROBE" { continue }
+        if !mac.is_empty() {
+            out.push(ScannedHost { ip, mac })
+        }
+    }
+    out
+}
+
+pub fn parse_wifi_scan(text: str, source: str, seen_at: str) -> Vec<ScannedRadio> {
+    let ls = non_empty_lines(text)
+    if ls.is_empty() { return [] }
+    if ls[0u64] == "tool=nmcli" {
+        let rest: Vec<str> = []
+        for i in 1u64..ls.len() {
+            rest.push(ls[i].clone())
+        }
+        return parse_nmcli_scan(rest, source, seen_at)
+    }
+    let out: Vec<ScannedRadio> = []
+    let has_cur = false
+    let cur_bssid = ""
+    let cur_ssid = ""
+    let cur_sig: i64 = -100
+    let cur_freq: i64 = 0
+    let cur_rsn = false
+    let cur_wpa = false
+    let cur_priv = false
+
+    for raw in ls {
+        if raw.starts_with("BSS ") && raw.len() >= 21u64 {
+            if has_cur && !cur_bssid.is_empty() {
+                let sec = if cur_rsn { "WPA2/3" } else if cur_wpa { "WPA" } else if cur_priv { "WEP" } else { "Open" }
+                out.push(ScannedRadio {
+                    bssid: cur_bssid.clone(),
+                    ssid: cur_ssid.clone(),
+                    signal_dbm: cur_sig,
+                    freq_mhz: cur_freq,
+                    security: sec,
+                    source: source.clone(),
+                    seen_at: seen_at.clone(),
+                })
+            }
+            cur_bssid = sec_net.normalize_mac(raw[4u64..21u64].clone())
+            has_cur = !cur_bssid.is_empty()
+            cur_ssid = ""
+            cur_sig = -100
+            cur_freq = 0
+            cur_rsn = false
+            cur_wpa = false
+            cur_priv = false
+            continue
+        }
+        if !has_cur { continue }
+        let trimmed = raw.trim()
+        if trimmed.starts_with("SSID:") {
+            cur_ssid = trimmed[5u64..trimmed.len()].trim().replace("\\x00", "").trim()
+        } else if trimmed.starts_with("signal:") {
+            let toks = split_ws(trimmed[7u64..trimmed.len()].clone())
+            if !toks.is_empty() {
+                if parse_f64_opt(toks[0u64]) is .Some(f) {
+                    cur_sig = if f >= 0.0 { (f + 0.5).to_i64() } else { (f - 0.5).to_i64() }
+                }
+            }
+        } else if trimmed.starts_with("freq:") {
+            let toks = split_ws(trimmed[5u64..trimmed.len()].clone())
+            if !toks.is_empty() {
+                if parse_i64_opt(toks[0u64]) is .Some(v) {
+                    cur_freq = v
+                }
+            }
+        } else if trimmed.starts_with("RSN:") {
+            cur_rsn = true
+        } else if trimmed.starts_with("WPA:") {
+            cur_wpa = true
+        } else if trimmed.starts_with("capability:") && trimmed.contains("Privacy") {
+            cur_priv = true
+        }
+    }
+    if has_cur && !cur_bssid.is_empty() {
+        let sec = if cur_rsn { "WPA2/3" } else if cur_wpa { "WPA" } else if cur_priv { "WEP" } else { "Open" }
+        out.push(ScannedRadio {
+            bssid: cur_bssid,
+            ssid: cur_ssid,
+            signal_dbm: cur_sig,
+            freq_mhz: cur_freq,
+            security: sec,
+            source: source.clone(),
+            seen_at: seen_at.clone(),
+        })
+    }
+    out
+}
+
+priv fn parse_nmcli_scan(ls: Vec<str>, source: str, seen_at: str) -> Vec<ScannedRadio> {
+    let out: Vec<ScannedRadio> = []
+    for line in ls {
+        if line.len() < 19u64 { continue }
+        if line.byte(17u64) != 58u8 { continue }
+        let bssid = sec_net.normalize_mac(line[0u64..17u64].clone())
+        if bssid.is_empty() { continue }
+        let rest = line[18u64..line.len()].clone()
+        // Format: SSID:SIGNAL:FREQ MHz:SECURITY (parse from right since SSID may have colons)
+        let .Some(c3) = rfind_str(rest, ":") else { continue }
+        let sec_raw = rest[(c3 + 1u64)..rest.len()].trim()
+        let before3 = rest[0u64..c3].clone()
+        let .Some(c2) = rfind_str(before3, ":") else { continue }
+        let freq_raw = before3[(c2 + 1u64)..before3.len()].trim()
+        let before2 = before3[0u64..c2].clone()
+        let .Some(c1) = rfind_str(before2, ":") else { continue }
+        let sig_raw = before2[(c1 + 1u64)..before2.len()].trim()
+        let ssid = before2[0u64..c1].trim()
+        let .Some(pct) = parse_i64_opt(sig_raw) else { continue }
+        let freq_toks = split_ws(freq_raw)
+        let freq = if !freq_toks.is_empty() { parse_i64_opt(freq_toks[0u64]) ?? 0 } else { 0 }
+        let signal_dbm = (pct + 1) / 2 - 100
+        out.push(ScannedRadio {
+            bssid,
+            ssid,
+            signal_dbm,
+            freq_mhz: freq,
+            security: if sec_raw.is_empty() { "Open" } else { sec_raw },
+            source: source.clone(),
+            seen_at: seen_at.clone(),
+        })
+    }
+    out
+}
+
+priv fn group_order(g: str) -> u8 {
+    if g == "unknown" { 0u8 }
+    else if g == "mesh" { 1u8 }
+    else if g == "wired" { 2u8 }
+    else if g == "camera" { 3u8 }
+    else { 4u8 }
+}
+
+priv fn category_order(c: str) -> u8 {
+    if c == "ours" { 0u8 }
+    else if c == "other" { 1u8 }
+    else { 2u8 }
+}
+
+priv fn classify_radio(cfg: sec_config.NetworkTarget, bssid: str, ssid: str) -> str {
+    let low_ssid = sec_model.to_lower_ascii(ssid)
+    for b in cfg.our_bssids {
+        if sec_net.normalize_mac(b) == bssid { return "ours" }
+    }
+    if !low_ssid.is_empty() {
+        for s in cfg.our_ssids {
+            if sec_model.to_lower_ascii(s) == low_ssid { return "ours" }
+        }
+        for p in cfg.neighbour_ssids {
+            if low_ssid.starts_with(sec_model.to_lower_ascii(p)) { return "neighbour" }
+        }
+        let defaults: Vec<str> = ["bt-", "ee-", "vm", "sky", "talktalk", "plusnet", "vodafone"]
+        for d in defaults {
+            if low_ssid.starts_with(d) { return "neighbour" }
+        }
+    }
+    "other"
+}
+
+priv fn merge_radios(
+    cfg: sec_config.NetworkTarget,
+    prev: Vec<sec_model.NetworkRadio>,
+    fresh: Vec<ScannedRadio>,
+    now: str,
+) -> Vec<sec_model.NetworkRadio> {
+    let now_ms = sec_model.parse_iso_ms(now) ?? 0
+    let by_bssid = Map.new<str, sec_model.NetworkRadio>()
+    for r in prev {
+        let bssid = sec_net.normalize_mac(r.bssid)
+        if bssid.is_empty() { continue }
+        let .Some(seen_ms) = sec_model.parse_iso_ms(r.last_seen) else { continue }
+        if now_ms - seen_ms > RADIO_RETENTION_MS { continue }
+        by_bssid.insert(bssid.clone(), sec_model.NetworkRadio {
+            bssid: bssid.clone(),
+            ssid: r.ssid.clone(),
+            signal_dbm: r.signal_dbm,
+            freq_mhz: r.freq_mhz,
+            security: r.security.clone(),
+            category: classify_radio(cfg, bssid, r.ssid),
+            source: r.source.clone(),
+            last_seen: r.last_seen.clone(),
+        })
+    }
+    for r in fresh {
+        let bssid = sec_net.normalize_mac(r.bssid)
+        if bssid.is_empty() { continue }
+        let fresh_ms = sec_model.parse_iso_ms(r.seen_at) ?? now_ms
+        if by_bssid.get_view(bssid) is .Some(ex) {
+            let ex_ms = sec_model.parse_iso_ms(ex.last_seen) ?? 0
+            if ex_ms > fresh_ms { continue }
+            let ssid = if !r.ssid.is_empty() { r.ssid.clone() } else { ex.ssid.clone() }
+            let freq = if r.freq_mhz != 0 { r.freq_mhz } else { ex.freq_mhz }
+            let sec = if !r.security.is_empty() { r.security.clone() } else if !ex.security.is_empty() { ex.security.clone() } else { "Open" }
+            by_bssid.insert(bssid.clone(), sec_model.NetworkRadio {
+                bssid: bssid.clone(),
+                ssid: ssid.clone(),
+                signal_dbm: r.signal_dbm,
+                freq_mhz: freq,
+                security: sec,
+                category: classify_radio(cfg, bssid, ssid),
+                source: r.source.clone(),
+                last_seen: r.seen_at.clone(),
+            })
+        } else {
+            let sec = if !r.security.is_empty() { r.security.clone() } else { "Open" }
+            by_bssid.insert(bssid.clone(), sec_model.NetworkRadio {
+                bssid: bssid.clone(),
+                ssid: r.ssid.clone(),
+                signal_dbm: r.signal_dbm,
+                freq_mhz: r.freq_mhz,
+                security: sec,
+                category: classify_radio(cfg, bssid, r.ssid),
+                source: r.source.clone(),
+                last_seen: r.seen_at.clone(),
+            })
+        }
+    }
+    let out: Vec<sec_model.NetworkRadio> = []
+    let ks = by_bssid.keys_view()
+    for i in 0u64..ks.len() {
+        if by_bssid.get_view(ks[i]) is .Some(r) {
+            out.push(r.to_owned())
+        }
+    }
+    out.sort_by { a, b =>
+        let ca = category_order(a.category)
+        let cb = category_order(b.category)
+        if ca < cb { .Less }
+        else if ca > cb { .Greater }
+        else if b.signal_dbm < a.signal_dbm { .Less }
+        else if b.signal_dbm > a.signal_dbm { .Greater }
+        else { sec_model.str_cmp(a.bssid, b.bssid) }
+    }
+    out
+}
+
+pub fn evaluate_network(
+    target: sec_config.NetworkTarget,
+    scan: NetworkScanData,
+    extra_radios: Vec<ScannedRadio>,
+    previous: Option<sec_model.NetworkSnapshot>,
+    now: str,
+) -> NetworkEvaluation {
+    let cfg = target
+    let findings: Vec<sec_model.Finding> = []
+    let facts = sec_model.Facts.new()
+    let router_mac = sec_net.normalize_mac(cfg.router.mac)
+    let scanned_by_mac = Map.new<str, ScannedHost>()
+    for h in scan.hosts {
+        let mac = sec_net.normalize_mac(h.mac)
+        if !mac.is_empty() {
+            scanned_by_mac.insert(mac.clone(), ScannedHost { ip: h.ip.clone(), mac })
+        }
+    }
+
+    let prev_dev_by_mac = Map.new<str, sec_model.NetworkDevice>()
+    let prev_radios: Vec<sec_model.NetworkRadio> = []
+    if previous is .Some(prev) {
+        for d in prev.devices {
+            prev_dev_by_mac.insert(sec_net.normalize_mac(d.mac), d.clone())
+        }
+        prev_radios = prev.radios.clone()
+    }
+
+    let known_macs = Set.new<str>()
+    let devices: Vec<sec_model.NetworkDevice> = []
+    for kd in cfg.known_devices {
+        let mac = sec_net.normalize_mac(kd.mac)
+        known_macs.insert(mac.clone())
+        let live = scanned_by_mac.get_view(mac)
+        let prev = prev_dev_by_mac.get_view(mac)
+        let online = live.is_some()
+        let ip = match live {
+            .Some(l) => l.ip.clone(),
+            .None => match prev {
+                .Some(p) => p.ip.clone(),
+                .None => match kd.ip { .Some(kip) => kip.clone(), .None => "" },
+            },
+        }
+        let last_seen = if online {
+            scan.collected_at.clone()
+        } else {
+            match prev {
+                .Some(p) => p.last_seen.clone(),
+                .None => "",
+            }
+        }
+        devices.push(sec_model.NetworkDevice {
+            mac,
+            ip,
+            name: kd.name.clone(),
+            group: kd.group.clone(),
+            online,
+            known: true,
+            last_seen,
+            note: kd.note.clone(),
+        })
+    }
+
+    let skeys = scanned_by_mac.keys_view()
+    for i in 0u64..skeys.len() {
+        let mac = skeys[i]
+        if mac == router_mac || known_macs.contains(mac) { continue }
+        let .Some(live) = scanned_by_mac.get_view(mac) else { continue }
+        let is_rand = sec_net.is_locally_administered_mac(mac)
+        let label = if is_rand { "Unknown device (random MAC)" } else { "Unknown device" }
+        devices.push(sec_model.NetworkDevice {
+            mac: mac.clone(),
+            ip: live.ip.clone(),
+            name: label,
+            group: "unknown",
+            online: true,
+            known: false,
+            last_seen: scan.collected_at.clone(),
+            note: .None,
+        })
+        let prefix = if is_rand { "Randomized MAC address. " } else { "" }
+        findings.push(sec_model.Finding {
+            fingerprint: "${NETWORK_TARGET}:unknown-device:${mac}",
+            target: NETWORK_TARGET,
+            severity: cfg.unknown_severity,
+            kind: .Posture,
+            title: "Unknown device on LAN: ${live.ip} (${mac})",
+            detail: "${prefix}Not in network.knownDevices. Add it to targets.json if expected, or investigate.",
+            evidence: ["ip=${live.ip}", "mac=${mac}", "scanner=${scan.scanner}"],
+            count: .None,
+            quiet_resolve: false,
+        })
+    }
+
+    devices.sort_by { a, b =>
+        let ga = group_order(a.group)
+        let gb = group_order(b.group)
+        if ga < gb { .Less }
+        else if ga > gb { .Greater }
+        else {
+            let ic = sec_net.compare_ip(a.ip, b.ip)
+            match ic {
+                .Equal => sec_model.str_cmp(a.name, b.name),
+                other => other,
+            }
+        }
+    }
+
+    let router_online = scan.router_probe.online || scanned_by_mac.contains(router_mac)
+    let router = sec_model.NetworkRouter {
+        name: cfg.router.name.clone(),
+        ip: cfg.router.ip.clone(),
+        mac: router_mac,
+        wan_ip: match scan.router_probe.wan_ip { .Some(w) => w.clone(), .None => cfg.router.wan_ip.clone() },
+        wan_mac: match cfg.router.wan_mac {
+            .Some(wm) => .Some(sec_net.normalize_mac(wm)),
+            .None => .None,
+        },
+        ssid: cfg.router.ssid.clone(),
+        online: router_online,
+        wan_online: scan.router_probe.wan_online,
+        software_version: scan.router_probe.software_version.clone(),
+        uptime_sec: scan.router_probe.uptime_sec,
+    }
+
+    if router.wan_online is .Some(wo) {
+        if !wo {
+            findings.push(sec_model.new_finding(
+                "${NETWORK_TARGET}:router-wan-down",
+                NETWORK_TARGET,
+                .Medium,
+                .Posture,
+                "${cfg.router.name} reports WAN offline",
+                "Local status endpoint at ${cfg.router.ip} returned wan.online=false.",
+            ))
+        }
+    }
+
+    let upstream = sec_model.NetworkUpstream {
+        name: cfg.upstream.name.clone(),
+        ip: cfg.upstream.ip.clone(),
+        mac: sec_net.normalize_mac(cfg.upstream.mac),
+        online: scan.upstream_online,
+        note: cfg.upstream.note.clone(),
+    }
+
+    if !scan.upstream_online {
+        findings.push(sec_model.new_finding(
+            "${NETWORK_TARGET}:upstream-down",
+            NETWORK_TARGET,
+            .Low,
+            .Posture,
+            "${cfg.upstream.name} (${cfg.upstream.ip}) did not answer ping",
+            "The upstream broadband hub could not be reached from the LAN scanner.",
+        ))
+    }
+
+    let probe_by_ip = Map.new<str, HubClientProbe>()
+    for p in scan.hub_client_probes {
+        probe_by_ip.insert(p.ip.clone(), p.clone())
+    }
+    let hub_clients: Vec<sec_model.NetworkHubClient> = []
+    for client in cfg.hub_clients {
+        let probe = probe_by_ip.lookup(client.ip)
+        let online = match probe { .Some(p) => p.online, .None => false }
+        if !online {
+            let port_note = match client.port {
+                .Some(pt) if !pt.is_empty() => " (${pt})",
+                _ => "",
+            }
+            findings.push(sec_model.new_finding(
+                "${NETWORK_TARGET}:hub-client-down:${client.ip}",
+                NETWORK_TARGET,
+                .Low,
+                .Posture,
+                "${client.name} (${client.ip}) is unreachable",
+                "Expected on ${cfg.upstream.name}${port_note}.",
+            ))
+        }
+        let mac = match probe {
+            .Some(p) => match p.mac { .Some(pm) if !pm.is_empty() => pm.clone(), _ => sec_net.normalize_mac(client.mac) },
+            .None => sec_net.normalize_mac(client.mac),
+        }
+        let cmodel: Option<str> = match probe { .Some(p) => p.model.clone(), .None => .None }
+        hub_clients.push(sec_model.NetworkHubClient {
+            name: client.name.clone(),
+            ip: client.ip.clone(),
+            mac,
+            port: client.port.clone(),
+            online,
+            model: cmodel,
+            children: client.children.clone(),
+        })
+    }
+
+    let all_fresh: Vec<ScannedRadio> = []
+    for r in scan.radios { all_fresh.push(r.clone()) }
+    for r in extra_radios { all_fresh.push(r.clone()) }
+    let radios = merge_radios(cfg, prev_radios, all_fresh, now)
+
+    let disabled_set = Set.new<str>()
+    for ds in cfg.upstream.disabled_ssids {
+        disabled_set.insert(sec_model.to_lower_ascii(ds))
+    }
+    let now_ms = sec_model.parse_iso_ms(now) ?? 0
+    for r in radios {
+        if r.ssid.is_empty() || !disabled_set.contains(sec_model.to_lower_ascii(r.ssid)) { continue }
+        let seen_ms = sec_model.parse_iso_ms(r.last_seen) ?? 0
+        if now_ms - seen_ms > 2 * 3600 * 1000 { continue }
+        findings.push(sec_model.Finding {
+            fingerprint: "${NETWORK_TARGET}:disabled-ssid:${r.ssid}",
+            target: NETWORK_TARGET,
+            severity: .Medium,
+            kind: .Posture,
+            title: "Disabled hub SSID \"${r.ssid}\" detected on air",
+            detail: "Heard by ${r.source} at ${r.signal_dbm} dBm (${r.bssid}). Check upstream hub wireless settings.",
+            evidence: ["bssid=${r.bssid}", "signal=${r.signal_dbm} dBm", "source=${r.source}"],
+            count: .None,
+            quiet_resolve: false,
+        })
+    }
+
+    let mesh_online: i64 = 0
+    let mesh_total: i64 = 0
+    let wired_online: i64 = 0
+    let wired_total: i64 = 0
+    let wifi_online: i64 = 0
+    let wifi_total: i64 = 0
+    let unknown_cnt: i64 = 0
+    let known_dev_online: i64 = 0
+    for d in devices {
+        if d.known && d.online { known_dev_online += 1 }
+        if d.group == "mesh" {
+            mesh_total += 1
+            if d.online { mesh_online += 1 }
+        } else if d.group == "wired" {
+            wired_total += 1
+            if d.online { wired_online += 1 }
+        } else if d.group == "wifi" {
+            wifi_total += 1
+            if d.online { wifi_online += 1 }
+        } else if d.group == "unknown" {
+            unknown_cnt += 1
+        }
+    }
+    let hc_online: i64 = 0
+    let hue_online = true
+    let found_hue = false
+    for c in hub_clients {
+        if c.online { hc_online += 1 }
+        if !found_hue && sec_model.to_lower_ascii(c.name).contains("hue") {
+            hue_online = c.online
+            found_hue = true
+        }
+    }
+    let infra_known: i64 = 2 + hub_clients.len().to_i64()
+    let infra_online: i64 = (if upstream.online { 1 } else { 0 }) + (if router.online { 1 } else { 0 }) + hc_online
+    let neighbour_radios: i64 = 0
+    for r in radios {
+        if r.category != "ours" { neighbour_radios += 1 }
+    }
+
+    let summary = sec_model.NetworkSummary {
+        online: infra_online + known_dev_online + unknown_cnt,
+        known: infra_known + cfg.known_devices.len().to_i64(),
+        known_online: infra_online + known_dev_online,
+        unknown: unknown_cnt,
+        total: infra_known + devices.len().to_i64(),
+        mesh_online,
+        mesh_total,
+        wired_online,
+        wired_total,
+        wifi_online,
+        wifi_total,
+        hub_online: upstream.online,
+        router_online: router.online,
+        hue_online,
+        radio_count: radios.len().to_i64(),
+        neighbour_radio_count: neighbour_radios,
+    }
+
+    let snapshot = sec_model.NetworkSnapshot {
+        collected_at: scan.collected_at.clone(),
+        subnet: cfg.subnet.clone(),
+        scanner: scan.scanner.clone(),
+        upstream,
+        router,
+        hub_clients,
+        devices,
+        radios,
+        summary,
+    }
+
+    NetworkEvaluation { findings, facts, snapshot }
+}

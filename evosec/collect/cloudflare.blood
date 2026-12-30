@@ -1,0 +1,466 @@
+namespace sec_collect
+
+priv const CF_API: str = "https://api.cloudflare.com/client/v4"
+priv const ANALYTICS_LAG_MS: i64 = 5 * 60 * 1000
+priv const MAX_LOOKBACK_MS: i64 = 24 * 3600 * 1000
+
+pub struct CfErr {
+    pub status: u16,
+    pub message: str,
+}
+
+priv fn url_encode_param(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let safe = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex.byte(((b >> 4u8) & 15u8).to_u64()))
+            out.push_byte(hex.byte((b & 15u8).to_u64()))
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn build_cf_url(path: str, query: Vec<(str, str)>) -> str {
+    if query.is_empty() {
+        return "${CF_API}${path}"
+    }
+    let parts: Vec<str> = []
+    for (k, v) in query {
+        parts.push("${url_encode_param(k)}=${url_encode_param(v)}")
+    }
+    "${CF_API}${path}?${std.text.join(parts, "}&")}"
+}
+
+priv fn cf_request(token: str, path: str, query: Vec<(str, str)>) -> std.json.Value needs { http.Client, std.sys.Clock } fails { CfErr } {
+    let url = build_cf_url(path, query)
+    let attempt: u64 = 0u64
+    loop {
+        let req = try {
+            http.ClientRequest.get(url)
+                .with_bearer(token)?
+                .with_header("content-type", "application/json")?
+                .with_timeout(http.ClientTimeout { connect_ms: 10_000u64, headers_ms: 30_000u64, total_ms: 30_000u64, idle_ms: 30_000u64 })
+                .with_max_response_bytes(32u64 * 1024u64 * 1024u64)
+        } catch {
+            err => fail CfErr { status: 0u16, message: "${path}: invalid request headers" },
+        }
+        let resp = try {
+            http.Client.execute(req)?
+        } catch {
+            err => fail CfErr { status: 0u16, message: "${path}: transport error" },
+        }
+        if resp.status == 429u16 && attempt < 3u64 {
+            std.time.sleep(std.time.millis(((attempt + 1u64) * 2000u64).to_i64()))
+            attempt += 1u64
+            continue
+        }
+        let text = resp.text() catch { err => fail CfErr { status: resp.status, message: "${path}: HTTP ${resp.status} (unreadable body)" } }
+        let body = try {
+            std.json.Value.parse(text)?
+        } catch {
+            std.json.Bad { .. } => fail CfErr { status: resp.status, message: "${path}: HTTP ${resp.status}" },
+        }
+        let ok_flag = sec_model.get_bool_or(body, "success", false)
+        if !resp.is_ok() || !ok_flag {
+            let errs: Vec<str> = []
+            if body.get_view("errors") is .Some(earr) {
+                if earr.is_array() {
+                    for i in 0u64..earr.len() {
+                        if earr.at_view(i) is .Some(ev) {
+                            let c = sec_model.get_i64_or(ev, "code", 0)
+                            let m = sec_model.get_str_or(ev, "message", "")
+                            errs.push("${c}: ${m}")
+                        }
+                    }
+                }
+            }
+            let msg = if !errs.is_empty() { std.text.join(errs, "; ") } else { "HTTP ${resp.status}" }
+            fail CfErr { status: resp.status, message: "${path}: ${msg}" }
+        }
+        return body
+    }
+}
+
+priv fn cf_get_result(token: str, path: str, query: Vec<(str, str)>) -> std.json.Value needs { http.Client, std.sys.Clock } fails { CfErr } {
+    let env = cf_request(token, path, query)?
+    match env.get_view("result") {
+        .Some(v) => v.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn cf_get_all(token: str, path: str, base_query: Vec<(str, str)>, per_page: i64, max_pages: i64) -> Vec<std.json.Value> needs { http.Client, std.sys.Clock } fails { CfErr } {
+    let out: Vec<std.json.Value> = []
+    let page: i64 = 1
+    while page <= max_pages {
+        let q: Vec<(str, str)> = []
+        for (k, v) in base_query { q.push((k.clone(), v.clone())) }
+        q.push(("page", "${page}"))
+        q.push(("per_page", "${per_page}"))
+        let env = cf_request(token, path, q)?
+        let page_count: i64 = 0
+        if env.get_view("result") is .Some(arr) {
+            if arr.is_array() {
+                page_count = arr.len().to_i64()
+                for i in 0u64..arr.len() {
+                    if arr.at_view(i) is .Some(el) {
+                        out.push(el.to_owned())
+                    }
+                }
+            }
+        }
+        let done = page_count < per_page
+        if env.get_view("result_info") is .Some(info) {
+            if sec_model.get_i64(info, "total_pages") is .Some(tp) {
+                done = page >= tp
+            } else {
+                done = page_count < per_page
+            }
+        }
+        if done { break }
+        page += 1
+    }
+    out
+}
+
+priv fn cf_graphql(token: str, query: str, variables: std.json.Value) -> std.json.Value needs { http.Client } fails { CfErr } {
+    let payload = std.json.object()
+    payload.push("query", sec_model.jstr(query))
+    payload.push("variables", variables)
+    let body_str = std.json.Value.encode(payload.finish())
+    let req = try {
+        http.ClientRequest.post("${CF_API}/graphql")
+            .with_bearer(token)?
+            .with_header("content-type", "application/json")?
+            .with_json_body(body_str)
+            .with_timeout(http.ClientTimeout { connect_ms: 10_000u64, headers_ms: 60_000u64, total_ms: 60_000u64, idle_ms: 60_000u64 })
+            .with_max_response_bytes(32u64 * 1024u64 * 1024u64)
+    } catch {
+        err => fail CfErr { status: 0u16, message: "graphql: invalid headers" },
+    }
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        err => fail CfErr { status: 0u16, message: "graphql: transport error" },
+    }
+    let text = resp.text() catch { err => fail CfErr { status: resp.status, message: "graphql: HTTP ${resp.status} (unreadable body)" } }
+    let body = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail CfErr { status: resp.status, message: "graphql: HTTP ${resp.status}" },
+    }
+    if body.get_view("errors") is .Some(earr) {
+        if earr.is_array() && earr.len() > 0u64 {
+            let msgs: Vec<str> = []
+            for i in 0u64..earr.len() {
+                if earr.at_view(i) is .Some(ev) {
+                    msgs.push(sec_model.get_str_or(ev, "message", "error"))
+                }
+            }
+            fail CfErr { status: resp.status, message: "graphql: ${std.text.join(msgs, "}; ")}" }
+        }
+    }
+    match body.get_view("data") {
+        .Some(d) if !d.is_null() => d.to_owned(),
+        _ => fail CfErr { status: resp.status, message: "graphql: HTTP ${resp.status}" },
+    }
+}
+
+priv fn json_value_to_str(v: view std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return s }
+    if v.as_bool() is .Some(b) { return if b { "true" } else { "false" } }
+    if v.as_i64() is .Some(n) { return "${n}" }
+    if v.as_f64() is .Some(f) { return "${f}" }
+    std.json.Value.encode(v.to_owned())
+}
+
+priv fn has_everyone_in_array(arr: view std.json.Value) -> bool {
+    if !arr.is_array() { return false }
+    for i in 0u64..arr.len() {
+        if arr.at_view(i) is .Some(el) {
+            if el.get_view("everyone").is_some() { return true }
+        }
+    }
+    false
+}
+
+pub struct CfWindows {
+    pub window_start_ms: i64,
+    pub window_end_ms: i64,
+    pub window_start: str,
+    pub window_end: str,
+    pub rest_start_ms: i64,
+    pub rest_end_ms: i64,
+    pub rest_start: str,
+    pub rest_end: str,
+}
+
+pub fn compute_cf_windows(cursors: sec_model.Cursors, now_ms: i64) -> CfWindows {
+    let window_end_ms = now_ms - ANALYTICS_LAG_MS
+    let window_end = sec_model.format_iso_from_ms(window_end_ms)
+    let prev_ms = match cursors.since.lookup("cf.window") {
+        .Some(s) => sec_model.parse_iso_ms(s) ?? (window_end_ms - 3600 * 1000),
+        .None => window_end_ms - 3600 * 1000,
+    }
+    let min_ms = now_ms - MAX_LOOKBACK_MS
+    let window_start_ms = if prev_ms > min_ms { prev_ms } else { min_ms }
+    let window_start = sec_model.format_iso_from_ms(window_start_ms)
+
+    let rest_end_ms = now_ms
+    let rest_end = sec_model.format_iso_from_ms(rest_end_ms)
+    let rest_prev_ms = match cursors.since.lookup("cf.rest_window") {
+        .Some(s) => sec_model.parse_iso_ms(s) ?? (rest_end_ms - 3600 * 1000),
+        .None => match cursors.since.lookup("cf.window") {
+            .Some(s) => sec_model.parse_iso_ms(s) ?? (rest_end_ms - 3600 * 1000),
+            .None => rest_end_ms - 3600 * 1000,
+        },
+    }
+    let rest_start_ms = if rest_prev_ms > min_ms { rest_prev_ms } else { min_ms }
+    let rest_start = sec_model.format_iso_from_ms(rest_start_ms)
+
+    CfWindows {
+        window_start_ms,
+        window_end_ms,
+        window_start,
+        window_end,
+        rest_start_ms,
+        rest_end_ms,
+        rest_start,
+        rest_end,
+    }
+}
+
+priv fn cf_section_unavailable(unavail: Vec<sec_rules.CfUnavailable>, section: str) -> bool {
+    for u in unavail {
+        if u.section == section { return true }
+    }
+    false
+}
+
+pub fn fetch_cloudflare_raw(
+    token: str,
+    target: sec_config.CloudflareTarget,
+    prev_hour: Option<str>,
+    wins: CfWindows,
+    now_ms: i64,
+) -> Result<sec_rules.CfData, CfErr> needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        .Ok(fetch_all_cf(token, target, prev_hour, wins, now_ms)?)
+    } catch {
+        e => .Err(e),
+    }
+}
+
+pub fn finalize_cloudflare(
+    target: sec_config.CloudflareTarget,
+    token_present: bool,
+    data_res: Option<Result<sec_rules.CfData, CfErr>>,
+    wins: CfWindows,
+    mut cursors: sec_model.Cursors,
+    now: str,
+    now_ms: i64,
+) -> sec_model.Observation {
+    let cfg = target
+    let st = cursors.targets.remove(sec_rules.CF_TARGET) ?? sec_model.TargetStatus.empty()
+    st.last_attempt = .Some(now.clone())
+    if !token_present {
+        cursors.targets.insert(sec_rules.CF_TARGET.clone(), move st)
+        return sec_model.Observation {
+            target: sec_rules.CF_TARGET,
+            ok: false,
+            error: .Some("CF_API_TOKEN not set"),
+            collected_at: now.clone(),
+            fresh_events: false,
+            facts: sec_model.Facts.new(),
+            findings: [sec_model.new_finding(
+                "${sec_rules.CF_TARGET}:not-configured",
+                sec_rules.CF_TARGET,
+                .Info,
+                .Posture,
+                "Cloudflare monitoring isn't configured",
+                "Put a read-only API token in CF_API_TOKEN in /etc/evosec/env.",
+            )],
+        }
+    }
+    let res = data_res ?? .Err(CfErr { status: 0u16, message: "missing Cloudflare response" })
+    match res {
+        .Ok(data) => {
+            let ev = sec_rules.evaluate_cloudflare(cfg, data, now_ms)
+            st.consecutive_failures = 0
+            st.last_success = .Some(now.clone())
+            st.last_error = .None
+            cursors.targets.insert(sec_rules.CF_TARGET.clone(), move st)
+            let gql_partial_fail = cf_section_unavailable(data.unavailable, "Firewall events")
+                || cf_section_unavailable(data.unavailable, "Top clients")
+                || cf_section_unavailable(data.unavailable, "App host traffic")
+            let rest_partial_fail = cf_section_unavailable(data.unavailable, "Audit log")
+                || cf_section_unavailable(data.unavailable, "Access login log")
+            if !gql_partial_fail && wins.window_end_ms > wins.window_start_ms {
+                cursors.since.insert("cf.window", wins.window_end.clone())
+            }
+            if !rest_partial_fail && wins.rest_end_ms > wins.rest_start_ms {
+                cursors.since.insert("cf.rest_window", wins.rest_end.clone())
+            }
+            if data.new_hour is .Some(nh) {
+                cursors.since.insert("cf.hour", nh)
+            }
+            sec_model.Observation {
+                target: sec_rules.CF_TARGET,
+                ok: true,
+                error: .None,
+                collected_at: now.clone(),
+                findings: ev.findings,
+                facts: ev.facts,
+                fresh_events: true,
+            }
+        },
+        .Err(err) => {
+            st.consecutive_failures += 1
+            st.last_error = .Some(err.message.clone())
+            let fails = st.consecutive_failures
+            let sev: sec_model.Severity = if fails >= 4 { .High } else { .Medium }
+            let plural = if fails > 1 { "s" } else { "" }
+            cursors.targets.insert(sec_rules.CF_TARGET.clone(), move st)
+            sec_model.Observation {
+                target: sec_rules.CF_TARGET,
+                ok: false,
+                error: .Some(err.message.clone()),
+                collected_at: now.clone(),
+                fresh_events: false,
+                facts: sec_model.Facts.new(),
+                findings: [sec_model.new_finding(
+                    "${sec_rules.CF_TARGET}:unreachable",
+                    sec_rules.CF_TARGET,
+                    sev,
+                    .Posture,
+                    "Can't read the Cloudflare account (${fails} attempt${plural} in a row)",
+                    err.message,
+                )],
+            }
+        },
+    }
+}
+
+priv fn fetch_all_cf(
+    token: str,
+    cfg: sec_config.CloudflareTarget,
+    prev_hour: Option<str>,
+    wins: CfWindows,
+    now_ms: i64,
+) -> sec_rules.CfData needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { CfErr } {
+    let acct = "/accounts/${cfg.account_id}"
+    let data = sec_rules.CfData.empty(wins.window_start, wins.window_end)
+
+    // Zones (required prerequisite for per-zone REST and GraphQL tags)
+    let raw_zones = cf_get_all(token, "/zones", [("account.id", cfg.account_id.clone())], 50, 20)?
+    let zones: Vec<sec_rules.CfZone> = []
+    let active_tags: Vec<str> = []
+    let name_of = Map.new<str, str>()
+    for zv in raw_zones {
+        let plan: Option<str> = match zv.get_view("plan") {
+            .Some(pv) => sec_model.get_str(pv, "legacy_id"),
+            .None => .None,
+        }
+        let z = sec_rules.CfZone {
+            id: sec_model.get_str_or(zv, "id", ""),
+            name: sec_model.get_str_or(zv, "name", ""),
+            status: sec_model.get_str_or(zv, "status", ""),
+            plan,
+        }
+        name_of.insert(z.id.clone(), z.name.clone())
+        if z.status == "active" { active_tags.push(z.id.clone()) }
+        zones.push(move z)
+    }
+
+    let hr_ms: i64 = 3600 * 1000
+    let last_hour_ms = (now_ms / hr_ms) * hr_ms - hr_ms
+    let last_hour = sec_model.format_iso_from_ms(last_hour_ms)
+    let need_hourly = !active_tags.is_empty() && (prev_hour ?? "") != last_hour
+    let need_gql_win = !active_tags.is_empty() && wins.window_end_ms > wins.window_start_ms
+    let need_rest_win = wins.rest_end_ms > wins.rest_start_ms
+
+    let app_host_names: Vec<str> = []
+    for h in cfg.app_hosts { app_host_names.push(h.hostname.clone()) }
+    let an_params = CfAnalyticsParams {
+        token: token.clone(),
+        acct: acct.clone(),
+        active_tags,
+        name_of,
+        app_host_names,
+        rest_start: wins.rest_start.clone(),
+        rest_end: wins.rest_end.clone(),
+        win_start: wins.window_start.clone(),
+        win_end: wins.window_end.clone(),
+        need_rest_win,
+        need_gql_win,
+        need_hourly,
+        last_hour_ms,
+        last_hour,
+    }
+
+    let rest_batch = CfRestBatch {
+        settings: Map.new(),
+        dns: Map.new(),
+        routes: Map.new(),
+        workers: .None,
+        domains: .None,
+        apps: .None,
+        tunnels: .None,
+        members: .None,
+        tokens: .None,
+        unavailable: [],
+    }
+    let an_batch = CfAnalyticsBatch {
+        audit: .None,
+        logins: .None,
+        firewall: Map.new(),
+        firewall_truncated: Map.new(),
+        firewall_total: Map.new(),
+        top_clients: Map.new(),
+        app_traffic: .None,
+        hourly: Map.new(),
+        new_hour: .None,
+        unavailable: [],
+    }
+
+    scope {
+        let t_rest = fork { fetch_cf_zones_and_account(token, acct, zones) }
+        let t_an = fork { fetch_cf_logs_and_analytics(an_params) }
+        rest_batch = std.tasks.Task.join_ok(move t_rest)
+        an_batch = std.tasks.Task.join_ok(move t_an)
+    }
+
+    data.zones = move zones
+    data.settings = move rest_batch.settings
+    data.dns = move rest_batch.dns
+    data.routes = move rest_batch.routes
+    data.workers = move rest_batch.workers
+    data.domains = move rest_batch.domains
+    data.apps = move rest_batch.apps
+    data.tunnels = move rest_batch.tunnels
+    data.members = move rest_batch.members
+    data.tokens = move rest_batch.tokens
+    for u in rest_batch.unavailable { data.unavailable.push(u.clone()) }
+
+    data.audit = move an_batch.audit
+    data.logins = move an_batch.logins
+    data.firewall = move an_batch.firewall
+    data.firewall_truncated = move an_batch.firewall_truncated
+    data.firewall_total = move an_batch.firewall_total
+    data.top_clients = move an_batch.top_clients
+    data.app_traffic = move an_batch.app_traffic
+    data.hourly = move an_batch.hourly
+    data.new_hour = move an_batch.new_hour
+    for u in an_batch.unavailable { data.unavailable.push(u.clone()) }
+
+    data
+}

@@ -1,0 +1,173 @@
+namespace player_cli
+
+pub const VERSION: str = "0.0.0-blood"
+
+priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("usage: evoplayer <command> [args]\n\nheadless Blood music daemon and CLI (the terminal UI lives in evoshell).\n\ncommands:\n  daemon:   serve | start | restart | daemon stop | version\n  playback: status | open | toggle | next | prev | stop | seek | load | volume | shuffle | repeat | queue | current | eq | viz\n  library:  library | find | meta | browse | genres | tracks | cache | stats | tags | config | like | playlist | art | sort | warm | vinyl | placement | jsonlog\n  remote:   download | likes | job | discover | scrobble | lastfm | soundcloud | history\n")?
+}
+
+/// Handles commands that need neither `paths.load()` nor a thread pool.
+priv fn fast_cmd(args: Vec<str>) -> Option<u8> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match args[0] {
+        "version" | "--version" | "-V" => {
+            std.sys.Stdio.write_out("evoplayer $VERSION\n")?
+            .Some(0)
+        },
+        "help" | "--help" | "-h" => {
+            print_help()?
+            .Some(0)
+        },
+        "tags" => {
+            if args.len() >= 3 && args[1] == "slugify" {
+                std.sys.Stdio.write_out("${player_library.slugify(args[2])}")?
+                return .Some(0)
+            }
+            if args.len() >= 3 && args[1] == "sanitize" {
+                std.sys.Stdio.write_out("${one_line(player_library.sanitize_filename_part(args[2]))}")?
+                return .Some(0)
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn normalize_playback_args(move args: Vec<str>) -> Option<Vec<str>> needs { std.sys.Stdio } {
+    if args[0] != "playback" {
+        return .Some(args)
+    }
+    if args.len() < 2 {
+        say_err("usage: evoplayer playback <toggle|next|prev|stop|seek|volume|shuffle|repeat>")
+        return .None
+    }
+    match args[1] {
+        "toggle" | "next" | "prev" | "stop" | "seek" | "volume" | "shuffle" | "repeat" => {
+            let shifted: Vec<str> = []
+            for i in 1..args.len() {
+                shifted.push(args[i].clone())
+            }
+            .Some(shifted)
+        },
+        _ => {
+            say_err("usage: evoplayer playback <toggle|next|prev|stop|seek|volume|shuffle|repeat>")
+            .None
+        },
+    }
+}
+
+priv fn dispatch_cmd(env: player_paths.Env, move args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed, player_ipc.ProtocolError } {
+    let .Some(argv) = normalize_playback_args(move args) else { return 1 }
+    let cmd = argv[0].clone()
+    match cmd {
+        "start" => cmd_start(env),
+        "daemon" => cmd_daemon(env, argv),
+        "restart" => cmd_restart(env),
+        "status" => cmd_status(env, argv)?,
+        "open" => cmd_open(env, argv)?,
+        "toggle" => ipc_ok(env, "playback.toggle")?,
+        "next" => ipc_ok(env, "playback.next")?,
+        "prev" => ipc_ok(env, "playback.prev")?,
+        "stop" | "close" => cmd_stop(env)?,
+        "seek" => cmd_seek(env, argv)?,
+        "load" => cmd_load(env, argv)?,
+        "volume" => cmd_volume(env, argv)?,
+        "shuffle" | "repeat" => cmd_toggle_mode(env, cmd, argv)?,
+        "queue" => cmd_queue(env, argv)?,
+        "current" => cmd_current(env, argv)?,
+        "eq" => cmd_eq(env, argv)?,
+        "viz" => cmd_viz(env, argv)?,
+        "library" => cmd_library(env, argv)?,
+        "find" => cmd_find(env, argv, 1)?,
+        "meta" => cmd_meta(env, argv, 1)?,
+        "browse" => cmd_browse(env, argv, 1)?,
+        "genres" => cmd_genres(env, argv)?,
+        "tracks" => cmd_tracks(env, argv, 1)?,
+        "stats" => cmd_stats(env)?,
+        "tags" => cmd_tags(env, argv)?,
+        "config" => cmd_config(env, argv)?,
+        "like" | "favorite" => cmd_like(env, argv)?,
+        "playlist" => cmd_playlist(env, argv)?,
+        "art" => cmd_art(env, argv)?,
+        "sort" => cmd_sort(env, argv)?,
+        "warm" => cmd_warm(env, argv)?,
+        "vinyl" => cmd_vinyl(argv)?,
+        "jsonlog" => cmd_jsonlog(argv)?,
+        "placement" => cmd_placement(env, argv)?,
+        "download" => cmd_download(env, argv, 1)?,
+        "likes" => cmd_likes(env, argv)?,
+        "job" => cmd_job(env, argv)?,
+        "discover" => cmd_discover(env, argv)?,
+        "scrobble" => cmd_scrobble(env, argv)?,
+        "lastfm" => cmd_lastfm(argv)?,
+        "soundcloud" => cmd_soundcloud(env, argv)?,
+        "history" => cmd_history(env, argv)?,
+        _ => {
+            say_err("evoplayer: unknown command \"$cmd\"")
+            1
+        },
+    }
+}
+
+pub fn run_args(args: Vec<str>) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio,
+    std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Signals,
+    std.os.Libc, std.os.ExitCleanup, std.Log, std.tasks.Tasks,
+} {
+    try {
+        if args.len() == 0 {
+            print_help()?
+            return 1
+        }
+        if fast_cmd(args)? is .Some(code) {
+            return code
+        }
+        if args[0] == "tui" {
+            say_err("evoplayer: TUI has moved to evoshell (launch via evoshell/bin/evoplayer)")
+            return 1
+        }
+        let env = player_paths.load()
+        if args[0] == "_job" {
+            return run_job(env, args)?
+        }
+        if args[0] == "serve" {
+            ensure_dirs(env)?
+            std.sys.Stdio.eprintln("evoplayer: serving ${env.socket_path}")
+            let log_cfg = log.File.Config {
+                path: std.path.join(env.state_dir, "daemon-blood.log"),
+                min_level: .Info,
+                max_bytes: 2097152u64,
+                keep: 2u8,
+                create_parent_dir: true,
+            }
+            provide { log.File(move log_cfg) } {
+                player_daemon.serve(env)?
+            }
+            return 0
+        }
+        if args[0] == "cache" || (args[0] == "library" && args.len() >= 2 && args[1] == "cache") {
+            let start: u64 = if args[0] == "cache" { 1 } else { 2 }
+            if cmd_cache_ipc(env, args, start)? is .Some(code) {
+                return code
+            }
+            return run_cache_local(env, args, start)?
+        }
+        dispatch_cmd(env, args.clone())?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if path.is_empty() {
+                say_err("evoplayer: ${kind.message()}")
+            } else {
+                say_err("evoplayer: ${kind.message()}: $path")
+            }
+            1
+        },
+        std.Malformed { at } => {
+            say_err("evoplayer: malformed data at byte $at")
+            1
+        },
+        player_ipc.ProtocolError { message } => {
+            say_err("evoplayer: $message")
+            1
+        },
+    }
+}

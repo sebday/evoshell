@@ -1,0 +1,385 @@
+namespace player_daemon
+
+priv fn enqueue_tag_jobs(
+    tag_tx: std.sync.Channel<TagWriteJob>,
+    db_path: str,
+    paths: Vec<str>,
+    tags_list: Option<str>,
+) {
+    for p in paths {
+        let _ = tag_tx.send(TagWriteJob {
+            db_path: db_path.clone(),
+            path: p.clone(),
+            tags: player_library.TrackTags {},
+            tags_list: tags_list.clone(),
+        })
+    }
+}
+
+priv fn slow_handle_async(
+    env: player_paths.Env,
+    move job: SlowJob,
+    move params: std.json.Value,
+    tag_tx: std.sync.Channel<TagWriteJob>,
+    shared_discover: view std.sync.Shared<std.sync.Mutex<DiscoverCache>>,
+) -> player_ipc.Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let s = server_from_env(env)
+    if job.music_root_override.len() > 0u64 && job.music_root_override != s.music_root {
+        s.music_root = job.music_root_override.clone()
+        s.incoming_dir = std.path.join(std.path.join(s.music_root, ".evoplayer"), "incoming")
+    }
+    s.live_queue_override = job.queue_paths
+    s.live_playing_override = job.playing
+    if job.method == "library.track.tags.get" {
+        let path = param_str(params, "path")
+        return match tags_get_lookup(s.library_db, path) {
+            .Found(data) => player_ipc.Outcome.ok(data),
+            .Missing => player_ipc.Outcome.fail(player_ipc.CODE_NOT_FOUND, "track not found: $path"),
+            .Failed => player_ipc.Outcome.fail(player_ipc.CODE_UNAVAILABLE, "library database error"),
+        }
+    }
+    if job.method == "library.track.tags.set" {
+        let path = param_str(params, "path")
+        let before_genre = track_genre(s, path)
+        let tags = track_tags_from_params(params)
+        let tags_raw = param_str(params, "tags")
+        let tags_opt: Option<str> = if params.get_view("tags") is .Some(_) { .Some(tags_raw) } else { .None }
+        return match tags_set_db_only_lookup(s.library_db, path, tags, tags_opt) {
+            .Found(track) => {
+                let names: Vec<str> = [before_genre, track.genre.clone()]
+                player_library.sync_genre_lists(s.library_db, std.path.join(s.state_dir, "playlists"), names)
+                let _ = tag_tx.send(TagWriteJob {
+                    db_path: s.library_db.clone(),
+                    path: path,
+                    tags: tags,
+                    tags_list: tags_opt,
+                })
+                player_ipc.Outcome.ok(server_filled_track(s, move track).to_json())
+            },
+            .Missing => player_ipc.Outcome.fail(player_ipc.CODE_NOT_FOUND, "track not found: $path"),
+            .Failed => player_ipc.Outcome.fail(player_ipc.CODE_UNAVAILABLE, "tag update failed"),
+        }
+    }
+    if job.method == "library.track.tags.set_many" {
+        let paths = param_paths(params)
+        let n = tags_set_many_db_only_res(s.library_db, paths, param_str(params, "album"), param_str(params, "year")) ?? 0
+        if n > 0 {
+            enqueue_tag_jobs(tag_tx, s.library_db, paths, .None)
+        }
+        let o = std.json.object()
+        o.push("updated", std.json.Value.from_i64(n))
+        return player_ipc.Outcome.ok(o.finish())
+    }
+    if job.method == "library.track.tags.set_field" {
+        let paths = param_paths(params)
+        let field = param_str(params, "field")
+        let value = param_str(params, "value")
+        let previous = if field == "genre" { track_genres(s, paths) } else { [] }
+        let n = tags_set_field_db_only_res(s.library_db, field, value, paths) ?? 0
+        let has_tags = params.get_view("tags") is .Some(_) && (field == "artist" || field == "album")
+        let tags_opt: Option<str> = if has_tags {
+            let tags = param_str(params, "tags")
+            for p in paths {
+                let _ = replace_track_tags_quiet(s.library_db, p, tags)
+            }
+            .Some(tags)
+        } else {
+            .None
+        }
+        if field == "genre" {
+            let names = previous
+            names.push(value)
+            player_library.sync_genre_lists(s.library_db, std.path.join(s.state_dir, "playlists"), names)
+        }
+        if n > 0 || has_tags {
+            enqueue_tag_jobs(tag_tx, s.library_db, paths, tags_opt)
+        }
+        let o = std.json.object()
+        o.push("updated", std.json.Value.from_i64(n))
+        return player_ipc.Outcome.ok(o.finish())
+    }
+    if job.method == "library.track.tags.set_album" {
+        let paths = param_paths(params)
+        let previous = if params.get_view("genre") is .Some(_) { track_genres(s, paths) } else { [] }
+        let n: i64 = 0
+        if params.get_view("album") is .Some(_) {
+            n = tags_set_field_db_only_res(s.library_db, "album", param_str(params, "album"), paths) ?? n
+        }
+        if params.get_view("year") is .Some(_) {
+            n = tags_set_field_db_only_res(s.library_db, "year", param_str(params, "year"), paths) ?? n
+        }
+        if params.get_view("genre") is .Some(_) {
+            n = tags_set_field_db_only_res(s.library_db, "genre", param_str(params, "genre"), paths) ?? n
+        }
+        if params.get_view("label") is .Some(_) {
+            n = tags_set_field_db_only_res(s.library_db, "label", param_str(params, "label"), paths) ?? n
+        }
+        let tags_opt: Option<str> = if params.get_view("tags") is .Some(_) {
+            let tags = param_str(params, "tags")
+            for p in paths {
+                let _ = replace_track_tags_quiet(s.library_db, p, tags)
+            }
+            if n == 0 {
+                n = paths.len().to_i64()
+            }
+            .Some(tags)
+        } else {
+            .None
+        }
+        if params.get_view("genre") is .Some(_) {
+            let names = previous
+            names.push(param_str(params, "genre"))
+            player_library.sync_genre_lists(s.library_db, std.path.join(s.state_dir, "playlists"), names)
+        }
+        if n > 0 {
+            enqueue_tag_jobs(tag_tx, s.library_db, paths, tags_opt)
+        }
+        let o = std.json.object()
+        o.push("updated", std.json.Value.from_i64(n))
+        return player_ipc.Outcome.ok(o.finish())
+    }
+    if job.method == "discover.dismiss" {
+        let outcome = handle_discover(mut s, job.method, params)
+        if outcome.ok {
+            discover_cache_clear(shared_discover)
+        }
+        return outcome
+    }
+    if job.method == "discover.list" && param_paths(params).len() == 0u64 {
+        let path = param_str(params, "path")
+        let cur_track = current_scrobble_track(s)
+        let seed_path = if path.len() > 0u64 { path } else { cur_track.path.clone() }
+        let req_id = param_i64(params, "id", 0)
+        let seed_key = if req_id != 0 {
+            let k = ""
+            std.text.push_i64(mut k, req_id)
+            k
+        } else {
+            ""
+        }
+        if discover_cache_get(shared_discover, seed_path, seed_key) is .Some(cached_str) {
+            let parsed = std.json.Value.parse(cached_str) ?? std.json.Value.Null
+            if !parsed.is_null() {
+                return player_ipc.Outcome.ok(parsed)
+            }
+        }
+        let outcome = handle_discover(mut s, job.method, params)
+        if outcome.ok {
+            let out_seed_key = match outcome.data.get_view("seed_id") {
+                .Some(v) => {
+                    let sid = v.as_i64() ?? req_id
+                    if sid != 0 {
+                        let k = ""
+                        std.text.push_i64(mut k, sid)
+                        k
+                    } else {
+                        seed_key
+                    }
+                },
+                .None => seed_key,
+            }
+            if out_seed_key.len() > 0u64 || seed_path.len() > 0u64 {
+                let final_key = if out_seed_key.len() > 0u64 { out_seed_key } else { seed_path.clone() }
+                discover_cache_put(shared_discover, seed_path, final_key, outcome.data.encode())
+            }
+        }
+        return outcome
+    }
+    handle(mut s, player_ipc.Request { id: 1, method: job.method.clone(), params: params })
+}
+
+priv fn slow_discover_keep_async(
+    s: Server,
+    fd: i32,
+    conn_id: u64,
+    id: i64,
+    params: std.json.Value,
+    shared_discover: view std.sync.Shared<std.sync.Mutex<DiscoverCache>>,
+) -> SlowDone needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let track_id = param_i64(params, "id", 0)
+    if track_id == 0 {
+        let outcome = player_ipc.Outcome.fail(player_ipc.CODE_INVALID_PARAMS, "id required")
+        return SlowDone { fd: fd, conn_id: conn_id, id: id, method: "discover.keep", path: "", ok: false, line: player_ipc.encode_outcome(id, outcome) }
+    }
+    let preview = player_remote.sc_preview_path(server_cache_dir(s), track_id)
+    if player_library.file_ready(preview) {
+        let kept = try {
+            Option.Some(player_remote.keep_sc(s.music_config, server_cache_dir(s), s.incoming_dir, track_id)?)
+        } catch {
+            std.sys.IoError { .. } => Option<str>.None,
+        }
+        return match kept {
+            .Some(dest) => {
+                let _ = try {
+                    player_remote.archive_sc(s.state_dir, track_id)?
+                    true
+                } catch {
+                    std.sys.IoError { kind: _, path: _ } => false,
+                }
+                discover_cache_clear(shared_discover)
+                let o = std.json.object()
+                o.push("id", std.json.Value.from_i64(track_id))
+                o.push("path", std.json.Value.Str(dest.clone()))
+                let outcome = player_ipc.Outcome.ok(o.finish())
+                SlowDone {
+                    fd: fd,
+                    conn_id: conn_id,
+                    id: id,
+                    method: "discover.keep",
+                    path: dest,
+                    ok: true,
+                    line: player_ipc.encode_outcome(id, outcome),
+                    prev_path: preview,
+                }
+            },
+            .None => {
+                let outcome = player_ipc.Outcome.fail(player_ipc.CODE_UNAVAILABLE, "discover keep failed")
+                SlowDone { fd: fd, conn_id: conn_id, id: id, method: "discover.keep", path: "", ok: false, line: player_ipc.encode_outcome(id, outcome) }
+            },
+        }
+    }
+    let id_text = ""
+    std.text.push_i64(mut id_text, track_id)
+    SlowDone {
+        fd: fd,
+        conn_id: conn_id,
+        id: id,
+        method: "discover.keep",
+        path: "",
+        ok: true,
+        line: "",
+        pending_job_name: "discover-keep",
+        pending_job_args: ["discover-keep", id_text],
+    }
+}
+
+priv fn slow_like_link_async(
+    s: Server,
+    fd: i32,
+    conn_id: u64,
+    id: i64,
+    params: std.json.Value,
+) -> SlowDone needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let source = std.text.lower(param_str(params, "source").trim())
+    let link_id = param_str(params, "id")
+    let url = param_str(params, "url")
+    let artist = param_str(params, "artist")
+    let title = param_str(params, "title")
+    let folder = param_str(params, "folder")
+    let genre = if folder.len() > 0u64 { folder } else { param_str(params, "genre") }
+    let want = param_bool(params, "like", true)
+    if source != "soundcloud" && source != "youtube" {
+        let outcome = player_ipc.Outcome.fail(player_ipc.CODE_INVALID_PARAMS, "source required")
+        return SlowDone { fd: fd, conn_id: conn_id, id: id, method: "library.link.like", path: "", ok: false, line: player_ipc.encode_outcome(id, outcome) }
+    }
+    if source == "soundcloud" {
+        let n = try { std.num.parse_i64(link_id.trim())? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        if n == 0 {
+            let outcome = player_ipc.Outcome.fail(player_ipc.CODE_INVALID_PARAMS, "id required")
+            return SlowDone { fd: fd, conn_id: conn_id, id: id, method: "library.link.like", path: "", ok: false, line: player_ipc.encode_outcome(id, outcome) }
+        }
+        if artist.trim().len() == 0u64 || title.trim().len() == 0u64 || url.trim().len() == 0u64 {
+            let (permalink, got_artist, got_title) = player_remote.track_info(s.music_config, n)
+            if artist.trim().len() == 0u64 { artist = got_artist }
+            if title.trim().len() == 0u64 { title = got_title }
+            if url.trim().len() == 0u64 { url = permalink }
+        }
+    }
+    let imported = player_library.find_imported(s.library_db, artist, title)
+    if imported.len() > 0u64 {
+        let liked = try {
+            player_library.set_favorite(s.library_db, s.likes_file, imported, want)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let o = std.json.object()
+        o.push("id", std.json.Value.Str(link_id.clone()))
+        o.push("path", std.json.Value.Str(imported.clone()))
+        o.push("liked", std.json.Value.Bool(liked && want))
+        o.push("imported", std.json.Value.Bool(false))
+        if source == "youtube" {
+            o.push("source", std.json.Value.Str("youtube"))
+        }
+        let outcome = player_ipc.Outcome.ok(o.finish())
+        return SlowDone { fd: fd, conn_id: conn_id, id: id, method: "library.link.like", path: imported, ok: true, line: player_ipc.encode_outcome(id, outcome) }
+    }
+    if !want {
+        let o = std.json.object()
+        o.push("id", std.json.Value.Str(link_id.clone()))
+        o.push("liked", std.json.Value.Bool(false))
+        o.push("imported", std.json.Value.Bool(false))
+        let outcome = player_ipc.Outcome.ok(o.finish())
+        return SlowDone { fd: fd, conn_id: conn_id, id: id, method: "library.link.like", path: "", ok: true, line: player_ipc.encode_outcome(id, outcome) }
+    }
+    SlowDone {
+        fd: fd,
+        conn_id: conn_id,
+        id: id,
+        method: "library.link.like",
+        path: "",
+        ok: true,
+        line: "",
+        pending_job_name: "like-link",
+        pending_job_args: ["like-link", source, link_id, url, artist, title, genre],
+    }
+}
+
+priv fn run_slow_job_async(
+    env: player_paths.Env,
+    move job: SlowJob,
+    tag_tx: std.sync.Channel<TagWriteJob>,
+    shared_discover: view std.sync.Shared<std.sync.Mutex<DiscoverCache>>,
+) -> SlowDone needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let params = std.json.Value.parse(job.params) ?? std.json.Value.Null
+    let fd = job.fd
+    let conn_id = job.conn_id
+    let id = job.id
+    let method = job.method.clone()
+    if method == "discover.keep" {
+        return slow_discover_keep_async(server_from_env(env), fd, conn_id, id, params, shared_discover)
+    }
+    if method == "library.link.like" {
+        return slow_like_link_async(server_from_env(env), fd, conn_id, id, params)
+    }
+    let raw_path = param_str(params, "path")
+    let cfg_section = if method == "config.set" { param_str(params, "section") } else { "" }
+    let cfg_key = if method == "config.set" { param_str(params, "key") } else { "" }
+    let cfg_val = if method == "config.set" && cfg_section == "paths" && cfg_key == "root" {
+        let r = param_str(params, "value").trim()
+        if r.ends_with("/") && r.len() > 1u64 { r[0..r.len() - 1u64].clone() } else { r }
+    } else {
+        ""
+    }
+    let outcome = slow_handle_async(env, move job, move params, tag_tx, shared_discover)
+    let ok = outcome.ok
+    let result_path = if ok {
+        match outcome.data.get_view("path") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+    } else {
+        ""
+    }
+    let liked_opt: Option<bool> = if ok && method == "library.like.toggle" {
+        match outcome.data.get_view("liked") {
+            .Some(v) => v.as_bool(),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let path = if result_path.len() > 0u64 { result_path } else { raw_path }
+    let line = player_ipc.encode_outcome(id, outcome)
+    SlowDone {
+        fd: fd,
+        conn_id: conn_id,
+        id: id,
+        method: method,
+        path: path,
+        ok: ok,
+        line: line,
+        liked_opt: liked_opt,
+        new_music_root: if ok { cfg_val } else { "" },
+        reload_eq: ok && cfg_section == "eq",
+    }
+}

@@ -1,0 +1,709 @@
+namespace sec_engine
+
+priv const ATTACK_EXPIRY_MS: i64 = 24 * 3600 * 1000
+priv const RESOLVED_RETENTION_MS: i64 = 30 * 86400 * 1000
+priv const COMPACT_INTERVAL_MS: i64 = 86400 * 1000
+
+pub struct ReconcileResult {
+    pub alerts: Vec<sec_model.FindingRecord>,
+    pub resolved: Vec<sec_model.FindingRecord>,
+}
+
+pub struct RunResult {
+    pub observations: Vec<sec_model.Observation>,
+    pub alerts: Vec<sec_model.FindingRecord>,
+    pub resolved: Vec<sec_model.FindingRecord>,
+    pub records: Map<str, sec_model.FindingRecord>,
+    pub delivered: bool,
+    pub network: Option<sec_model.NetworkSnapshot>,
+    pub bitcoin: Option<sec_model.BitcoinNodeSnapshot>,
+    pub findings_written: bool,
+}
+
+priv struct ObsMeta {
+    ok: bool,
+    stale_target: bool,
+    seen: Set<str>,
+}
+
+priv fn apply_overrides(f: sec_model.Finding, cfg: sec_config.Config) -> sec_model.Finding {
+    let ks = cfg.severity_overrides.keys_view()
+    for i in 0u64..ks.len() {
+        let prefix = ks[i]
+        if f.fingerprint.starts_with(prefix) {
+            if cfg.severity_overrides.get_view(prefix) is .Some(sev) {
+                let copy = f.clone()
+                copy.severity = sev.to_owned()
+                return copy
+            }
+        }
+    }
+    f.clone()
+}
+
+priv fn is_muted(fp: str, mutes: Vec<str>) -> bool {
+    for p in mutes {
+        if fp.starts_with(p) { return true }
+    }
+    false
+}
+
+priv fn should_alert(
+    rec: sec_model.FindingRecord,
+    cfg: sec_config.Config,
+    now_ms: i64,
+    dismissed_idx: Set<str>,
+) -> bool {
+    let f = rec.finding
+    if sec_rules.is_dismissed_in(f.fingerprint, rec.first_seen, dismissed_idx) { return false }
+    if rec.muted || sec_model.severity_rank(f.severity) < sec_model.severity_rank(cfg.notify.immediate_min) { return false }
+    let .Some(notified_sev) = rec.notified_severity else { return true }
+    if sec_model.severity_rank(f.severity) > sec_model.severity_rank(notified_sev) { return true }
+    if f.kind == .Attack {
+        if rec.notified_at is .Some(na) {
+            let na_ms = sec_model.parse_iso_ms(na) ?? 0
+            return now_ms - na_ms >= cfg.notify.attack_renotify_hours * 3600 * 1000
+        }
+    }
+    false
+}
+
+pub fn reconcile(
+    mut records: Map<str, sec_model.FindingRecord>,
+    observations: Vec<sec_model.Observation>,
+    settings: sec_config.Config,
+    now: str,
+    dismissed: Vec<sec_model.Dismissal>,
+    monitored: Option<Set<str>>,
+) -> ReconcileResult {
+    let cfg = settings
+    let alerts: Vec<sec_model.FindingRecord> = []
+    let resolved: Vec<sec_model.FindingRecord> = []
+    let now_ms = sec_model.parse_iso_ms(now) ?? 0
+    let dismissed_idx = sec_rules.dismissal_set(dismissed)
+
+    let obs_by_target = Map.new<str, ObsMeta>()
+    for obs in observations {
+        let seen = Set.new<str>()
+        for raw in obs.findings {
+            let f = apply_overrides(raw, cfg)
+            let fp = f.fingerprint.clone()
+            seen.insert(fp.clone())
+            let muted = is_muted(fp, cfg.mute)
+            let rec = match records.remove(fp) {
+                .Some(prev) if prev.status != "resolved" => sec_model.FindingRecord {
+                    finding: f,
+                    first_seen: prev.first_seen,
+                    last_seen: now.clone(),
+                    status: prev.status,
+                    resolved_at: prev.resolved_at,
+                    notified_at: prev.notified_at,
+                    notified_severity: prev.notified_severity,
+                    muted,
+                    resolved_notified: false,
+                },
+                _ => sec_model.FindingRecord {
+                    finding: f,
+                    first_seen: now.clone(),
+                    last_seen: now.clone(),
+                    status: "open",
+                    resolved_at: .None,
+                    notified_at: .None,
+                    notified_severity: .None,
+                    muted,
+                    resolved_notified: false,
+                },
+            }
+            if should_alert(rec, cfg, now_ms, dismissed_idx) {
+                rec.notified_at = .Some(now.clone())
+                rec.notified_severity = .Some(rec.finding.severity)
+                alerts.push(rec.clone())
+            }
+            records.insert(fp, move rec)
+        }
+
+        let stale_target = !obs.ok
+            && (obs.error ?? "") == "no new snapshot"
+            && seen.contains("${obs.target}:stale")
+        obs_by_target.insert(obs.target.clone(), ObsMeta { ok: obs.ok, stale_target, seen })
+    }
+
+    let retry_all = monitored.is_some()
+    let to_resolve: Vec<(str, bool)> = []
+    let to_mark_notified: Vec<str> = []
+    let to_expire: Vec<str> = []
+
+    let kv = records.keys_view()
+    for i in 0u64..kv.len() {
+        let fp = kv[i]
+        let .Some(rec) = records.get_view(fp) else { continue }
+        if rec.status == "open" {
+            let resolved_by_obs = false
+            if obs_by_target.get_view(rec.finding.target) is .Some(om) {
+                if !om.seen.contains(fp) {
+                    let is_event = rec.finding.kind == .Attack && rec.finding.count.is_some() && !rec.finding.quiet_resolve
+                    let last_ms = sec_model.parse_iso_ms(rec.last_seen) ?? now_ms
+                    let stale_baseline = om.stale_target && fp.contains(":change:")
+                    let resolve_now = if is_event { now_ms - last_ms > ATTACK_EXPIRY_MS } else { om.ok || stale_baseline }
+                    if resolve_now {
+                        let emit = !is_event && rec.notified_severity.is_some() && !rec.finding.quiet_resolve
+                        to_resolve.push((fp.clone(), emit))
+                        resolved_by_obs = true
+                    }
+                }
+            }
+            if !resolved_by_obs {
+                if monitored is .Some(mon) {
+                    if !mon.contains(rec.finding.target) {
+                        let emit = rec.notified_severity.is_some() && !rec.finding.quiet_resolve
+                        to_resolve.push((fp.clone(), emit))
+                    }
+                }
+            }
+        } else if rec.status == "resolved" {
+            if !rec.resolved_notified && (retry_all || obs_by_target.contains(rec.finding.target)) {
+                to_mark_notified.push(fp.clone())
+            }
+            if rec.resolved_at is .Some(ra) {
+                let ra_ms = sec_model.parse_iso_ms(ra) ?? now_ms
+                if now_ms - ra_ms > RESOLVED_RETENTION_MS {
+                    to_expire.push(fp.clone())
+                }
+            }
+        }
+    }
+
+    for (fp, emit) in to_resolve {
+        if records.remove(fp) is .Some(updated) {
+            updated.status = "resolved"
+            updated.resolved_at = .Some(now.clone())
+            updated.resolved_notified = true
+            if emit {
+                resolved.push(updated.clone())
+            }
+            records.insert(fp.clone(), move updated)
+        }
+    }
+    for fp in to_mark_notified {
+        if records.remove(fp) is .Some(updated) {
+            updated.resolved_notified = true
+            if updated.notified_severity.is_some() && !updated.finding.quiet_resolve {
+                resolved.push(updated.clone())
+            }
+            records.insert(fp.clone(), move updated)
+        }
+    }
+    for fp in to_expire {
+        let _ = records.remove(fp)
+    }
+
+    ReconcileResult { alerts, resolved }
+}
+
+priv fn with_baseline(
+    mut obs: sec_model.Observation,
+    st: sec_state.State,
+    facets: Map<str, sec_model.FacetPolicy>,
+    prev_latest: Option<sec_model.Facts>,
+) needs { std.sys.Fs, std.sys.Process } {
+    if !obs.ok { return }
+    if st.baseline(obs.target) is .Some(base) {
+        for d in sec_rules.diff_baseline(obs.target, base, obs.facts, facets) {
+            obs.findings.push(d.clone())
+        }
+    } else {
+        let _ = try { st.set_baseline(obs.target, obs.facts)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let unchanged = match prev_latest {
+        .Some(prev) => sec_model.facts_equal(prev, obs.facts),
+        .None => false,
+    }
+    if !unchanged {
+        let _ = try { st.set_latest(obs.target, obs.facts)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+priv fn host_observation(
+    host: sec_config.HostTarget,
+    c: sec_collect.HostCollection,
+    st: sec_state.State,
+    mut cursors: sec_model.Cursors,
+    now: str,
+    now_ms: i64,
+    facets: Map<str, sec_model.FacetPolicy>,
+) -> sec_model.Observation needs { std.sys.Fs, std.sys.Process } {
+    let tst = cursors.targets.remove(host.name) ?? sec_model.TargetStatus.empty()
+    tst.last_attempt = .Some(now.clone())
+
+    if c.no_data {
+        let limit = host.stale_after_minutes ?? 60
+        let stale = match tst.last_success {
+            .Some(ls) => {
+                let ls_ms = sec_model.parse_iso_ms(ls) ?? 0
+                (now_ms - ls_ms) > limit * 60 * 1000
+            },
+            .None => true,
+        }
+        let fs: Vec<sec_model.Finding> = []
+        if stale {
+            let since = match tst.last_success {
+                .Some(ls) => {
+                    let ls_ms = sec_model.parse_iso_ms(ls) ?? 0
+                    let hrs = ((now_ms - ls_ms) + 1800 * 1000) / (3600 * 1000)
+                    "${hrs} hours ago"
+                },
+                .None => "never",
+            }
+            fs.push(sec_model.new_finding(
+                "${host.name}:stale",
+                host.name,
+                .Low,
+                .Posture,
+                "No snapshot from ${host.name} (last ${since})",
+                "Normal if the machine has been off. Otherwise check `systemctl status evosec-push.timer` on it.",
+            ))
+        }
+        cursors.targets.insert(host.name.clone(), move tst)
+        return sec_model.Observation {
+            target: host.name.clone(),
+            ok: false,
+            error: .Some("no new snapshot"),
+            collected_at: now.clone(),
+            findings: fs,
+            facts: sec_model.Facts.new(),
+            fresh_events: false,
+        }
+    }
+
+    if c.error.is_some() || c.docs.is_empty() {
+        tst.consecutive_failures += 1
+        tst.last_error = c.error.clone()
+        let fails = tst.consecutive_failures
+        let high = fails >= (host.failures_before_high ?? 3)
+        let plural = if fails > 1 { "s" } else { "" }
+        let err_s = c.error ?? "no data"
+        cursors.targets.insert(host.name.clone(), move tst)
+        return sec_model.Observation {
+            target: host.name.clone(),
+            ok: false,
+            error: c.error.clone(),
+            collected_at: now.clone(),
+            findings: [sec_model.new_finding(
+                "${host.name}:unreachable",
+                host.name,
+                if high { .High } else { .Medium },
+                .Posture,
+                "Can't collect from ${host.name} (${fails} attempt${plural} in a row)",
+                "${err_s}. A host going dark can be an outage, or someone disabling monitoring.",
+            )],
+            facts: sec_model.Facts.new(),
+            fresh_events: false,
+        }
+    }
+
+    let latest = c.docs[c.docs.len() - 1u64]
+    let prev_latest = st.latest(host.name)
+    let ev = sec_rules.evaluate_host(host, c.docs, prev_latest, true, now_ms / 1000)
+    tst.consecutive_failures = 0
+    tst.last_error = .None
+    tst.last_success = .Some(now.clone())
+    tst.last_run_id = .Some(latest.run_id.clone())
+    cursors.targets.insert(host.name.clone(), move tst)
+
+    let obs = sec_model.Observation {
+        target: host.name.clone(),
+        ok: true,
+        error: .None,
+        collected_at: latest.collected_at.clone(),
+        findings: ev.findings,
+        facts: ev.facts,
+        fresh_events: true,
+    }
+    with_baseline(mut obs, st, facets, prev_latest)
+    obs
+}
+
+pub fn rollback_delivery(
+    mut records: Map<str, sec_model.FindingRecord>,
+    rec_res: ReconcileResult,
+    before_at: Map<str, Option<str>>,
+    before_sev: Map<str, Option<sec_model.Severity>>,
+) {
+    for a in rec_res.alerts {
+        let fp = a.finding.fingerprint
+        if records.remove(fp) is .Some(r) {
+            r.notified_at = before_at.lookup(fp) ?? .None
+            r.notified_severity = before_sev.lookup(fp) ?? .None
+            records.insert(fp.clone(), move r)
+        }
+    }
+    for res_rec in rec_res.resolved {
+        let fp = res_rec.finding.fingerprint
+        if records.remove(fp) is .Some(r) {
+            if r.status == "resolved" {
+                r.resolved_notified = false
+            }
+            records.insert(fp.clone(), move r)
+        }
+    }
+}
+
+priv fn bitcoin_observation(
+    btc_cfg: sec_config.BitcoinTarget,
+    hosts: Vec<sec_config.HostTarget>,
+    host_colls: Vec<sec_collect.HostCollection>,
+    mut cursors: sec_model.Cursors,
+    now: str,
+    now_ms: i64,
+    st: sec_state.State,
+) -> sec_model.Observation needs { std.sys.Fs, std.sys.Process } {
+    let bst = cursors.targets.remove(sec_rules.BITCOIN_TARGET) ?? sec_model.TargetStatus.empty()
+    bst.last_attempt = .Some(now.clone())
+
+    let found_idx: Option<u64> = .None
+    for i in 0u64..hosts.len() {
+        if hosts[i].name == btc_cfg.host {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    if found_idx is .Some(idx) {
+        if host_colls[idx].no_data {
+            let limit = hosts[idx].stale_after_minutes ?? 60
+            let stale = match bst.last_success {
+                .Some(ls) => {
+                    let ls_ms = sec_model.parse_iso_ms(ls) ?? 0
+                    (now_ms - ls_ms) > limit * 60 * 1000
+                },
+                .None => true,
+            }
+            let fs: Vec<sec_model.Finding> = []
+            if stale {
+                let since = match bst.last_success {
+                    .Some(ls) => {
+                        let ls_ms = sec_model.parse_iso_ms(ls) ?? 0
+                        let hrs = ((now_ms - ls_ms) + 1800 * 1000) / (3600 * 1000)
+                        "${hrs} hours ago"
+                    },
+                    .None => "never",
+                }
+                fs.push(sec_model.Finding {
+                    fingerprint: "${sec_rules.BITCOIN_TARGET}:stale",
+                    target: sec_rules.BITCOIN_TARGET,
+                    severity: .Info,
+                    kind: .Posture,
+                    title: "No Bitcoin snapshot from ${btc_cfg.host} (last ${since})",
+                    detail: "Normal if ${btc_cfg.host} has been off. Otherwise check `systemctl status evosec-push.timer` on it.",
+                    evidence: [],
+                    count: .None,
+                    quiet_resolve: true,
+                })
+            }
+            cursors.targets.insert(sec_rules.BITCOIN_TARGET.clone(), move bst)
+            return sec_model.Observation {
+                target: sec_rules.BITCOIN_TARGET,
+                ok: false,
+                error: .Some("no new snapshot"),
+                collected_at: now.clone(),
+                findings: fs,
+                facts: sec_model.Facts.new(),
+                fresh_events: false,
+            }
+        }
+    }
+
+    let missing_snap = match found_idx {
+        .Some(idx) => host_colls[idx].error.is_some() || host_colls[idx].docs.is_empty(),
+        .None => true,
+    }
+    if missing_snap {
+        bst.consecutive_failures += 1
+        let err_s = match found_idx {
+            .Some(idx) => match host_colls[idx].error {
+                .Some(e) => e.clone(),
+                .None => "no snapshot from ${btc_cfg.host}",
+            },
+            .None => "no snapshot from ${btc_cfg.host}",
+        }
+        bst.last_error = .Some(err_s.clone())
+        cursors.targets.insert(sec_rules.BITCOIN_TARGET.clone(), move bst)
+        let _ = try {
+            st.set_bitcoin(sec_rules.bitcoin_node_snapshot(.None, now, false, .Some(err_s.clone()), st.bitcoin()))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        return sec_model.Observation {
+            target: sec_rules.BITCOIN_TARGET,
+            ok: false,
+            error: .Some(err_s),
+            collected_at: now.clone(),
+            findings: sec_rules.evaluate_bitcoin(btc_cfg, .None, false),
+            facts: sec_model.Facts.new(),
+            fresh_events: false,
+        }
+    }
+
+    let idx = found_idx ?? 0u64
+    let latest = host_colls[idx].docs[host_colls[idx].docs.len() - 1u64]
+    let snap = sec_rules.parse_bitcoin(latest.sections.lookup("bitcoin"))
+    let findings = sec_rules.evaluate_bitcoin(btc_cfg, snap, true)
+    let failed = for f in findings {
+        if f.severity == .High && !f.fingerprint.starts_with("${sec_rules.BITCOIN_TARGET}:tx:") {
+            break true
+        }
+    } else {
+        false
+    }
+    let err_out: Option<str> = if failed {
+        bst.consecutive_failures += 1
+        let det = if !findings.is_empty() { .Some(findings[0u64].detail.clone()) } else { .None }
+        bst.last_error = det.clone()
+        det
+    } else {
+        bst.consecutive_failures = 0
+        bst.last_error = .None
+        bst.last_success = .Some(now.clone())
+        .None
+    }
+    cursors.targets.insert(sec_rules.BITCOIN_TARGET.clone(), move bst)
+    let collected_at = if latest.collected_at.is_empty() { now.clone() } else { latest.collected_at.clone() }
+    let _ = try {
+        st.set_bitcoin(sec_rules.bitcoin_node_snapshot(snap, collected_at, !failed, err_out, st.bitcoin()))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    sec_model.Observation {
+        target: sec_rules.BITCOIN_TARGET,
+        ok: !failed,
+        error: err_out,
+        collected_at,
+        findings,
+        facts: sec_model.Facts.new(),
+        fresh_events: true,
+    }
+}
+
+priv fn fetch_cf_opt(
+    cf_opt: Option<sec_config.CloudflareTarget>,
+    token: str,
+    prev_hour: Option<str>,
+    wins: sec_collect.CfWindows,
+    now_ms: i64,
+) -> Option<Result<sec_rules.CfData, sec_collect.CfErr>> needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    if token.is_empty() { return .None }
+    let .Some(cf_cfg) = cf_opt else { return .None }
+    .Some(sec_collect.fetch_cloudflare_raw(token, cf_cfg, prev_hour, wins, now_ms))
+}
+
+priv fn collect_net_opt(
+    net_opt: Option<sec_config.NetworkTarget>,
+    cfg: sec_config.Config,
+    now: str,
+) -> Option<sec_rules.NetworkScanData> needs { http.Client, std.sys.Process, std.tasks.Tasks } {
+    let .Some(net_cfg) = net_opt else { return .None }
+    .Some(sec_collect.collect_network(net_cfg, cfg, now))
+}
+
+pub fn run_once(
+    settings: sec_config.Config,
+    st: sec_state.State,
+    env: sec_config.EnvStore,
+    no_notify: bool,
+    move records: Map<str, sec_model.FindingRecord>,
+    dismissed: Vec<sec_model.Dismissal>,
+) -> RunResult needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let cfg = settings
+    let now = sec_model.now_iso()
+    let now_ms = sec_model.now_ms()
+    let cursors = st.cursors()
+    let facets = sec_rules.all_facets()
+
+    let cf_token = env.get_trimmed("CF_API_TOKEN")
+    let cf_wins = sec_collect.compute_cf_windows(cursors, now_ms)
+    let cf_prev_hour = cursors.since.lookup("cf.hour")
+
+    let host_colls: Vec<sec_collect.HostCollection> = []
+    let cf_fetch_res: Option<Result<sec_rules.CfData, sec_collect.CfErr>> = .None
+    let net_scan_opt: Option<sec_rules.NetworkScanData> = .None
+
+    scope {
+        let host_tasks: Vec<std.tasks.Task<sec_collect.HostCollection, std.tasks.NoError>> = []
+        for i in 0u64..cfg.hosts.len() {
+            let idx = i
+            host_tasks.push(fork { sec_collect.collect_host(cfg.hosts[idx], cfg) })
+        }
+
+        let cf_task = fork { fetch_cf_opt(cfg.cloudflare, cf_token, cf_prev_hour, cf_wins, now_ms) }
+        let net_task = fork { collect_net_opt(cfg.network, cfg, now) }
+
+        std.Vec.drain_with(move host_tasks) { move ht =>
+            host_colls.push(std.tasks.Task.join_ok(move ht))
+        }
+        cf_fetch_res = std.tasks.Task.join_ok(move cf_task)
+        net_scan_opt = std.tasks.Task.join_ok(move net_task)
+    }
+
+    let observations: Vec<sec_model.Observation> = []
+    let extra_radios: Vec<sec_rules.ScannedRadio> = []
+    for i in 0u64..cfg.hosts.len() {
+        let h = cfg.hosts[i]
+        let c = host_colls[i]
+        observations.push(host_observation(h, c, st, mut cursors, now, now_ms, facets))
+        if !c.docs.is_empty() {
+            let latest = c.docs[c.docs.len() - 1u64]
+            if latest.sections.lookup("wifi_scan") is .Some(ws) {
+                if !ws.is_empty() {
+                    let ts = if latest.collected_at.is_empty() { now } else { latest.collected_at }
+                    for r in sec_rules.parse_wifi_scan(ws, h.name, ts) {
+                        extra_radios.push(r.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    if cfg.cloudflare is .Some(cf_cfg) {
+        let cf_obs = sec_collect.finalize_cloudflare(cf_cfg, !cf_token.is_empty(), cf_fetch_res, cf_wins, mut cursors, now, now_ms)
+        with_baseline(mut cf_obs, st, facets, st.latest(sec_rules.CF_TARGET))
+        observations.push(move cf_obs)
+    }
+
+    let net_snap_out: Option<sec_model.NetworkSnapshot> = .None
+    if cfg.network is .Some(net_cfg) {
+        if net_scan_opt is .Some(net_scan) {
+            let nst = cursors.targets.remove(sec_rules.NETWORK_TARGET) ?? sec_model.TargetStatus.empty()
+            nst.last_attempt = .Some(now.clone())
+            if net_scan.error is .Some(err) {
+                nst.consecutive_failures += 1
+                nst.last_error = .Some(err.clone())
+                let fails = nst.consecutive_failures
+                let plural = if fails > 1 { "s" } else { "" }
+                cursors.targets.insert(sec_rules.NETWORK_TARGET.clone(), move nst)
+                observations.push(sec_model.Observation {
+                    target: sec_rules.NETWORK_TARGET,
+                    ok: false,
+                    error: .Some(err.clone()),
+                    collected_at: now.clone(),
+                    findings: [sec_model.new_finding(
+                        "${sec_rules.NETWORK_TARGET}:scan-failed",
+                        sec_rules.NETWORK_TARGET,
+                        if fails >= 3 { .Medium } else { .Low },
+                        .Posture,
+                        "Network scan failed (${fails} attempt${plural})",
+                        err,
+                    )],
+                    facts: sec_model.Facts.new(),
+                    fresh_events: false,
+                })
+            } else {
+                let ev = sec_rules.evaluate_network(net_cfg, net_scan, extra_radios, st.network(), now)
+                net_snap_out = .Some(ev.snapshot.clone())
+                let _ = try { st.set_network(ev.snapshot)?; true } catch { std.sys.IoError { .. } => false }
+                nst.consecutive_failures = 0
+                nst.last_error = .None
+                nst.last_success = .Some(now.clone())
+                cursors.targets.insert(sec_rules.NETWORK_TARGET.clone(), move nst)
+                observations.push(sec_model.Observation {
+                    target: sec_rules.NETWORK_TARGET,
+                    ok: true,
+                    error: .None,
+                    collected_at: net_scan.collected_at,
+                    findings: ev.findings,
+                    facts: ev.facts,
+                    fresh_events: true,
+                })
+            }
+        }
+    }
+
+    let btc_snap_out: Option<sec_model.BitcoinNodeSnapshot> = .None
+    if cfg.bitcoin is .Some(btc_cfg) {
+        observations.push(bitcoin_observation(btc_cfg, cfg.hosts, host_colls, mut cursors, now, now_ms, st))
+        btc_snap_out = st.bitcoin()
+    }
+
+    let before_at = Map.new<str, Option<str>>()
+    let before_sev = Map.new<str, Option<sec_model.Severity>>()
+    let rks = records.keys_view()
+    for i in 0u64..rks.len() {
+        let fp = rks[i]
+        if records.get_view(fp) is .Some(r) {
+            if r.status == "open" {
+                before_at.insert(fp.clone(), r.notified_at.clone())
+                before_sev.insert(fp.clone(), r.notified_severity)
+            }
+        }
+    }
+
+    let monitored = Set.new<str>()
+    for t in sec_config.all_target_names(cfg) { monitored.insert(t.clone()) }
+    let rec_res = reconcile(mut records, observations, cfg, now, dismissed, .Some(monitored))
+
+    let delivered = if !rec_res.alerts.is_empty() || !rec_res.resolved.is_empty() {
+        match sec_notify.format_alerts(rec_res.alerts, rec_res.resolved, cfg.report_url) {
+            .None => true,
+            .Some(msg) => if no_notify {
+                false
+            } else {
+                try {
+                    sec_notify.send_telegram(env, msg)?
+                } catch {
+                    e => {
+                        std.sys.Stdio.eprintln(e.message)
+                        false
+                    },
+                }
+            },
+        }
+    } else {
+        true
+    }
+
+    if !delivered {
+        rollback_delivery(mut records, rec_res, before_at, before_sev)
+    }
+
+    let findings_ok = try { st.set_findings(records)?; true } catch { std.sys.IoError { .. } => false }
+    if !findings_ok {
+        std.sys.Stdio.eprintln("evosec: failed writing findings; inbox snapshots kept")
+    }
+    let tl_findings: Vec<sec_model.Finding> = []
+    for o in observations {
+        if o.fresh_events {
+            for f in o.findings { tl_findings.push(f.clone()) }
+        }
+    }
+    let _ = try { st.append_timeline(tl_findings, now)?; true } catch { std.sys.IoError { .. } => false }
+    let last_compact_ms = match cursors.since.lookup("timeline.compacted_at") {
+        .Some(ts) => sec_model.parse_iso_ms(ts) ?? 0,
+        .None => 0,
+    }
+    if now_ms - last_compact_ms >= COMPACT_INTERVAL_MS {
+        let compacted = try { st.compact_timeline(now_ms)?; true } catch { std.sys.IoError { .. } => false }
+        if compacted {
+            cursors.since.insert("timeline.compacted_at", now.clone())
+        }
+    }
+    let cursors_ok = try { st.set_cursors(cursors)?; true } catch { std.sys.IoError { .. } => false }
+    if !cursors_ok {
+        std.sys.Stdio.eprintln("evosec: failed writing cursors")
+    }
+    if findings_ok {
+        for c in host_colls {
+            sec_collect.consume(c.consumed)
+        }
+    }
+
+    RunResult {
+        observations,
+        alerts: rec_res.alerts,
+        resolved: rec_res.resolved,
+        records,
+        delivered,
+        network: net_snap_out,
+        bitcoin: btc_snap_out,
+        findings_written: findings_ok && cursors_ok,
+    }
+}

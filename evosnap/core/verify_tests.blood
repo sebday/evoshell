@@ -1,0 +1,254 @@
+namespace evosnap_core
+
+test "parse_monitors and pick_monitor handle focus, name, and logical scaling" {
+    let raw = """
+    [
+      {"id": 0, "name": "DP-1", "x": 0, "y": 0, "width": 3840, "height": 2160, "scale": 1.5, "transform": 0, "activeWorkspace": {"id": 2}, "specialWorkspace": {"name": ""}, "focused": false},
+      {"id": 1, "name": "HDMI-A-1", "x": 2560, "y": 0, "width": 2560, "height": 1440, "scale": 1.0, "transform": 1, "activeWorkspace": {"id": 5}, "specialWorkspace": {"name": "special:qconsole"}, "focused": true}
+    ]
+    """
+    let mons = parse_monitors(raw)?
+    assert mons.len() == 2
+    let .Some(focused) = pick_monitor(mons, .None) else { assert false }
+    assert focused.name == "HDMI-A-1"
+    assert focused.active_workspace_id == 5
+    assert focused.special_workspace == "special:qconsole"
+    let (fw, fh) = focused.logical_size()
+    assert fw == 1440 && fh == 2560
+
+    let .Some(dp1) = pick_monitor(mons, .Some("DP-1")) else { assert false }
+    let (dw, dh) = dp1.logical_size()
+    assert dw == 2560 && dh == 1440
+    assert pick_monitor(mons, .Some("NOPE")).is_none()
+}
+
+test "parse_windows_for_monitor filters workspace and prioritizes floating focus" {
+    let mon = Monitor {
+        id: 1,
+        name: "HDMI-A-1",
+        x: 1000,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        scale: 1.0,
+        transform: 0,
+        active_workspace_id: 3,
+        special_workspace: "special:qconsole",
+        focused: true,
+    }
+    let raw = """
+    [
+      {"mapped": true, "hidden": false, "monitor": 1, "workspace": {"id": 3}, "at": [1010, 40], "size": [900, 1000], "title": "Term", "class": "ghostty", "floating": false, "focusHistoryID": 1},
+      {"mapped": true, "hidden": false, "monitor": 1, "workspace": {"id": 3}, "at": [1100, 100], "size": [400, 300], "title": "Float", "class": "evo.dashw", "floating": true, "focusHistoryID": 2},
+      {"mapped": true, "hidden": false, "monitor": 0, "workspace": {"id": 3}, "at": [1100, 100], "size": [400, 300], "title": "OtherMon", "class": "mpv", "floating": false, "focusHistoryID": 0},
+      {"mapped": true, "hidden": false, "monitor": 1, "workspace": {"id": 9}, "at": [1100, 100], "size": [400, 300], "title": "OtherWS", "class": "brave", "floating": false, "focusHistoryID": 0},
+      {"mapped": false, "hidden": false, "monitor": 1, "workspace": {"id": 3}, "at": [1000, 0], "size": [500, 500], "title": "Unmapped", "class": "x", "floating": false, "focusHistoryID": 0},
+      {"mapped": true, "hidden": false, "monitor": 1, "workspace": {"name": "special:qconsole"}, "at": [1000, 0], "size": [800, 400], "title": "Quake", "class": "ghostty.quake", "floating": false, "pinned": false, "focusHistoryID": 0},
+      {"mapped": true, "hidden": false, "monitor": 1, "workspace": {"id": 9}, "at": [1920, 200], "size": [80, 80], "title": "Pin", "class": "pin.win", "floating": false, "pinned": true, "focusHistoryID": 3}
+    ]
+    """
+    let wins = parse_windows_for_monitor(raw, mon)
+    assert wins.len() == 4
+    let .Some(top_idx) = window_index_at_point(wins, 150, 150) else { assert false }
+    assert wins[top_idx].class_name == "ghostty.quake"
+    assert wins[top_idx].special
+    let .Some(pin_idx) = window_index_at_point(wins, 930, 220) else { assert false }
+    assert wins[pin_idx].class_name == "pin.win"
+    let .Some(tiled_idx) = window_index_at_point(wins, 20, 600) else { assert false }
+    assert wins[tiled_idx].class_name == "ghostty"
+}
+
+test "selection state snaps hovered window on click and switches to region on drag" {
+    let w = WindowRect {
+        rect: Rect { x: 100, y: 100, w: 400, h: 300 },
+        title: "Editor",
+        class_name: "ghostty",
+        floating: false,
+        pinned: false,
+        special: false,
+        focus_history_id: 0,
+    }
+    let s = SelectionState.new(1920, 1080, [w])
+    assert s.on_move(150, 150)
+    assert s.hovered_idx == .Some(0u64)
+    assert s.hud_label() == "400 × 300 · ghostty"
+    // Moving inside the same hovered window does not trigger a visual redraw.
+    assert !s.on_move(180, 190)
+
+    // Click without dragging snaps the hovered window.
+    assert !s.on_down(150, 150)
+    let click_res = s.on_up(151, 151)
+    assert click_res == .Capture { rect: Rect { x: 100, y: 100, w: 400, h: 300 }, label: "ghostty" }
+
+    // Dragging past threshold captures the custom region and marks visual change.
+    let _ = s.on_down(200, 200)
+    assert s.on_move(50, 80)
+    assert s.dragging
+    assert s.hud_label() == "150 × 120 · region"
+    let drag_res = s.on_up(50, 80)
+    assert drag_res == .Capture { rect: Rect { x: 50, y: 80, w: 150, h: 120 }, label: "region" }
+
+    // Clicking once on empty desktop (no hovered window, no drag) captures the full screen.
+    // Crossing into y < 72 on empty desktop flips HUD to bottom -> visual change.
+    assert s.on_move(10, 10)
+    assert s.hovered_idx.is_none()
+    assert s.hud_at_bottom()
+    assert !s.on_move(12, 14)
+    // Crossing below y >= 72 flips HUD back to top -> visual change.
+    assert s.on_move(12, 90)
+    assert !s.hud_at_bottom()
+    let _ = s.on_down(10, 10)
+    let full_click = s.on_up(11, 11)
+    assert full_click == .Capture { rect: Rect { x: 0, y: 0, w: 1920, h: 1080 }, label: "monitor" }
+}
+
+test "crop_logical_rect and encode_png roundtrip cleanly" {
+    let px: Vec<u8> = Vec.with_capacity(64u64)
+    for y in 0..4 {
+        for x in 0..4 {
+            px.push((x * 60).to_u8())
+            px.push((y * 60).to_u8())
+            px.push(128u8)
+            px.push(255u8)
+        }
+    }
+    let img = image.Image { w: 4u32, h: 4u32, pixels: px }
+    assert img.w == 4 && img.h == 4 && img.pixels.len() == 64
+
+    // O(1) full-frame crop returns the exact image untouched.
+    let full_img = crop_logical_rect(move img, 2, 2, Rect { x: 0, y: 0, w: 2, h: 2 })?
+    assert full_img.w == 4 && full_img.h == 4 && full_img.pixels.len() == 64
+
+    // 2x HiDPI mapping: logical 2x2 monitor maps (1,1,1,1) to physical (2,2,2,2).
+    let cropped = crop_logical_rect(move full_img, 2, 2, Rect { x: 1, y: 1, w: 1, h: 1 })?
+    assert cropped.w == 2 && cropped.h == 2
+    let short = image.Image { w: 4, h: 4, pixels: [0u8, 0, 0, 255] }
+    let truncated = match try crop_logical_rect(move short, 2, 2, Rect { x: 0, y: 0, w: 1, h: 1 }) {
+        .Ok(_) => false,
+        .Err(SnapError { .. }) => true,
+    }
+    assert truncated
+    assert cropped.pixels[0] == 120u8
+    assert cropped.pixels[1] == 120u8
+    assert cropped.pixels[2] == 128u8
+    assert cropped.pixels[3] == 255u8
+
+    // Opaque RGB8 PNG roundtrip via image.decode.
+    let png = encode_png(cropped)?
+    assert png.len() > 8
+    assert png[0] == 0x89u8 && png[1] == 'P' && png[2] == 'N' && png[3] == 'G'
+    let decoded = image.decode(png.view_of(), image.Caps {})?
+    assert decoded.w == cropped.w && decoded.h == cropped.h && decoded.pixels == cropped.pixels
+
+    // Semi-transparent RGBA8 PNG roundtrip via image.decode.
+    let alpha_img = image.Image {
+        w: 2u32,
+        h: 2u32,
+        pixels: [
+            10u8, 20u8, 30u8, 128u8, 40u8, 50u8, 60u8, 255u8,
+            70u8, 80u8, 90u8, 0u8, 200u8, 210u8, 220u8, 64u8,
+        ],
+    }
+    let alpha_png = encode_png(alpha_img)?
+    let alpha_dec = image.decode(alpha_png.view_of(), image.Caps {})?
+    assert alpha_dec.w == 2u32 && alpha_dec.h == 2u32 && alpha_dec.pixels == alpha_img.pixels
+}
+
+test "parse_theme_json and parse_cli handle overrides and defaults" {
+    let pal = parse_theme_json("{\"colors\":{\"accent\":\"#f5c2e7\",\"bg\":\"#11111b\"}}")
+    assert pal.accent == 0xf5c2e7 && pal.bg == 0x11111b
+    let live = parse_theme_json("{\"foreground\":\"#ede4e6\",\"background\":\"#0b0708\",\"accent\":\"#e01e3b\"}")
+    assert live.accent == 0xe01e3b && live.bg == 0x0b0708 && live.fg == 0xede4e6
+
+    let opts = parse_cli(["--full", "--copy-only", "-m", "DP-1"])?
+    assert opts.full && opts.copy && !opts.save
+    assert opts.monitor == .Some("DP-1")
+
+    let save_opts = parse_cli(["--full", "--save-only", "-o", "/tmp/shot.png"])?
+    assert save_opts.save && !save_opts.copy
+    assert save_opts.output == .Some("/tmp/shot.png")
+}
+
+test "property: Rect.from_points and SelectionState invariants hold across arbitrary gestures" {
+    verify.property(.{ name: "rect_and_selection_invariants", seed: 801u64, trials: 200u64 }) { mut t =>
+        let mw = t.int_span(64, 3840)
+        let mh = t.int_span(64, 2160)
+        let ax = t.int_span(-500, mw + 500)
+        let ay = t.int_span(-500, mh + 500)
+        let bx = t.int_span(-500, mw + 500)
+        let by = t.int_span(-500, mh + 500)
+
+        let r = Rect.from_points(ax, ay, bx, by, mw, mh)
+        assert r.x >= 0 && r.y >= 0 && r.w >= 0 && r.h >= 0
+        assert r.x + r.w <= mw && r.y + r.h <= mh
+
+        let win_r = Rect.clamp(Rect { x: mw / 4, y: mh / 4, w: mw / 2, h: mh / 2 }, mw, mh)
+        let wins: Vec<WindowRect> = [WindowRect {
+            rect: win_r,
+            title: "App",
+            class_name: "app",
+            floating: false,
+            pinned: false,
+            special: false,
+            focus_history_id: 0,
+        }]
+        let s = SelectionState.new(mw, mh, move wins)
+        let _ = s.on_down(ax, ay)
+        assert s.pressed && !s.dragging
+        let _ = s.on_move(bx, by)
+        assert s.pressed
+        let out = s.on_up(bx, by)
+        assert !s.pressed && !s.dragging
+        match out {
+            .Capture { rect, .. } => {
+                assert rect.w > 0 && rect.h > 0
+                assert rect.x >= 0 && rect.y >= 0
+                assert rect.x + rect.w <= mw && rect.y + rect.h <= mh
+            },
+            .Continue | .Cancel => {},
+        }
+        true
+    }
+}
+
+test "parse_cli --keep/--keep-edit and validate_temp_snap_name enforce safe temp paths" {
+    let opts = parse_cli(["--keep", "/tmp/evosnap/evosnap-123.png"])?
+    assert opts.keep == .Some("/tmp/evosnap/evosnap-123.png")
+    assert opts.keep_edit.is_none()
+    let edit_opts = parse_cli(["--keep-edit", "/run/user/1000/evosnap/evosnap-123.png"])?
+    assert edit_opts.keep_edit == .Some("/run/user/1000/evosnap/evosnap-123.png")
+    assert (try parse_cli(["--keep", "/tmp/evosnap/a.png", "--full"])).is_err()
+    assert (try parse_cli(["--keep-edit", "/tmp/evosnap/a.png", "--full"])).is_err()
+    assert (try parse_cli(["--keep", "/tmp/evosnap/a.png", "--keep-edit", "/tmp/evosnap/b.png"])).is_err()
+
+    assert validate_temp_snap_name("/tmp/evosnap/evosnap-123.png", "/tmp/evosnap")? == "evosnap-123.png"
+    assert (try validate_temp_snap_name("/home/seb/secret.png", "/tmp/evosnap")).is_err()
+    assert (try validate_temp_snap_name("/tmp/evosnap/../etc/passwd.png", "/tmp/evosnap")).is_err()
+    assert (try validate_temp_snap_name("/tmp/evosnap/sub/a.png", "/tmp/evosnap")).is_err()
+    assert (try validate_temp_snap_name("/tmp/evosnap/not-png.txt", "/tmp/evosnap")).is_err()
+}
+
+test "parse_cli --pick-region and format_gsr_target map windows, regions, and monitors" {
+    let pick_opts = parse_cli(["--pick-region", "-m", "DP-1"])?
+    assert pick_opts.pick_region && !pick_opts.full && pick_opts.monitor == .Some("DP-1")
+    let short_opts = parse_cli(["-g", "-f"])?
+    assert short_opts.pick_region && short_opts.full
+    assert (try parse_cli(["--pick-region", "-o", "/tmp/a.png"])).is_err()
+    assert (try parse_cli(["--pick-region", "--copy-only"])).is_err()
+    assert (try parse_cli(["--pick-region", "--keep", "/tmp/evosnap/a.png"])).is_err()
+
+    let dp1 = Monitor {
+        id: 0, name: "DP-1", x: 2560, y: 0, width: 3840, height: 2160,
+        scale: 1.5, transform: 0, active_workspace_id: 1, special_workspace: "", focused: true,
+    }
+    assert format_gsr_target(dp1, Rect { x: 0, y: 0, w: 2560, h: 1440 }, "monitor") == "monitor\tDP-1\tDP-1"
+    assert format_gsr_target(dp1, Rect { x: 0, y: 0, w: 2560, h: 1440 }, "brave") == "monitor\tDP-1\tDP-1"
+    // Odd window dims round down to even; global logical coordinates add monitor offset.
+    assert format_gsr_target(dp1, Rect { x: 40, y: 20, w: 801, h: 601 }, "ghostty") == "region\t800x600+2600+20\tghostty"
+
+    let top_mon = Monitor {
+        id: 1, name: "HDMI-A-1", x: 2560, y: -1440, width: 2560, height: 1440,
+        scale: 1.0, transform: 0, active_workspace_id: 2, special_workspace: "", focused: false,
+    }
+    assert format_gsr_target(top_mon, Rect { x: 100, y: 140, w: 900, h: 500 }, "region") == "region\t900x500+2660+-1300\tregion"
+}

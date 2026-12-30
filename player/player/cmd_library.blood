@@ -1,0 +1,750 @@
+namespace player_cli
+
+priv fn search_mode_query(args: Vec<str>, start: u64) -> (str, str) {
+    let mode = "search"
+    let query = ""
+    loop (i: u64 = start) {
+        if i >= args.len() {
+            break
+        }
+        if (args[i] == "--artist" || args[i] == "--genre" || args[i] == "--year" || args[i] == "--album" || args[i] == "--label") && i + 1 < args.len() {
+            mode = slice_from(args[i], 2)
+            query = args[i + 1].clone()
+            continue(i + 2)
+        }
+        if !args[i].starts_with("-") && query.is_empty() {
+            query = args[i].clone()
+        }
+        continue(i + 1)
+    }
+    (mode, query)
+}
+
+priv fn cmd_find(env: player_paths.Env, args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, player_ipc.ProtocolError } {
+    let (mode, query) = search_mode_query(args, start)
+    if query.is_empty() {
+        say_err("usage: evoplayer find <query>")
+        return 1
+    }
+    let params = std.json.object()
+    params.push("mode", std.json.Value.Str(mode))
+    params.push("query", std.json.Value.Str(query))
+    let resp = call_or_start(env, "library.track.search", params.finish())?
+    if !resp.ok {
+        say_err("${resp.error}")
+        return 1
+    }
+    if has_flag(args, "--json") {
+        std.sys.Stdio.write_out("${resp.data.encode()}\n")?
+        return 0
+    }
+    if resp.data.is_array() {
+        for i in 0..resp.data.len() {
+            match resp.data.at_view(i) {
+                .Some(item) => {
+                    let path = json_str(item, "path")
+                    if !path.is_empty() {
+                        std.sys.Stdio.write_out("$path\n")?
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    0
+}
+
+priv fn file_title(path: str) -> str {
+    let base = basename_of(path)
+    let parts = base.split(".")
+    if parts.len() <= 1 {
+        return base
+    }
+    let out = parts[0].clone()
+    for i in 1..(parts.len() - 1) {
+        out.push(".")
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn path_liked(env: player_paths.Env, path: str) -> bool needs { std.sys.Fs } {
+    let parsed = read_json_file_opt(env.likes_file) ?? std.json.Value.Null
+    parsed.get_view(path) is .Some(_)
+}
+
+priv fn meta_from_file_tags(env: player_paths.Env, path: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process } {
+    let tags = player_library.probe_tags(path)
+    let title = json_str(tags, "title")
+    let track = player_library.Track {
+        path: path.clone(),
+        genre: json_str(tags, "genre"),
+        title: if !title.is_empty() { title } else { file_title(path) },
+        artist: json_str(tags, "artist"),
+        album: json_str(tags, "album"),
+        year: json_str(tags, "year"),
+        label: json_str(tags, "label"),
+        duration: 0.0,
+        art: "",
+        thumb: "",
+        waveform: "",
+        liked: path_liked(env, path),
+    }
+    player_library.fill_assets(move track, env.cache_dir, env.music_root).to_json()
+}
+
+priv fn print_meta_from_file(env: player_paths.Env, path: str, json_out: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let got = try {
+        Option.Some(player_library.meta_or_file(env.library_db, env.likes_file, path)?)
+    } catch {
+        player_library.Missing { .. } => Option<player_library.Track>.None,
+        e => {
+            say_err("evoplayer: metadata lookup failed: $e")
+            Option<player_library.Track>.None
+        },
+    }
+    let data = match got {
+        .Some(track) => player_library.fill_assets(move track, env.cache_dir, env.music_root).to_json(),
+        .None => meta_from_file_tags(env, path),
+    }
+    if json_out {
+        std.sys.Stdio.write_out("${data.encode()}\n")?
+        return 0
+    }
+    let artist = json_str(data, "artist")
+    let title = json_str(data, "title")
+    std.sys.Stdio.write_out("$artist — $title\n")?
+    0
+}
+
+priv fn cmd_meta(env: player_paths.Env, args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed, player_ipc.ProtocolError } {
+    let path = first_non_flag_from(args, start)
+    if path.is_empty() {
+        let usage = if start == 2 { "usage: evoplayer library meta <path> [--json]" } else { "usage: evoplayer meta <path>" }
+        say_err(usage)
+        return 1
+    }
+    let json_out = has_flag(args, "--json")
+    let params = std.json.object()
+    params.push("path", std.json.Value.Str(path.clone()))
+    let resp = call_or_start(env, "library.track.get", params.finish())?
+    if !resp.ok {
+        if path_is_file(path) {
+            return print_meta_from_file(env, path, json_out)?
+        }
+        if json_out {
+            std.sys.Stdio.write_out("{}\n")?
+        }
+        say_err("${resp.error}")
+        return 1
+    }
+    if json_out {
+        std.sys.Stdio.write_out("${resp.data.encode()}\n")?
+        return 0
+    }
+    let artist = json_str(resp.data, "artist")
+    let title = json_str(resp.data, "title")
+    std.sys.Stdio.write_out("$artist — $title\n")?
+    0
+}
+
+priv fn cmd_browse(env: player_paths.Env, args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let rel = ""
+    let offset: i64 = 0
+    let limit: i64 = 50
+    loop (i: u64 = start) {
+        if i >= args.len() {
+            break
+        }
+        if args[i] == "--offset" && i + 1 < args.len() {
+            offset = parse_i64_opt(args[i + 1]) ?? 0
+            continue(i + 2)
+        }
+        if args[i] == "--limit" && i + 1 < args.len() {
+            limit = parse_i64_opt(args[i + 1]) ?? 50
+            continue(i + 2)
+        }
+        if !args[i].starts_with("-") && rel.is_empty() {
+            rel = args[i].clone()
+        }
+        continue(i + 1)
+    }
+    let json_out = has_flag(args, "--json")
+    if has_flag(args, "--queue") {
+        let data = player_library.browse_queue_json(env.music_root, env.library_db, rel, has_flag(args, "--paths-only"))
+        if json_out {
+            std.sys.Stdio.write_out("${data.encode()}\n")?
+            return 0
+        }
+        match data.get_view("paths") {
+            .Some(list) => {
+                for i in 0..list.len() {
+                    match list.at_view(i) {
+                        .Some(item) => std.sys.Stdio.write_out("${item.as_str() ?? "}"}\n")?,
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+        return 0
+    }
+    let data = player_library.browse_json(env.music_root, env.library_db, rel, offset, if limit <= 0 { 50 } else { limit })
+    if json_out {
+        std.sys.Stdio.write_out("${data.encode()}\n")?
+        return 0
+    }
+    match data.get_view("entries") {
+        .Some(list) => {
+            for i in 0..list.len() {
+                match list.at_view(i) {
+                    .Some(item) => {
+                        let kind = json_str(item, "type")
+                        if kind == "dir" {
+                            std.sys.Stdio.write_out("${json_str(item, "}name")}\n")?
+                        } else {
+                            std.sys.Stdio.write_out("${json_str(item, "}path")}\n")?
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    0
+}
+
+priv fn cmd_genres(env: player_paths.Env, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if has_flag(args, "--json") {
+        std.sys.Stdio.write_out("${player_library.folder_genres_json(env.music_root, env.library_db).encode()}\n")?
+        return 0
+    }
+    let rows = player_library.folder_genres(env.music_root, env.library_db)
+    for row in rows {
+        std.sys.Stdio.write_out("${row.0}\n")?
+    }
+    0
+}
+
+priv fn cmd_tracks(env: player_paths.Env, args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let genre = if args.len() > start && !args[start].starts_with("-") { args[start].clone() } else { "" }
+    if genre.is_empty() {
+        say_err("usage: evoplayer tracks <genre>")
+        return 1
+    }
+    let tracks = player_library.folder_tracks(env.music_root, env.library_db, genre)
+    if has_flag(args, "--json") {
+        std.sys.Stdio.write_out("${player_library.tracks_cli_json(tracks).encode()}\n")?
+        return 0
+    }
+    for track in tracks {
+        std.sys.Stdio.write_out("${track.path}\n")?
+    }
+    0
+}
+
+priv fn cmd_stats(env: player_paths.Env) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${player_library.stats_json(env.music_root, env.library_db).encode()}\n")?
+    0
+}
+
+priv fn cmd_library_incoming(env: player_paths.Env, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed, player_ipc.ProtocolError } {
+    if args.len() >= 3 && args[2] == "review" {
+        let path = player_remote.incoming_review(env.music_config, env.music_root, env.incoming_dir)?
+        std.sys.Stdio.write_out("wrote $path\n")?
+        return 0
+    }
+    if args.len() >= 3 && args[2] == "apply" {
+        let dry = has_flag(args, "--dry-run")
+        let (tagged, skipped) = player_remote.incoming_apply(env.music_config, env.music_root, env.incoming_dir, dry)?
+        std.sys.Stdio.eprintln("evoplayer: tagged $tagged, skipped $skipped")
+        return 0
+    }
+    if args.len() >= 3 && args[2] == "list" {
+        return ipc_json(env, "library.incoming.list", std.json.Value.Null)?
+    }
+    say_err("usage: evoplayer library incoming <review|apply> [--dry-run]")
+    1
+}
+
+priv fn cmd_library(env: player_paths.Env, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed, player_ipc.ProtocolError } {
+    if args.len() < 2 {
+        say_err("usage: evoplayer library meta|search|index|tags|genres|tracks|browse|stats|incoming|import|cache|download")
+        return 1
+    }
+    match args[1] {
+        "meta" => cmd_meta(env, args, 2)?,
+        "search" => cmd_find(env, args, 2)?,
+        "browse" => cmd_browse(env, args, 2)?,
+        "genres" => cmd_genres(env, args)?,
+        "tracks" => cmd_tracks(env, args, 2)?,
+        "stats" => cmd_stats(env)?,
+        "incoming" => cmd_library_incoming(env, args)?,
+        "import" => ipc_json(env, "job.import", std.json.Value.Null)?,
+        "download" => cmd_download(env, args, 2)?,
+        "index" => {
+            if args.len() < 3 {
+                say_err("usage: evoplayer library index <kind>")
+                return 1
+            }
+            let params = std.json.object()
+            params.push("kind", std.json.Value.Str(args[2].clone()))
+            let resp = call_or_start(env, "library.index", params.finish())?
+            std.sys.Stdio.write_out("${resp.data.encode()}\n")?
+            if resp.ok { 0 } else { 1 }
+        },
+        "tags" => {
+            if args.len() < 3 {
+                say_err("usage: evoplayer library tags <path>")
+                return 1
+            }
+            let params = std.json.object()
+            params.push("path", std.json.Value.Str(args[2].clone()))
+            let resp = call_or_start(env, "library.track.tags.get", params.finish())?
+            if !resp.ok {
+                say_err("${resp.error}")
+                return 1
+            }
+            std.sys.Stdio.write_out("${resp.data.encode()}\n")?
+            0
+        },
+        _ => {
+            say_err("usage: evoplayer library meta|search|index|tags|genres|tracks|browse|stats|incoming|import|cache|download")
+            1
+        },
+    }
+}
+
+priv fn print_tag_diff(key: str, from: str, to: str) needs { std.sys.Stdio } {
+    if to.is_empty() || from == to {
+        return
+    }
+    let shown = if from.is_empty() { "∅" } else { from.clone() }
+    std.sys.Stdio.eprintln("tag $key: $shown -> $to")
+}
+
+priv fn print_standardize(env: player_paths.Env, target: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let before = player_library.probe_tags(target)
+    let result = player_library.standardize_path(env.music_root, target)?
+    std.sys.Stdio.write_out("${result.encode()}\n")?
+    if json_bool(result, "changed", false) {
+        print_tag_diff("title", json_str(before, "title"), json_str(result, "title"))
+        print_tag_diff("artist", json_str(before, "artist"), json_str(result, "artist"))
+        print_tag_diff("genre", json_str(before, "genre"), json_str(result, "genre"))
+        print_tag_diff("year", json_str(before, "year"), json_str(result, "year"))
+        print_tag_diff("album", json_str(before, "album"), json_str(result, "album"))
+        print_tag_diff("publisher", json_str(before, "label"), json_str(result, "label"))
+        print_tag_diff("catalognumber", json_str(before, "catalog_number"), json_str(result, "catalog_number"))
+    }
+    let failed = json_i64(result, "failed", 0)
+    let err = json_bool(result, "error", false)
+    if failed > 0 || err { 1 } else { 0 }
+}
+
+priv fn cmd_tags(env: player_paths.Env, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if args.len() >= 3 {
+        match args[1] {
+            "sanitize" => {
+                std.sys.Stdio.write_out("${one_line(player_library.sanitize_filename_part(args[2]))}")?
+                return 0
+            },
+            "slugify" => {
+                std.sys.Stdio.write_out("${player_library.slugify(args[2])}")?
+                return 0
+            },
+            "read" => {
+                std.sys.Stdio.write_out("${player_library.probe_tags(args[2]).encode()}\n")?
+                return 0
+            },
+            "standardize" => return print_standardize(env, args[2])?,
+            _ => {},
+        }
+    }
+    say_err("usage: evoplayer tags read|standardize|sanitize|slugify <path-or-string>")
+    1
+}
+
+priv fn print_config_get(env: player_paths.Env, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let json_out = has_flag(args, "--json")
+    let key = for i in 2..args.len() {
+        if args[i] != "--json" {
+            break args[i].clone()
+        }
+    } else {
+        ""
+    }
+    if !key.is_empty() {
+        let parts = key.split(".")
+        if !key.contains(".") || parts.len() < 2 || parts[0].is_empty() || parts[1].is_empty() {
+            say_err("usage: evoplayer config get [section.key] [--json]")
+            return 1
+        }
+        let value = player_config.get(env.music_config, player_config.Key { section: parts[0].clone(), key: parts[1].clone() }, "")
+        if json_out {
+            let o = std.json.object()
+            o.push(key, std.json.Value.Str(value))
+            std.sys.Stdio.write_out("${o.finish().encode()}\n")?
+            return 0
+        }
+        std.sys.Stdio.write_out("$value\n")?
+        return 0
+    }
+    if json_out {
+        std.sys.Stdio.write_out("${player_config.json_view(env.music_config, env.music_root, player_config.oauth_source()).encode()}\n")?
+        return 0
+    }
+    let user = player_config.get(env.music_config, player_config.Key { section: "soundcloud", key: "user" }, "")
+    let oauth = player_config.oauth_source()
+    if oauth.is_empty() {
+        oauth = "missing"
+    }
+    std.sys.Stdio.write_out("user: $user\noauth: $oauth\n")?
+    0
+}
+
+priv fn apply_config_set(env: player_paths.Env, section: str, field: str, value: str, json_out: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed, player_ipc.ProtocolError } {
+    let clean_val = value.clone()
+    let root = env.music_root.clone()
+    if section == "paths" && field == "root" {
+        clean_val = trim_trailing_slash(clean_val)
+        if !path_is_dir(clean_val) {
+            say_err("evoplayer: music library not found: $clean_val")
+            return 1
+        }
+        root = clean_val.clone()
+        std.sys.Fs.make_dir_all(env.cache_dir)?
+    }
+    // Route through running daemon so in-memory music_root, incoming_dir, and EQ stay fresh.
+    let params = std.json.object()
+    params.push("section", std.json.Value.Str(section.clone()))
+    params.push("key", std.json.Value.Str(field.clone()))
+    params.push("value", std.json.Value.Str(clean_val.clone()))
+    match call_if_up(env, "config.set", params.finish())? {
+        .Some(resp) => {
+            if !resp.ok {
+                say_err("${resp.error}")
+                return 1
+            }
+            if json_out {
+                std.sys.Stdio.write_out("${resp.data.encode()}\n")?
+            } else {
+                std.sys.Stdio.write_out("ok\n")?
+            }
+            return 0
+        },
+        .None => {},
+    }
+    let _ = player_config.set(env.music_config, player_config.Key { section: section.clone(), key: field.clone() }, clean_val)?
+    if json_out {
+        std.sys.Stdio.write_out("${player_config.json_view(env.music_config, root, player_config.oauth_source()).encode()}\n")?
+        return 0
+    }
+    std.sys.Stdio.write_out("ok\n")?
+    0
+}
+
+priv fn cmd_config_set(env: player_paths.Env, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed, player_ipc.ProtocolError } {
+    let json_out = false
+    let key = ""
+    let value = ""
+    for i in 2..args.len() {
+        if args[i] == "--json" {
+            json_out = true
+        } else if key.is_empty() {
+            key = args[i].clone()
+        } else if value.is_empty() {
+            value = args[i].clone()
+        }
+    }
+    let parts = key.split(".")
+    if key.is_empty() || value.is_empty() || !key.contains(".") || parts.len() < 2 || parts[0].is_empty() || parts[1].is_empty() {
+        say_err("usage: evoplayer config set section.key value")
+        return 1
+    }
+    let section = parts[0].clone()
+    let field = slice_from(key, section.len() + 1)
+    apply_config_set(env, section, field, value, json_out)?
+}
+
+priv fn cmd_config(env: player_paths.Env, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed, player_ipc.ProtocolError } {
+    if args.len() < 2 {
+        say_err("usage: evoplayer config get|set|toml-get|toml-set|toml-json|toml-prune-derived|read-root|skip-dirs|pick")
+        return 1
+    }
+    match args[1] {
+        "get" => print_config_get(env, args)?,
+        "set" => cmd_config_set(env, args)?,
+        "toml-get" => {
+            if args.len() < 4 {
+                say_err("usage: evoplayer config toml-get <section> <key> [default]")
+                return 1
+            }
+            let default_val = if args.len() >= 5 { args[4].clone() } else { "" }
+            let value = player_config.get(env.music_config, player_config.Key { section: args[2].clone(), key: args[3].clone() }, default_val)
+            std.sys.Stdio.write_out("$value")?
+            0
+        },
+        "toml-set" => {
+            if args.len() < 5 {
+                say_err("usage: evoplayer config toml-set <section> <key> <value>")
+                return 1
+            }
+            let params = std.json.object()
+            params.push("section", std.json.Value.Str(args[2].clone()))
+            params.push("key", std.json.Value.Str(args[3].clone()))
+            params.push("value", std.json.Value.Str(args[4].clone()))
+            if !(args[2] == "soundcloud" && args[3] == "oauth_token") {
+                if call_if_up(env, "config.set", params.finish())? is .Some(resp) {
+                    if !resp.ok {
+                        say_err("${resp.error}")
+                        return 1
+                    }
+                    return 0
+                }
+            }
+            let _ = player_config.set(env.music_config, player_config.Key { section: args[2].clone(), key: args[3].clone() }, args[4])?
+            0
+        },
+        "toml-json" => {
+            std.sys.Stdio.write_out("${player_config.json_view(env.music_config, env.music_root, player_config.oauth_source()).encode()}\n")?
+            0
+        },
+        "toml-prune-derived" => {
+            player_config.prune_derived(env.music_config)?
+            0
+        },
+        "read-root" => {
+            let paths: Vec<str> = [env.music_config.clone()]
+            std.sys.Stdio.write_out("${player_config.read_root(paths)}")?
+            0
+        },
+        "skip-dirs" => {
+            let dirs = player_config.skip_dirs(env.music_config)
+            for dir in dirs {
+                std.sys.Stdio.write_out("$dir\n")?
+            }
+            0
+        },
+        "pick" => {
+            let start = env.music_root.clone()
+            let picked = capture_opt("zenity", ["--file-selection", "--directory", "--title=Select music library", "--filename=$start/"], 4096) ?? ""
+            let trimmed = picked.trim()
+            if trimmed.is_empty() {
+                return 0
+            }
+            apply_config_set(env, "paths", "root", trimmed, true)?
+        },
+        _ => {
+            say_err("usage: evoplayer config get|set|toml-get|toml-set|toml-json|toml-prune-derived|read-root|skip-dirs|pick")
+            1
+        },
+    }
+}
+
+priv fn like_path(args: Vec<str>) -> str {
+    for i in 1..args.len() {
+        if args[i] == "--json" || args[i] == "like" || args[i] == "favorite" || args[i] == "toggle" {
+            continue
+        }
+        if !args[i].starts_with("-") {
+            return args[i].clone()
+        }
+    }
+    ""
+}
+
+priv fn cmd_like(env: player_paths.Env, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed, player_ipc.ProtocolError } {
+    let given = like_path(args)
+    if given.is_empty() {
+        say_err("usage: evoplayer like <path> [--json]")
+        return 1
+    }
+    let path = try {
+        std.sys.Fs.resolve(given)?
+    } catch {
+        std.sys.IoError { .. } => given.clone(),
+    }
+    if !path_is_file(path) {
+        say_err("not a file: $path")
+        return 1
+    }
+    let json_out = has_flag(args, "--json")
+    // Route through running daemon so in-memory player.liked and clients update live.
+    let params = std.json.object()
+    params.push("path", std.json.Value.Str(path.clone()))
+    match call_if_up(env, "library.like.toggle", params.finish())? {
+        .Some(resp) => {
+            if !resp.ok {
+                say_err("${resp.error}")
+                return 1
+            }
+            let liked = json_bool(resp.data, "liked", false)
+            if json_out {
+                let o = std.json.object()
+                o.push("path", std.json.Value.Str(path))
+                o.push("liked", std.json.Value.Bool(liked))
+                std.sys.Stdio.write_out("${o.finish().encode()}\n")?
+            } else {
+                std.sys.Stdio.write_out(if liked { "liked\n" } else { "unliked\n" })?
+            }
+            return 0
+        },
+        .None => {},
+    }
+    let meta = try {
+        Option.Some(player_library.meta_or_file(env.library_db, env.likes_file, path)?)
+    } catch {
+        player_library.Missing { .. } => Option<player_library.Track>.None,
+        e => {
+            say_err("evoplayer: like metadata lookup failed: $e")
+            Option<player_library.Track>.None
+        },
+    }
+    let genre = match meta {
+        .Some(track) => track.genre.clone(),
+        .None => "",
+    }
+    let liked = try {
+        player_library.like_toggle(env.library_db, env.likes_file, path)?
+    } catch {
+        player_library.Missing { .. } => {
+            say_err("not a file: $path")
+            return 1
+        },
+        std.sys.IoError { .. } => {
+            say_err("like toggle failed")
+            return 1
+        },
+        e => {
+            say_err("like toggle failed: $e")
+            return 1
+        },
+    }
+    player_library.rewrite_like_lists(lib_paths(env), genre)
+    if json_out {
+        let o = std.json.object()
+        o.push("path", std.json.Value.Str(path))
+        o.push("liked", std.json.Value.Bool(liked))
+        std.sys.Stdio.write_out("${o.finish().encode()}\n")?
+        return 0
+    }
+    std.sys.Stdio.write_out(if liked { "liked\n" } else { "unliked\n" })?
+    0
+}
+
+priv fn art_cache_jpg(env: player_paths.Env, key: str) -> str {
+    let name = key.clone()
+    name.push(".jpg")
+    std.path.join(std.path.join(env.cache_dir, "art"), name)
+}
+
+priv fn art_folder_cache_path(env: player_paths.Env, track_path: str) -> str {
+    let parent = parent_opt(track_path) ?? ""
+    if parent.is_empty() || parent == env.music_root {
+        return art_cache_jpg(env, player_library.cache_key(env.music_root, track_path))
+    }
+    art_cache_jpg(env, player_library.cache_key(env.music_root, parent))
+}
+
+priv fn art_content_cache_path(art: str) -> str needs { std.sys.Fs } {
+    if art.is_empty() {
+        return ""
+    }
+    let .Some(bytes) = read_bytes_opt(art) else { return "" }
+    let dir = parent_opt(art) ?? ""
+    if dir.is_empty() {
+        return ""
+    }
+    let sum = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    std.path.join(dir, "$sum.jpg")
+}
+
+priv fn art_result_json(env: player_paths.Env, art: str, track: str, scope: str, paths: Vec<str>) -> std.json.Value needs { std.sys.Fs } {
+    let o = std.json.object()
+    o.push("art", std.json.Value.Str(art.clone()))
+    o.push("track", std.json.Value.Str(track.clone()))
+    let folder = art_folder_cache_path(env, track)
+    if !folder.is_empty() && art == folder {
+        o.push("folder", std.json.Value.Str(folder))
+    }
+    let content = art_content_cache_path(art)
+    if !content.is_empty() {
+        o.push("content", std.json.Value.Str(content))
+    }
+    o.push("scope", std.json.Value.Str(scope.clone()))
+    o.push("paths", json_str_list(paths))
+    o.finish()
+}
+
+priv fn split_art_flags(args: Vec<str>, start: u64) -> (Vec<str>, Vec<str>, str, bool) {
+    let clean: Vec<str> = []
+    let extra: Vec<str> = []
+    let scope = "track"
+    let json_out = false
+    loop (i: u64 = start) {
+        if i >= args.len() {
+            break (clean, extra, scope, json_out)
+        }
+        if args[i] == "--json" {
+            json_out = true
+        } else if args[i] == "--album" {
+            scope = "album"
+        } else if args[i] == "--with" && i + 1 < args.len() {
+            extra.push(args[i + 1].clone())
+            continue(i + 2)
+        } else {
+            clean.push(args[i].clone())
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn album_tag(path: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    json_str(player_library.probe_tags(path), "album")
+}
+
+priv fn art_target_paths(path: str, extra: Vec<str>, scope: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    if extra.len() > 0 {
+        let out: Vec<str> = [path.clone()]
+        for item in extra {
+            if item != path {
+                out.push(item.clone())
+            }
+        }
+        return out
+    }
+    if scope != "album" {
+        return [path.clone()]
+    }
+    let album = album_tag(path).trim()
+    if album.is_empty() {
+        return [path.clone()]
+    }
+    let dir = parent_opt(path) ?? ""
+    let files = player_library.list_audio_dir(dir)
+    let want = std.text.lower(album)
+    let out: Vec<str> = []
+    for file in files {
+        if std.text.lower(album_tag(file).trim()) == want {
+            out.push(file.clone())
+        }
+    }
+    if out.len() == 0 { [path.clone()] } else { out }
+}
+
+priv fn folder_covers_paths(paths: Vec<str>, dir_files: Vec<str>) -> bool {
+    if paths.len() == 0 || dir_files.len() == 0 || paths.len() != dir_files.len() {
+        return false
+    }
+    let present = Set.new<str>()
+    for p in paths {
+        let _ = present.insert(p.clone())
+    }
+    for dir_file in dir_files {
+        if !present.contains(dir_file) {
+            return false
+        }
+    }
+    true
+}

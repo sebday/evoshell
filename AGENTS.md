@@ -17,12 +17,14 @@ EvoShell is a personal desktop shell, not a general-purpose product. It is built
 
 ## Workspace
 
-- **Shared libs**: `theme/` (GPU tokens/primitives), `evotui/` (TUI palette/fieldset/widgets), `config/`, `ipc/`, `proc/`, `sys/`
-- **GPU daemons**: `bar/` (`evobar`), `overlays/` (`evodesk`), `lock/` (`evolock`), `bridges/` (C bridges spawned by `evodesk`: clip, idle, notify, polkit, tray)
-- **CLI & TUIs**: `evoctl/` (`evo`/`evoctl`), `evocollect/` (dashboard & widget collectors), `evotheme/` (theme/font/wallpaper CLI & `evotheme.service`), `evopanel/`, `evorun/`, `evodash/`, `evoplayer/` (TUI), `evotop/` (`evotop` daemon/CLI/TUI)
+- **Shared libs**: `theme/` (GPU tokens/primitives), `evotui/` (TUI palette/fieldset/widgets), `config/` (`host.json` + paths/util), `feeds/` (shared calendar, weather, radar parsers), `wl_proto/` (shared Wayland capture protocols), `ipc/`, `proc/`, `sys/`
+- **Unified GPU daemon (`evod` -> `.build/evod`)**: `evod/` combines `bar/` (split into `layout_seb.blood` & `layout_elena.blood`), `overlays/` (OSD, notifications, wallpaper, live multi-monitor wipe, push state bus), `evotheme` HTTP server, and `evosnap/` (via `evosnap` symlink or `evod snap`)
+- **Isolated lockscreen (`evolock` -> `.build/evolock`)**: `lock/`
+- **Unified C bridge (`evo-dbus-bridge` -> `.build/evo-dbus-bridge`)**: `bridges/` (single process running notify, polkit, tray, clip, and idle bridges)
+- **Unified CLI & TUIs (`evo` -> `.build/evo`)**: `evo/` multi-call binary (zero wgpu/Vulkan deps) routing `evoctl/`, `evodash/`, `evopanel/`, `evorun/`, `evoplayer/` (TUI), `player/` (music daemon/CLI/MPRIS), `evotop/`, `evotheme/`, `evocollect/`, and `evosec/` via both `evo <subcmd>` and `argv[0]` symlinks
 - **Assets & dotfiles**: `evoshell/` (themes, units, helper scripts), `.config/` (Hyprland, Ghostty, Yazi, mimeapps), `.install/`, `scripts/`
 
-Paths (`EVOSHELL_{ROOT,LIB,BIN,CONFIG,STATE,CACHE}`) resolve in [evoshell/bin/evo-paths-lib](evoshell/bin/evo-paths-lib) and [config/lib.blood](config/lib.blood). Secrets resolve natively via `pass` in `evocollect/util.blood` (and [evoshell/bin/evo-secrets-lib](evoshell/bin/evo-secrets-lib) for shell helpers).
+Paths (`EVOSHELL_{ROOT,LIB,BIN,CONFIG,STATE,CACHE}`) resolve in [evoshell/bin/evo-paths-lib](evoshell/bin/evo-paths-lib) and [config/lib.blood](config/lib.blood). Per-host overrides live in `~/.config/evoshell/host.json` (parsed in [config/host.blood](config/host.blood)). Secrets resolve natively via `pass` in `evocollect/util.blood` (and [evoshell/bin/evo-secrets-lib](evoshell/bin/evo-secrets-lib) for shell helpers).
 
 ## Build, Test, IPC & Reload
 
@@ -32,26 +34,21 @@ blood check --all-errors
 blood test
 blood lint --no-color          # `--fix` applies safe mechanical fixes
 blood lint --dead --no-color
-scripts/verify-all             # Run all four gates across all 6 Blood repos
+scripts/verify-all             # Run all four gates across all 3 Blood repos (evoshell, evosync, evotorrent)
 
-# Atomic release builds (never overwrite running binaries in place):
-# Targets: bar.main->evobar, overlays.main->evodesk, evoctl.main->evoctl,
-# evocollect.main->evocollect, evotheme.main->evotheme,
-# evodash.main->evodash, evopanel.main->evopanel, evorun.main->evorun,
-# evoplayer.main->evoplayer, evotop.main->evotop, lock.main->evolock
-blood build --release --lto thin <entry> -o .build/<bin>.tmp && mv -f .build/<bin>.tmp .build/<bin>
+# Atomic release builds (3 Blood binaries + 1 C bridge):
+blood build --release --lto thin evo.main -o .build/evo.tmp && mv -f .build/evo.tmp .build/evo
+blood build --release --lto thin evod.main -o .build/evod.tmp && mv -f .build/evod.tmp .build/evod
+blood build --release --lto thin lock.main -o .build/evolock.tmp && mv -f .build/evolock.tmp .build/evolock
 ```
 
 | Change | Action |
 | --- | --- |
-| `bar/`, `theme/` | Rebuild `bar.main`, `systemctl --user restart evobar.service` |
-| `overlays/`, `theme/`, `bridges/` | Rebuild `overlays.main` / bridge, `systemctl --user restart evodesk.service` |
-| `evoctl/` | Rebuild `evoctl.main` (`~/.local/bin/{evo,evoctl}` symlink here) |
-| `evocollect/` | Rebuild `evocollect.main` (`~/.local/bin/evocollect` symlinks here) |
-| `evotheme/` | Rebuild `evotheme.main`, `systemctl --user restart evotheme.service` |
-| `evotop/` | Rebuild `evotop.main`, `evotop restart` |
-| `evodash/`, `evopanel/`, `evorun/`, `evoplayer/`, `evotui/` | Rebuild affected binary and reopen window |
-| `shell.json`, `theme.json`, `hypr-looks.json` | Live (watched) |
+| `bar/`, `overlays/`, `evod/`, `evosnap/`, `theme/`, `wl_proto/` | Rebuild `evod.main`, `systemctl --user restart evod.service` |
+| `bridges/` | Rebuild `.build/evo-dbus-bridge`, `systemctl --user restart evod.service` |
+| `lock/` | Rebuild `lock.main` -> `.build/evolock` |
+| `evo/`, `evoctl/`, `evocollect/`, `evotheme/`, `evosec/`, `player/`, `evotop/`, `evodash/`, `evopanel/`, `evorun/`, `evoplayer/`, `evotui/`, `feeds/`, `config/` | Rebuild `evo.main` -> `.build/evo` (restart `evod.service` if `evotheme`/`config`/`feeds` changed) |
+| `host.json`, `theme.json` | Live (watched) |
 | `.config/hypr/` | `hyprctl reload` |
 
 Runtime CLI:
@@ -91,8 +88,5 @@ evoshell/bin/evo-remote-sudo laptop "Reason shown in prompt" -- bash /tmp/script
 
 | Repo | Path | Role |
 | --- | --- | --- |
-| `evoplayer` | `~/Projects/evoplayer` | Headless music daemon (`evoplayer serve`), CLI, DSP/EQ, MPRIS (TUI in `evoshell/evoplayer/`) |
-| `evosnap` | `~/Projects/evosnap` | Native Wayland Hyprland screenshot overlay & CLI (`PRINT` / `Super+Shift+S`, zero `grim`) |
 | `evosync` | `~/Projects/evosync` | Native two-way Google Drive sync daemon & CLI (`evosync.service`) |
 | `evotorrent` | `~/Projects/evotorrent` | Standalone BitTorrent daemon & CLI (`evotorrent.service`, auto-closes on completion, no seeding) |
-| `evosec` | `~/Projects/evosec` | Security/host audit collector & Telegram digest CLI |

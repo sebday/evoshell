@@ -1,0 +1,49 @@
+namespace sec_analytics
+
+test "plan_analytics emits opened, heartbeat after 20h, resolved, and dismissed" {
+    let recs = Map.new<str, sec_model.FindingRecord>()
+    let rec = sec_model.FindingRecord {
+        finding: sec_model.new_finding("hub:ssh", "hub", .High, .Posture, "SSH open", "detail"),
+        first_seen: "2026-11-08T10:00:00.000Z",
+        last_seen: "2026-11-08T10:00:00.000Z",
+        status: "open",
+        resolved_at: .None,
+        notified_at: .None,
+        notified_severity: .None,
+        muted: false,
+        resolved_notified: false,
+    }
+    recs.insert("hub:ssh", rec)
+    let posted = Map.new<str, sec_model.AnalyticsMark>()
+    let p1 = plan_analytics(recs, [], [], posted, "2026-11-08T10:00:00.000Z")
+    assert p1.len() == 1u64
+    assert sec_model.get_str_or(p1[0u64].event_json, "name", "") == "finding_opened"
+    assert sec_model.get_str_or(p1[0u64].event_json, "app", "") == "secmon"
+
+    posted.insert("hub:ssh\n2026-11-08T10:00:00.000Z", sec_model.AnalyticsMark { status: "open", at: "2026-11-08T10:00:00.000Z" })
+    let p2 = plan_analytics(recs, [], [], posted, "2026-11-08T12:00:00.000Z")
+    assert p2.is_empty()
+
+    let p3 = plan_analytics(recs, [], [], posted, "2026-11-09T07:00:00.000Z")
+    assert p3.len() == 1u64
+    assert sec_model.get_str_or(p3[0u64].event_json, "name", "") == "finding_seen"
+
+    let dis: Vec<sec_model.Dismissal> = [sec_model.Dismissal { fingerprint: "hub:ssh", first_seen: "2026-11-08T10:00:00.000Z" }]
+    let p4 = plan_analytics(recs, dis, [], posted, "2026-11-08T12:00:00.000Z")
+    assert p4.len() == 1u64
+    assert sec_model.get_str_or(p4[0u64].event_json, "name", "") == "finding_dismissed"
+}
+
+test "prune_analytics_marks drops resolved entries older than 30 days while keeping open and recent resolved" {
+    let marks = Map.new<str, sec_model.AnalyticsMark>()
+    marks.insert("old:resolved", sec_model.AnalyticsMark { status: "resolved", at: "2026-10-01T00:00:00.000Z" })
+    marks.insert("old:open", sec_model.AnalyticsMark { status: "open", at: "2026-10-01T00:00:00.000Z" })
+    marks.insert("recent:resolved", sec_model.AnalyticsMark { status: "resolved", at: "2026-11-01T00:00:00.000Z" })
+    let now_ms = sec_model.parse_iso_ms("2026-11-15T00:00:00.000Z") ?? 0
+    let pruned = prune_analytics_marks(mut marks, now_ms)
+    assert pruned
+    assert !marks.contains("old:resolved")
+    assert marks.contains("old:open")
+    assert marks.contains("recent:resolved")
+    assert !prune_analytics_marks(mut marks, now_ms)
+}
