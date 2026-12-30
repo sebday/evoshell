@@ -3,7 +3,6 @@ namespace evodash
 // Live TUI runtime, minute-boundary clock scheduler, inotify watcher, and input dispatch for `evodash --home`.
 
 priv const HOME_AUTO_REFRESH_NS: u64 = 300_000_000_000u64
-priv const HOME_AGENTS_POLL_NS: u64 = 2_000_000_000u64
 
 priv fn home_want_kitty() -> bool needs { std.sys.Env } {
     if (std.sys.Env.var("TMUX") ?? "").len() > 0u64 { return false }
@@ -92,14 +91,6 @@ priv fn setup_home_inotify(p: config.Paths) -> evotui.ThemeWatcher needs { sys.H
         extra.push(stk_dir)
         extra.push(wx_dir)
     }
-    if p.home.len() > 0u64 {
-        let jobs_dir = "${p.home}/.local/share/agy-grok/jobs"
-        let grok_dir = "${p.home}/.grok"
-        ensure_dir(jobs_dir)
-        ensure_dir(grok_dir)
-        extra.push(jobs_dir)
-        extra.push(grok_dir)
-    }
     if p.state_dir.len() > 0u64 {
         let wx_st = "${p.state_dir}/weather"
         ensure_dir(wx_st)
@@ -143,21 +134,10 @@ priv fn home_key_to_msg(code: u32, mods: u8, kind: u8, s: HomeState) -> Option<H
         return .Some(if has_shift { HomeMsg.FocusPrev } else { HomeMsg.FocusNext })
     }
     if !has_ctrl && !has_alt {
-        if s.focused_section == HOME_SEC_AGENTS {
-            if code == 106u32 || code == terminal.KEY_DOWN {
-                return .Some(HomeMsg.AgentsStep { delta: 1i32 })
-            }
-            if code == 107u32 || code == terminal.KEY_UP {
-                return .Some(HomeMsg.AgentsStep { delta: -1i32 })
-            }
-        }
-        if s.focused_section == HOME_SEC_MARKET && (code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT || code == 104u32 || code == 108u32) {
-            return .Some(HomeMsg.ToggleMarket)
-        }
         if code == terminal.KEY_LEFT || code == 104u32 {
             return .Some(HomeMsg.CalStep { delta: -1 })
         }
-        if code == terminal.KEY_RIGHT || (code == 108u32 && s.focused_section != HOME_SEC_AGENTS) {
+        if code == terminal.KEY_RIGHT || code == 108u32 {
             return .Some(HomeMsg.CalStep { delta: 1 })
         }
         if code == 106u32 || code == terminal.KEY_DOWN {
@@ -182,23 +162,13 @@ priv fn home_key_to_msg(code: u32, mods: u8, kind: u8, s: HomeState) -> Option<H
     if code == 113u32 || code == 81u32 || code == terminal.KEY_ESCAPE { return .Some(HomeMsg.Quit) }
     if code == 114u32 || code == 82u32 { return .Some(HomeMsg.ManualRefresh) }
     if code == 116u32 || code == 84u32 { return .Some(HomeMsg.CalToday) }
-    if code == 115u32 || code == 83u32 || code == 32u32 { return .Some(HomeMsg.ToggleMarket) }
-    if s.focused_section == HOME_SEC_MARKET && code == terminal.KEY_ENTER {
-        return .Some(HomeMsg.ToggleMarket)
-    }
-    if s.focused_section == HOME_SEC_AGENTS {
-        if code == terminal.KEY_ENTER { return .Some(HomeMsg.AgentsActivate { idx: s.agents_sel }) }
-        if code == 108u32 || code == 76u32 { return .Some(HomeMsg.AgentsOpenLog) }
-        if code == 111u32 || code == 79u32 { return .Some(HomeMsg.AgentsResume) }
-        if code == 120u32 || code == 88u32 { return .Some(HomeMsg.AgentsCancel) }
-    }
     if code >= 49u32 && code <= 53u32 {
         return .Some(HomeMsg.FocusSection { idx: (code - 49u32).to_u8() })
     }
     .None
 }
 
-priv fn apply_home_live_msg(mut s: HomeState, rt: tui.Runtime<HomeMsg>, move msg: HomeMsg) -> tui.Action needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn apply_home_live_msg(mut s: HomeState, rt: tui.Runtime<HomeMsg>, move msg: HomeMsg) -> tui.Action needs { std.sys.Process, std.sys.Clock } {
     match move msg {
         HomeMsg.ScrollBy { delta } => {
             let lim = max_scroll_y(rt.view.decl, rt.laid)
@@ -216,25 +186,6 @@ priv fn apply_home_live_msg(mut s: HomeState, rt: tui.Runtime<HomeMsg>, move msg
         HomeMsg.ManualRefresh => {
             s.last_refresh_ns = std.sys.Clock.wall().ns
             spawn_home_refreshes(s, true)
-            let _ = reload_home_agents(mut s)
-            tui.Action.Redraw
-        },
-        HomeMsg.AgentsActivate { idx } => {
-            s.agents_sel = idx
-            s.focused_section = HOME_SEC_AGENTS
-            home_agents_activate(s, idx)
-            tui.Action.Redraw
-        },
-        HomeMsg.AgentsOpenLog => {
-            home_agents_open_log(s)
-            tui.Action.None
-        },
-        HomeMsg.AgentsResume => {
-            home_agents_resume(s)
-            tui.Action.None
-        },
-        HomeMsg.AgentsCancel => {
-            home_agents_cancel(mut s)
             tui.Action.Redraw
         },
         HomeMsg.OpenUrl { url } => {
@@ -300,7 +251,6 @@ pub fn run_home_tui() -> u8 needs {
     let cache_poll_ns = if watcher.is_open() { CACHE_POLL_WATCH_NS } else { CACHE_POLL_FALLBACK_NS }
     let next_theme_ns = now_start + theme_poll_ns
     let next_cache_ns = now_start + cache_poll_ns
-    let next_agents_ns = now_start + HOME_AGENTS_POLL_NS
     let next_auto_ns = now_start + HOME_AUTO_REFRESH_NS
     let next_clock_ns = now_start + home_next_minute_wait_ns(state.clock)
 
@@ -342,7 +292,6 @@ pub fn run_home_tui() -> u8 needs {
 
         let poll_now = host.now()
         let next_due = min_u64(next_theme_ns, next_cache_ns)
-        next_due = min_u64(next_due, next_agents_ns)
         next_due = min_u64(next_due, next_auto_ns)
         next_due = min_u64(next_due, next_clock_ns)
         next_due = rt.keys.wait_deadline(next_due)
@@ -425,13 +374,7 @@ pub fn run_home_tui() -> u8 needs {
                             }
                         }
                     },
-                    .Mouse { kind: mk, col, row, .. } => {
-                        if !state.help_open && mk == terminal.MOUSE_PRESS && home_hit_test_market_switch(rt.view.decl, rt.laid, state, col.to_u16(), row.to_u16()) {
-                            if apply_home_live_msg(mut state, rt, HomeMsg.ToggleMarket) is tui.Action.Redraw {
-                                rt.mark_dirty()
-                            }
-                            continue
-                        }
+                    .Mouse { kind: mk, .. } => {
                         if !state.help_open {
                             if mk == terminal.MOUSE_SCROLL_DOWN {
                                 if apply_home_live_msg(mut state, rt, HomeMsg.ScrollBy { delta: 3i32 }) is tui.Action.Redraw {
@@ -482,12 +425,6 @@ pub fn run_home_tui() -> u8 needs {
             if reload_home_theme(mut state) {
                 let _ = watcher.drain_and_rearm()
                 home_sync_theme(mut rt, state.pal)
-            }
-        }
-        if tick_now >= next_agents_ns {
-            next_agents_ns = tick_now + HOME_AGENTS_POLL_NS
-            if reload_home_agents(mut state) {
-                rt.mark_dirty()
             }
         }
         if tick_now >= next_cache_ns {

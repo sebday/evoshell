@@ -289,6 +289,7 @@ pub fn load_cached_state(move p: config.Paths, move shopify: config.ShopifyConfi
     s.monitor = mon
     s.cloudflare = cf
     s.usage = usage
+    s.agents = load_work_agents_summary(s.paths.home)
     s.security = sec
     s.raw_shop = shop_raw
     s.raw_mon = mon_raw
@@ -316,6 +317,59 @@ pub fn reload_theme(mut s: DashTuiState) -> bool needs { std.sys.Fs } {
         return true
     }
     false
+}
+
+priv fn work_pid_alive(pid: i64) -> bool needs { std.sys.Fs } {
+    if pid <= 1 { return false }
+    try { std.sys.Fs.exists("/proc/${pid}")? } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn load_work_agents_summary(home: str) -> AgentsSummary needs { std.sys.Fs } {
+    let out = AgentsSummary {}
+    if home.len() == 0u64 { return out }
+    let jobs_dir = "${home}/.local/share/agy-grok/jobs"
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(jobs_dir)? } catch { std.sys.IoError { .. } => [] }
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if !name.ends_with(".json") { continue }
+        let raw = config.read_text_opt("${jobs_dir}/${name}") ?? ""
+        let t = raw.trim_view()
+        if t.len() == 0u64 { continue }
+        let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(t)?) } catch { std.json.Bad { .. } => .None }
+        let .Some(doc) = d_opt else { continue }
+        let root = doc.root()
+        if !root.is_object() { continue }
+        let st = sec_j_str(root, "status")
+        if st == "running" {
+            let pid = sec_j_i64(root, "pid")
+            let gpid = sec_j_i64(root, "grok_pid")
+            if work_pid_alive(gpid) || work_pid_alive(pid) {
+                out.running += 1
+            }
+        } else if st == "done" {
+            out.done += 1
+        } else if st == "failed" {
+            out.failed += 1
+        }
+    }
+    let sraw = config.read_text_opt("${home}/.grok/active_sessions.json") ?? ""
+    let st = sraw.trim_view()
+    if st.len() > 0u64 {
+        let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(st)?) } catch { std.json.Bad { .. } => .None }
+        if d_opt is .Some(doc) {
+            let root = doc.root()
+            if root.is_array() {
+                let it = root.elems()
+                while it.next(root) is .Some(item) {
+                    let pid = sec_j_i64(item, "pid")
+                    if work_pid_alive(pid) && sec_j_str(item, "session_id").len() > 0u64 {
+                        out.live += 1
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn reload_caches(mut s: DashTuiState) -> bool needs { std.sys.Fs, std.sys.Clock, sys.Host } {
@@ -400,6 +454,12 @@ pub fn reload_caches(mut s: DashTuiState) -> bool needs { std.sys.Fs, std.sys.Cl
                 changed = true
             }
         }
+    }
+
+    let next_agents = load_work_agents_summary(s.paths.home)
+    if next_agents != s.agents {
+        s.agents = next_agents
+        changed = true
     }
 
     let n = s.shopify.stores.len()

@@ -189,17 +189,6 @@ priv fn status_badge(status: str) -> (str, u8, str) {
     ("IDLE", TONE_MUTED, "○")
 }
 
-priv fn last_nonempty_line(text: str) -> str {
-    let best = ""
-    for ln in text.lines() {
-        let t = ln.trim()
-        if t.len() > 0u64 && !t.starts_with("===") && !t.starts_with("cmd:") {
-            best = t
-        }
-    }
-    best
-}
-
 priv fn push_detail_lines(mut rows: Vec<RowItem>, text: str, max_lines: u64, tone: u8) {
     let collected: Vec<str> = []
     for ln in text.lines() {
@@ -357,7 +346,6 @@ priv fn append_ai_usage_kpis(mut s: PanelState) needs { std.sys.Fs } {
         .None => -1,
     }
     let gem_w_rem: i64 = -1
-    let gem_5h_rem: i64 = -1
     let cla_w_rem: i64 = -1
 
     if root.get("detail") is .Some(det) && det.is_object() {
@@ -368,7 +356,6 @@ priv fn append_ai_usage_kpis(mut s: PanelState) needs { std.sys.Fs } {
                 let lbl = j_str(ev, "label")
                 let rem = match ev.get("remaining") { .Some(_) => j_i64(ev, "remaining"), .None => -1 }
                 if grp == "Gemini" && lbl == "week" { gem_w_rem = rem }
-                else if grp == "Gemini" && lbl == "5h" { gem_5h_rem = rem }
                 else if grp == "Claude" && lbl == "week" { cla_w_rem = rem }
             }
         }
@@ -378,14 +365,8 @@ priv fn append_ai_usage_kpis(mut s: PanelState) needs { std.sys.Fs } {
         s.kpis.push(new_kpi("Grok", "${grok_used}%", quota_kpi_tone(grok_used, TONE_GREEN)))
     }
     let gem_w_used = if gem_w_rem >= 0 { clamp_pct(100 - gem_w_rem) } else { -1 }
-    let gem_5h_used = if gem_5h_rem >= 0 { clamp_pct(100 - gem_5h_rem) } else { -1 }
-    if gem_w_used >= 0 && gem_5h_used >= 0 {
-        let gem_hi = if gem_w_used >= gem_5h_used { gem_w_used } else { gem_5h_used }
-        s.kpis.push(new_kpi("Gemini", "${gem_w_used}%/${gem_5h_used}%", quota_kpi_tone(gem_hi, TONE_BLUE)))
-    } else if gem_w_used >= 0 {
+    if gem_w_used >= 0 {
         s.kpis.push(new_kpi("Gemini", "${gem_w_used}%", quota_kpi_tone(gem_w_used, TONE_BLUE)))
-    } else if gem_5h_used >= 0 {
-        s.kpis.push(new_kpi("Gemini", "${gem_5h_used}%", quota_kpi_tone(gem_5h_used, TONE_CYAN)))
     }
     let cla_w_used = if cla_w_rem >= 0 { clamp_pct(100 - cla_w_rem) } else { -1 }
     if cla_w_used >= 0 {
@@ -442,9 +423,10 @@ pub fn load_agents(mut s: PanelState) needs { std.sys.Fs } {
     }
 
     let job_rows: Vec<RowItem> = []
-    let max_jobs: u64 = if jobs.len() > 12u64 { 12u64 } else { jobs.len() }
-    for i in 0u64..max_jobs {
+    for i in 0u64..jobs.len() {
         let j = jobs[i]
+        if j.status != "running" { continue }
+        if job_rows.len() >= 12u64 { break }
         let (bdg, btone, ic) = status_badge(j.status)
         let lbl = if j.title.len() > 0u64 { j.title.clone() } else { short_id(j.session_id) }
         let ws = path_basename(j.work_dir)
@@ -456,7 +438,7 @@ pub fn load_agents(mut s: PanelState) needs { std.sys.Fs } {
         } else {
             t_str
         }
-        let row = new_row(
+        job_rows.push(new_row(
             j.session_id.clone(),
             ic,
             lbl,
@@ -464,24 +446,14 @@ pub fn load_agents(mut s: PanelState) needs { std.sys.Fs } {
             meta,
             bdg,
             "agents-open-job",
-            RowFlags { active: j.status == "running", dim: j.status == "cancelled" || j.status == "stopped" },
-        )
-        let preview = if j.detail.len() > 0u64 {
-            j.detail.clone()
-        } else if j.last_message.len() > 0u64 {
-            last_nonempty_line(j.last_message)
-        } else if j.status == "running" && j.log_path.len() > 0u64 {
-            last_nonempty_line(read_optional(j.log_path))
-        } else {
-            ""
-        }
-        if preview.len() > 0u64 {
-            row.sub = preview
-        }
-        job_rows.push(row)
+            RowFlags { active: true, dim: false },
+        ))
     }
-    let job_sub = if jobs.len() > 0u64 { "${jobs.len()}" } else { "" }
-    s.sections.push(new_section("Jobs", job_sub, TONE_CYAN, move job_rows))
+    let has_running_rows = job_rows.len() > 0u64
+    if has_running_rows {
+        let job_sub = "${job_rows.len()}"
+        s.sections.push(new_section("Jobs", job_sub, TONE_CYAN, move job_rows))
+    }
 
     let live_rows: Vec<RowItem> = []
     let max_sess: u64 = if sessions.len() > 8u64 { 8u64 } else { sessions.len() }
@@ -501,13 +473,14 @@ pub fn load_agents(mut s: PanelState) needs { std.sys.Fs } {
             RowFlags { active: true, dim: false },
         ))
     }
-    if live_rows.len() > 0u64 {
+    let has_live_rows = live_rows.len() > 0u64
+    if has_live_rows {
         let live_sub = "${sessions.len()}"
         s.sections.push(new_section("Live Sessions", live_sub, TONE_GREEN, move live_rows))
     }
 
-    s.status = if jobs.len() == 0u64 && sessions.len() == 0u64 {
-        "No active agents or jobs"
+    s.status = if !has_running_rows && !has_live_rows {
+        "No running agents or jobs"
     } else {
         ""
     }

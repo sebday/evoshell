@@ -1,28 +1,26 @@
 namespace evodash
 
 // Pure responsive Blood TUI view for `evodash --home` (quarter-screen 122x32, wide, and compact).
-// Combines ¹BTC/SPCX (merged with live switch), ²Agents, ³Clock, ⁴Calendar, and ⁵Weather + Live Radar.
+// Combines ¹SPCX, ²BTC, ³Clock, ⁴Calendar, and ⁵Weather + Live Radar in the evodash visual grammar.
 
-priv const HOME_HELP_KEYS: [str; 8] = [
+priv const HOME_HELP_KEYS: [str; 7] = [
     "1-5 / Tab",
-    "s / Space",
     "h / l / ← →",
     "t",
-    "j / k / o / l / x",
     "Click",
     "r",
-    "? / Esc / q",
+    "? / Esc",
+    "q / Ctrl+C",
 ]
 
-priv const HOME_HELP_DESCS: [str; 8] = [
-    "Focus section (Markets, Agents, Clock, Calendar, Weather)",
-    "Switch Markets panel between BTC and SPCX",
-    "Switch BTC/SPCX (when focused) or step calendar month",
+priv const HOME_HELP_DESCS: [str; 7] = [
+    "Focus section (SPCX, BTC, Clock, Calendar, Weather)",
+    "Step calendar month backward / forward",
     "Jump calendar back to today",
-    "Agents: select job, resume in Grok, open log, cancel",
-    "Switch BTC/SPCX, open news/agent log, or step calendar",
+    "Open news article or step calendar month",
     "Force refresh BTC, SPCX, Weather & Radar",
-    "Toggle help / Close modal / Quit evodash home",
+    "Toggle help / Close modal",
+    "Quit evodash home",
 ]
 
 // ---- Big Block-Digit Clock (3 rows, 17 cols for HH:MM) ----
@@ -85,20 +83,19 @@ priv fn draw_home_kpi_tile(
     }
 }
 
-// ---- 1. Merged Markets Panel (¹BTC / ¹SPCX — shows both prices always) ----
+// ---- 1 & 2. Market Panels (¹BTC, ²SPCX) ----
 
 priv fn draw_home_market_panel(
     mut v: tui.View<HomeMsg>,
-    s: HomeState,
+    key: str,
+    canvas_tag: u32,
+    m: HomeMarketData,
     focused: bool,
+    pal: evotui.TuiPalette,
     est_w: u16,
     box_h: u16,
 ) {
-    let pal = s.pal
-    let m = home_active_market(s)
-    let other = home_other_market(s)
     let hue = home_market_hue(m, pal)
-    let other_hue = home_market_hue(other, pal)
     let muted = muted_text_color(pal)
     let inner_w: u16 = if est_w > 4u16 { est_w - 4u16 } else { 24u16 }
     let show_news: u64 = if m.news.len() == 0u64 || box_h < 15u16 {
@@ -112,7 +109,6 @@ priv fn draw_home_market_panel(
     // borders(2) + kpi(2) + range_row(1) + news_overhead
     let fixed_h: u16 = 5u16 + news_overhead
     let chart_h: u16 = if box_h > fixed_h + 2u16 { box_h - fixed_h } else { 3u16 }
-    let key = "home_market"
 
     v.col_keyed(key, tui.Box {
         background: pal.bg,
@@ -122,11 +118,8 @@ priv fn draw_home_market_panel(
         width: .Fill,
         height: .Fixed { cells: box_h },
     }) { mut v =>
-        // KPI strip showing BOTH BTC & SPCX prices always + active asset stats
-        let act_lbl = if m.is_btc { "BTC" } else { "SPCX" }
-        let oth_lbl = if other.is_btc { "BTC" } else { "SPCX" }
+        // 4-across KPI strip
         let price_s = home_fmt_usd(m.price, m.is_btc)
-        let oth_price_s = home_fmt_usd(other.price, other.is_btc)
         let chg_s = if m.ok { home_fmt_signed_pct(m.chg_pct) } else { "—" }
         let chg_col = if m.ok { home_delta_color(m.chg_pct, pal) } else { muted }
         let k3_lbl = if m.has_pos { "Holdings" } else { "High" }
@@ -135,7 +128,6 @@ priv fn draw_home_market_panel(
         let k4_lbl = if m.has_pos { "P/L" } else { "Low" }
         let k4_val = if m.has_pos { home_fmt_signed_pct(m.pos_upnl) } else { home_fmt_usd_compact(m.low_val, m.is_btc) }
         let k4_col = if m.has_pos { home_delta_color(m.pos_upnl, pal) } else { muted }
-        let cell_bg = ui.tokens.PackedColor.default()
 
         v.row_keyed("${key}_kpis", tui.Box {
             background: pal.bg,
@@ -143,21 +135,11 @@ priv fn draw_home_market_panel(
             height: .Fixed { cells: 2u16 },
             gap: 1u8,
         }) { mut v =>
-            draw_home_kpi_tile(mut v, "${key}_k0", act_lbl, price_s, hue, pal)
+            draw_home_kpi_tile(mut v, "${key}_k0", "Price", price_s, hue, pal)
             draw_home_kpi_tile(mut v, "${key}_k1", m.chg_label.clone(), chg_s, chg_col, pal)
-            if inner_w >= 46u16 {
+            if inner_w >= 34u16 {
                 draw_home_kpi_tile(mut v, "${key}_k2", k3_lbl, k3_val, k3_col, pal)
                 draw_home_kpi_tile(mut v, "${key}_k3", k4_lbl, k4_val, k4_col, pal)
-            }
-            v.col_keyed("${key}_k_oth", tui.Box {
-                background: pal.bg,
-                hover_background: hover_row_bg(pal),
-                width: .FillWeight { weight: 1u8 },
-                height: .Fixed { cells: 2u16 },
-            }) { mut v =>
-                v.on_click(HomeMsg.ToggleMarket)
-                v.text(oth_lbl, tui.TextOptions { foreground: muted, background: cell_bg, width: .Fill })
-                v.text(oth_price_s, tui.TextOptions { foreground: other_hue, background: cell_bg, width: .Fill, bold: oth_price_s != "—" })
             }
         }
 
@@ -181,7 +163,7 @@ priv fn draw_home_market_panel(
         // High-res Braille area chart
         v.canvas("${key}_chart", tui.CanvasOptions {
             background: pal.bg,
-            tag: CANVAS_HOME_MARKET,
+            tag: canvas_tag,
             width: .Fill,
             height: .Fixed { cells: chart_h },
         })
@@ -189,6 +171,7 @@ priv fn draw_home_market_panel(
         // Clickable news headlines when height permits
         if show_news > 0u64 {
             v.spacer(.Fill, .Fixed { cells: 1u16 })
+            let cell_bg = ui.tokens.PackedColor.default()
             for ni in 0u64..show_news {
                 let item = m.news[ni]
                 let src_w = if inner_w >= 44u16 && item.source.len() > 0u64 { std.text.str_width(item.source) + 1u64 } else { 0u64 }
@@ -557,7 +540,7 @@ priv fn draw_home_weather_panel(
 
 priv fn draw_home_help_modal(mut v: tui.View<HomeMsg>, s: HomeState, cols: u16) {
     let rows: Vec<evotui.HelpRow> = []
-    for i in 0u64..8u64 {
+    for i in 0u64..7u64 {
         rows.push(evotui.HelpRow { key: HOME_HELP_KEYS[i], desc: HOME_HELP_DESCS[i] })
     }
     evotui.draw_help_modal(
@@ -575,7 +558,7 @@ priv fn draw_home_help_modal(mut v: tui.View<HomeMsg>, s: HomeState, cols: u16) 
 
 /// Responsive Blood TUI view for `evodash --home`:
 /// - Two-column (`cols >= 100`, fits quarter-screen `122x32` with zero overflow):
-///   Left: `¹BTC/SPCX` (merged markets) + `²Agents`; Right: `³Clock` | `⁴Calendar` + `⁵Weather` (with live radar).
+///   Left: `¹BTC` + `²SPCX`; Right: `³Clock` | `⁴Calendar` + `⁵Weather` (with live radar).
 /// - Compact (`cols < 100`): clean scrollable vertical stack.
 pub fn draw_home_dash(s: HomeState, mut v: tui.View<HomeMsg>) {
     let cols = v.width()
@@ -592,8 +575,8 @@ pub fn draw_home_dash(s: HomeState, mut v: tui.View<HomeMsg>) {
             let right_w: u16 = if cols > left_w + 1u16 { cols - left_w - 1u16 } else { left_w }
             let need_h: u16 = 26u16
             let eff_h: u16 = if rows >= need_h { rows } else { need_h }
-            let mkt_h: u16 = eff_h / 2u16
-            let ag_h: u16 = eff_h - mkt_h
+            let btc_h: u16 = eff_h / 2u16
+            let spcx_h: u16 = eff_h - btc_h
             let top_h: u16 = if eff_h >= 30u16 { 11u16 } else { 10u16 }
             let wx_h: u16 = if eff_h > top_h { eff_h - top_h } else { 15u16 }
 
@@ -614,8 +597,8 @@ pub fn draw_home_dash(s: HomeState, mut v: tui.View<HomeMsg>) {
                 }) { mut v =>
                     v.row_keyed("home_body", tui.Box { background: pal.bg, width: .Fill, height: .Hug, gap: 1u8 }) { mut v =>
                         v.col_keyed("home_left", tui.Box { background: pal.bg, width: .FillWeight { weight: 1u8 }, height: .Hug }) { mut v =>
-                            draw_home_market_panel(mut v, s, s.focused_section == HOME_SEC_MARKET, s_left, mkt_h)
-                            draw_home_agents_panel(mut v, s, s.focused_section == HOME_SEC_AGENTS, s_left, ag_h)
+                            draw_home_market_panel(mut v, "home_spcx", CANVAS_HOME_SPCX, s.spcx, s.focused_section == HOME_SEC_SPCX, pal, s_left, spcx_h)
+                            draw_home_market_panel(mut v, "home_btc", CANVAS_HOME_BTC, s.btc, s.focused_section == HOME_SEC_BTC, pal, s_left, btc_h)
                         }
                         v.col_keyed("home_right", tui.Box { background: pal.bg, width: .FillWeight { weight: 1u8 }, height: .Hug }) { mut v =>
                             v.row_keyed("home_top_r", tui.Box { background: pal.bg, width: .Fill, height: .Fixed { cells: top_h }, gap: 1u8 }) { mut v =>
@@ -629,8 +612,8 @@ pub fn draw_home_dash(s: HomeState, mut v: tui.View<HomeMsg>) {
             } else {
                 v.row_keyed("home_body", tui.Box { background: pal.bg, width: .Fill, height: .Fill, gap: 1u8 }) { mut v =>
                     v.col_keyed("home_left", tui.Box { background: pal.bg, width: .FillWeight { weight: 1u8 }, height: .Fill }) { mut v =>
-                        draw_home_market_panel(mut v, s, s.focused_section == HOME_SEC_MARKET, left_w, mkt_h)
-                        draw_home_agents_panel(mut v, s, s.focused_section == HOME_SEC_AGENTS, left_w, ag_h)
+                        draw_home_market_panel(mut v, "home_spcx", CANVAS_HOME_SPCX, s.spcx, s.focused_section == HOME_SEC_SPCX, pal, left_w, spcx_h)
+                        draw_home_market_panel(mut v, "home_btc", CANVAS_HOME_BTC, s.btc, s.focused_section == HOME_SEC_BTC, pal, left_w, btc_h)
                     }
                     v.col_keyed("home_right", tui.Box { background: pal.bg, width: .FillWeight { weight: 1u8 }, height: .Fill }) { mut v =>
                         v.row_keyed("home_top_r", tui.Box { background: pal.bg, width: .Fill, height: .Fixed { cells: top_h }, gap: 1u8 }) { mut v =>
@@ -655,8 +638,8 @@ pub fn draw_home_dash(s: HomeState, mut v: tui.View<HomeMsg>) {
                     draw_home_clock_panel(mut v, s, s.focused_section == HOME_SEC_CLOCK, .Fill, eff_w, 10u16)
                     draw_home_calendar_panel(mut v, s, s.focused_section == HOME_SEC_CALENDAR, .Fill, eff_w, 11u16)
                     draw_home_weather_panel(mut v, s, s.focused_section == HOME_SEC_WEATHER, eff_w, 17u16)
-                    draw_home_market_panel(mut v, s, s.focused_section == HOME_SEC_MARKET, eff_w, 14u16)
-                    draw_home_agents_panel(mut v, s, s.focused_section == HOME_SEC_AGENTS, eff_w, 13u16)
+                    draw_home_market_panel(mut v, "home_spcx", CANVAS_HOME_SPCX, s.spcx, s.focused_section == HOME_SEC_SPCX, pal, eff_w, 13u16)
+                    draw_home_market_panel(mut v, "home_btc", CANVAS_HOME_BTC, s.btc, s.focused_section == HOME_SEC_BTC, pal, eff_w, 13u16)
                 }
             }
         }
