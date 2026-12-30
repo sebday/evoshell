@@ -391,101 +391,138 @@ static const struct wipe_layer_surface_listener wipe_ls_listener = {
     .closed = wipe_ls_closed,
 };
 
-static bool capture_output_to_argb(WipeState *st, WipeOutput *wo) {
-    struct ext_image_capture_source_v1 *src =
-        ext_output_image_capture_source_manager_v1_create_source(st->src_mgr, wo->out);
-    if (!src) return false;
-    struct ext_image_copy_capture_session_v1 *sess =
-        ext_image_copy_capture_manager_v1_create_session(st->cap_mgr, src, 0u);
-    if (!sess) {
-        ext_image_capture_source_v1_destroy(src);
-        return false;
-    }
+static bool capture_all_outputs_parallel(WipeState *st) {
+    struct ext_image_capture_source_v1 *srcs[WIPE_MAX_OUTPUTS] = {0};
+    struct ext_image_copy_capture_session_v1 *sesses[WIPE_MAX_OUTPUTS] = {0};
+    WipeCapSess cs[WIPE_MAX_OUTPUTS];
+    memset(cs, 0, sizeof(cs));
 
-    WipeCapSess cs;
-    memset(&cs, 0, sizeof(cs));
-    ext_image_copy_capture_session_v1_add_listener(sess, &wcs_listener, &cs);
+    uint32_t pending = 0u;
+    for (uint32_t i = 0; i < st->out_count; i++) {
+        WipeOutput *wo = &st->outs[i];
+        if (!wo->out) continue;
+        srcs[i] = ext_output_image_capture_source_manager_v1_create_source(st->src_mgr, wo->out);
+        if (!srcs[i]) continue;
+        sesses[i] = ext_image_copy_capture_manager_v1_create_session(st->cap_mgr, srcs[i], 0u);
+        if (!sesses[i]) {
+            ext_image_capture_source_v1_destroy(srcs[i]);
+            srcs[i] = NULL;
+            continue;
+        }
+        ext_image_copy_capture_session_v1_add_listener(sesses[i], &wcs_listener, &cs[i]);
+        pending++;
+    }
+    if (pending == 0u) return false;
+
+    /* Phase 1: wait for all output capture sessions' geometry/format in one batched dispatch */
     uint64_t dl = wipe_now_ns() + WIPE_CAP_TIMEOUT_MS * 1000000ULL;
-    while (!cs.done && !cs.stopped) {
-        if (wipe_dispatch_until(st->dpy, dl) < 0) { cs.stopped = true; break; }
+    for (;;) {
+        uint32_t left = 0u;
+        for (uint32_t i = 0; i < st->out_count; i++) {
+            if (sesses[i] && !cs[i].done && !cs[i].stopped) left++;
+        }
+        if (left == 0u) break;
+        if (wipe_dispatch_until(st->dpy, dl) < 0) break;
     }
 
-    bool ok = false;
-    if (!cs.stopped && cs.w > 0u && cs.h > 0u && cs.w <= 16384u && cs.h <= 16384u && cs.fmt_prio > 0) {
-        uint64_t stride64 = (uint64_t)cs.w * 4ULL;
-        uint64_t size64 = stride64 * (uint64_t)cs.h;
-        if (size64 > 0ULL && size64 <= (uint64_t)INT32_MAX) {
-            int fd = memfd_create("evo-wipe-buf", MFD_CLOEXEC);
-            if (fd >= 0) {
-                if (ftruncate(fd, (off_t)size64) == 0) {
-                    void *map = mmap(NULL, (size_t)size64, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-                    if (map != MAP_FAILED) {
-                        struct wl_shm_pool *pool = wl_shm_create_pool(st->shm, fd, (int32_t)size64);
-                        if (pool) {
-                            struct wl_buffer *cap_buf = wl_shm_pool_create_buffer(
-                                pool, 0, (int32_t)cs.w, (int32_t)cs.h, (int32_t)stride64, cs.wl_fmt);
-                            struct wl_buffer *disp_buf = (cs.wl_fmt == WL_SHM_FORMAT_ARGB8888)
-                                ? cap_buf
-                                : wl_shm_pool_create_buffer(pool, 0, (int32_t)cs.w, (int32_t)cs.h, (int32_t)stride64, WL_SHM_FORMAT_ARGB8888);
-                            wl_shm_pool_destroy(pool);
-                            if (cap_buf && disp_buf) {
-                                struct ext_image_copy_capture_frame_v1 *frame =
-                                    ext_image_copy_capture_session_v1_create_frame(sess);
-                                if (frame) {
-                                    WipeCapFrame cf = { false, false };
-                                    ext_image_copy_capture_frame_v1_add_listener(frame, &wcf_listener, &cf);
-                                    ext_image_copy_capture_frame_v1_attach_buffer(frame, cap_buf);
-                                    ext_image_copy_capture_frame_v1_damage_buffer(frame, 0, 0, (int32_t)cs.w, (int32_t)cs.h);
-                                    ext_image_copy_capture_frame_v1_capture(frame);
-                                    while (!cf.ready && !cf.failed && !cs.stopped) {
-                                        if (wipe_dispatch_until(st->dpy, dl) < 0) { cf.failed = true; break; }
-                                    }
-                                    ext_image_copy_capture_frame_v1_destroy(frame);
-                                    if (cf.ready) {
-                                        uint32_t *px = (uint32_t *)map;
-                                        size_t count = (size_t)cs.w * (size_t)cs.h;
-                                        if (cs.wl_fmt == WL_SHM_FORMAT_ABGR8888 || cs.wl_fmt == WL_SHM_FORMAT_XBGR8888) {
-                                            for (size_t i = 0; i < count; i++) {
-                                                uint32_t v = px[i];
-                                                uint32_t r = v & 0xFFu;
-                                                uint32_t g = (v >> 8u) & 0xFFu;
-                                                uint32_t b = (v >> 16u) & 0xFFu;
-                                                px[i] = 0xFF000000u | (r << 16u) | (g << 8u) | b;
-                                            }
-                                        } else {
-                                            for (size_t i = 0; i < count; i++) {
-                                                px[i] |= 0xFF000000u;
-                                            }
-                                        }
-                                        wo->pixels = px;
-                                        wo->buf_size = (size_t)size64;
-                                        wo->w = cs.w;
-                                        wo->h = cs.h;
-                                        wo->buf = disp_buf;
-                                        if (cap_buf != disp_buf) wl_buffer_destroy(cap_buf);
-                                        ok = true;
-                                    }
-                                }
-                                if (!ok) {
-                                    if (cap_buf != disp_buf) wl_buffer_destroy(cap_buf);
-                                    wl_buffer_destroy(disp_buf);
-                                }
-                            } else {
-                                if (cap_buf) wl_buffer_destroy(cap_buf);
-                                if (disp_buf && disp_buf != cap_buf) wl_buffer_destroy(disp_buf);
-                            }
-                        }
-                        if (!ok) munmap(map, (size_t)size64);
-                    }
-                }
-                close(fd);
+    /* Phase 2: allocate SHM buffers and trigger capture() on every output simultaneously */
+    struct ext_image_copy_capture_frame_v1 *frames[WIPE_MAX_OUTPUTS] = {0};
+    struct wl_buffer *cap_bufs[WIPE_MAX_OUTPUTS] = {0};
+    struct wl_buffer *disp_bufs[WIPE_MAX_OUTPUTS] = {0};
+    void *maps[WIPE_MAX_OUTPUTS] = {0};
+    size_t sizes[WIPE_MAX_OUTPUTS] = {0};
+    WipeCapFrame cf[WIPE_MAX_OUTPUTS];
+    memset(cf, 0, sizeof(cf));
+
+    uint32_t cap_pending = 0u;
+    for (uint32_t i = 0; i < st->out_count; i++) {
+        if (!sesses[i] || cs[i].stopped || !cs[i].done) continue;
+        if (cs[i].w == 0u || cs[i].h == 0u || cs[i].w > 16384u || cs[i].h > 16384u || cs[i].fmt_prio <= 0) continue;
+        uint64_t stride64 = (uint64_t)cs[i].w * 4ULL;
+        uint64_t size64 = stride64 * (uint64_t)cs[i].h;
+        if (size64 == 0ULL || size64 > (uint64_t)INT32_MAX) continue;
+        int fd = memfd_create("evo-wipe-buf", MFD_CLOEXEC);
+        if (fd < 0) continue;
+        if (ftruncate(fd, (off_t)size64) != 0) { close(fd); continue; }
+        void *map = mmap(NULL, (size_t)size64, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (map == MAP_FAILED) { close(fd); continue; }
+        struct wl_shm_pool *pool = wl_shm_create_pool(st->shm, fd, (int32_t)size64);
+        close(fd);
+        if (!pool) { munmap(map, (size_t)size64); continue; }
+        struct wl_buffer *cb = wl_shm_pool_create_buffer(pool, 0, (int32_t)cs[i].w, (int32_t)cs[i].h, (int32_t)stride64, cs[i].wl_fmt);
+        struct wl_buffer *db = (cs[i].wl_fmt == WL_SHM_FORMAT_ARGB8888)
+            ? cb
+            : wl_shm_pool_create_buffer(pool, 0, (int32_t)cs[i].w, (int32_t)cs[i].h, (int32_t)stride64, WL_SHM_FORMAT_ARGB8888);
+        wl_shm_pool_destroy(pool);
+        if (!cb || !db) {
+            if (cb) wl_buffer_destroy(cb);
+            if (db && db != cb) wl_buffer_destroy(db);
+            munmap(map, (size_t)size64);
+            continue;
+        }
+        struct ext_image_copy_capture_frame_v1 *fr = ext_image_copy_capture_session_v1_create_frame(sesses[i]);
+        if (!fr) {
+            if (cb != db) wl_buffer_destroy(cb);
+            wl_buffer_destroy(db);
+            munmap(map, (size_t)size64);
+            continue;
+        }
+        maps[i] = map;
+        sizes[i] = (size_t)size64;
+        cap_bufs[i] = cb;
+        disp_bufs[i] = db;
+        frames[i] = fr;
+        ext_image_copy_capture_frame_v1_add_listener(fr, &wcf_listener, &cf[i]);
+        ext_image_copy_capture_frame_v1_attach_buffer(fr, cb);
+        ext_image_copy_capture_frame_v1_damage_buffer(fr, 0, 0, (int32_t)cs[i].w, (int32_t)cs[i].h);
+        ext_image_copy_capture_frame_v1_capture(fr);
+        cap_pending++;
+    }
+
+    if (cap_pending > 0u) {
+        for (;;) {
+            uint32_t left = 0u;
+            for (uint32_t i = 0; i < st->out_count; i++) {
+                if (frames[i] && !cf[i].ready && !cf[i].failed && !cs[i].stopped) left++;
             }
+            if (left == 0u) break;
+            if (wipe_dispatch_until(st->dpy, dl) < 0) break;
         }
     }
 
-    ext_image_copy_capture_session_v1_destroy(sess);
-    ext_image_capture_source_v1_destroy(src);
-    return ok;
+    /* Phase 3: finalize captured buffers (skip alpha scan for native opaque ARGB8888) */
+    bool any_ok = false;
+    for (uint32_t i = 0; i < st->out_count; i++) {
+        WipeOutput *wo = &st->outs[i];
+        if (frames[i]) ext_image_copy_capture_frame_v1_destroy(frames[i]);
+        if (sesses[i]) ext_image_copy_capture_session_v1_destroy(sesses[i]);
+        if (srcs[i]) ext_image_capture_source_v1_destroy(srcs[i]);
+        if (maps[i] && cf[i].ready) {
+            uint32_t *px = (uint32_t *)maps[i];
+            size_t count = (size_t)cs[i].w * (size_t)cs[i].h;
+            if (cs[i].wl_fmt == WL_SHM_FORMAT_ABGR8888 || cs[i].wl_fmt == WL_SHM_FORMAT_XBGR8888) {
+                for (size_t k = 0; k < count; k++) {
+                    uint32_t v = px[k];
+                    px[k] = 0xFF000000u | ((v & 0xFFu) << 16u) | (v & 0x0000FF00u) | ((v >> 16u) & 0xFFu);
+                }
+            } else if (cs[i].wl_fmt == WL_SHM_FORMAT_XRGB8888) {
+                for (size_t k = 0; k < count; k++) px[k] |= 0xFF000000u;
+            }
+            wo->pixels = px;
+            wo->buf_size = sizes[i];
+            wo->w = cs[i].w;
+            wo->h = cs[i].h;
+            wo->buf = disp_bufs[i];
+            wo->active = true;
+            if (cap_bufs[i] != disp_bufs[i]) wl_buffer_destroy(cap_bufs[i]);
+            any_ok = true;
+        } else if (maps[i]) {
+            if (cap_bufs[i] && cap_bufs[i] != disp_bufs[i]) wl_buffer_destroy(cap_bufs[i]);
+            if (disp_bufs[i]) wl_buffer_destroy(disp_bufs[i]);
+            munmap(maps[i], sizes[i]);
+        }
+    }
+    return any_ok;
 }
 
 void evo_wipe_clear(void) {
@@ -542,18 +579,9 @@ int32_t evo_wipe_freeze(void) {
                 if (wo->xdg_out) wl_proxy_add_listener((struct wl_proxy *)wo->xdg_out, (void (**)(void))&wipe_xo_cbs, wo);
             }
         }
-        wl_display_roundtrip(g_wipe.dpy);
     }
 
-    int32_t captured = 0;
-    for (uint32_t i = 0; i < g_wipe.out_count; i++) {
-        WipeOutput *wo = &g_wipe.outs[i];
-        if (capture_output_to_argb(&g_wipe, wo)) {
-            wo->active = true;
-            captured++;
-        }
-    }
-    if (captured == 0) {
+    if (!capture_all_outputs_parallel(&g_wipe)) {
         evo_wipe_clear();
         return -1;
     }
@@ -601,7 +629,7 @@ int32_t evo_wipe_freeze(void) {
         evo_wipe_clear();
         return -1;
     }
-    wl_display_roundtrip(g_wipe.dpy);
+    wl_display_flush(g_wipe.dpy);
     g_wipe.frozen = true;
     g_wipe.wiping = false;
     return mapped;
@@ -634,11 +662,11 @@ int32_t evo_wipe_begin(int32_t dir, uint32_t accent_rgb24, uint32_t duration_ms)
         g_wipe.global_span = (double)(max_x - min_x);
     }
 
-    /* Scale duration gently for wide multi-monitor canvases so the beam glides steadily across bezels */
+    /* Scale duration gently for wide multi-monitor canvases so the beam glides briskly across bezels */
     uint32_t dms = duration_ms < 60u ? 60u : (duration_ms > 2000u ? 2000u : duration_ms);
     if (max_single_w > 0 && g_wipe.global_span > (double)max_single_w * 1.25) {
-        double mult = 1.0 + 0.22 * ((g_wipe.global_span / (double)max_single_w) - 1.0);
-        if (mult > 1.55) mult = 1.55;
+        double mult = 1.0 + 0.16 * ((g_wipe.global_span / (double)max_single_w) - 1.0);
+        if (mult > 1.32) mult = 1.32;
         dms = (uint32_t)((double)dms * mult);
     }
     g_wipe.dur_ns = (uint64_t)dms * 1000000ULL;

@@ -13,9 +13,10 @@ priv shareable extern service WipeHost {
 priv const WIPE_IDLE: u8 = 0u8
 priv const WIPE_WAITING: u8 = 1u8
 priv const WIPE_SWEEPING: u8 = 2u8
-priv const WIPE_SETTLE_NS: u64 = 40_000_000u64
+priv const WIPE_SETTLE_NS: u64 = 24_000_000u64
+priv const WIPE_MIN_AFTER_READY_NS: u64 = 10_000_000u64
 priv const WIPE_TIMEOUT_NS: u64 = 800_000_000u64
-priv const WIPE_DURATION_MS: u32 = 340u32
+priv const WIPE_DURATION_MS: u32 = 260u32
 
 priv struct ThemeWipeCtrl {
     phase: u8 = WIPE_IDLE,
@@ -256,7 +257,9 @@ priv fn close_wipe_ctrl(move wipe: ThemeWipeCtrl) needs { WipeHost, std.sys.Proc
 priv fn notify_wipe_theme_ready(mut wipe: ThemeWipeCtrl, now_ns: u64) {
     if wipe.phase == WIPE_WAITING && !wipe.wall_only && !wipe.theme_ready {
         wipe.theme_ready = true
-        wipe.ready_at_ns = now_ns + WIPE_SETTLE_NS
+        let by_start = wipe.start_ns + WIPE_SETTLE_NS
+        let by_now = now_ns + WIPE_MIN_AFTER_READY_NS
+        wipe.ready_at_ns = if by_start > by_now { by_start } else { by_now }
     }
 }
 
@@ -270,7 +273,7 @@ priv fn persist_wallpaper_state(state_dir: str, wp: str) needs { std.sys.Fs } {
 priv fn notify_wipe_wall_ready(mut wipe: ThemeWipeCtrl, now_ns: u64) {
     if wipe.phase == WIPE_WAITING && wipe.wall_only && !wipe.theme_ready {
         wipe.theme_ready = true
-        wipe.ready_at_ns = now_ns + 20_000_000u64
+        wipe.ready_at_ns = now_ns + 8_000_000u64
     }
 }
 
@@ -397,12 +400,15 @@ priv fn tick_theme_wipe(mut wipe: ThemeWipeCtrl, now_ns: u64) -> bool needs { Wi
     true
 }
 
-priv fn apply_theme_index(mut wipe: ThemeWipeCtrl, mut s: OverlayUiState, idx: u64, dir: i32, home: str, now_ns: u64) needs { WipeHost, std.sys.Process } {
+priv fn apply_theme_index(mut wipe: ThemeWipeCtrl, mut s: OverlayUiState, idx: u64, dir: i32, home: str, state_dir: str, now_ns: u64) needs { WipeHost, std.sys.Process, std.sys.Fs } {
     let n = s.themes.cards.len()
     if n == 0u64 || idx >= n { return }
     let bin = "${home}/.local/bin/evotheme"
     let chosen = s.themes.cards[idx].name.clone()
     let wp = theme_card_wallpaper(s.themes.cards[idx], 0u64)
+    if wp.len() > 0u64 {
+        persist_wallpaper_state(state_dir, wp)
+    }
     trigger_live_theme_wipe(mut wipe, mut s, idx, 0u64, dir, bin, [chosen], wp, false, now_ns)
 }
 
@@ -472,12 +478,12 @@ priv fn ensure_cards_for_direct_step(mut s: OverlayUiState, wipe: ThemeWipeCtrl,
     }
 }
 
-priv fn confirm_pending_theme(mut wipe: ThemeWipeCtrl, mut s: OverlayUiState, home: str, now_ns: u64) needs { WipeHost, std.sys.Process } {
+priv fn confirm_pending_theme(mut wipe: ThemeWipeCtrl, mut s: OverlayUiState, home: str, state_dir: str, now_ns: u64) needs { WipeHost, std.sys.Process, std.sys.Fs } {
     let n = s.themes.cards.len()
     let cur = if s.themes.sel < n { s.themes.sel } else { 0u64 }
     let dir = if s.themes.last_dir < 0 { -1 } else { 1 }
     if n > 0u64 && !s.themes.cards[cur].active {
-        apply_theme_index(mut wipe, mut s, cur, dir, home, now_ns)
+        apply_theme_index(mut wipe, mut s, cur, dir, home, state_dir, now_ns)
     }
 }
 
@@ -495,7 +501,7 @@ priv fn step_theme_direct(mut wipe: ThemeWipeCtrl, mut s: OverlayUiState, delta:
         cur - 1u64
     }
     let dir: i32 = if delta > 0 { 1 } else { -1 }
-    apply_theme_index(mut wipe, mut s, next, dir, home, now_ns)
+    apply_theme_index(mut wipe, mut s, next, dir, home, state_dir, now_ns)
     true
 }
 
