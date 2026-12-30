@@ -4,6 +4,17 @@ Native Blood (`0.0.26`) Hyprland desktop shell, TUIs, C bridges, themes, and Arc
 
 > **UI changes:** Read [docs/HIG.md](docs/HIG.md) before modifying any UI (`bar/`, `overlays/`, `lock/`, `theme/`, `evotui/`, `evopanel/`, `evorun/`, `evodash/`, `evoplayer/`, `evotop/tui/`). Use canonical tokens/primitives, fit panels to content, avoid full-row background fills, decorative leading arrows, and redundant footer help lines.
 
+## Manifesto
+
+EvoShell is a personal desktop shell, not a general-purpose product. It is built for Seb's Arch + Hyprland + Ghostty setup (and Elena's laptop in Windows mode) — nothing else.
+
+- **Hardcode over configure**: If a preference rarely changes, bake it into code and skip the settings UI or JSON knob.
+- **Specialize to simplify**: Assume Arch, Hyprland, Ghostty, and Blood. Do not add abstraction layers, portability shims, or fallbacks for environments we don't run.
+- **Fast and native**: Prefer direct Blood + minimal C bridges over Wayland, `/proc`, and Linux APIs instead of shell glue.
+- **Delete aggressively**: No dead flags, legacy compat, or "just in case" code — remove unused features cleanly.
+- **One palette, everywhere**: Every surface (bar, overlays, TUIs, terminal, GTK, browser, Obsidian) flows from the live `theme.json`.
+- **Personal defaults, private secrets**: Opinionated personal defaults belong in git; tokens and machine overrides stay in `pass` and gitignored `hosts/`.
+
 ## Workspace
 
 - **Shared libs**: `theme/` (GPU tokens/primitives), `evotui/` (TUI palette/fieldset/widgets), `config/`, `ipc/`, `proc/`, `sys/`

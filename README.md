@@ -1,6 +1,6 @@
 # EvoShell
 
-My Hyprland desktop shell, themes, personal Arch/Hyprland/terminal/editor dotfiles, machine bootstrapper (`.install/`), and native [Blood](https://github.com/anomalyco/blood) (`v0.0.26`) desktop apps.
+My personal Arch + Hyprland + Ghostty desktop shell, themes, dotfiles, machine bootstrapper (`.install/`), and native [Blood](https://github.com/anomalyco/blood) (`v0.0.26`) desktop apps — built for my own setup (and Elena's laptop in Windows mode), not a general-purpose product, leaning into that whenever it removes code or complexity.
 
 Massive thanks to [Vaxry](https://blog.vaxry.net/) for reigniting my long-time love for [tinkering](https://sebday.dev/2025/07/18-desktop-appreciation/) with my desktop.
 
