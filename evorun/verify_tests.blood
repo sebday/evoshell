@@ -144,3 +144,55 @@ test "evorun Clipboard and Emoji parsers, filters, wrapping, and layout audits p
     s_empty.mode = RunnerMode.Emoji
     let _ = render_runner_snapshot(s_empty, 56u16, 20u16)
 }
+
+test "ctrl+up and ctrl+down reorder pinned apps cleanly across missing pins and persist" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let s = sample_runner_state(RunnerMode.Search)
+        s.paths.config_dir = dir.path().clone()
+        // Include an uninstalled ghost pin between installed pins to ensure visible-adjacent swap.
+        s.pins = ["brave-browser", "ghost-missing", "ghostty"]
+        recompute_state(mut s)
+        assert s.results[0u64].id == "brave-browser" && s.results[0u64].pinned
+        assert s.results[1u64].id == "ghostty" && s.results[1u64].pinned
+        assert !s.results[2u64].pinned
+
+        // Top pinned cannot move up
+        s.sel = 0u64
+        assert !reorder_pin_selected(mut s, -1i32, 20u16)
+        assert s.sel == 0u64 && s.results[0u64].id == "brave-browser"
+
+        // Move top pinned down past missing ghost pin and persist to pins.json
+        assert move_pin_selected(mut s, 1i32, 20u16) is tui.Action.Redraw
+        assert s.sel == 1u64
+        assert s.results[0u64].id == "ghostty"
+        assert s.results[1u64].id == "brave-browser"
+        let reloaded = load_pins(dir.path(), "")
+        assert reloaded.len() == 3u64
+        assert reloaded[0u64] == "ghostty" && reloaded[1u64] == "ghost-missing" && reloaded[2u64] == "brave-browser"
+
+        // Bottom pinned cannot move down into unpinned apps
+        assert !reorder_pin_selected(mut s, 1i32, 20u16)
+        assert s.sel == 1u64 && s.results[1u64].id == "brave-browser"
+
+        // Move back up
+        assert reorder_pin_selected(mut s, -1i32, 20u16)
+        assert s.sel == 0u64 && s.results[0u64].id == "brave-browser"
+
+        // Unpinned app cannot reorder
+        s.sel = 2u64
+        assert !reorder_pin_selected(mut s, -1i32, 20u16)
+
+        // Hint notch renders cleanly when pinned app is selected
+        s.sel = 0u64
+        let snap = render_runner_snapshot(s, 56u16, 20u16)
+        assert snap.contains("ctrl+↑↓ · alt+p unpin")
+        let _ = render_runner_snapshot(s, 48u16, 16u16)
+
+        // Filtered search disables pin reordering
+        s.query = "brave"
+        recompute_state(mut s)
+        assert !reorder_pin_selected(mut s, 1i32, 20u16)
+    }
+}

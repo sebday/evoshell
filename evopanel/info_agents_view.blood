@@ -2,121 +2,23 @@ namespace evopanel
 
 // Pure TUI view & content-fitted sizing for `PanelKind.Agents`.
 
-priv fn agents_quota_bar_color(used: i64, healthy: ui.tokens.PackedColor, pal: evotui.TuiPalette) -> ui.tokens.PackedColor {
-    if used >= 95 { return pal.urgent }
-    if used >= 80 { return pal.yellow }
-    healthy
-}
-
-priv fn draw_agents_quota_row(
-    mut v: tui.View<Msg>,
-    idx: u64,
-    row: RowItem,
-    avail_w: u16,
-    pal: evotui.TuiPalette,
-) {
-    let muted = evotui.muted_text(pal)
-    let used = row.progress
-    let healthy = tone_color(pal, row.badge_tone)
-    let bar_col = agents_quota_bar_color(used, healthy, pal)
-    let trk_col = muted
-    let show_cd = avail_w >= 34u16
-    let overhead: u16 = if show_cd { 22u16 } else { 13u16 }
-    let raw_bar: u16 = if avail_w > overhead + 4u16 { avail_w - overhead } else { 0u16 }
-    let bar_w: u64 = if raw_bar > 32u16 { 32u64 } else { raw_bar.to_u64() }
-    let pct_s = if used >= 0 { "${used}%" } else { "—" }
-    let cell_bg = ui.tokens.PackedColor.default()
-
-    let filled: u64 = if used <= 0 || bar_w == 0u64 {
-        0u64
-    } else if used >= 100 {
-        bar_w
-    } else {
-        let f = (used.to_u64() * bar_w + 50u64) / 100u64
-        if f == 0u64 { 1u64 } else if f > bar_w { bar_w } else { f }
-    }
-    let fill_b = std.text.Builder.with_capacity(filled * 3u64)
-    for _ in 0u64..filled {
-        fill_b.push_str("▪")
-    }
-    let fill_s = fill_b.finish()
-    let empty_n = bar_w - filled
-    let empty_b = std.text.Builder.with_capacity(empty_n * 3u64)
-    for _ in 0u64..empty_n {
-        empty_b.push_str("▫")
-    }
-    let empty_s = empty_b.finish()
-
-    v.row_keyed("ag_q_${idx}", tui.Box {
-        background: pal.bg,
-        width: .Fill,
-        height: .Fixed { cells: 1u16 },
-        justify: .SpaceBetween,
-        gap: 1u8,
-    }) { mut v =>
-        v.row(tui.Box { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 }, gap: 1u8 }) { mut v =>
-            v.text(row.label, tui.TextOptions {
-                foreground: pal.fg,
-                background: cell_bg,
-                width: .Fixed { cells: 6u16 },
-                bold: true,
-            })
-            if bar_w > 0u64 {
-                v.rich(tui.TextOptions {
-                    background: cell_bg,
-                    width: .Fixed { cells: bar_w.to_u16() },
-                    height: .Fixed { cells: 1u16 },
-                }) { mut v =>
-                    if fill_s.len() > 0u64 {
-                        v.span(fill_s, tui.Style { foreground: bar_col, background: cell_bg })
-                    }
-                    if empty_s.len() > 0u64 {
-                        v.span(empty_s, tui.Style { foreground: trk_col, background: cell_bg })
-                    }
-                }
-            }
-        }
-        v.row(tui.Box { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 }, gap: 1u8 }) { mut v =>
-            v.text(pct_s, tui.TextOptions {
-                foreground: bar_col,
-                background: cell_bg,
-                width: .Fixed { cells: 4u16 },
-                align: .End,
-                bold: true,
-            })
-            if show_cd {
-                let cd_col = if row.active { pal.urgent } else { muted }
-                v.text(row.meta, tui.TextOptions {
-                    foreground: cd_col,
-                    background: cell_bg,
-                    width: .Fixed { cells: 8u16 },
-                    align: .End,
-                    bold: row.active,
-                })
-            }
-        }
-    }
-}
-
 /// Computes content-fitted total row count for the floating `Agents` popout.
 pub fn agents_desired_rows(s: PanelState) -> u16 {
-    let q_rows: u16 = if s.rows.len() > 0u64 { s.rows.len().to_u16() } else { 1u16 }
-    let hdr_h: u16 = q_rows + 2u16
+    let kpi_rows: u16 = if s.kpis.len() > 4u64 { 2u16 } else { 1u16 }
+    let hdr_h: u16 = kpi_rows + 2u16
     let body_rows: u64 = 0u64
     for si in 0u64..s.sections.len() {
-        if si > 0u64 {
-            body_rows += 2u64
-        }
         let sec = s.sections[si]
-        for ri in 0u64..sec.rows.len() {
-            body_rows += if sec.rows[ri].sub.len() > 0u64 { 2u64 } else { 1u64 }
+        if si > 0u64 {
+            body_rows += if sec.title.len() > 0u64 { 2u64 } else { 1u64 }
         }
+        body_rows += sec.rows.len()
     }
     if body_rows == 0u64 {
         body_rows = 1u64
     }
     let want = hdr_h + body_rows.to_u16() + 2u16
-    if want < 10u16 { 10u16 } else if want > 26u16 { 26u16 } else { want }
+    if want < 8u16 { 8u16 } else if want > 26u16 { 26u16 } else { want }
 }
 
 pub fn draw_agents_panel(s: PanelState, mut v: tui.View<Msg>) {
@@ -142,11 +44,7 @@ pub fn draw_agents_panel(s: PanelState, mut v: tui.View<Msg>) {
             width: .Fill,
             height: .Hug,
         }) { mut v =>
-            if s.rows.len() > 0u64 {
-                for qi in 0u64..s.rows.len() {
-                    draw_agents_quota_row(mut v, qi, s.rows[qi], inner_w, pal)
-                }
-            } else if s.kpis.len() > 0u64 {
+            if s.kpis.len() > 0u64 {
                 draw_kpi_strip(mut v, s, inner_w)
             } else {
                 let msg = if s.loading && !s.loaded {
@@ -203,13 +101,13 @@ pub fn draw_agents_panel(s: PanelState, mut v: tui.View<Msg>) {
                         let sec = s.sections[si]
                         if si > 0u64 {
                             v.spacer(.Fill, .Fixed { cells: 1u16 })
-                        }
-                        if s.sections.len() > 1u64 && sec.title.len() > 0u64 {
-                            let sh = tone_color(pal, sec.hue_tone)
-                            v.row(tui.Box { background: pal.bg, width: .Fill, height: .Fixed { cells: 1u16 }, justify: .SpaceBetween }) { mut v =>
-                                v.text(sec.title, tui.TextOptions { foreground: sh, background: pal.bg, bold: true })
-                                if sec.subtitle.len() > 0u64 {
-                                    v.text(sec.subtitle, tui.TextOptions { foreground: muted, background: pal.bg })
+                            if sec.title.len() > 0u64 {
+                                let sh = tone_color(pal, sec.hue_tone)
+                                v.row(tui.Box { background: pal.bg, width: .Fill, height: .Fixed { cells: 1u16 }, justify: .SpaceBetween }) { mut v =>
+                                    v.text(sec.title, tui.TextOptions { foreground: sh, background: pal.bg, bold: true })
+                                    if sec.subtitle.len() > 0u64 {
+                                        v.text(sec.subtitle, tui.TextOptions { foreground: muted, background: pal.bg })
+                                    }
                                 }
                             }
                         }
