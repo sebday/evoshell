@@ -1,0 +1,130 @@
+namespace evotheme
+
+// Native sync for the bundled Brave `webthemes/` extension (`colors.css`, `theme.json`, `revision`).
+// Derives every CSS variable from the same canonical palette as `$EVOSHELL_STATE/theme.json`.
+
+priv fn fmt_rgb_triplet(hex: str) -> str {
+    let r = parse_hex_rgb(hex)
+    "${r.r}, ${r.g}, ${r.b}"
+}
+
+/// Converts a theme slug (`"matte-black"`) into a display title (`"Matte Black"`).
+pub fn format_webthemes_name(slug: str) -> str {
+    let trimmed = slug.trim_view()
+    if trimmed.len() == 0u64 {
+        return "Desktop"
+    }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    let cap_next = true
+    for i in 0u64..trimmed.len() {
+        let ch = trimmed.byte(i)
+        if ch == 45u8 || ch == 95u8 || ch == 32u8 {
+            out.push_byte(32u8)
+            cap_next = true
+        } else if cap_next && ch >= 97u8 && ch <= 122u8 {
+            out.push_byte(ch - 32u8)
+            cap_next = false
+        } else {
+            out.push_byte(ch)
+            cap_next = false
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Renders `webthemes/colors.css` from parsed `colors.toml` entries using canonical `theme.json` tokens.
+pub fn build_webthemes_colors_css(c: Map<str, str>) -> str {
+    let bg = color_need(c, "background", "#1e1e2e")
+    let fg = color_need(c, "foreground", "#cdd6f4")
+    let accent = color_need(c, "accent", color_need(c, "color4", "#89b4fa"))
+    let mantle = color_need(c, "mantle", mix_hex(bg, "#000000", 0.25))
+    let surface = color_need(c, "surface", mix_hex(bg, fg, 0.08))
+    let muted = color_need(c, "color8", mix_hex(bg, fg, 0.55))
+    let bright = color_need(c, "color15", fg)
+    let border = mix_hex(bg, fg, 0.32)
+    let border_subtle = mix_hex(bg, fg, 0.16)
+    let urgent = color_need(c, "color1", "#f38ba8")
+    let green = color_need(c, "color2", color_need(c, "color10", "#a6e3a1"))
+    let yellow = color_need(c, "color3", color_need(c, "color11", "#f9e2af"))
+    let blue = color_need(c, "color4", color_need(c, "color12", accent))
+    let magenta = color_need(c, "color5", color_need(c, "color13", "#cba6f7"))
+    let pink = color_need(c, "color13", magenta)
+    let cyan = color_need(c, "color6", color_need(c, "color14", "#94e2d5"))
+    let orange = color_need(c, "orange", mix_hex(urgent, yellow, 0.50))
+
+    let b = std.bytes.Bytes.with_capacity(640u64)
+    b.push_str(":root {\n")
+    b.push_str("    --bg-primary: ${bg};\n")
+    b.push_str("    --bg-secondary: ${surface};\n")
+    b.push_str("    --bg-deep: ${mantle};\n")
+    b.push_str("    --text-primary: ${fg};\n")
+    b.push_str("    --text-muted: ${muted};\n")
+    b.push_str("    --text-bright: ${bright};\n")
+    b.push_str("    --text-accent: ${accent};\n")
+    b.push_str("    --border: ${border};\n")
+    b.push_str("    --border-subtle: ${border_subtle};\n")
+    b.push_str("    --blue: ${blue};\n")
+    b.push_str("    --cyan: ${cyan};\n")
+    b.push_str("    --purple: ${magenta};\n")
+    b.push_str("    --pink: ${pink};\n")
+    b.push_str("    --green: ${green};\n")
+    b.push_str("    --orange: ${orange};\n")
+    b.push_str("    --red: ${urgent};\n")
+    b.push_str("    --text-primary-rgb: ${fmt_rgb_triplet(fg)};\n")
+    b.push_str("    --text-accent-rgb: ${fmt_rgb_triplet(accent)};\n")
+    b.push_str("    --text-muted-rgb: ${fmt_rgb_triplet(muted)};\n")
+    b.push_str("}\n")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn resolve_webthemes_dir(paths: config.Paths) -> Option<str> needs { std.sys.Env, std.sys.Fs, sys.Host } {
+    if std.sys.Env.var("WEBTHEMES_DIR") is .Some(env_dir) {
+        if env_dir.len() > 0u64 && sys.is_dir(sys.stat_meta(env_dir, true)) {
+            return .Some(env_dir)
+        }
+    }
+    let repo_dir = "${config.parent_dir(paths.evoshell_root)}/webthemes"
+    if sys.is_dir(sys.stat_meta(repo_dir, true)) {
+        return .Some(repo_dir)
+    }
+    let fallback = "${paths.home}/Projects/evoshell/webthemes"
+    if sys.is_dir(sys.stat_meta(fallback, true)) {
+        return .Some(fallback)
+    }
+    .None
+}
+
+pub fn sync_webthemes_with_colors(theme_name: str, paths: config.Paths, c: Map<str, str>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, sys.Host } {
+    if c.len() == 0u64 { return }
+    let .Some(dir) = resolve_webthemes_dir(paths) else { return }
+
+    let css = build_webthemes_colors_css(c)
+    let display_name = format_webthemes_name(theme_name)
+    let theme_json = "{\n  \"name\": ${config.j_esc(display_name)}\n}\n"
+
+    let css_path = "${dir}/colors.css"
+    let json_path = "${dir}/theme.json"
+    let rev_path = "${dir}/revision"
+
+    let changed = false
+    let prev_css = config.read_text_opt(css_path) ?? ""
+    if prev_css != css {
+        let _ = atomic_write_text(css_path, css, 420u32)
+        changed = true
+    }
+    let prev_json = config.read_text_opt(json_path) ?? ""
+    if prev_json != theme_json {
+        let _ = atomic_write_text(json_path, theme_json, 420u32)
+        changed = true
+    }
+    if changed || !sys.is_regular_file(sys.stat_meta(rev_path, true)) {
+        let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+        let _ = atomic_write_text(rev_path, "${now_s}\n", 420u32)
+    }
+}
+
+pub fn sync_webthemes(cur_path: str, theme_name: str, paths: config.Paths) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, sys.Host } {
+    let toml_txt = config.read_text_opt("${cur_path}/colors.toml") ?? ""
+    if toml_txt.len() == 0u64 { return }
+    sync_webthemes_with_colors(theme_name, paths, parse_colors_toml(toml_txt))
+}

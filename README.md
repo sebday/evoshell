@@ -10,7 +10,7 @@ Thank you to [Bjarne](https://github.com/bjarneo) for some gorgeous themes.
 
 ## Themed websites, X, Obsidian & more
 
-The companion `webthemes` extension themes websites in Brave from the live palette served on `127.0.0.1:8008` by `evotheme serve` (`evotheme.service`); `evotheme` also paints Brave chrome via managed policy, GTK, Ghostty, Yazi, and all native Blood GPU/TUI surfaces from the same compiled `$EVOSHELL_STATE/theme.json`.
+The bundled [`webthemes/`](webthemes/) Brave extension themes websites directly from the live palette written by `evotheme` on every theme switch; `evotheme` also paints Brave chrome via managed policy, GTK, Ghostty, Yazi, Obsidian, and all native Blood GPU/TUI surfaces from the same compiled `$EVOSHELL_STATE/theme.json`.
 
 [![Themed websites, X, Obsidian & more](evoshell/themes/shared/screenshots/themed-apps.jpg)](evoshell/themes/shared/screenshots/themed-apps.jpg)
 

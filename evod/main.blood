@@ -2,7 +2,7 @@ namespace evod
 
 // Unified GPU/Wayland shell daemon (`.build/evod`).
 // Combines `bar`, `overlays` (OSD, notifications, wallpaper, live multi-monitor wipe, push state bus),
-// `evotheme serve` (HTTP 127.0.0.1:8008), and `evosnap` (via `argv[0] == "evosnap"` or `evod snap`).
+// and `evosnap` (via `argv[0] == "evosnap"` or `evod snap`).
 
 priv fn tail_args(args: Vec<str>, start: u64) -> Vec<str> {
     let out: Vec<str> = []
@@ -17,7 +17,6 @@ priv fn tail_args(args: Vec<str>, start: u64) -> Vec<str> {
 pub fn main() -> u8 {
     provide {
         std.sys.Host,
-        std.tasks.PoolTasks,
         ui.WindowHost,
         ui.WaylandHost,
         sys.Host,
@@ -53,18 +52,12 @@ pub fn main() -> u8 {
             if sub == "overlays" {
                 return overlays.run_overlays()
             }
-            if sub == "theme-serve" {
-                let p = config.load_paths()
-                return evotheme.run_theme_serve([], "${p.home}/.themes")
-            }
         }
 
-        // Unified daemon mode: run evotheme HTTP server in-process via structured concurrency,
-        // launch `evod bar` as a managed child process (sharing the exact same ELF/wgpu pages
-        // while keeping `ui.WaylandHost` cleanly single-threaded per Wayland client), and run
-        // overlays (IPC, wallpaper, wipe, OSD, notifications, push state bus, bridge) on main.
+        // Unified daemon mode: launch `evod bar` as a managed child process (sharing the exact same
+        // ELF/wgpu pages while keeping `ui.WaylandHost` cleanly single-threaded per Wayland client),
+        // and run overlays (IPC, wallpaper, wipe, OSD, notifications, push state bus, bridge) on main.
         let paths = config.load_paths()
-        let themes_dir = "${paths.home}/.themes"
         let self_bin = sys.realpath("/proc/self/exe") ?? "${paths.home}/.local/bin/evod"
         let bar_cmd = std.sys.command(self_bin)
         std.sys.arg(mut bar_cmd, "bar")
@@ -80,16 +73,7 @@ pub fn main() -> u8 {
         } catch {
             std.sys.IoError { .. } => .None,
         }
-        let stop_theme = std.sync.Atomic.new(false)
-        let rc = scope {
-            let theme_h = fork {
-                let _ = evotheme.run_theme_serve_until([], themes_dir, stop_theme)
-            }
-            let r = overlays.run_overlays()
-            stop_theme.store(true, .Release)
-            std.tasks.Task.join_ok(move theme_h)
-            r
-        }
+        let rc = overlays.run_overlays()
         if move bar_child is .Some(ch) {
             std.sys.IoChild.abort(move ch)
         }

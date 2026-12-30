@@ -18,11 +18,11 @@ EvoShell is a personal desktop shell, not a general-purpose product. It is built
 ## Workspace
 
 - **Shared libs**: `theme/` (GPU tokens/primitives), `evotui/` (TUI palette/fieldset/widgets), `config/` (`host.json` + paths/util), `feeds/` (shared calendar, weather, radar parsers), `wl_proto/` (shared Wayland capture protocols), `ipc/`, `proc/`, `sys/`
-- **Unified GPU daemon (`evod` -> `.build/evod`)**: `evod/` combines `bar/` (split into `layout_seb.blood` & `layout_elena.blood`), `overlays/` (OSD, notifications, wallpaper, live multi-monitor wipe, push state bus), `evotheme` HTTP server, and `evosnap/` (via `evosnap` symlink or `evod snap`)
+- **Unified GPU daemon (`evod` -> `.build/evod`)**: `evod/` combines `bar/` (split into `layout_seb.blood` & `layout_elena.blood`), `overlays/` (OSD, notifications, wallpaper, live multi-monitor wipe, push state bus), and `evosnap/` (via `evosnap` symlink or `evod snap`)
 - **Isolated lockscreen (`evolock` -> `.build/evolock`)**: `lock/`
 - **Unified C bridge (`evo-dbus-bridge` -> `.build/evo-dbus-bridge`)**: `bridges/` (single process running notify, polkit, tray, clip, and idle bridges)
 - **Unified CLI, TUIs & daemons (`evo` -> `.build/evo`)**: `evo/` multi-call binary (zero wgpu/Vulkan deps) routing `evoctl/`, `evodash/`, `evopanel/`, `evorun/`, `evoplayer/` (TUI), `player/` (music daemon/CLI/MPRIS), `evotop/`, `evotheme/`, `evocollect/`, `evosec/`, `evosync/` (Google Drive sync), and `evotorrent/` (BitTorrent) via both `evo <subcmd>` and `argv[0]` symlinks
-- **Assets & dotfiles**: `evoshell/` (themes, units, helper scripts), `.config/` (Hyprland, Ghostty, Yazi, mimeapps), `.install/`, `scripts/`
+- **Assets, browser extension & dotfiles**: `evoshell/` (themes, units, helper scripts), `webthemes/` (bundled Brave CSS theming extension synced natively by `evotheme`), `.config/` (Hyprland, Ghostty, Yazi, Brave flags, mimeapps), `.install/`, `scripts/`
 
 Paths (`EVOSHELL_{ROOT,LIB,BIN,CONFIG,STATE,CACHE}`) resolve in [evoshell/bin/evo-paths-lib](evoshell/bin/evo-paths-lib) and [config/lib.blood](config/lib.blood). Per-host overrides live in `~/.config/evoshell/host.json` (parsed in [config/host.blood](config/host.blood)). Secrets resolve natively via `pass` in `evocollect/util.blood` (and [evoshell/bin/evo-secrets-lib](evoshell/bin/evo-secrets-lib) for shell helpers).
 

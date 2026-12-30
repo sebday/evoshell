@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# Assemble webthemes site catalog and sync current EvoShell theme colors.
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")" && pwd)
+BUNDLED_SITES=$ROOT/sites
+USER_SITES=${XDG_CONFIG_HOME:-$HOME/.config}/webthemes/sites
+
+fail() {
+  printf 'web-themes: %s\n' "$*" >&2
+  exit 1
+}
+
+command -v jq >/dev/null || fail "jq is required"
+
+load_package() {
+  local dir=$1 source=$2
+  local manifest=$dir/site.json
+  [[ -f $manifest ]] || return 1
+  local css_path=
+  [[ -f $dir/style.css ]] && css_path=$dir/style.css
+  jq -c --arg source "$source" --arg dir "$dir" --arg cssPath "$css_path" --arg fallbackId "$(basename "$dir")" '
+    def tokens:
+      if . == null then empty
+      elif type == "array" then .[]
+      elif type == "string" then (gsub("[\t\n,]+"; " ") | split(" ")[] )
+      else empty end;
+    def parse_matches:
+      [ tokens | select(. != "")
+        | if test("^https?://") then
+            if contains("*") then . else (sub("/$";"") + "/*") end
+          elif test("^[A-Za-z0-9.-]+$") then
+            "https://\(.)/*"
+          else
+            error("invalid match pattern: \(.)")
+          end
+      ];
+    . as $m
+    | ($m.id // $fallbackId) as $id
+    | if ($id | test("^[A-Za-z0-9][A-Za-z0-9._-]*$") | not) then
+        error("invalid site id \($id)")
+      else . end
+    | {
+        id: $id,
+        name: ($m.name // $id),
+        matches: ($m.matches | parse_matches),
+        enabled: (.enabled != false),
+        source: $source,
+        dir: $dir,
+        cssPath: (if $cssPath == "" then null else $cssPath end)
+      }
+  ' "$manifest"
+}
+
+scan_sites() {
+  local root=$1 source=$2 dir
+  [[ -d $root ]] || return 0
+  shopt -s nullglob
+  for dir in "$root"/*/; do
+    if [[ -f ${dir}site.json ]]; then
+      load_package "${dir%/}" "$source" || printf 'web-themes: skipping invalid package %s\n' "${dir%/}" >&2
+    fi
+  done
+}
+
+sync_theme() {
+  local evotheme_bin="${HOME}/.local/bin/evotheme"
+  [[ -x "$evotheme_bin" ]] || evotheme_bin="$(dirname "$ROOT")/.build/evo"
+  if [[ "$evotheme_bin" == */evo && -x "$evotheme_bin" ]]; then
+    "$evotheme_bin" theme webthemes
+  elif [[ -x "$evotheme_bin" ]]; then
+    "$evotheme_bin" webthemes
+  else
+    fail "evotheme binary not built yet"
+  fi
+}
+
+assemble() {
+  local bundled user sites site id css_path css_name catalog_json
+  bundled=$(scan_sites "$BUNDLED_SITES" bundled | jq -s 'map({key:.id, value:.}) | from_entries')
+  user=$(scan_sites "$USER_SITES" user | jq -s 'map({key:.id, value:.}) | from_entries')
+  sites=$(jq -n --argjson bundled "$bundled" --argjson user "$user" '
+    reduce ($user | to_entries[]) as $u ($bundled;
+      if has($u.key) then
+        .[$u.key] |= (
+          .name = (if $u.value.name == "" then .name else $u.value.name end)
+          | .matches = (if ($u.value.matches | length) > 0 then $u.value.matches else .matches end)
+          | .enabled = $u.value.enabled
+          | if $u.value.cssPath != null then
+              .cssPath = $u.value.cssPath | .source = "override"
+            else
+              .source = "bundled"
+            end
+          | .dir = $u.value.dir
+        )
+      else
+        .[$u.key] = $u.value
+      end
+    )
+    | [.[]]
+    | sort_by(.name | ascii_downcase)
+  ')
+  rm -rf "$ROOT/generated"
+  catalog_json='[]'
+  while IFS= read -r site; do
+    [[ -n $site ]] || continue
+    id=$(jq -r '.id' <<<"$site")
+    css_path=$(jq -r '.cssPath // empty' <<<"$site")
+    [[ -n $css_path && -f $css_path ]] || continue
+    css_name=sites/$id/style.css
+    if [[ $css_path != $ROOT/$css_name ]]; then
+      mkdir -p "$ROOT/generated/sites/$id"
+      cp -f "$css_path" "$ROOT/generated/sites/$id/style.css"
+      css_name=generated/sites/$id/style.css
+    fi
+    catalog_json=$(jq --argjson site "$site" --arg css "$css_name" '
+      . + [{id: $site.id, name: $site.name, matches: $site.matches, enabled: $site.enabled, css: $css, source: $site.source}]
+    ' <<<"$catalog_json")
+  done < <(jq -c '.[]' <<<"$sites")
+
+  jq -n --argjson sites "$catalog_json" '{enabled: true, sites: $sites}' >"$ROOT/catalog.json"
+  printf 'true\n' >"$ROOT/enabled"
+  date +%s >"$ROOT/revision"
+  sync_theme || true
+  jq -r '.sites | length' "$ROOT/catalog.json"
+}
+
+case ${1:-} in
+  sync)
+    sync_theme
+    exit 0
+    ;;
+  ""|setup) ;;
+  *)
+    fail "unknown command: $1"
+    ;;
+esac
+
+sites=$(assemble)
+printf 'assembled %s sites\n' "$sites"
