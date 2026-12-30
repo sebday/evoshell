@@ -142,7 +142,7 @@ bindd("SUPER + ALT + D", "Work Dashboard", hl.dsp.exec_cmd(lib .. "/evodashw"))
 bindd("SUPER + ALT + P", "Evoplayer", hl.dsp.exec_cmd(lib .. "/evoplayer"))
 bindd("SUPER + ALT + T", "Evotop", hl.dsp.exec_cmd(lib .. "/evotop"))
 
-bindd("SUPER + PRINT", "Record window", hl.dsp.exec_cmd(evo .. " record"))
+bindd("SUPER + PRINT", "Record screen, window, or region", hl.dsp.exec_cmd(evo .. " record"))
 
 -- Desktop: programs and window management
 bindd("SUPER + Return", "Terminal", hl.dsp.exec_cmd(terminal))

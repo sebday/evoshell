@@ -1,6 +1,6 @@
 namespace evoctl
 
-// Native media key routing and focused-window screen recording
+// Native media key routing and interactive screen recording
 // (replaces evoshell/bin/evo-media-keys and evoshell/bin/evo-screenrecord).
 
 priv const TEMP_RECORD_DIR: str = "/tmp/evosnap"
@@ -136,6 +136,38 @@ pub fn parse_active_window_region(raw: str) -> Option<str> {
     }
 }
 
+pub fn parse_evosnap_pick(raw: str) -> Option<(str, str)> {
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return .None }
+    let line = trimmed.to_owned()
+    let parts = line.split("\t")
+    if parts.len() < 2u64 { return .None }
+    let kind = parts[0u64]
+    let target = parts[1u64]
+    if (kind != "monitor" && kind != "region") || target.len() == 0u64 {
+        return .None
+    }
+    let label = if parts.len() >= 3u64 && parts[2u64].len() > 0u64 {
+        parts[2u64].clone()
+    } else if kind == "monitor" {
+        target.clone()
+    } else {
+        "region"
+    }
+    .Some((target.clone(), label))
+}
+
+priv fn resolve_evosnap(p: EvoPaths) -> Option<str> needs { std.sys.Env, sys.Host } {
+    if which_in_path("evosnap") is .Some(bin) {
+        return .Some(bin)
+    }
+    let local = "${p.home}/.local/bin/evosnap"
+    if sys.is_regular_file(sys.stat_meta(local, true)) {
+        return .Some(local)
+    }
+    .None
+}
+
 pub fn is_valid_temp_recording(path: str) -> bool {
     let prefix = "${TEMP_RECORD_DIR}/"
     if !path.starts_with(prefix) || !path.ends_with(".mp4") { return false }
@@ -203,10 +235,35 @@ priv fn start_recording(p: EvoPaths) -> u8 needs { std.sys.Env, std.sys.Fs, std.
         send_record_toast(p, ["-u", "critical", "-g", "󰕧", "Screen recording", "gpu-screen-recorder is not installed"])
         return 1u8
     }
-    let active_json = sys.hypr_roundtrip("j/activewindow", 16384u64)
-    let .Some(rect) = parse_active_window_region(active_json) else {
-        send_record_toast(p, ["-g", "󰕧", "Screen recording", "No focused window to record"])
-        return 1u8
+
+    let (target, label) = match resolve_evosnap(p) {
+        .Some(snap_bin) => {
+            let (ok, out, err) = try {
+                proc.capture_output(snap_bin, ["--pick-region"], 4096u64, 120_000_000_000u64)?
+            } catch {
+                std.sys.IoError { .. } => (false, "", "could not launch evosnap"),
+            }
+            if !ok {
+                let msg = err.trim_view().to_owned()
+                if msg.len() > 0u64 {
+                    send_record_toast(p, ["-u", "critical", "-g", "󰕧", "Screen recording", msg])
+                    return 1u8
+                }
+                return 0u8
+            }
+            let .Some(picked) = parse_evosnap_pick(out) else {
+                return 0u8
+            }
+            picked
+        },
+        .None => {
+            let active_json = sys.hypr_roundtrip("j/activewindow", 16384u64)
+            let .Some(rect) = parse_active_window_region(active_json) else {
+                send_record_toast(p, ["-g", "󰕧", "Screen recording", "No focused window to record"])
+                return 1u8
+            }
+            (rect, "window")
+        },
     }
 
     let out_dir = non_empty_env("EVO_SCREENRECORD_DIR", TEMP_RECORD_DIR)
@@ -221,11 +278,11 @@ priv fn start_recording(p: EvoPaths) -> u8 needs { std.sys.Env, std.sys.Fs, std.
     let _ = try { std.sys.Fs.write(record_state_path(), b.into_vec())?; true } catch { std.sys.IoError { .. } => false }
 
     proc.spawn_detached(gsr, [
-        "-w", "region", "-region", rect,
+        "-w", target,
         "-c", "mp4", "-k", "h264", "-f", "60", "-q", "very_high", "-cursor", "yes",
         "-o", file,
     ])
-    send_record_toast(p, ["-t", "2000", "-g", "󰕧", "Recording started", "Super+Print to stop"])
+    send_record_toast(p, ["-t", "2000", "-g", "󰕧", "Recording ${label}", "Super+Print to stop"])
     0u8
 }
 
