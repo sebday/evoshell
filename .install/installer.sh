@@ -35,19 +35,6 @@ clone_dotfiles() {
     git clone https://github.com/sebday/evoshell.git "$EVOSHELL_ROOT"
 }
 
-clone_companion_repo() {
-    local name="$1"
-    local url="$2"
-    local dest="${3:-${PROJECTS_DIR}/${name}}"
-    if [[ -d "${dest}/.git" ]]; then
-        log "${name} already present at ${dest}"
-        return 0
-    fi
-    log "Cloning ${name} into ${dest}..."
-    mkdir -p "$(dirname "$dest")"
-    git clone "$url" "$dest"
-}
-
 # Install yay, an AUR helper.
 install_yay() {
     log "Installing AUR helper (yay)..."
@@ -141,17 +128,12 @@ install_aur_packages() {
 }
 
 # Configure evotheme serve for browser theme hot-reloading
-configure_evotheme_server() {
+configure_user_linger() {
     local user
     user=$(whoami)
     # Enable lingering for the user to run services at boot without login.
     log "Enabling user lingering for $user..."
     sudo loginctl enable-linger "$user"
-
-    # Enable the user service.
-    log "Enabling evotheme user service..."
-    systemctl --user daemon-reload
-    systemctl --user enable --now evotheme.service
 }
 
 # Configure networking with systemd-networkd.
@@ -313,17 +295,9 @@ build_evoshell() {
         blood pkg fetch || true
         local entry target out
         for entry in \
-            "bar.main:evobar" \
-            "overlays.main:evodesk" \
-            "lock.main:evolock" \
-            "evoctl.main:evoctl" \
-            "evocollect.main:evocollect" \
-            "evotheme.main:evotheme" \
-            "evodash.main:evodash" \
-            "evopanel.main:evopanel" \
-            "evorun.main:evorun" \
-            "evoplayer.main:evoplayer" \
-            "evotop.main:evotop"
+            "evo.main:evo" \
+            "evod.main:evod" \
+            "lock.main:evolock"
         do
             target="${entry%%:*}"
             out="${entry#*:}"
@@ -332,25 +306,20 @@ build_evoshell() {
             mv -f ".build/${out}.tmp" ".build/${out}"
         done
 
-        clang -std=c23 -O2 -Wall -Wextra -Werror bridges/clip_bridge.c bridges/clip_store.c bridges/protocols/ext-data-control-v1-protocol.c \
-            -Ibridges/protocols -o .build/evo-clip-bridge.tmp $(pkg-config --cflags --libs wayland-client)
-        mv -f .build/evo-clip-bridge.tmp .build/evo-clip-bridge
+        clang -O2 -Wall -Wextra -Werror \
+            bridges/main.c bridges/notify_bridge.c bridges/tray_bridge.c \
+            bridges/polkit_bridge.c bridges/idle_bridge.c \
+            bridges/clip_bridge.c bridges/clip_store.c \
+            bridges/protocols/ext-idle-notify-v1-protocol.c \
+            bridges/protocols/ext-data-control-v1-protocol.c \
+            -Ibridges -Ibridges/protocols -o .build/evo-dbus-bridge.tmp \
+            $(pkg-config --cflags --libs dbus-1 polkit-agent-1 glib-2.0 gio-2.0 wayland-client) -lpthread
+        mv -f .build/evo-dbus-bridge.tmp .build/evo-dbus-bridge
 
-        clang -O2 -Wall -Wextra -Werror bridges/idle_bridge.c bridges/protocols/ext-idle-notify-v1-protocol.c \
-            -Ibridges/protocols -o .build/evo-idle-bridge.tmp $(pkg-config --cflags --libs wayland-client)
-        mv -f .build/evo-idle-bridge.tmp .build/evo-idle-bridge
-
-        clang -O2 -Wall -Wextra -Werror bridges/notify_bridge.c \
-            -o .build/evo-notify-bridge.tmp $(pkg-config --cflags --libs dbus-1)
-        mv -f .build/evo-notify-bridge.tmp .build/evo-notify-bridge
-
-        clang -O2 -Wall -Wextra -Werror bridges/polkit_bridge.c \
-            -o .build/evo-polkit-bridge.tmp $(pkg-config --cflags --libs polkit-agent-1)
-        mv -f .build/evo-polkit-bridge.tmp .build/evo-polkit-bridge
-
-        clang -O2 -Wall -Wextra -Werror bridges/tray_bridge.c \
-            -o .build/evo-tray-bridge.tmp $(pkg-config --cflags --libs dbus-1)
-        mv -f .build/evo-tray-bridge.tmp .build/evo-tray-bridge
+        clang -O2 -Wall -Wextra -Werror \
+            player/mpris/bridge.c player/mpris/json_ipc.c \
+            -o .build/evoplayer-mpris.tmp $(pkg-config --cflags --libs dbus-1)
+        mv -f .build/evoplayer-mpris.tmp .build/evoplayer-mpris
     )
 }
 
@@ -362,32 +331,6 @@ link_evoshell() {
     fi
     bash "${EVOSHELL_ROOT}/scripts/link-dotfiles"
     bash "${EVOSHELL_ROOT}/scripts/install"
-}
-
-link_evoplayer() {
-    log "Linking evoplayer into evoshell..."
-    local evoplayer_root="${EVOPLAYER_ROOT:-${PROJECTS_DIR}/evoplayer}"
-    clone_companion_repo evoplayer https://github.com/sebday/evoplayer.git "$evoplayer_root"
-    bash "${evoplayer_root}/scripts/install"
-}
-
-link_evosync() {
-    log "Installing EvoSync..."
-    local evosync_root="${EVOSYNC_ROOT:-${PROJECTS_DIR}/evosync}"
-    clone_companion_repo evosync https://github.com/sebday/evosync.git "$evosync_root"
-    EVOSYNC_ROOT="$evosync_root" bash "${EVOSHELL_ROOT}/scripts/link-evosync"
-}
-
-link_evosnap() {
-    log "Installing evosnap..."
-    local evosnap_root="${EVOSNAP_ROOT:-${PROJECTS_DIR}/evosnap}"
-    EVOSNAP_ROOT="$evosnap_root" bash "${EVOSHELL_ROOT}/scripts/link-evosnap"
-}
-
-link_evotorrent() {
-    log "Installing evotorrent..."
-    local evotorrent_root="${EVOTORRENT_ROOT:-${PROJECTS_DIR}/evotorrent}"
-    EVOTORRENT_ROOT="$evotorrent_root" bash "${EVOSHELL_ROOT}/scripts/link-evotorrent"
 }
 
 # Limit journal size and trim old logs (audit: journald was ~4 GB before vacuum).
@@ -567,14 +510,10 @@ main() {
     install_blood_cc
     build_evoshell
     link_evoshell
-    link_evoplayer
-    link_evosync
-    link_evosnap
-    link_evotorrent
     configure_greetd
     install_mise_tools
     install_grok
-    configure_evotheme_server
+    configure_user_linger
     configure_networking
     configure_timesync
     configure_realtime
@@ -586,9 +525,9 @@ main() {
     if [[ -x "${HOME}/.local/bin/evotheme" ]]; then
         log "Applying default font..."
         "${HOME}/.local/bin/evotheme" font apply
-    elif [[ -x "${EVOSHELL_ROOT}/.build/evotheme" ]]; then
+    elif [[ -x "${EVOSHELL_ROOT}/.build/evo" ]]; then
         log "Applying default font..."
-        "${EVOSHELL_ROOT}/.build/evotheme" font apply
+        "${EVOSHELL_ROOT}/.build/evo" theme font apply
     fi
 
     log "Setup complete! Please reboot your system."
