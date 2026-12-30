@@ -115,67 +115,56 @@ static const struct wl_interface wipe_wp_viewport_interface = {
     0, NULL,
 };
 
-static struct wipe_layer_surface *wipe_ls_create(
-    struct wipe_layer_shell *shell,
-    struct wl_surface *surface,
-    struct wl_output *output,
-    uint32_t layer,
-    const char *ns
-) {
-    struct wl_proxy *id = wl_proxy_marshal_flags(
-        (struct wl_proxy *)shell, 0, &wipe_zwlr_layer_surface_v1_interface,
-        wl_proxy_get_version((struct wl_proxy *)shell), 0,
-        NULL, surface, output, layer, ns);
-    return (struct wipe_layer_surface *)id;
+struct wipe_xdg_out_mgr;
+struct wipe_xdg_out;
+static const struct wl_interface wipe_zxdg_output_v1_interface;
+static const struct wl_interface *wipe_xo_types[] = { NULL, NULL, &wipe_zxdg_output_v1_interface, &wl_output_interface };
+static const struct wl_message wipe_xo_mgr_reqs[] = {
+    { "destroy", "", wipe_xo_types + 0 },
+    { "get_xdg_output", "no", wipe_xo_types + 2 },
+};
+static const struct wl_interface wipe_zxdg_output_manager_v1_interface = { "zxdg_output_manager_v1", 3, 2, wipe_xo_mgr_reqs, 0, NULL };
+static const struct wl_message wipe_xo_reqs[] = { { "destroy", "", wipe_xo_types + 0 } };
+static const struct wl_message wipe_xo_evs[] = {
+    { "logical_position", "ii", wipe_xo_types + 0 },
+    { "logical_size", "ii", wipe_xo_types + 0 },
+    { "done", "", wipe_xo_types + 0 },
+    { "name", "2s", wipe_xo_types + 0 },
+    { "description", "2s", wipe_xo_types + 0 },
+};
+static const struct wl_interface wipe_zxdg_output_v1_interface = { "zxdg_output_v1", 3, 1, wipe_xo_reqs, 5, wipe_xo_evs };
+struct wipe_xo_listener {
+    void (*logical_position)(void *d, struct wipe_xdg_out *xo, int32_t x, int32_t y);
+    void (*logical_size)(void *d, struct wipe_xdg_out *xo, int32_t w, int32_t h);
+    void (*done)(void *d, struct wipe_xdg_out *xo);
+    void (*name)(void *d, struct wipe_xdg_out *xo, const char *n);
+    void (*description)(void *d, struct wipe_xdg_out *xo, const char *s);
+};
+static struct wipe_xdg_out *wipe_xo_get(struct wipe_xdg_out_mgr *m, struct wl_output *o) {
+    return (struct wipe_xdg_out *)wl_proxy_marshal_flags((struct wl_proxy *)m, 1, &wipe_zxdg_output_v1_interface, wl_proxy_get_version((struct wl_proxy *)m), 0, NULL, o);
 }
+static void wipe_xo_destroy(struct wipe_xdg_out *xo) { if (xo) wl_proxy_marshal_flags((struct wl_proxy *)xo, 0, NULL, wl_proxy_get_version((struct wl_proxy *)xo), WL_MARSHAL_FLAG_DESTROY); }
+static void wipe_xo_mgr_destroy(struct wipe_xdg_out_mgr *m) { if (m) wl_proxy_marshal_flags((struct wl_proxy *)m, 0, NULL, wl_proxy_get_version((struct wl_proxy *)m), WL_MARSHAL_FLAG_DESTROY); }
 
-static void wipe_ls_destroy_shell(struct wipe_layer_shell *shell) {
-    if (!shell) return;
-    uint32_t ver = wl_proxy_get_version((struct wl_proxy *)shell);
-    if (ver >= 3u) {
-        wl_proxy_marshal_flags((struct wl_proxy *)shell, 1, NULL, ver, WL_MARSHAL_FLAG_DESTROY);
-    } else {
-        wl_proxy_destroy((struct wl_proxy *)shell);
-    }
+static struct wipe_layer_surface *wipe_ls_create(struct wipe_layer_shell *sh, struct wl_surface *s, struct wl_output *o, uint32_t layer, const char *ns) {
+    return (struct wipe_layer_surface *)wl_proxy_marshal_flags((struct wl_proxy *)sh, 0, &wipe_zwlr_layer_surface_v1_interface, wl_proxy_get_version((struct wl_proxy *)sh), 0, NULL, s, o, layer, ns);
 }
-
-static void wipe_ls_set_size(struct wipe_layer_surface *s, uint32_t w, uint32_t h) {
-    wl_proxy_marshal_flags((struct wl_proxy *)s, 0, NULL, wl_proxy_get_version((struct wl_proxy *)s), 0, w, h);
+static void wipe_ls_destroy_shell(struct wipe_layer_shell *sh) {
+    if (!sh) return;
+    uint32_t v = wl_proxy_get_version((struct wl_proxy *)sh);
+    if (v >= 3u) wl_proxy_marshal_flags((struct wl_proxy *)sh, 1, NULL, v, WL_MARSHAL_FLAG_DESTROY);
+    else wl_proxy_destroy((struct wl_proxy *)sh);
 }
-static void wipe_ls_set_anchor(struct wipe_layer_surface *s, uint32_t anchor) {
-    wl_proxy_marshal_flags((struct wl_proxy *)s, 1, NULL, wl_proxy_get_version((struct wl_proxy *)s), 0, anchor);
-}
-static void wipe_ls_set_exclusive_zone(struct wipe_layer_surface *s, int32_t z) {
-    wl_proxy_marshal_flags((struct wl_proxy *)s, 2, NULL, wl_proxy_get_version((struct wl_proxy *)s), 0, z);
-}
-static void wipe_ls_set_keyboard(struct wipe_layer_surface *s, uint32_t mode) {
-    wl_proxy_marshal_flags((struct wl_proxy *)s, 4, NULL, wl_proxy_get_version((struct wl_proxy *)s), 0, mode);
-}
-static void wipe_ls_ack(struct wipe_layer_surface *s, uint32_t serial) {
-    wl_proxy_marshal_flags((struct wl_proxy *)s, 6, NULL, wl_proxy_get_version((struct wl_proxy *)s), 0, serial);
-}
-static void wipe_ls_destroy(struct wipe_layer_surface *s) {
-    if (!s) return;
-    wl_proxy_marshal_flags((struct wl_proxy *)s, 7, NULL, wl_proxy_get_version((struct wl_proxy *)s), WL_MARSHAL_FLAG_DESTROY);
-}
-
-static struct wipe_viewport *wipe_vp_get(struct wipe_viewporter *mgr, struct wl_surface *s) {
-    struct wl_proxy *id = wl_proxy_marshal_flags(
-        (struct wl_proxy *)mgr, 1, &wipe_wp_viewport_interface,
-        wl_proxy_get_version((struct wl_proxy *)mgr), 0, NULL, s);
-    return (struct wipe_viewport *)id;
-}
-static void wipe_vp_set_dest(struct wipe_viewport *vp, int32_t w, int32_t h) {
-    wl_proxy_marshal_flags((struct wl_proxy *)vp, 2, NULL, wl_proxy_get_version((struct wl_proxy *)vp), 0, w, h);
-}
-static void wipe_vp_destroy(struct wipe_viewport *vp) {
-    if (!vp) return;
-    wl_proxy_marshal_flags((struct wl_proxy *)vp, 0, NULL, wl_proxy_get_version((struct wl_proxy *)vp), WL_MARSHAL_FLAG_DESTROY);
-}
-static void wipe_viewporter_destroy(struct wipe_viewporter *mgr) {
-    if (!mgr) return;
-    wl_proxy_marshal_flags((struct wl_proxy *)mgr, 0, NULL, wl_proxy_get_version((struct wl_proxy *)mgr), WL_MARSHAL_FLAG_DESTROY);
-}
+static void wipe_ls_set_size(struct wipe_layer_surface *s, uint32_t w, uint32_t h) { wl_proxy_marshal_flags((struct wl_proxy *)s, 0, NULL, wl_proxy_get_version((struct wl_proxy *)s), 0, w, h); }
+static void wipe_ls_set_anchor(struct wipe_layer_surface *s, uint32_t a) { wl_proxy_marshal_flags((struct wl_proxy *)s, 1, NULL, wl_proxy_get_version((struct wl_proxy *)s), 0, a); }
+static void wipe_ls_set_exclusive_zone(struct wipe_layer_surface *s, int32_t z) { wl_proxy_marshal_flags((struct wl_proxy *)s, 2, NULL, wl_proxy_get_version((struct wl_proxy *)s), 0, z); }
+static void wipe_ls_set_keyboard(struct wipe_layer_surface *s, uint32_t m) { wl_proxy_marshal_flags((struct wl_proxy *)s, 4, NULL, wl_proxy_get_version((struct wl_proxy *)s), 0, m); }
+static void wipe_ls_ack(struct wipe_layer_surface *s, uint32_t ser) { wl_proxy_marshal_flags((struct wl_proxy *)s, 6, NULL, wl_proxy_get_version((struct wl_proxy *)s), 0, ser); }
+static void wipe_ls_destroy(struct wipe_layer_surface *s) { if (s) wl_proxy_marshal_flags((struct wl_proxy *)s, 7, NULL, wl_proxy_get_version((struct wl_proxy *)s), WL_MARSHAL_FLAG_DESTROY); }
+static struct wipe_viewport *wipe_vp_get(struct wipe_viewporter *m, struct wl_surface *s) { return (struct wipe_viewport *)wl_proxy_marshal_flags((struct wl_proxy *)m, 1, &wipe_wp_viewport_interface, wl_proxy_get_version((struct wl_proxy *)m), 0, NULL, s); }
+static void wipe_vp_set_dest(struct wipe_viewport *vp, int32_t w, int32_t h) { wl_proxy_marshal_flags((struct wl_proxy *)vp, 2, NULL, wl_proxy_get_version((struct wl_proxy *)vp), 0, w, h); }
+static void wipe_vp_destroy(struct wipe_viewport *vp) { if (vp) wl_proxy_marshal_flags((struct wl_proxy *)vp, 0, NULL, wl_proxy_get_version((struct wl_proxy *)vp), WL_MARSHAL_FLAG_DESTROY); }
+static void wipe_viewporter_destroy(struct wipe_viewporter *m) { if (m) wl_proxy_marshal_flags((struct wl_proxy *)m, 0, NULL, wl_proxy_get_version((struct wl_proxy *)m), WL_MARSHAL_FLAG_DESTROY); }
 
 /* ---- Time & Dispatch Helpers ---- */
 
@@ -224,7 +213,11 @@ static int wipe_dispatch_until(struct wl_display *dpy, uint64_t deadline_ns) {
 
 typedef struct {
     struct wl_output *out;
+    struct wipe_xdg_out *xdg_out;
     int32_t scale;
+    int32_t gx;
+    int32_t gy;
+    int32_t log_w;
     struct wl_surface *surf;
     struct wipe_layer_surface *ls;
     struct wipe_viewport *vp;
@@ -237,6 +230,7 @@ typedef struct {
     uint32_t cfg_h;
     bool configured;
     bool active;
+    bool cleared;
     uint32_t prev_clear_x;
 } WipeOutput;
 
@@ -247,6 +241,7 @@ typedef struct {
     struct wl_shm *shm;
     struct wipe_layer_shell *layer_shell;
     struct wipe_viewporter *viewporter;
+    struct wipe_xdg_out_mgr *xdg_out_mgr;
     struct ext_output_image_capture_source_manager_v1 *src_mgr;
     struct ext_image_copy_capture_manager_v1 *cap_mgr;
     WipeOutput outs[WIPE_MAX_OUTPUTS];
@@ -254,6 +249,8 @@ typedef struct {
     bool frozen;
     bool wiping;
     int32_t dir;
+    int32_t global_min_x;
+    double global_span;
     uint32_t accent_rgb24;
     uint64_t start_ns;
     uint64_t dur_ns;
@@ -261,30 +258,23 @@ typedef struct {
 
 static WipeState g_wipe;
 
-static void wipe_out_geom(void *d, struct wl_output *o, int32_t x, int32_t y,
-    int32_t pw, int32_t ph, int32_t sub, const char *mk, const char *md, int32_t tr) {
-    (void)d; (void)o; (void)x; (void)y; (void)pw; (void)ph; (void)sub; (void)mk; (void)md; (void)tr;
+static void wipe_out_geom(void *d, struct wl_output *o, int32_t x, int32_t y, int32_t pw, int32_t ph, int32_t sub, const char *mk, const char *md, int32_t tr) {
+    (void)o;(void)pw;(void)ph;(void)sub;(void)mk;(void)md;(void)tr;
+    if (d) { ((WipeOutput *)d)->gx = x; ((WipeOutput *)d)->gy = y; }
 }
-static void wipe_out_mode(void *d, struct wl_output *o, uint32_t f, int32_t w, int32_t h, int32_t r) {
-    (void)d; (void)o; (void)f; (void)w; (void)h; (void)r;
-}
-static void wipe_out_done(void *d, struct wl_output *o) { (void)d; (void)o; }
-static void wipe_out_scale(void *d, struct wl_output *o, int32_t factor) {
-    (void)o;
-    WipeOutput *wo = (WipeOutput *)d;
-    if (wo && factor > 0) wo->scale = factor;
-}
-static void wipe_out_name(void *d, struct wl_output *o, const char *n) { (void)d; (void)o; (void)n; }
-static void wipe_out_desc(void *d, struct wl_output *o, const char *s) { (void)d; (void)o; (void)s; }
+static void wipe_out_mode(void *d, struct wl_output *o, uint32_t f, int32_t w, int32_t h, int32_t r) { (void)d;(void)o;(void)f;(void)w;(void)h;(void)r; }
+static void wipe_out_done(void *d, struct wl_output *o) { (void)d;(void)o; }
+static void wipe_out_scale(void *d, struct wl_output *o, int32_t f) { (void)o; if (d && f > 0) ((WipeOutput *)d)->scale = f; }
+static void wipe_out_name(void *d, struct wl_output *o, const char *n) { (void)d;(void)o;(void)n; }
+static void wipe_out_desc(void *d, struct wl_output *o, const char *s) { (void)d;(void)o;(void)s; }
+static const struct wl_output_listener wipe_out_listener = { wipe_out_geom, wipe_out_mode, wipe_out_done, wipe_out_scale, wipe_out_name, wipe_out_desc };
 
-static const struct wl_output_listener wipe_out_listener = {
-    .geometry = wipe_out_geom,
-    .mode = wipe_out_mode,
-    .done = wipe_out_done,
-    .scale = wipe_out_scale,
-    .name = wipe_out_name,
-    .description = wipe_out_desc,
-};
+static void wipe_xo_pos(void *d, struct wipe_xdg_out *xo, int32_t x, int32_t y) { (void)xo; if (d) { ((WipeOutput *)d)->gx = x; ((WipeOutput *)d)->gy = y; } }
+static void wipe_xo_sz(void *d, struct wipe_xdg_out *xo, int32_t w, int32_t h) { (void)xo;(void)h; if (d && w > 0) ((WipeOutput *)d)->log_w = w; }
+static void wipe_xo_done(void *d, struct wipe_xdg_out *xo) { (void)d;(void)xo; }
+static void wipe_xo_name(void *d, struct wipe_xdg_out *xo, const char *n) { (void)d;(void)xo;(void)n; }
+static void wipe_xo_desc(void *d, struct wipe_xdg_out *xo, const char *s) { (void)d;(void)xo;(void)s; }
+static const struct wipe_xo_listener wipe_xo_cbs = { wipe_xo_pos, wipe_xo_sz, wipe_xo_done, wipe_xo_name, wipe_xo_desc };
 
 static void wipe_reg_global(void *d, struct wl_registry *reg, uint32_t name, const char *iface, uint32_t ver) {
     WipeState *st = (WipeState *)d;
@@ -296,6 +286,8 @@ static void wipe_reg_global(void *d, struct wl_registry *reg, uint32_t name, con
         st->layer_shell = (struct wipe_layer_shell *)wl_registry_bind(reg, name, &wipe_zwlr_layer_shell_v1_interface, ver >= 4u ? 4u : ver);
     } else if (strcmp(iface, wipe_wp_viewporter_interface.name) == 0 && !st->viewporter) {
         st->viewporter = (struct wipe_viewporter *)wl_registry_bind(reg, name, &wipe_wp_viewporter_interface, 1u);
+    } else if (strcmp(iface, wipe_zxdg_output_manager_v1_interface.name) == 0 && !st->xdg_out_mgr) {
+        st->xdg_out_mgr = (struct wipe_xdg_out_mgr *)wl_registry_bind(reg, name, &wipe_zxdg_output_manager_v1_interface, ver >= 3u ? 3u : ver);
     } else if (strcmp(iface, ext_output_image_capture_source_manager_v1_interface.name) == 0 && !st->src_mgr) {
         st->src_mgr = (struct ext_output_image_capture_source_manager_v1 *)wl_registry_bind(
             reg, name, &ext_output_image_capture_source_manager_v1_interface, 1u);
@@ -508,8 +500,10 @@ void evo_wipe_clear(void) {
             wo->pixels = NULL;
             wo->buf_size = 0u;
         }
+        if (wo->xdg_out) { wipe_xo_destroy(wo->xdg_out); wo->xdg_out = NULL; }
         if (wo->out) { wl_output_destroy(wo->out); wo->out = NULL; }
     }
+    if (g_wipe.xdg_out_mgr) { wipe_xo_mgr_destroy(g_wipe.xdg_out_mgr); g_wipe.xdg_out_mgr = NULL; }
     if (g_wipe.cap_mgr) { ext_image_copy_capture_manager_v1_destroy(g_wipe.cap_mgr); g_wipe.cap_mgr = NULL; }
     if (g_wipe.src_mgr) { ext_output_image_capture_source_manager_v1_destroy(g_wipe.src_mgr); g_wipe.src_mgr = NULL; }
     if (g_wipe.viewporter) { wipe_viewporter_destroy(g_wipe.viewporter); g_wipe.viewporter = NULL; }
@@ -539,6 +533,16 @@ int32_t evo_wipe_freeze(void) {
     if (!g_wipe.comp || !g_wipe.shm || !g_wipe.layer_shell || !g_wipe.src_mgr || !g_wipe.cap_mgr || g_wipe.out_count == 0u) {
         evo_wipe_clear();
         return -1;
+    }
+    if (g_wipe.xdg_out_mgr) {
+        for (uint32_t i = 0; i < g_wipe.out_count; i++) {
+            WipeOutput *wo = &g_wipe.outs[i];
+            if (wo->out) {
+                wo->xdg_out = wipe_xo_get(g_wipe.xdg_out_mgr, wo->out);
+                if (wo->xdg_out) wl_proxy_add_listener((struct wl_proxy *)wo->xdg_out, (void (**)(void))&wipe_xo_cbs, wo);
+            }
+        }
+        wl_display_roundtrip(g_wipe.dpy);
     }
 
     int32_t captured = 0;
@@ -605,14 +609,39 @@ int32_t evo_wipe_freeze(void) {
 
 int32_t evo_wipe_begin(int32_t dir, uint32_t accent_rgb24, uint32_t duration_ms) {
     if (!g_wipe.frozen || !g_wipe.dpy) return -1;
-    g_wipe.dir = dir >= 0 ? 1 : -1;
+    g_wipe.dir = dir >= 0 ? -1 : 1;
     g_wipe.accent_rgb24 = accent_rgb24 & 0x00FFFFFFu;
     g_wipe.start_ns = wipe_now_ns();
-    uint32_t dms = duration_ms < 60u ? 60u : (duration_ms > 2000u ? 2000u : duration_ms);
-    g_wipe.dur_ns = (uint64_t)dms * 1000000ULL;
+
+    int32_t min_x = INT32_MAX;
+    int32_t max_x = INT32_MIN;
+    int32_t max_single_w = 0;
     for (uint32_t i = 0; i < g_wipe.out_count; i++) {
-        g_wipe.outs[i].prev_clear_x = 0u;
+        WipeOutput *wo = &g_wipe.outs[i];
+        wo->prev_clear_x = 0u;
+        wo->cleared = false;
+        if (!wo->active || !wo->configured) continue;
+        int32_t lw = wo->log_w > 0 ? wo->log_w : (wo->cfg_w > 0u ? (int32_t)wo->cfg_w : (int32_t)wo->w);
+        if (lw > max_single_w) max_single_w = lw;
+        if (wo->gx < min_x) min_x = wo->gx;
+        if (wo->gx + lw > max_x) max_x = wo->gx + lw;
     }
+    if (min_x >= max_x) {
+        g_wipe.global_min_x = 0;
+        g_wipe.global_span = max_single_w > 0 ? (double)max_single_w : 1920.0;
+    } else {
+        g_wipe.global_min_x = min_x;
+        g_wipe.global_span = (double)(max_x - min_x);
+    }
+
+    /* Scale duration gently for wide multi-monitor canvases so the beam glides steadily across bezels */
+    uint32_t dms = duration_ms < 60u ? 60u : (duration_ms > 2000u ? 2000u : duration_ms);
+    if (max_single_w > 0 && g_wipe.global_span > (double)max_single_w * 1.25) {
+        double mult = 1.0 + 0.22 * ((g_wipe.global_span / (double)max_single_w) - 1.0);
+        if (mult > 1.55) mult = 1.55;
+        dms = (uint32_t)((double)dms * mult);
+    }
+    g_wipe.dur_ns = (uint64_t)dms * 1000000ULL;
     g_wipe.wiping = true;
     return 0;
 }
@@ -626,38 +655,63 @@ int32_t evo_wipe_step(void) {
         evo_wipe_clear();
         return 0;
     }
-    double inv = 1.0 - t;
-    double eased = 1.0 - inv * inv * inv;
+    /* Smooth quadratic ease-in-out so multi-monitor sweeps glide evenly across every bezel */
+    double eased = (t < 0.5) ? (2.0 * t * t) : (1.0 - 2.0 * (1.0 - t) * (1.0 - t));
 
     uint32_t beam_solid = 0xFF000000u | g_wipe.accent_rgb24;
     uint32_t ar = (g_wipe.accent_rgb24 >> 16u) & 0xFFu;
     uint32_t ag = (g_wipe.accent_rgb24 >> 8u) & 0xFFu;
     uint32_t ab = g_wipe.accent_rgb24 & 0xFFu;
-    /* Premultiplied 55% glow trail */
     uint32_t beam_glow = (0x8Cu << 24u) | (((ar * 140u) >> 8u) << 16u) | (((ag * 140u) >> 8u) << 8u) | ((ab * 140u) >> 8u);
+
+    double front_gx = (g_wipe.dir >= 0)
+        ? ((double)g_wipe.global_min_x + g_wipe.global_span * (1.0 - eased))
+        : ((double)g_wipe.global_min_x + g_wipe.global_span * eased);
 
     for (uint32_t i = 0; i < g_wipe.out_count; i++) {
         WipeOutput *wo = &g_wipe.outs[i];
-        if (!wo->active || !wo->configured || !wo->pixels) continue;
+        if (!wo->active || !wo->configured || !wo->pixels || wo->cleared) continue;
         uint32_t w = wo->w;
         uint32_t h = wo->h;
-        uint32_t cur = (uint32_t)(eased * (double)w);
-        if (cur > w) cur = w;
-        uint32_t prev = wo->prev_clear_x;
-        if (cur <= prev) continue;
+        double lw = wo->log_w > 0 ? (double)wo->log_w : (wo->cfg_w > 0u ? (double)wo->cfg_w : (double)w);
+        double ox0 = (double)wo->gx;
+        double ox1 = ox0 + lw;
 
-        /* Clear newly revealed strip + previous beam, then paint new leading accent beam */
-        uint32_t beam_w = 4u;
-        uint32_t glow_w = 4u;
+        uint32_t cur = 0u;
+        bool finish_mon = false;
+        if (g_wipe.dir >= 0) {
+            if (front_gx >= ox1) continue;
+            if (front_gx <= ox0) {
+                cur = w;
+                finish_mon = true;
+            } else {
+                cur = (uint32_t)(((ox1 - front_gx) / lw) * (double)w);
+                if (cur > w) cur = w;
+            }
+        } else {
+            if (front_gx <= ox0) continue;
+            if (front_gx >= ox1) {
+                cur = w;
+                finish_mon = true;
+            } else {
+                cur = (uint32_t)(((front_gx - ox0) / lw) * (double)w);
+                if (cur > w) cur = w;
+            }
+        }
+
+        uint32_t prev = wo->prev_clear_x;
+        if (!finish_mon && cur <= prev) continue;
+
+        uint32_t beam_w = 5u;
+        uint32_t glow_w = 6u;
         uint32_t clear_from = prev > (beam_w + glow_w) ? (prev - beam_w - glow_w) : 0u;
         if (g_wipe.dir >= 0) {
-            /* Reveal from right edge sweeping left */
             uint32_t x_clear_start = w - cur;
             uint32_t x_clear_end = w - clear_from;
-            uint32_t beam_end = x_clear_start;
+            uint32_t beam_end = finish_mon ? 0u : x_clear_start;
             uint32_t beam_start = beam_end > beam_w ? (beam_end - beam_w) : 0u;
             uint32_t glow_start = x_clear_start;
-            uint32_t glow_end = (x_clear_start + glow_w < w) ? (x_clear_start + glow_w) : w;
+            uint32_t glow_end = finish_mon ? x_clear_start : ((x_clear_start + glow_w < w) ? (x_clear_start + glow_w) : w);
             for (uint32_t y = 0; y < h; y++) {
                 uint32_t *row = wo->pixels + (size_t)y * (size_t)w;
                 if (x_clear_end > x_clear_start) {
@@ -666,19 +720,18 @@ int32_t evo_wipe_step(void) {
                 for (uint32_t x = beam_start; x < beam_end; x++) row[x] = beam_solid;
                 for (uint32_t x = glow_start; x < glow_end; x++) row[x] = beam_glow;
             }
-            uint32_t dmg_x = beam_start;
+            uint32_t dmg_x = finish_mon ? x_clear_start : beam_start;
             uint32_t dmg_end = x_clear_end > glow_end ? x_clear_end : glow_end;
             wl_surface_attach(wo->surf, wo->buf, 0, 0);
             wl_surface_damage_buffer(wo->surf, (int32_t)dmg_x, 0, (int32_t)(dmg_end - dmg_x), (int32_t)h);
             wl_surface_commit(wo->surf);
         } else {
-            /* Reveal from left edge sweeping right */
             uint32_t x_clear_start = clear_from;
             uint32_t x_clear_end = cur;
             uint32_t beam_start = cur;
-            uint32_t beam_end = (cur + beam_w < w) ? (cur + beam_w) : w;
+            uint32_t beam_end = finish_mon ? cur : ((cur + beam_w < w) ? (cur + beam_w) : w);
             uint32_t glow_end = cur;
-            uint32_t glow_start = cur > glow_w ? (cur - glow_w) : 0u;
+            uint32_t glow_start = finish_mon ? cur : (cur > glow_w ? (cur - glow_w) : 0u);
             for (uint32_t y = 0; y < h; y++) {
                 uint32_t *row = wo->pixels + (size_t)y * (size_t)w;
                 if (x_clear_end > x_clear_start) {
@@ -694,6 +747,7 @@ int32_t evo_wipe_step(void) {
             wl_surface_commit(wo->surf);
         }
         wo->prev_clear_x = cur;
+        if (finish_mon) wo->cleared = true;
     }
 
     wl_display_dispatch_pending(g_wipe.dpy);

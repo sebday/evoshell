@@ -13,8 +13,8 @@ priv shareable extern service WipeHost {
 priv const WIPE_IDLE: u8 = 0u8
 priv const WIPE_WAITING: u8 = 1u8
 priv const WIPE_SWEEPING: u8 = 2u8
-priv const WIPE_SETTLE_NS: u64 = 110_000_000u64
-priv const WIPE_TIMEOUT_NS: u64 = 1_200_000_000u64
+priv const WIPE_SETTLE_NS: u64 = 40_000_000u64
+priv const WIPE_TIMEOUT_NS: u64 = 800_000_000u64
 priv const WIPE_DURATION_MS: u32 = 340u32
 
 priv struct ThemeWipeCtrl {
@@ -23,6 +23,8 @@ priv struct ThemeWipeCtrl {
     accent_rgb24: u32 = 0u32,
     start_ns: u64 = 0u64,
     ready_at_ns: u64 = 0u64,
+    theme_ready: bool = false,
+    wall_only: bool = false,
     child: Option<std.sys.IoChild> = .None,
     queued_prog: str = "",
     queued_args: Vec<str> = [],
@@ -257,6 +259,20 @@ priv fn close_wipe_ctrl(move wipe: ThemeWipeCtrl) needs { WipeHost, std.sys.Proc
     }
 }
 
+priv fn notify_wipe_theme_ready(mut wipe: ThemeWipeCtrl, now_ns: u64) {
+    if wipe.phase == WIPE_WAITING && !wipe.wall_only && !wipe.theme_ready {
+        wipe.theme_ready = true
+        wipe.ready_at_ns = now_ns + WIPE_SETTLE_NS
+    }
+}
+
+priv fn notify_wipe_wall_ready(mut wipe: ThemeWipeCtrl, now_ns: u64) {
+    if wipe.phase == WIPE_WAITING && wipe.wall_only && !wipe.theme_ready {
+        wipe.theme_ready = true
+        wipe.ready_at_ns = now_ns + 20_000_000u64
+    }
+}
+
 priv fn trigger_live_theme_wipe(
     mut wipe: ThemeWipeCtrl,
     mut s: OverlayUiState,
@@ -266,6 +282,7 @@ priv fn trigger_live_theme_wipe(
     prog: str,
     args: Vec<str>,
     new_wp: str,
+    wall_only: bool,
     now_ns: u64,
 ) needs { WipeHost, std.sys.Process } {
     let n = s.themes.cards.len()
@@ -292,6 +309,8 @@ priv fn trigger_live_theme_wipe(
         wipe.accent_rgb24 = accent_rgb24
         wipe.start_ns = now_ns
         wipe.ready_at_ns = 0u64
+        wipe.theme_ready = false
+        wipe.wall_only = wall_only
         if poll_wipe_child(mut wipe) {
             replace_wipe_child(mut wipe, spawn_theme_child(prog, args))
             wipe.queued_prog = ""
@@ -324,6 +343,8 @@ priv fn trigger_live_theme_wipe(
         wipe.accent_rgb24 = accent_rgb24
         wipe.start_ns = now_ns
         wipe.ready_at_ns = 0u64
+        wipe.theme_ready = false
+        wipe.wall_only = wall_only
     }
 }
 
@@ -342,9 +363,14 @@ priv fn tick_theme_wipe(mut wipe: ThemeWipeCtrl, now_ns: u64) -> bool needs { Wi
             replace_wipe_child(mut wipe, spawn_theme_child(qp, qa))
             wipe.start_ns = now_ns
             wipe.ready_at_ns = 0u64
+            wipe.theme_ready = false
             return true
         }
-        let should_begin = if done {
+        let should_begin = if wipe.queued_prog.len() > 0u64 {
+            now_ns >= wipe.start_ns + WIPE_TIMEOUT_NS
+        } else if wipe.theme_ready && wipe.ready_at_ns > 0u64 {
+            now_ns >= wipe.ready_at_ns
+        } else if done {
             if wipe.ready_at_ns == 0u64 {
                 wipe.ready_at_ns = now_ns + WIPE_SETTLE_NS
             }
@@ -387,14 +413,14 @@ priv fn apply_theme_picker_msg(mut wipe: ThemeWipeCtrl, mut s: OverlayUiState, m
             let dir: i32 = if delta > 0 { 1 } else { -1 }
             let chosen = s.themes.cards[next].name.clone()
             let wp = theme_card_wallpaper(s.themes.cards[next], 0u64)
-            trigger_live_theme_wipe(mut wipe, mut s, next, 0u64, dir, bin, [chosen], wp, now_ns)
+            trigger_live_theme_wipe(mut wipe, mut s, next, 0u64, dir, bin, [chosen], wp, false, now_ns)
         },
         Msg.ThemeJump { idx } => {
             if idx >= n || idx == s.themes.sel { return }
             let dir: i32 = if idx > s.themes.sel { 1 } else { -1 }
             let chosen = s.themes.cards[idx].name.clone()
             let wp = theme_card_wallpaper(s.themes.cards[idx], 0u64)
-            trigger_live_theme_wipe(mut wipe, mut s, idx, 0u64, dir, bin, [chosen], wp, now_ns)
+            trigger_live_theme_wipe(mut wipe, mut s, idx, 0u64, dir, bin, [chosen], wp, false, now_ns)
         },
         Msg.ThemeWallStep { delta } => {
             if n == 0u64 || delta == 0 { return }
@@ -412,7 +438,7 @@ priv fn apply_theme_picker_msg(mut wipe: ThemeWipeCtrl, mut s: OverlayUiState, m
             let dir: i32 = if delta > 0 { 1 } else { -1 }
             let wp = theme_card_wallpaper(s.themes.cards[cur], wnext)
             if wp.len() == 0u64 { return }
-            trigger_live_theme_wipe(mut wipe, mut s, cur, wnext, dir, bin, ["wallpaper", "set", wp.clone()], wp, now_ns)
+            trigger_live_theme_wipe(mut wipe, mut s, cur, wnext, dir, bin, ["wallpaper", "set", wp.clone()], wp, true, now_ns)
         },
         Msg.ThemeClose => {
             close_theme_picker_state(mut s)
