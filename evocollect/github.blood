@@ -17,7 +17,7 @@ priv fn gh_color(lv: u64) -> str {
 priv fn gh_resolve_token() -> str needs { std.sys.Env, std.sys.Process } {
     let tok = secret_get("GH_TOKEN")
     if tok.len() > 0u64 { return tok }
-    let (ok, out) = capture_cmd("gh", ["auth", "token"], 4096u64, 3000u64)
+    let (ok, out) = proc.capture_cmd("gh", ["auth", "token"], 4096u64, 3000u64)
     if ok {
         let t = out.trim_view().to_owned()
         if t.len() > 0u64 { return t }
@@ -26,7 +26,7 @@ priv fn gh_resolve_token() -> str needs { std.sys.Env, std.sys.Process } {
 }
 
 priv fn gh_emit_stale_or_err(cache_path: str, text: str, tip: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    if read_text_opt(cache_path) is .Some(raw) {
+    if config.read_text_opt(cache_path) is .Some(raw) {
         let d_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(raw)?) } catch { std.json.Bad { .. } => .None }
         if d_opt is .Some(doc) {
             let r = doc.root()
@@ -36,7 +36,7 @@ priv fn gh_emit_stale_or_err(cache_path: str, text: str, tip: str) -> u8 needs {
             }
         }
     }
-    println_out("{\"text\":${j_esc(text)},\"tooltip\":${j_esc(tip)},\"class\":\"error\"}")
+    println_out("{\"text\":${config.j_esc(text)},\"tooltip\":${config.j_esc(tip)},\"class\":\"error\"}")
     1u8
 }
 
@@ -50,7 +50,7 @@ pub fn run_github_status(force_refresh: bool) -> u8 needs { std.sys.Env, std.sys
     if !force_refresh {
         let st = sys.stat_meta(cache_path, false)
         if sys.is_regular_file(st) && st.size > 0u64 && st.size <= 65536u64 && (now_epoch_sec() - st.mtime) < eff_ttl {
-            if read_text_opt(cache_path) is .Some(cached) {
+            if config.read_text_opt(cache_path) is .Some(cached) {
                 println_out(cached.trim_view().to_owned())
                 return 0u8
             }
@@ -140,9 +140,9 @@ pub fn run_github_status(force_refresh: bool) -> u8 needs { std.sys.Env, std.sys
         cells_b.push_str(",\"count\":")
         cells_b.push_i64(c)
         cells_b.push_str(",\"color\":")
-        cells_b.push_str(j_esc(col))
+        cells_b.push_str(config.j_esc(col))
         cells_b.push_str(",\"date\":")
-        cells_b.push_str(j_esc(d_str))
+        cells_b.push_str(config.j_esc(d_str))
         cells_b.push_byte(125u8)
         if back < 30 {
             total30 += c
@@ -165,7 +165,7 @@ pub fn run_github_status(force_refresh: bool) -> u8 needs { std.sys.Env, std.sys
     let cells_s = std.bytes.Bytes.into_str_lossy(move cells_b)
     let boxes_s = std.bytes.Bytes.into_str_lossy(move boxes_b)
     let text_s = "  ${today_count} ${boxes_s}"
-    let out = "{\"text\":${j_esc(text_s)},\"today\":${today_count},\"cells\":${cells_s},\"class\":\"github-level-${today_lv}\",\"username\":${j_esc(user)},\"total30\":${total30},\"streak\":${streak},\"best\":${best},\"profileUrl\":${j_esc("https://github.com/${user}")}}"
+    let out = "{\"text\":${config.j_esc(text_s)},\"today\":${today_count},\"cells\":${cells_s},\"class\":\"github-level-${today_lv}\",\"username\":${config.j_esc(user)},\"total30\":${total30},\"streak\":${streak},\"best\":${best},\"profileUrl\":${config.j_esc("https://github.com/${user}")}}"
     let _ = atomic_write_text(cache_path, "${out}\n", 384u32)
     println_out(out)
     0u8
@@ -206,7 +206,7 @@ priv fn repo_detect_roots(home: str) -> Vec<RepoRoot> needs { sys.Host } {
 
 priv fn inspect_git_repo(dir: str, parent: str) -> Option<DirtyRepo> needs { std.sys.Process, sys.Host } {
     if !sys.stat_meta("${dir}/.git", true).ok { return .None }
-    let (pok, por) = capture_cmd("git", ["-C", dir.clone(), "status", "--porcelain=v2", "--branch"], 65536u64, 4000u64)
+    let (pok, por) = proc.capture_cmd("git", ["-C", dir.clone(), "status", "--porcelain=v2", "--branch"], 65536u64, 4000u64)
     if !pok { return .None }
     let dirty_count: u64 = 0u64
     let unpushed: i64 = 0
@@ -233,8 +233,8 @@ priv fn inspect_git_repo(dir: str, parent: str) -> Option<DirtyRepo> needs { std
     let unstaged = dirty_count > 0u64
     if !unstaged && unpushed <= 0 { return .None }
 
-    let (_, rem_raw) = capture_cmd("git", ["-C", dir.clone(), "remote", "get-url", "origin"], 1024u64, 2000u64)
-    let (_, log_raw) = capture_cmd("git", ["-C", dir.clone(), "log", "-1", "--format=%h · %s"], 1024u64, 2000u64)
+    let (_, rem_raw) = proc.capture_cmd("git", ["-C", dir.clone(), "remote", "get-url", "origin"], 1024u64, 2000u64)
+    let (_, log_raw) = proc.capture_cmd("git", ["-C", dir.clone(), "log", "-1", "--format=%h · %s"], 1024u64, 2000u64)
     let status = if unpushed > 0 && unstaged {
         "${unpushed} unpushed dirty"
     } else if unpushed > 0 {
@@ -265,7 +265,7 @@ pub fn run_repo_dirty(force_refresh: bool) -> u8 needs { std.sys.Env, std.sys.Fs
     if !force_refresh {
         let st = sys.stat_meta(cache_path, false)
         if sys.is_regular_file(st) && st.size > 0u64 && st.size <= 65536u64 && (now_epoch_sec() - st.mtime) < eff_ttl {
-            if read_text_opt(cache_path) is .Some(cached) {
+            if config.read_text_opt(cache_path) is .Some(cached) {
                 println_out(cached.trim_view().to_owned())
                 return 0u8
             }
@@ -274,7 +274,7 @@ pub fn run_repo_dirty(force_refresh: bool) -> u8 needs { std.sys.Env, std.sys.Fs
 
     // Reuse cached repoRoots when present, otherwise auto-detect ~/Projects, ~/Work
     let roots: Vec<RepoRoot> = []
-    if read_text_opt(cache_path) is .Some(prev) {
+    if config.read_text_opt(cache_path) is .Some(prev) {
         let d_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(prev)?) } catch { std.json.Bad { .. } => .None }
         if d_opt is .Some(doc) {
             if doc.root().get("repoRoots") is .Some(rarr) {
@@ -338,17 +338,17 @@ pub fn run_repo_dirty(force_refresh: bool) -> u8 needs { std.sys.Env, std.sys.Fs
         if i > 0u64 { out.push_byte(44u8) }
         let r = dirty[i]
         out.push_str("{\"name\":")
-        out.push_str(j_esc(r.name))
+        out.push_str(config.j_esc(r.name))
         out.push_str(",\"path\":")
-        out.push_str(j_esc(r.path))
+        out.push_str(config.j_esc(r.path))
         out.push_str(",\"parent\":")
-        out.push_str(j_esc(r.parent))
+        out.push_str(config.j_esc(r.parent))
         out.push_str(",\"branch\":")
-        out.push_str(j_esc(r.branch))
+        out.push_str(config.j_esc(r.branch))
         out.push_str(",\"remote\":")
-        out.push_str(j_esc(r.remote))
+        out.push_str(config.j_esc(r.remote))
         out.push_str(",\"lastCommit\":")
-        out.push_str(j_esc(r.last_commit))
+        out.push_str(config.j_esc(r.last_commit))
         out.push_str(",\"unstaged\":")
         out.push_str(if r.unstaged { "true" } else { "false" })
         out.push_str(",\"dirtyCount\":")
@@ -356,16 +356,16 @@ pub fn run_repo_dirty(force_refresh: bool) -> u8 needs { std.sys.Env, std.sys.Fs
         out.push_str(",\"unpushed\":")
         out.push_i64(r.unpushed)
         out.push_str(",\"status\":")
-        out.push_str(j_esc(r.status))
+        out.push_str(config.j_esc(r.status))
         out.push_byte(125u8)
     }
     out.push_str("],\"unconfigured\":false,\"repoRoots\":[")
     for i in 0u64..roots.len() {
         if i > 0u64 { out.push_byte(44u8) }
         out.push_str("{\"path\":")
-        out.push_str(j_esc(roots[i].path))
+        out.push_str(config.j_esc(roots[i].path))
         out.push_str(",\"label\":")
-        out.push_str(j_esc(roots[i].label))
+        out.push_str(config.j_esc(roots[i].label))
         out.push_byte(125u8)
     }
     out.push_str("]}")

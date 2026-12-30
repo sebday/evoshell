@@ -583,9 +583,12 @@ main() {
     configure_ufw
     configure_google_ads_editor
 
-    if [[ -x "${EVOSHELL_ROOT}/evoshell/bin/evo-font" ]]; then
+    if [[ -x "${HOME}/.local/bin/evotheme" ]]; then
         log "Applying default font..."
-        "${EVOSHELL_ROOT}/evoshell/bin/evo-font" apply
+        "${HOME}/.local/bin/evotheme" font apply
+    elif [[ -x "${EVOSHELL_ROOT}/.build/evotheme" ]]; then
+        log "Applying default font..."
+        "${EVOSHELL_ROOT}/.build/evotheme" font apply
     fi
 
     log "Setup complete! Please reboot your system."

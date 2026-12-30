@@ -191,9 +191,9 @@ priv fn empty_tmp_clean(dir: str, my_uid: u64, sockets: Vec<str>) needs { std.sy
 }
 
 priv fn bash_history_path(home: str) -> str needs { std.sys.Env } {
-    let hist = non_empty_env("HISTFILE", "")
+    let hist = config.env_nonempty("HISTFILE") ?? ""
     if hist.len() > 0u64 { return hist }
-    let sh = non_empty_env("SHELL", "")
+    let sh = config.env_nonempty("SHELL") ?? ""
     if sh.ends_with("zsh") { "${home}/.zsh_history" } else { "${home}/.bash_history" }
 }
 
@@ -231,20 +231,13 @@ priv fn parse_proc_stat_ppid(stat_txt: str) -> Option<i64> {
     }
 }
 
-priv fn read_text_opt_clean(path: str) -> Option<str> needs { std.sys.Fs } {
-    try { .Some(std.sys.Fs.read_text(path)?) } catch {
-        std.sys.IoError { .. } => .None,
-        std.Malformed { .. } => .None,
-    }
-}
-
 priv fn find_ghostty_ptys() -> Vec<str> needs { std.sys.Fs, sys.Host } {
     let gpids = Set.new<i64>()
     let procs: Vec<std.sys.DirEntry> = std.sys.Fs.list("/proc") catch { std.sys.IoError { .. } => return [] }
     for i in 0u64..procs.len() {
         let nm = procs[i].name
         if nm.len() == 0u64 || nm.byte(0u64) < 48u8 || nm.byte(0u64) > 57u8 { continue }
-        let .Some(comm) = read_text_opt_clean("/proc/${nm}/comm") else { continue }
+        let .Some(comm) = config.read_text_opt("/proc/${nm}/comm") else { continue }
         if comm.trim_view() == "ghostty" {
             let pid_opt: Option<i64> = try { .Some(std.num.parse_i64(nm)?) } catch {
                 std.Malformed { .. } => .None,
@@ -260,7 +253,7 @@ priv fn find_ghostty_ptys() -> Vec<str> needs { std.sys.Fs, sys.Host } {
     for i in 0u64..procs.len() {
         let nm = procs[i].name
         if nm.len() == 0u64 || nm.byte(0u64) < 48u8 || nm.byte(0u64) > 57u8 { continue }
-        let .Some(stat_txt) = read_text_opt_clean("/proc/${nm}/stat") else { continue }
+        let .Some(stat_txt) = config.read_text_opt("/proc/${nm}/stat") else { continue }
         let .Some(ppid) = parse_proc_stat_ppid(stat_txt) else { continue }
         if !gpids.contains(ppid) { continue }
         if sys.readlink("/proc/${nm}/fd/0") is .Some(dev) {
@@ -315,7 +308,7 @@ priv fn push_item(mut items: Vec<CleanItem>, label: str, kind: CleanKind, path: 
     items.push(CleanItem { label: label.clone(), kind, path: path.clone(), bytes })
 }
 
-pub fn run_evo_clean(args: Vec<str>, p: EvoPaths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, sys.Host } {
+pub fn run_evo_clean(args: Vec<str>, p: config.Paths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, sys.Host } {
     let force = false
     if args.len() > 1u64 {
         write_err("usage: clean [-f]")
@@ -339,8 +332,8 @@ pub fn run_evo_clean(args: Vec<str>, p: EvoPaths) -> u8 needs { std.sys.Env, std
     }
 
     let home = p.home
-    let cache = non_empty_env("XDG_CACHE_HOME", "${home}/.cache")
-    let trash = "${non_empty_env("XDG_DATA_HOME", "${home}/.local/share")}/Trash"
+    let cache = config.env_nonempty("XDG_CACHE_HOME") ?? "${home}/.cache"
+    let trash = "${config.env_nonempty("XDG_DATA_HOME") ?? "${home}/.local/share"}/Trash"
     let my_uid = (std.os.current_euid() ?? 1000u32).to_u64()
     let items: Vec<CleanItem> = []
 
@@ -354,7 +347,7 @@ pub fn run_evo_clean(args: Vec<str>, p: EvoPaths) -> u8 needs { std.sys.Env, std
     push_item(mut items, "/tmp (your files)", .Tmp, "/tmp", tmp_user_bytes("/tmp", my_uid))
     push_item(mut items, "/var/tmp (your files)", .Tmp, "/var/tmp", tmp_user_bytes("/var/tmp", my_uid))
 
-    let clip_bytes = dir_size_bytes("${p.evoshell_state}/clipboard") + dir_size_bytes("${p.evoshell_state}/clipboard-previews")
+    let clip_bytes = dir_size_bytes("${p.state_dir}/clipboard") + dir_size_bytes("${p.state_dir}/clipboard-previews")
     push_item(mut items, "clipboard (pins kept)", .Clipboard, "clipboard", clip_bytes)
 
     let hist_file = bash_history_path(home)
@@ -427,7 +420,7 @@ pub fn run_evo_clean(args: Vec<str>, p: EvoPaths) -> u8 needs { std.sys.Env, std
     }
     write_out("  ${pad_left_8(format_iec_bytes(total))}  total\n")
 
-    let unix_raw = read_text_opt_clean("/proc/net/unix") ?? ""
+    let unix_raw = config.read_text_opt("/proc/net/unix") ?? ""
     let sockets = parse_proc_net_unix_paths(unix_raw)
     let cleaned_fonts = false
 

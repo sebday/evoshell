@@ -52,47 +52,8 @@ pub fn emoji_shape_glyph(font_path: str, utf8: [u8]) -> Option<u32> needs { Coll
 
 // ---- Process & Filesystem Helpers ----
 
-pub fn capture_cmd(exe: str, args: Vec<str>, max_bytes: u64, timeout_ms: u64) -> (bool, str) needs { std.sys.Process } {
-    try {
-        let (ok, out, _err) = proc.capture_output(exe, args, max_bytes, timeout_ms * 1_000_000u64)?
-        (ok, out)
-    } catch {
-        std.sys.IoError { .. } => (false, ""),
-    }
-}
-
-pub fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
-    try {
-        .Some(std.sys.Fs.read_text(path)?)
-    } catch {
-        std.sys.IoError { .. } => .None,
-        std.Malformed { .. } => .None,
-    }
-}
-
-pub fn read_bytes_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    try {
-        .Some(std.sys.Fs.read(path)?)
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-}
-
-pub fn parent_dir(path: str) -> str {
-    let i = path.len()
-    while i > 0u64 {
-        i -= 1u64
-        if path.byte(i) == 47u8 {
-            if i == 0u64 { return "/" }
-            let v: view str = path[0u64..i]
-            return v.to_owned()
-        }
-    }
-    "."
-}
-
 pub fn atomic_write_bytes(path: str, data: [u8], mode: u32) -> bool needs { std.sys.Fs, sys.Host } {
-    let dir = parent_dir(path)
+    let dir = config.parent_dir(path)
     let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
     if (mode & 0x3Fu32) == 0u32 {
         let _ = sys.chmod_file(dir, 448u32) // 0700
@@ -129,12 +90,6 @@ pub fn println_out(s: str) needs { std.sys.Stdio } {
 }
 
 // ---- JSON Helpers ----
-
-pub fn j_esc(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len() + 8u64)
-    std.json.push_str(mut b, s)
-    try { b.to_str()? } catch { std.Malformed { .. } => "\"\"" }
-}
 
 pub fn j_str(v: std.json.DocNode, key: str) -> str {
     match v.get(key) {
@@ -189,22 +144,6 @@ pub fn parse_f64_loose(s: view str) -> f64 {
 }
 
 // ---- Encoding / Crypto Helpers ----
-
-pub fn hex_lower(bytes: [u8]) -> str {
-    let hex_chars = "0123456789abcdef"
-    let b = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
-    for i in 0u64..bytes.len() {
-        let v = bytes[i].to_u64()
-        b.push_byte(hex_chars.byte((v >> 4u64) & 15u64))
-        b.push_byte(hex_chars.byte(v & 15u64))
-    }
-    std.bytes.Bytes.into_str_lossy(move b)
-}
-
-pub fn sha256_hex(data: [u8]) -> str {
-    let digest = std.crypto.sha256(data)
-    hex_lower(digest)
-}
 
 pub fn hex_decode(s: view str) -> Option<Vec<u8>> {
     if (s.len() % 2u64) != 0u64 { return .None }
@@ -276,15 +215,6 @@ pub fn b64_decode(s: view str) -> Option<Vec<u8>> {
 }
 
 // ---- String / Date / URI Helpers ----
-
-pub fn ascii_lower(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0u64..s.len() {
-        let c = s.byte(i)
-        if c >= 65u8 && c <= 90u8 { b.push_byte(c + 32u8) } else { b.push_byte(c) }
-    }
-    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
-}
 
 pub fn ascii_upper(s: str) -> str {
     let b = std.bytes.Bytes.with_capacity(s.len())
@@ -399,22 +329,6 @@ pub fn fmt_f64_fixed(v: f64, decimals: u8) -> str {
     }
 }
 
-pub fn fmt_commas_i64(n: i64) -> str {
-    let neg = n < 0
-    let s = "${if neg { -n } else { n }}"
-    let len = s.len()
-    if len <= 3u64 { return if neg { "-${s}" } else { s } }
-    let b = std.bytes.Bytes.with_capacity(len + len / 3u64 + 1u64)
-    if neg { b.push_byte(45u8) }
-    for i in 0u64..len {
-        if i > 0u64 && ((len - i) % 3u64) == 0u64 {
-            b.push_byte(44u8)
-        }
-        b.push_byte(s.byte(i))
-    }
-    try { b.to_str()? } catch { std.Malformed { .. } => s }
-}
-
 // ---- Secrets & Monitor Config (replaces evo-secrets-lib & evo-monitor-lib) ----
 
 pub fn pass_secret_path(key: str) -> str {
@@ -446,7 +360,7 @@ pub fn secret_get(key: str) -> str needs { std.sys.Env, std.sys.Process } {
     if ev.len() > 0u64 { return ev.trim_view().to_owned() }
     let p = pass_secret_path(key)
     if p.len() == 0u64 { return "" }
-    let (ok, out) = capture_cmd("pass", ["show", p], 4096u64, 5000u64)
+    let (ok, out) = proc.capture_cmd("pass", ["show", p], 4096u64, 5000u64)
     if !ok { return "" }
     for line in out.lines() {
         let t = line.trim_view()
@@ -463,7 +377,7 @@ pub fn env_file_lookup(key: str, paths: config.Paths) -> str needs { std.sys.Fs,
     ]
     let prefix = "${key}="
     for fi in 0u64..files.len() {
-        let txt = read_text_opt(files[fi]) ?? ""
+        let txt = config.read_text_opt(files[fi]) ?? ""
         if txt.len() == 0u64 { continue }
         for line in txt.lines() {
             let t = line.trim_view()

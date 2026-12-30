@@ -1,0 +1,329 @@
+namespace evoctl
+
+// Native session, lock, restart, power, and shutdown cleanup actions
+// (replaces evoshell/bin/_system and evoshell/bin/evo-system-cleanup).
+
+priv fn system_usage_text() -> str {
+    "usage: evo system <command>\n\ncommands:\n  start      start evobar and evodesk user services\n  lock       lock the session with native Blood evolock\n  unlock     recover from a dead locker (logind + shell restart)\n  restart    restart Blood evobar and evodesk\n  reboot     reboot the machine\n  shutdown   power off (runs system cleanup first)\n  cleanup    clear evoshell cache, clipboard history, and journals\n"
+}
+
+/// Parses `windowMode == true` from `hypr-looks.json`.
+pub fn parse_window_mode_json(raw: str) -> bool {
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return false }
+    let doc_opt: Option<std.json.Doc> = try {
+        .Some(std.json.Doc.parse(trimmed)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(doc) = doc_opt else { return false }
+    match doc.root().get("windowMode") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+/// Extracts session IDs belonging to `user` from `loginctl list-sessions --no-legend`.
+pub fn parse_user_session_ids(raw: str, user: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if user.len() == 0u64 { return out }
+    for line in raw.lines() {
+        let cols: Vec<str> = []
+        let i = 0u64
+        let n = line.len()
+        while i < n && cols.len() < 3u64 {
+            while i < n && (line.byte(i) == 32u8 || line.byte(i) == 9u8) { i += 1u64 }
+            if i >= n { break }
+            let start = i
+            while i < n && line.byte(i) != 32u8 && line.byte(i) != 9u8 { i += 1u64 }
+            let tok: view str = line[start..i]
+            cols.push(tok.to_owned())
+        }
+        if cols.len() >= 3u64 && cols[2u64] == user {
+            out.push(cols[0u64].clone())
+        }
+    }
+    out
+}
+
+/// Formats the cleanup summary sentence for the toast notification.
+pub fn join_cleanup_summary(items: Vec<str>) -> str {
+    if items.len() == 0u64 {
+        return "nothing to clear."
+    }
+    let b = std.bytes.Bytes.with_capacity(items.len() * 24u64)
+    for i in 0u64..items.len() {
+        if i > 0u64 { b.push_str(", ") }
+        b.push_str(items[i])
+    }
+    b.push_byte(46u8)
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn is_window_mode(p: config.Paths) -> bool needs { std.sys.Fs } {
+    if p.config_dir.len() == 0u64 { return false }
+    let raw = config.read_text_opt("${p.config_dir}/hypr-looks.json") ?? ""
+    parse_window_mode_json(raw)
+}
+
+priv fn run_tiling_panels(p: config.Paths, action: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let local_bin = "${p.home}/.local/bin"
+    let _ = run_cmd_ok("${local_bin}/evotop", ["--launch", action.clone()], 10000u64)
+    let _ = run_cmd_ok("${local_bin}/evodash", ["--home", "--launch", action.clone()], 10000u64)
+    let _ = run_cmd_ok("${local_bin}/evodash", ["--work", "--launch", action.clone()], 10000u64)
+    let player_helper = "${p.home}/.local/lib/evoshell/bin/evoplayer"
+    if std.sys.Fs.exists(player_helper) ?? false {
+        let _ = run_cmd_ok(player_helper, [action.clone()], 10000u64)
+    } else if resolve_lib(p, "evoplayer") is .Some(alt) {
+        let _ = run_cmd_ok(alt, [action.clone()], 10000u64)
+    }
+}
+
+priv fn open_tiling_panels(p: config.Paths) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    run_tiling_panels(p, "open")
+}
+
+priv fn close_tiling_panels(p: config.Paths) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    run_tiling_panels(p, "close")
+}
+
+priv fn run_inherit_status(program: str, args: Vec<str>) -> u8 needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child_opt: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(child) = move child_opt else { return 1u8 }
+    try {
+        match std.sys.IoChild.wait(move child)? {
+            .Code { code } => code,
+            _ => 1u8,
+        }
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+    }
+}
+
+priv fn brave_running() -> bool needs { std.sys.Process } {
+    run_cmd_ok("pgrep", ["-f", "^/opt/brave-bin/brave( |$)"], 2000u64)
+        || run_cmd_ok("pgrep", ["-f", "^/usr/bin/brave( |$)"], 2000u64)
+}
+
+priv fn close_brave() needs { std.sys.Process, std.sys.Clock } {
+    if !brave_running() { return }
+    let _ = run_cmd_ok("pkill", ["-TERM", "-f", "^/opt/brave-bin/brave( |$)"], 2000u64)
+    let _ = run_cmd_ok("pkill", ["-TERM", "-f", "^/usr/bin/brave( |$)"], 2000u64)
+    for _ in 0..50 {
+        if !brave_running() { return }
+        std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+    }
+    let _ = run_cmd_ok("pkill", ["-KILL", "-f", "^/opt/brave-bin/brave( |$)"], 2000u64)
+    let _ = run_cmd_ok("pkill", ["-KILL", "-f", "^/usr/bin/brave( |$)"], 2000u64)
+}
+
+priv fn find_wayland_session_id() -> str needs { std.sys.Env, std.sys.Process } {
+    let (id_ok, id_out) = proc.capture_cmd("id", ["-un"], 256u64, 2000u64)
+    let user = if id_ok { id_out.trim_view().to_owned() } else { config.env_nonempty("USER") ?? "" }
+    if user.len() == 0u64 { return "" }
+    let (ls_ok, ls_out) = proc.capture_cmd("loginctl", ["list-sessions", "--no-legend"], 16384u64, 3000u64)
+    if !ls_ok { return "" }
+    let sids = parse_user_session_ids(ls_out, user)
+    for i in 0u64..sids.len() {
+        let sid = sids[i]
+        let (ok, stype) = proc.capture_cmd("loginctl", ["show-session", sid.clone(), "-p", "Type", "--value"], 256u64, 2000u64)
+        if ok && stype.trim_view() == "wayland" {
+            return sid.clone()
+        }
+    }
+    ""
+}
+
+priv fn wait_for_shell_ipc() -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    for _ in 0..50 {
+        if ping_shell_quiet() {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+    }
+    false
+}
+
+priv fn empty_dir_rm_rf(dir: str) needs { std.sys.Fs, std.sys.Process } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    if entries.len() == 0u64 { return }
+    let args: Vec<str> = ["-rf", "--"]
+    for i in 0u64..entries.len() {
+        args.push("${dir}/${entries[i].name}")
+    }
+    let _ = run_cmd_ok("rm", args, 30000u64)
+}
+
+priv fn run_system_cleanup(p: config.Paths) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio,
+    sys.Host,
+} {
+    let cleared: Vec<str> = []
+
+    // Clipboard history — clear native evo-clip-bridge history
+    let _ = run_evo_clip(["clear"])
+    cleared.push("clipboard history")
+
+    // Evoshell cache (bar widget JSON, menu previews, chart history, etc.)
+    if p.cache_dir.len() > 0u64 && sys.is_dir(sys.stat_meta(p.cache_dir, true)) {
+        let _ = run_cmd_ok("rm", ["-rf", "--", p.cache_dir.clone()], 15000u64)
+        cleared.push("evoshell cache")
+    }
+
+    // Optional: wipe other ~/.cache entries
+    let clean_sys_cache = config.env_nonempty("EVO_CLEANUP_SYSTEM_CACHE") ?? "0"
+    let home_cache = "${p.home}/.cache"
+    if clean_sys_cache == "1" && sys.is_dir(sys.stat_meta(home_cache, true)) {
+        empty_dir_rm_rf(home_cache)
+        cleared.push("~/.cache")
+    }
+
+    // Optional: clear Trash
+    let clean_trash = config.env_nonempty("EVO_CLEANUP_TRASH") ?? "0"
+    let trash_dir = "${p.home}/.local/share/Trash"
+    if clean_trash == "1" && sys.is_dir(sys.stat_meta(trash_dir, true)) {
+        empty_dir_rm_rf(trash_dir)
+        cleared.push("trash")
+    }
+
+    // Optional: unmount a configured secure volume
+    if config.env_nonempty("EVO_CLEANUP_SECURE_MOUNT") is .Some(sec_mnt) {
+        if run_cmd_ok("mountpoint", ["-q", "--", sec_mnt.clone()], 3000u64) {
+            let _ = run_cmd_ok("fusermount3", ["-u", "--", sec_mnt.clone()], 10000u64)
+            cleared.push("${sec_mnt} unmounted")
+        }
+    }
+
+    // User & optional passwordless system journal vacuum
+    if which_in_path("journalctl") is .Some(jctl) {
+        let _ = run_cmd_ok(jctl, ["--user", "--vacuum-time=30d", "--quiet"], 15000u64)
+        let _ = run_cmd_ok(jctl, ["--user", "--vacuum-size=200M", "--quiet"], 15000u64)
+        cleared.push("user journal")
+        if run_cmd_ok("sudo", ["-n", jctl, "--vacuum-time=30d", "--vacuum-size=500M", "--quiet"], 15000u64) {
+            cleared.push("system journal")
+        }
+    }
+
+    let summary = join_cleanup_summary(cleared)
+    let _ = run_evo_notify(["send", "-g", "󰃢", "Cache Cleared", summary], p)
+    0u8
+}
+
+priv fn cmd_system_start(p: config.Paths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !run_inherit_ok("systemctl", ["--user", "start", "evobar.service", "evodesk.service"]) {
+        return 1u8
+    }
+    if !is_window_mode(p) {
+        open_tiling_panels(p)
+    }
+    0u8
+}
+
+priv fn cmd_system_lock(p: config.Paths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sys.Host } {
+    let lock_bin = "${p.home}/.local/bin/evolock"
+    let st = sys.stat_meta(lock_bin, true)
+    if !sys.is_regular_file(st) || (st.mode & 73u32) == 0u32 {
+        write_err("evo system lock: missing ${lock_bin}")
+        return 1u8
+    }
+    let lock_dir = "${runtime_dir()}/evoshell"
+    let _ = try { std.sys.Fs.make_dir_all(lock_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let lock_path = "${lock_dir}/lock.lock"
+    let .Some(lk) = sys.FileLock.acquire(lock_path, true) else {
+        return 0u8
+    }
+    let rc = run_inherit_status(lock_bin, [])
+    sys.FileLock.release(move lk)
+    rc
+}
+
+priv fn cmd_system_unlock() -> u8 needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let sid = find_wayland_session_id()
+    if sid.len() > 0u64 {
+        let _ = run_cmd_ok("loginctl", ["unlock-session", sid], 3000u64)
+    }
+    let _ = run_cmd_ok("pkill", ["-TERM", "-x", "evolock"], 2000u64)
+    if !run_inherit_ok("systemctl", ["--user", "restart", "evobar.service", "evodesk.service"]) {
+        return 1u8
+    }
+    if wait_for_shell_ipc() {
+        return 0u8
+    }
+    write_err("evo system: shell restarted but ipc did not respond")
+    1u8
+}
+
+priv fn cmd_system_restart(p: config.Paths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if !run_inherit_ok("systemctl", ["--user", "restart", "evobar.service", "evodesk.service"]) {
+        return 1u8
+    }
+    if wait_for_shell_ipc() {
+        close_tiling_panels(p)
+        if !is_window_mode(p) {
+            open_tiling_panels(p)
+        }
+        return 0u8
+    }
+    write_err("evo system: shell restarted but ipc did not respond")
+    1u8
+}
+
+pub fn run_evo_system(args: Vec<str>, p: config.Paths) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio,
+    sys.Host,
+} {
+    let action = if args.len() > 0u64 { args[0u64] } else { "" }
+    if action == "" || action == "-h" || action == "--help" || action == "help" {
+        write_out(system_usage_text())
+        return 0u8
+    }
+    if action == "start" { return cmd_system_start(p) }
+    if action == "lock" { return cmd_system_lock(p) }
+    if action == "unlock" { return cmd_system_unlock() }
+    if action == "restart" { return cmd_system_restart(p) }
+    if action == "cleanup" { return run_system_cleanup(p) }
+    if action == "reboot" {
+        close_brave()
+        return if run_inherit_ok("systemctl", ["reboot"]) { 0u8 } else { 1u8 }
+    }
+    if action == "shutdown" || action == "poweroff" {
+        close_brave()
+        let _ = run_system_cleanup(p)
+        return if run_inherit_ok("systemctl", ["poweroff"]) { 0u8 } else { 1u8 }
+    }
+    write_err("evo system: unknown command: ${action}")
+    let u = system_usage_text()
+    let b: [u8] = u
+    let _ = try { std.sys.Stdio.write_err_bytes(b)?; true } catch { std.sys.IoError { .. } => false }
+    1u8
+}

@@ -161,6 +161,7 @@ priv fn apply_notif_msg(mut s: OverlayUiState, msg: Msg) needs { std.sys.Process
 priv fn handle_ipc_clients(
     listen_fd: i32,
     mut s: OverlayUiState,
+    mut wipe: ThemeWipeCtrl,
     dirs: OverlayDirs,
     now_ns: u64,
     toast_win: ui.Window,
@@ -169,7 +170,7 @@ priv fn handle_ipc_clients(
     toast_h: f32,
     theme_w: f32,
     theme_h: f32,
-) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, ui.WindowHost } {
+) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, ui.WindowHost, WipeHost } {
     let home = dirs.home
     let state_dir = dirs.state_dir
     let handled: u64 = 0u64
@@ -293,9 +294,7 @@ priv fn handle_ipc_clients(
             IpcRequest.WallpaperSet { path } => {
                 let clean = path.trim()
                 if clean.len() > 0u64 && (std.sys.Fs.exists(clean) ?? false) {
-                    let _ = try { std.sys.Fs.make_dir_all(state_dir)?; true } catch { std.sys.IoError { .. } => false }
-                    let bs: [u8] = clean
-                    let _ = try { std.sys.Fs.write_atomic("${state_dir}/wallpaper", bs)?; true } catch { std.sys.IoError { .. } => false }
+                    persist_wallpaper_state(state_dir, clean)
                     if clean != s.wallpaper_path {
                         s.wallpaper_path = clean
                         s.wallpaper_rev = s.wallpaper_rev.wrapping_add(1u64)
@@ -303,6 +302,20 @@ priv fn handle_ipc_clients(
                     "{\"ok\":true,\"wallpaper\":\"set\"}\n"
                 } else {
                     "{\"ok\":false,\"error\":\"wallpaper_not_found\"}\n"
+                }
+            },
+            IpcRequest.ThemeStep { delta } => {
+                if step_theme_direct(mut wipe, mut s, delta, home, state_dir, now_ns) {
+                    "{\"ok\":true,\"theme\":\"stepped\"}\n"
+                } else {
+                    "{\"ok\":false,\"error\":\"theme_step_unavailable\"}\n"
+                }
+            },
+            IpcRequest.WallpaperStep { delta } => {
+                if step_wallpaper_direct(mut wipe, mut s, delta, home, state_dir, now_ns) {
+                    "{\"ok\":true,\"wallpaper\":\"stepped\"}\n"
+                } else {
+                    "{\"ok\":false,\"error\":\"wallpaper_step_unavailable\"}\n"
                 }
             },
             IpcRequest.PolkitPrompt { cookie, message, user, program, command_line, error } => {
@@ -359,6 +372,7 @@ priv fn handle_ipc_clients(
                 "{\"ok\":true}\n"
             },
             IpcRequest.LockEngage => {
+                abort_wipe_all(mut wipe)
                 remove_polkit_prompt_file()
                 cancel_polkit_if_active(mut s, home)
                 close_theme_picker_state(mut s)

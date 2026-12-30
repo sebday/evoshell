@@ -30,13 +30,6 @@ priv struct ThemeWipeCtrl {
     queued_args: Vec<str> = [],
 }
 
-priv fn read_opt_text(path: str) -> Option<str> needs { std.sys.Fs } {
-    try { .Some(std.sys.Fs.read_text(path)?) } catch {
-        std.sys.IoError { .. } => .None,
-        std.Malformed { .. } => .None,
-    }
-}
-
 priv fn list_theme_wallpapers(wdir: str) -> Vec<str> needs { std.sys.Fs } {
     let fnames: Vec<str> = []
     let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(wdir)? } catch { std.sys.IoError { .. } => return [] }
@@ -56,7 +49,7 @@ priv fn list_theme_wallpapers(wdir: str) -> Vec<str> needs { std.sys.Fs } {
 
 pub fn load_theme_picker_cards(home: str, state_dir: str) -> (Vec<ThemeCard>, u64, u64, str) needs { std.sys.Fs } {
     let themes_dir = "${home}/.themes"
-    let cur = (read_opt_text("${themes_dir}/current/.theme-name") ?? "").trim()
+    let cur = (config.read_text_opt("${themes_dir}/current/.theme-name") ?? "").trim()
     let active_wp = resolve_wallpaper_path(home, state_dir)
     let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(themes_dir)? } catch { std.sys.IoError { .. } => return ([], 0u64, 0u64, active_wp) }
     let names: Vec<str> = []
@@ -74,7 +67,7 @@ pub fn load_theme_picker_cards(home: str, state_dir: str) -> (Vec<ThemeCard>, u6
     let sel_wall_idx: u64 = 0u64
     for i in 0u64..names.len() {
         let nm = names[i]
-        let toml_txt = read_opt_text("${themes_dir}/${nm}/colors.toml") ?? ""
+        let toml_txt = config.read_text_opt("${themes_dir}/${nm}/colors.toml") ?? ""
         let cpal = theme.parse_colors_toml(toml_txt, theme.default_palette())
         let walls = list_theme_wallpapers("${themes_dir}/${nm}/wallpapers")
         let is_act = nm == cur
@@ -117,7 +110,7 @@ priv fn close_theme_picker_state(mut s: OverlayUiState) {
 
 priv fn sync_theme_picker_active(mut s: OverlayUiState, home: str, state_dir: str) needs { std.sys.Fs } {
     if !s.themes.open { return }
-    let cur = (read_opt_text("${home}/.themes/current/.theme-name") ?? "").trim()
+    let cur = (config.read_text_opt("${home}/.themes/current/.theme-name") ?? "").trim()
     let active_wp = resolve_wallpaper_path(home, state_dir)
     for i in 0u64..s.themes.cards.len() {
         s.themes.cards[i].active = s.themes.cards[i].name == cur
@@ -266,6 +259,13 @@ priv fn notify_wipe_theme_ready(mut wipe: ThemeWipeCtrl, now_ns: u64) {
     }
 }
 
+priv fn persist_wallpaper_state(state_dir: str, wp: str) needs { std.sys.Fs } {
+    if wp.len() == 0u64 || state_dir.len() == 0u64 { return }
+    let _ = try { std.sys.Fs.make_dir_all(state_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let bs: [u8] = wp
+    let _ = try { std.sys.Fs.write_atomic("${state_dir}/wallpaper", bs)?; true } catch { std.sys.IoError { .. } => false }
+}
+
 priv fn notify_wipe_wall_ready(mut wipe: ThemeWipeCtrl, now_ns: u64) {
     if wipe.phase == WIPE_WAITING && wipe.wall_only && !wipe.theme_ready {
         wipe.theme_ready = true
@@ -370,7 +370,7 @@ priv fn tick_theme_wipe(mut wipe: ThemeWipeCtrl, now_ns: u64) -> bool needs { Wi
             now_ns >= wipe.start_ns + WIPE_TIMEOUT_NS
         } else if wipe.theme_ready && wipe.ready_at_ns > 0u64 {
             now_ns >= wipe.ready_at_ns
-        } else if done {
+        } else if !wipe.wall_only && done {
             if wipe.ready_at_ns == 0u64 {
                 wipe.ready_at_ns = now_ns + WIPE_SETTLE_NS
             }
@@ -396,7 +396,7 @@ priv fn tick_theme_wipe(mut wipe: ThemeWipeCtrl, now_ns: u64) -> bool needs { Wi
     true
 }
 
-priv fn apply_theme_picker_msg(mut wipe: ThemeWipeCtrl, mut s: OverlayUiState, msg: Msg, home: str, now_ns: u64) needs { WipeHost, std.sys.Process } {
+priv fn apply_theme_picker_msg(mut wipe: ThemeWipeCtrl, mut s: OverlayUiState, msg: Msg, home: str, state_dir: str, now_ns: u64) needs { WipeHost, std.sys.Process, std.sys.Fs } {
     let n = s.themes.cards.len()
     let bin = "${home}/.local/bin/evotheme"
     match msg {
@@ -438,13 +438,43 @@ priv fn apply_theme_picker_msg(mut wipe: ThemeWipeCtrl, mut s: OverlayUiState, m
             let dir: i32 = if delta > 0 { 1 } else { -1 }
             let wp = theme_card_wallpaper(s.themes.cards[cur], wnext)
             if wp.len() == 0u64 { return }
-            trigger_live_theme_wipe(mut wipe, mut s, cur, wnext, dir, bin, ["wallpaper", "set", wp.clone()], wp, true, now_ns)
+            persist_wallpaper_state(state_dir, wp)
+            trigger_live_theme_wipe(mut wipe, mut s, cur, wnext, dir, "", [], wp, true, now_ns)
         },
         Msg.ThemeClose => {
             close_theme_picker_state(mut s)
         },
         _ => {},
     }
+}
+
+priv fn ensure_cards_for_direct_step(mut s: OverlayUiState, wipe: ThemeWipeCtrl, home: str, state_dir: str) needs { std.sys.Fs } {
+    if !s.themes.open && (wipe.phase == WIPE_IDLE || s.themes.cards.len() == 0u64) {
+        let (cards, sel, widx, active_wp) = load_theme_picker_cards(home, state_dir)
+        s.themes.cards = cards
+        s.themes.sel = sel
+        s.themes.wall_idx = widx
+        s.themes.active_wallpaper = active_wp
+    }
+}
+
+priv fn step_theme_direct(mut wipe: ThemeWipeCtrl, mut s: OverlayUiState, delta: i64, home: str, state_dir: str, now_ns: u64) -> bool needs { WipeHost, std.sys.Process, std.sys.Fs } {
+    if s.ctrl.locked { return false }
+    ensure_cards_for_direct_step(mut s, wipe, home, state_dir)
+    if s.themes.cards.len() <= 1u64 { return false }
+    apply_theme_picker_msg(mut wipe, mut s, Msg.ThemeStep { delta }, home, state_dir, now_ns)
+    true
+}
+
+priv fn step_wallpaper_direct(mut wipe: ThemeWipeCtrl, mut s: OverlayUiState, delta: i64, home: str, state_dir: str, now_ns: u64) -> bool needs { WipeHost, std.sys.Process, std.sys.Fs } {
+    if s.ctrl.locked { return false }
+    ensure_cards_for_direct_step(mut s, wipe, home, state_dir)
+    let n = s.themes.cards.len()
+    if n == 0u64 || s.themes.sel >= n || s.themes.cards[s.themes.sel].wallpapers.len() <= 1u64 {
+        return false
+    }
+    apply_theme_picker_msg(mut wipe, mut s, Msg.ThemeWallStep { delta }, home, state_dir, now_ns)
+    true
 }
 
 priv fn pump_theme_scrim(
@@ -470,8 +500,9 @@ priv fn pump_theme_picker(
     mut s: OverlayUiState,
     mut evs: Vec<ui.engine.HostEvent>,
     home: str,
+    state_dir: str,
     now_ns: u64,
-) needs { ui.WindowHost, WipeHost, std.sys.Process } {
+) needs { ui.WindowHost, WipeHost, std.sys.Process, std.sys.Fs } {
     if !win.is_open() { return }
     let n = win.poll(0u64, mut evs)
     for i in 0u64..n {
@@ -488,10 +519,10 @@ priv fn pump_theme_picker(
             match ev.input(0.0, 0.0) {
                 .Some(ui.Input.Wheel { dy, .. }) => {
                     if dy > 0.0 {
-                        apply_theme_picker_msg(mut wipe, mut s, Msg.ThemeStep { delta: 1 }, home, now_ns)
+                        apply_theme_picker_msg(mut wipe, mut s, Msg.ThemeStep { delta: 1 }, home, state_dir, now_ns)
                         continue
                     } else if dy < 0.0 {
-                        apply_theme_picker_msg(mut wipe, mut s, Msg.ThemeStep { delta: -1 }, home, now_ns)
+                        apply_theme_picker_msg(mut wipe, mut s, Msg.ThemeStep { delta: -1 }, home, state_dir, now_ns)
                         continue
                     }
                 },
@@ -505,15 +536,15 @@ priv fn pump_theme_picker(
                         close_theme_picker_state(mut s)
                         return
                     },
-                    ui.KeyIn.Left => { apply_theme_picker_msg(mut wipe, mut s, Msg.ThemeStep { delta: -1 }, home, now_ns); continue },
-                    ui.KeyIn.Right => { apply_theme_picker_msg(mut wipe, mut s, Msg.ThemeStep { delta: 1 }, home, now_ns); continue },
-                    ui.KeyIn.Up => { apply_theme_picker_msg(mut wipe, mut s, Msg.ThemeWallStep { delta: -1 }, home, now_ns); continue },
-                    ui.KeyIn.Down => { apply_theme_picker_msg(mut wipe, mut s, Msg.ThemeWallStep { delta: 1 }, home, now_ns); continue },
+                    ui.KeyIn.Left => { apply_theme_picker_msg(mut wipe, mut s, Msg.ThemeStep { delta: -1 }, home, state_dir, now_ns); continue },
+                    ui.KeyIn.Right => { apply_theme_picker_msg(mut wipe, mut s, Msg.ThemeStep { delta: 1 }, home, state_dir, now_ns); continue },
+                    ui.KeyIn.Up => { apply_theme_picker_msg(mut wipe, mut s, Msg.ThemeWallStep { delta: -1 }, home, state_dir, now_ns); continue },
+                    ui.KeyIn.Down => { apply_theme_picker_msg(mut wipe, mut s, Msg.ThemeWallStep { delta: 1 }, home, state_dir, now_ns); continue },
                     ui.KeyIn.Char { ch } => {
-                        if ch == 104u32 { apply_theme_picker_msg(mut wipe, mut s, Msg.ThemeStep { delta: -1 }, home, now_ns); continue }
-                        if ch == 108u32 { apply_theme_picker_msg(mut wipe, mut s, Msg.ThemeStep { delta: 1 }, home, now_ns); continue }
-                        if ch == 107u32 { apply_theme_picker_msg(mut wipe, mut s, Msg.ThemeWallStep { delta: -1 }, home, now_ns); continue }
-                        if ch == 106u32 { apply_theme_picker_msg(mut wipe, mut s, Msg.ThemeWallStep { delta: 1 }, home, now_ns); continue }
+                        if ch == 104u32 { apply_theme_picker_msg(mut wipe, mut s, Msg.ThemeStep { delta: -1 }, home, state_dir, now_ns); continue }
+                        if ch == 108u32 { apply_theme_picker_msg(mut wipe, mut s, Msg.ThemeStep { delta: 1 }, home, state_dir, now_ns); continue }
+                        if ch == 107u32 { apply_theme_picker_msg(mut wipe, mut s, Msg.ThemeWallStep { delta: -1 }, home, state_dir, now_ns); continue }
+                        if ch == 106u32 { apply_theme_picker_msg(mut wipe, mut s, Msg.ThemeWallStep { delta: 1 }, home, state_dir, now_ns); continue }
                         if ch == 113u32 { close_theme_picker_state(mut s); return }
                     },
                     _ => {},
@@ -532,7 +563,7 @@ priv fn pump_theme_picker(
         let qm = move s.pending_msgs
         s.pending_msgs = []
         for m in qm {
-            apply_theme_picker_msg(mut wipe, mut s, m, home, now_ns)
+            apply_theme_picker_msg(mut wipe, mut s, m, home, state_dir, now_ns)
         }
     }
 }

@@ -1,4 +1,5 @@
 local home = os.getenv("HOME") or ""
+local local_bin = home .. "/.local/bin"
 local evoshell_bin = os.getenv("EVOSHELL_BIN") or (home .. "/.local/lib/evoshell/bin")
 
 local function primary_output()
@@ -29,7 +30,7 @@ hl.on("hyprland.start", function()
 	-- The XF86PowerOff bind then opens the evoshell power menu instead.
 	hl.exec_cmd("systemd-inhibit --what=handle-power-key --who=hyprland --why=power-menu --mode=block sleep infinity")
 	if not window_mode then
-		hl.exec_cmd("bash -c 'sleep 3; " .. evoshell_bin .. "/evodash open; " .. evoshell_bin .. "/evodashw open; " .. evoshell_bin .. "/evoplayer open'")
+		hl.exec_cmd("bash -c 'sleep 3; " .. local_bin .. "/evodash --home --launch open; " .. local_bin .. "/evodash --work --launch open; " .. evoshell_bin .. "/evoplayer open'")
 	end
 	hl.exec_cmd("gnome-keyring-daemon --start --components=secrets")
 	hl.exec_cmd("gsettings set org.gnome.desktop.wm.keybindings switch-input-source \"['XF86Keyboard']\"")
@@ -39,7 +40,7 @@ hl.on("hyprland.start", function()
 	hl.exec_cmd("bash -c 'for i in $(seq 1 15); do xrandr --output " .. primary .. " --primary 2>/dev/null && xrandr --query | grep -q \"" .. primary .. " connected primary\" && exit 0; sleep 1; done'")
 	if not window_mode then
 		hl.dispatch(hl.dsp.exec_cmd(evoshell_bin .. "/evo-brave-launch", { workspace = "2" }))
-		hl.exec_cmd("bash -c 'sleep 3 && " .. evoshell_bin .. "/evotop open'")
+		hl.exec_cmd("bash -c 'sleep 3 && " .. local_bin .. "/evotop --launch open'")
 		hl.exec_cmd("bash -c 'sleep 20 && systemctl --user cat evosync.service >/dev/null 2>&1 && systemctl --user start evosync.service'")
 	end
 end)

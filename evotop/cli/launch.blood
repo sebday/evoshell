@@ -1,0 +1,134 @@
+namespace evotop
+
+// Native Ghostty window launcher (`evotop --launch [toggle|open|close]`).
+
+/// Parses the optional action after `--launch` (defaults to `"toggle"`).
+pub fn parse_evotop_launch_action(args: Vec<str>) -> Option<str> {
+    if args.len() <= 1u64 {
+        return .Some("toggle")
+    }
+    let act = args[1u64]
+    if act == "toggle" || act == "open" || act == "close" {
+        return .Some(act.clone())
+    }
+    .None
+}
+
+priv fn self_evotop_bin() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var("EVOTOP_DAEMON_BIN") is .Some(v) && v.len() > 0u64 {
+        if std.sys.Fs.exists(v) ?? false { return v }
+    }
+    if std.sys.Env.var("EVOTOP_BIN") is .Some(v) && v.len() > 0u64 {
+        if std.sys.Fs.exists(v) ?? false { return v }
+    }
+    let raw = try {
+        std.sys.Fs.read_link("/proc/self/exe")?
+    } catch {
+        std.sys.IoError { .. } => try {
+            std.sys.Process.self_path()?
+        } catch {
+            std.sys.IoError { .. } => "evotop",
+        },
+    }
+    let suf = " (deleted)"
+    if raw.ends_with(suf) {
+        let cut = raw.len() - suf.len()
+        let v: view str = raw[0u64..cut]
+        return v.to_owned()
+    }
+    raw
+}
+
+priv fn find_evotop_windows() -> Vec<str> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    sys.hypr_find_windows(["Evotop"], ["com.mitchellh.ghostty"], ["evo.top", "evotop"])
+}
+
+priv fn close_evotop_windows() -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let addrs = find_evotop_windows()
+    if addrs.len() == 0u64 {
+        return false
+    }
+    for i in 0u64..addrs.len() {
+        let _ = sys.hypr_close_window(addrs[i])
+    }
+    for _ in 0..40 {
+        if find_evotop_windows().len() == 0u64 {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+    }
+    true
+}
+
+priv fn open_evotop_window(p: evotop_paths.Paths) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    if find_evotop_windows().len() > 0u64 {
+        return 0u8
+    }
+    if !ensure_daemon(p) {
+        std.sys.Stdio.eprintln("evotop: daemon socket did not appear at ${p.socket_path}")
+        return 1u8
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let repo_env = std.sys.Env.var("EVOSHELL_REPO") ?? ""
+    let work_dir = if repo_env.len() > 0u64 {
+        repo_env
+    } else if home.len() > 0u64 {
+        "${home}/Projects/evoshell"
+    } else {
+        ""
+    }
+    let self_bin = self_evotop_bin()
+    proc.open_ghostty_window(work_dir, "Evotop", [
+        "/usr/bin/env",
+        "EVOTOP_SOCKET=${p.socket_path}",
+        self_bin,
+        "tui",
+    ])
+    0u8
+}
+
+pub fn run_evotop_launcher(args: Vec<str>, p: evotop_paths.Paths) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let .Some(act) = parse_evotop_launch_action(args) else {
+        std.sys.Stdio.eprintln("usage: evotop --launch [toggle|open|close]")
+        return 1u8
+    }
+    if act == "close" {
+        let _ = close_evotop_windows()
+        return 0u8
+    }
+    if act == "open" {
+        return open_evotop_window(p)
+    }
+    if close_evotop_windows() {
+        return 0u8
+    }
+    open_evotop_window(p)
+}
+
+test "parse_evotop_launch_action defaults to toggle and validates actions" {
+    assert parse_evotop_launch_action(["--launch"]) == .Some("toggle")
+    assert parse_evotop_launch_action(["--launch", "toggle"]) == .Some("toggle")
+    assert parse_evotop_launch_action(["--launch", "open"]) == .Some("open")
+    assert parse_evotop_launch_action(["--launch", "close"]) == .Some("close")
+    assert parse_evotop_launch_action(["--launch", "bogus"]) is .None
+}

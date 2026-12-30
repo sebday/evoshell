@@ -38,7 +38,7 @@ priv fn cursor_unwrap_token(raw: str) -> Option<str> needs { std.sys.Process, Co
     let b2 = blob[2u64]
     let password = ""
     if b0 == 118u8 && b1 == 49u8 && b2 == 49u8 { // "v11"
-        let (ok, out) = capture_cmd("secret-tool", ["lookup", "application", "cursor", "xdg:schema", "chrome_libsecret_os_crypt_password_v2"], 4096u64, 3000u64)
+        let (ok, out) = proc.capture_cmd("secret-tool", ["lookup", "application", "cursor", "xdg:schema", "chrome_libsecret_os_crypt_password_v2"], 4096u64, 3000u64)
         if !ok { return .None }
         for line in out.lines() { password = line.clone(); break }
     } else if b0 == 118u8 && b1 == 49u8 && b2 == 48u8 { // "v10"
@@ -92,14 +92,14 @@ priv fn cursor_accept_token(raw: str, now_s: i64) -> Option<(str, str)> needs { 
 
 priv fn cursor_resolve_cookie(home: str, now_s: i64) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, CollectHost } {
     let auth_path = std.sys.Env.var("CURSOR_AUTH_JSON") ?? "${home}/.config/cursor/auth.json"
-    if read_text_opt(auth_path) is .Some(txt) {
+    if config.read_text_opt(auth_path) is .Some(txt) {
         let d_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(txt)?) } catch { std.json.Bad { .. } => .None }
         if d_opt is .Some(doc) {
             let t = j_str(doc.root(), "accessToken")
             if cursor_accept_token(t, now_s) is .Some((_, cookie)) { return .Some(cookie) }
         }
     }
-    let (ok, sec_out) = capture_cmd("secret-tool", ["lookup", "service", "cursor-credentials", "account", "cursor-user"], 16384u64, 3000u64)
+    let (ok, sec_out) = proc.capture_cmd("secret-tool", ["lookup", "service", "cursor-credentials", "account", "cursor-user"], 16384u64, 3000u64)
     if ok {
         let d_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(sec_out)?) } catch { std.json.Bad { .. } => .None }
         if d_opt is .Some(doc) {
@@ -251,7 +251,7 @@ priv fn push_bucket_map_json(mut out: std.bytes.Bytes, m: Map<str, TokenBucket>)
         if i > 0u64 { out.push_byte(44u8) }
         let k = ks[i]
         let b = m.lookup(k) ?? TokenBucket { input: 0, output: 0, cache_read: 0, cache_write: 0 }
-        out.push_str(j_esc(k))
+        out.push_str(config.j_esc(k))
         out.push_str(":{\"inputTokens\":")
         out.push_i64(b.input)
         out.push_str(",\"outputTokens\":")
@@ -279,7 +279,7 @@ priv fn cursor_collect_record(force: bool) -> str needs { std.sys.Env, std.sys.F
     if !force {
         let st = sys.stat_meta(rec_path, false)
         if sys.is_regular_file(st) && st.size > 0u64 && st.size <= 1048576u64 && (now_s - st.mtime) < eff_ttl {
-            if read_text_opt(rec_path) is .Some(cached) {
+            if config.read_text_opt(rec_path) is .Some(cached) {
                 let cd: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(cached)?) } catch { std.json.Bad { .. } => .None }
                 if cd is .Some(doc) {
                     if j_str(doc.root(), "id") == "cursor" && j_bool(doc.root(), "ready") {
@@ -292,7 +292,7 @@ priv fn cursor_collect_record(force: bool) -> str needs { std.sys.Env, std.sys.F
 
     let cookie_opt = cursor_resolve_cookie(paths.home, now_s)
     let .Some(cookie) = cookie_opt else {
-        return "{\"schemaVersion\":1,\"id\":\"cursor\",\"name\":\"Grok\",\"updatedAt\":${j_esc(now_iso)},\"ready\":false,\"hasLocalStats\":false,\"hasPromptStats\":false,\"scope\":\"account\",\"tierLabel\":\"\",\"usageStatusText\":\"Not signed in\",\"authHelpText\":\"Sign in to Cursor IDE or the Cursor CLI\",\"retryAdvised\":false,\"limits\":[],\"limitsStale\":false,\"limitsFetchedAt\":0,\"todayPrompts\":0,\"todaySessions\":0,\"todayTotalTokens\":0,\"todayTokensByModel\":{},\"recentDays\":[],\"totalPrompts\":0,\"totalSessions\":0,\"activeDays\":0,\"activeDates\":[],\"modelUsage\":{}}"
+        return "{\"schemaVersion\":1,\"id\":\"cursor\",\"name\":\"Grok\",\"updatedAt\":${config.j_esc(now_iso)},\"ready\":false,\"hasLocalStats\":false,\"hasPromptStats\":false,\"scope\":\"account\",\"tierLabel\":\"\",\"usageStatusText\":\"Not signed in\",\"authHelpText\":\"Sign in to Cursor IDE or the Cursor CLI\",\"retryAdvised\":false,\"limits\":[],\"limitsStale\":false,\"limitsFetchedAt\":0,\"todayPrompts\":0,\"todaySessions\":0,\"todayTotalTokens\":0,\"todayTokensByModel\":{},\"recentDays\":[],\"totalPrompts\":0,\"totalSessions\":0,\"activeDays\":0,\"activeDates\":[],\"modelUsage\":{}}"
     }
 
     let sum_resp = cursor_http(false, "https://cursor.com/api/usage-summary", cookie, "")
@@ -300,10 +300,10 @@ priv fn cursor_collect_record(force: bool) -> str needs { std.sys.Env, std.sys.F
         try { Option.Some(std.json.Doc.parse(sum_resp.body)?) } catch { std.json.Bad { .. } => .None }
     } else { .None }
     let .Some(sum_doc) = sum_doc_opt else {
-        if read_text_opt(rec_path) is .Some(cached) {
+        if config.read_text_opt(rec_path) is .Some(cached) {
             return cached.trim_view().to_owned()
         }
-        return "{\"schemaVersion\":1,\"id\":\"cursor\",\"name\":\"Grok\",\"updatedAt\":${j_esc(now_iso)},\"ready\":false,\"hasLocalStats\":false,\"hasPromptStats\":false,\"scope\":\"account\",\"tierLabel\":\"\",\"usageStatusText\":\"Usage unavailable\",\"authHelpText\":\"Could not reach Grok\",\"retryAdvised\":true,\"limits\":[],\"limitsStale\":false,\"limitsFetchedAt\":0,\"todayPrompts\":0,\"todaySessions\":0,\"todayTotalTokens\":0,\"todayTokensByModel\":{},\"recentDays\":[],\"totalPrompts\":0,\"totalSessions\":0,\"activeDays\":0,\"activeDates\":[],\"modelUsage\":{}}"
+        return "{\"schemaVersion\":1,\"id\":\"cursor\",\"name\":\"Grok\",\"updatedAt\":${config.j_esc(now_iso)},\"ready\":false,\"hasLocalStats\":false,\"hasPromptStats\":false,\"scope\":\"account\",\"tierLabel\":\"\",\"usageStatusText\":\"Usage unavailable\",\"authHelpText\":\"Could not reach Grok\",\"retryAdvised\":true,\"limits\":[],\"limitsStale\":false,\"limitsFetchedAt\":0,\"todayPrompts\":0,\"todaySessions\":0,\"todayTotalTokens\":0,\"todayTokensByModel\":{},\"recentDays\":[],\"totalPrompts\":0,\"totalSessions\":0,\"activeDays\":0,\"activeDates\":[],\"modelUsage\":{}}"
     }
     let sroot = sum_doc.root()
     let plan_opt: Option<std.json.DocNode> = match sroot.get("individualUsage") {
@@ -311,7 +311,7 @@ priv fn cursor_collect_record(force: bool) -> str needs { std.sys.Env, std.sys.F
         .None => .None,
     }
     let .Some(plan) = plan_opt else {
-        return "{\"schemaVersion\":1,\"id\":\"cursor\",\"name\":\"Grok\",\"updatedAt\":${j_esc(now_iso)},\"ready\":false,\"hasLocalStats\":false,\"hasPromptStats\":false,\"scope\":\"account\",\"tierLabel\":\"\",\"usageStatusText\":\"No plan usage\",\"authHelpText\":\"Grok did not return plan usage\",\"retryAdvised\":false,\"limits\":[],\"limitsStale\":false,\"limitsFetchedAt\":0,\"todayPrompts\":0,\"todaySessions\":0,\"todayTotalTokens\":0,\"todayTokensByModel\":{},\"recentDays\":[],\"totalPrompts\":0,\"totalSessions\":0,\"activeDays\":0,\"activeDates\":[],\"modelUsage\":{}}"
+        return "{\"schemaVersion\":1,\"id\":\"cursor\",\"name\":\"Grok\",\"updatedAt\":${config.j_esc(now_iso)},\"ready\":false,\"hasLocalStats\":false,\"hasPromptStats\":false,\"scope\":\"account\",\"tierLabel\":\"\",\"usageStatusText\":\"No plan usage\",\"authHelpText\":\"Grok did not return plan usage\",\"retryAdvised\":false,\"limits\":[],\"limitsStale\":false,\"limitsFetchedAt\":0,\"todayPrompts\":0,\"todaySessions\":0,\"todayTotalTokens\":0,\"todayTokensByModel\":{},\"recentDays\":[],\"totalPrompts\":0,\"totalSessions\":0,\"activeDays\":0,\"activeDates\":[],\"modelUsage\":{}}"
     }
 
     // Current period usage
@@ -342,7 +342,7 @@ priv fn cursor_collect_record(force: bool) -> str needs { std.sys.Env, std.sys.F
     let tier = j_str(sroot, "membershipType")
     let auto_pct = j_f64(plan, "autoPercentUsed")
     let api_pct = j_f64(plan, "apiPercentUsed")
-    let inc_raw = if ascii_lower(tier).starts_with("unified") && has_weekly { weekly_pct } else { auto_pct }
+    let inc_raw = if config.ascii_lower(tier).starts_with("unified") && has_weekly { weekly_pct } else { auto_pct }
     let inc_frac = (if inc_raw < 0.0 { 0.0 } else if inc_raw > 100.0 { 100.0 } else { inc_raw }) / 100.0
     let api_frac = (if api_pct < 0.0 { 0.0 } else if api_pct > 100.0 { 100.0 } else { api_pct }) / 100.0
     let cycle_start = j_str(sroot, "billingCycleStart")
@@ -377,7 +377,7 @@ priv fn cursor_collect_record(force: bool) -> str needs { std.sys.Env, std.sys.F
     let days_tok = Map.new<str, i64>()
     let days_req = Map.new<str, i64>()
     let days_has_req = Set.new<str>()
-    if read_text_opt(days_path) is .Some(dtxt) {
+    if config.read_text_opt(days_path) is .Some(dtxt) {
         let dd: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(dtxt)?) } catch { std.json.Bad { .. } => .None }
         if dd is .Some(doc) {
             let dr = doc.root()
@@ -449,7 +449,7 @@ priv fn cursor_collect_record(force: bool) -> str needs { std.sys.Env, std.sys.F
             if i > 0u64 { db.push_byte(44u8) }
             let k = dks[i]
             let tv = days_tok.lookup(k) ?? 0
-            db.push_str(j_esc(k))
+            db.push_str(config.j_esc(k))
             if days_has_req.contains(k.clone()) {
                 let rv = days_req.lookup(k) ?? 0
                 db.push_str(":{\"tokens\":")
@@ -471,17 +471,17 @@ priv fn cursor_collect_record(force: bool) -> str needs { std.sys.Env, std.sys.F
 
     let out = std.bytes.Bytes.with_capacity(8192u64)
     out.push_str("{\"schemaVersion\":1,\"id\":\"cursor\",\"name\":\"Grok\",\"updatedAt\":")
-    out.push_str(j_esc(now_iso))
+    out.push_str(config.j_esc(now_iso))
     out.push_str(",\"ready\":true,\"hasLocalStats\":true,\"hasPromptStats\":false,\"scope\":\"account\",\"tierLabel\":")
-    out.push_str(j_esc(tier))
+    out.push_str(config.j_esc(tier))
     out.push_str(",\"usageStatusText\":\"\",\"authHelpText\":\"\",\"retryAdvised\":false,\"limits\":[{\"label\":\"Included\",\"title\":\"Included\",\"percent\":")
     out.push_str(fmt_f64_fixed(inc_frac, 4u8))
     out.push_str(",\"resetsAt\":")
-    out.push_str(j_esc(cycle_end))
+    out.push_str(config.j_esc(cycle_end))
     out.push_str("},{\"label\":\"API\",\"title\":\"API\",\"percent\":")
     out.push_str(fmt_f64_fixed(api_frac, 4u8))
     out.push_str(",\"resetsAt\":")
-    out.push_str(j_esc(cycle_end))
+    out.push_str(config.j_esc(cycle_end))
     out.push_str("}],\"limitsStale\":false,\"limitsFetchedAt\":")
     out.push_i64(now_ms)
     out.push_str(",\"todayPrompts\":0,\"todaySessions\":0,\"todayTotalTokens\":")
@@ -492,7 +492,7 @@ priv fn cursor_collect_record(force: bool) -> str needs { std.sys.Env, std.sys.F
     for i in 0u64..daily.len() {
         if i > 0u64 { out.push_byte(44u8) }
         out.push_str("{\"date\":")
-        out.push_str(j_esc(daily[i].date))
+        out.push_str(config.j_esc(daily[i].date))
         out.push_str(",\"tokens\":")
         out.push_i64(daily[i].tokens)
         out.push_str(",\"requests\":")
@@ -504,17 +504,17 @@ priv fn cursor_collect_record(force: bool) -> str needs { std.sys.Env, std.sys.F
     out.push_str("],\"totalPrompts\":0,\"totalSessions\":0,\"activeDays\":0,\"activeDates\":[],\"modelUsage\":")
     push_bucket_map_json(mut out, models)
     out.push_str(",\"usagePeriodStart\":")
-    out.push_str(j_esc(usage_p_start))
+    out.push_str(config.j_esc(usage_p_start))
     out.push_str(",\"usagePeriodEnd\":")
-    out.push_str(j_esc(usage_p_end))
+    out.push_str(config.j_esc(usage_p_end))
     out.push_str(",\"billingCycleStart\":")
-    out.push_str(j_esc(cycle_start))
+    out.push_str(config.j_esc(cycle_start))
     out.push_str(",\"billingCycleEnd\":")
-    out.push_str(j_esc(cycle_end))
+    out.push_str(config.j_esc(cycle_end))
     out.push_str(",\"autoMessage\":")
-    out.push_str(j_esc(auto_msg))
+    out.push_str(config.j_esc(auto_msg))
     out.push_str(",\"apiMessage\":")
-    out.push_str(j_esc(api_msg))
+    out.push_str(config.j_esc(api_msg))
     out.push_str(",\"onDemandEnabled\":")
     out.push_str(if on_dem_en { "true" } else { "false" })
     out.push_str(",\"onDemandUsed\":")
@@ -528,7 +528,7 @@ priv fn cursor_collect_record(force: bool) -> str needs { std.sys.Env, std.sys.F
 priv fn agy_gemini_quotas(home: str, panel_cache: str) -> str needs { std.sys.Fs, std.sys.Process, sys.Host } {
     let agy_bin = "${home}/.local/bin/agy"
     let exe = if sys.is_regular_file(sys.stat_meta(agy_bin, true)) { agy_bin } else { "agy" }
-    let (ok, raw) = capture_cmd(exe, ["usage", "--json"], 131072u64, 45000u64)
+    let (ok, raw) = proc.capture_cmd(exe, ["usage", "--json"], 131072u64, 45000u64)
     if ok {
         let d_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(raw)?) } catch { std.json.Bad { .. } => .None }
         if d_opt is .Some(doc) {
@@ -557,13 +557,13 @@ priv fn agy_gemini_quotas(home: str, panel_cache: str) -> str needs { std.sys.Fs
                                     let rst = j_str(b, "reset_time")
                                     if n > 0u64 { out.push_byte(44u8) }
                                     out.push_str("{\"group\":")
-                                    out.push_str(j_esc(grp))
+                                    out.push_str(config.j_esc(grp))
                                     out.push_str(",\"label\":")
-                                    out.push_str(j_esc(lbl))
+                                    out.push_str(config.j_esc(lbl))
                                     out.push_str(",\"remaining\":")
                                     out.push_i64(rem)
                                     out.push_str(",\"resetAt\":")
-                                    out.push_str(j_esc(rst))
+                                    out.push_str(config.j_esc(rst))
                                     out.push_byte(125u8)
                                     n += 1u64
                                 }
@@ -582,7 +582,7 @@ priv fn agy_gemini_quotas(home: str, panel_cache: str) -> str needs { std.sys.Fs
         }
     }
     // Preserve previous cached .detail.gemini array on failure
-    if read_text_opt(panel_cache) is .Some(prev) {
+    if config.read_text_opt(panel_cache) is .Some(prev) {
         let pd: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(prev)?) } catch { std.json.Bad { .. } => .None }
         if pd is .Some(doc) {
             if doc.root().get("detail") is .Some(det) {
@@ -595,13 +595,13 @@ priv fn agy_gemini_quotas(home: str, panel_cache: str) -> str needs { std.sys.Fs
                         while it.next(garr) is .Some(item) {
                             if n > 0u64 { out.push_byte(44u8) }
                             out.push_str("{\"group\":")
-                            out.push_str(j_esc(j_str(item, "group")))
+                            out.push_str(config.j_esc(j_str(item, "group")))
                             out.push_str(",\"label\":")
-                            out.push_str(j_esc(j_str(item, "label")))
+                            out.push_str(config.j_esc(j_str(item, "label")))
                             out.push_str(",\"remaining\":")
                             out.push_i64(j_i64(item, "remaining"))
                             out.push_str(",\"resetAt\":")
-                            out.push_str(j_esc(j_str(item, "resetAt")))
+                            out.push_str(config.j_esc(j_str(item, "resetAt")))
                             out.push_byte(125u8)
                             n += 1u64
                         }

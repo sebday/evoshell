@@ -374,21 +374,13 @@ local function pin_dashboard(win)
 	end
 end
 
-local evogit_popout_addr = nil
-local evogit_generation = 0
-local evogit_guard = false
-local evogit_drag_origin = nil
-local evogit_blur_seq = 0
-local evogit_blur_pending = false
+local popout_addr = nil
+local popout_generation = 0
+local popout_guard = false
+local popout_drag_origin = nil
+local popout_blur_seq = 0
+local popout_blur_pending = false
 local POPOUT_BLUR_DISMISS_MS = 1000
-
-local evogit_dismiss_path = (function()
-	local runtime = os.getenv("XDG_RUNTIME_DIR")
-	if runtime and runtime ~= "" then
-		return runtime .. "/evogit-dismissed"
-	end
-	return "/tmp/evogit-dismissed"
-end)()
 
 local function monotonic_ms()
 	local file = io.open("/proc/uptime", "r")
@@ -446,7 +438,7 @@ local function is_centered_tui_popout(win)
 	return false
 end
 
-local function is_evogit_window(win)
+local function is_popout_window(win)
 	if not win then
 		return false
 	end
@@ -490,19 +482,12 @@ local function is_evopanel_pinned(win)
 	return slug ~= nil and content == slug
 end
 
-local function record_evogit_dismiss(win)
+local function record_popout_dismiss(win)
 	local now_ms = monotonic_ms()
 	if not now_ms then
 		return
 	end
 	local slug = tui_popout_slug(win) or "github"
-	if slug == "github" then
-		local file = io.open(evogit_dismiss_path, "w")
-		if file then
-			file:write(tostring(now_ms), "\n")
-			file:close()
-		end
-	end
 	local panel = io.open(evopanel_dismiss_path, "w")
 	if not panel then
 		return
@@ -511,8 +496,7 @@ local function record_evogit_dismiss(win)
 	panel:close()
 end
 
-local function clear_evogit_dismiss()
-	os.remove(evogit_dismiss_path)
+local function clear_popout_dismiss()
 	os.remove(evopanel_dismiss_path)
 	os.remove(evopanel_pinned_path)
 end
@@ -532,11 +516,11 @@ local function window_pos(win)
 	return at.x or at[1], at.y or at[2]
 end
 
-local function is_evogit_drag_moved(win)
-	if not evogit_drag_origin or not win then
+local function is_popout_drag_moved(win)
+	if not popout_drag_origin or not win then
 		return false
 	end
-	if window_addr(win) ~= evogit_drag_origin.addr then
+	if window_addr(win) ~= popout_drag_origin.addr then
 		return false
 	end
 	local nx, ny = window_pos(win)
@@ -545,27 +529,27 @@ local function is_evogit_drag_moved(win)
 		return false
 	end
 	-- Ignore programmatic height auto-fit resizes (which change h while keeping bottom-anchor/width).
-	if evogit_drag_origin.w and evogit_drag_origin.h and (nw ~= evogit_drag_origin.w or nh ~= evogit_drag_origin.h) then
+	if popout_drag_origin.w and popout_drag_origin.h and (nw ~= popout_drag_origin.w or nh ~= popout_drag_origin.h) then
 		return false
 	end
-	return math.abs(nx - evogit_drag_origin.x) > 3
-		or math.abs(ny - evogit_drag_origin.y) > 3
+	return math.abs(nx - popout_drag_origin.x) > 3
+		or math.abs(ny - popout_drag_origin.y) > 3
 end
 
-local function cancel_evogit_blur_dismiss()
-	evogit_blur_pending = false
-	evogit_blur_seq = evogit_blur_seq + 1
+local function cancel_popout_blur_dismiss()
+	popout_blur_pending = false
+	popout_blur_seq = popout_blur_seq + 1
 end
 
-local function clear_evogit_popout()
-	evogit_popout_addr = nil
-	evogit_guard = false
-	evogit_drag_origin = nil
-	evogit_generation = evogit_generation + 1
-	cancel_evogit_blur_dismiss()
+local function clear_popout()
+	popout_addr = nil
+	popout_guard = false
+	popout_drag_origin = nil
+	popout_generation = popout_generation + 1
+	cancel_popout_blur_dismiss()
 end
 
-local function position_evogit_popout(win)
+local function position_popout(win)
 	if not win or not win.floating then
 		return
 	end
@@ -603,8 +587,8 @@ local function position_evogit_popout(win)
 	end
 end
 
-local function track_evogit_open(win)
-	if not is_evogit_window(win) then
+local function track_popout_open(win)
+	if not is_popout_window(win) then
 		return false
 	end
 	local addr = window_addr(win)
@@ -612,9 +596,9 @@ local function track_evogit_open(win)
 		return true
 	end
 	if not is_centered_tui_popout(win) then
-		position_evogit_popout(win)
+		position_popout(win)
 	end
-	local prev_addr = evogit_popout_addr
+	local prev_addr = popout_addr
 	if prev_addr and prev_addr ~= addr then
 		local prev_win = hl.get_window("address:" .. prev_addr)
 		if prev_win and prev_win.mapped and prev_win.floating then
@@ -624,61 +608,61 @@ local function track_evogit_open(win)
 	-- Close any other mapped floating popout so panel switches never stack or stick.
 	for _, other in ipairs(hl.get_windows() or {}) do
 		local oaddr = window_addr(other)
-		if other and other.mapped and other.floating and oaddr and oaddr ~= addr and oaddr ~= prev_addr and is_evogit_window(other) then
+		if other and other.mapped and other.floating and oaddr and oaddr ~= addr and oaddr ~= prev_addr and is_popout_window(other) then
 			hl.dispatch(hl.dsp.window.close({ window = other }))
 		end
 	end
-	clear_evogit_dismiss()
-	cancel_evogit_blur_dismiss()
-	evogit_popout_addr = addr
-	evogit_drag_origin = nil
-	evogit_generation = evogit_generation + 1
-	evogit_guard = true
-	local generation = evogit_generation
+	clear_popout_dismiss()
+	cancel_popout_blur_dismiss()
+	popout_addr = addr
+	popout_drag_origin = nil
+	popout_generation = popout_generation + 1
+	popout_guard = true
+	local generation = popout_generation
 	hl.timer(function()
-		if generation ~= evogit_generation then
+		if generation ~= popout_generation then
 			return
 		end
-		evogit_guard = false
+		popout_guard = false
 	end, { timeout = 250, type = "oneshot" })
 	return true
 end
 
-local function dismiss_evogit_if_blurred(active_win)
-	if not evogit_popout_addr then
+local function dismiss_popout_if_blurred(active_win)
+	if not popout_addr then
 		return
 	end
 	local active_addr = window_addr(active_win)
-	if active_addr == evogit_popout_addr then
-		cancel_evogit_blur_dismiss()
+	if active_addr == popout_addr then
+		cancel_popout_blur_dismiss()
 		return
 	end
-	if evogit_guard then
+	if popout_guard then
 		return
 	end
-	local addr = evogit_popout_addr
+	local addr = popout_addr
 	local win = hl.get_window("address:" .. addr)
 	if not win or not win.mapped or not win.floating then
-		clear_evogit_popout()
+		clear_popout()
 		return
 	end
-	if is_evopanel_pinned(win) or is_evogit_drag_moved(win) then
-		cancel_evogit_blur_dismiss()
+	if is_evopanel_pinned(win) or is_popout_drag_moved(win) then
+		cancel_popout_blur_dismiss()
 		return
 	end
-	if evogit_blur_pending then
+	if popout_blur_pending then
 		return
 	end
-	evogit_blur_pending = true
-	evogit_blur_seq = evogit_blur_seq + 1
-	local blur_seq = evogit_blur_seq
-	local generation = evogit_generation
+	popout_blur_pending = true
+	popout_blur_seq = popout_blur_seq + 1
+	local blur_seq = popout_blur_seq
+	local generation = popout_generation
 	hl.timer(function()
-		if blur_seq ~= evogit_blur_seq or generation ~= evogit_generation then
+		if blur_seq ~= popout_blur_seq or generation ~= popout_generation then
 			return
 		end
-		evogit_blur_pending = false
-		if evogit_popout_addr ~= addr or evogit_guard then
+		popout_blur_pending = false
+		if popout_addr ~= addr or popout_guard then
 			return
 		end
 		if window_addr(hl.get_active_window()) == addr then
@@ -686,37 +670,37 @@ local function dismiss_evogit_if_blurred(active_win)
 		end
 		local cur = hl.get_window("address:" .. addr)
 		if not cur or not cur.mapped or not cur.floating then
-			clear_evogit_popout()
+			clear_popout()
 			return
 		end
-		if is_evopanel_pinned(cur) or is_evogit_drag_moved(cur) then
+		if is_evopanel_pinned(cur) or is_popout_drag_moved(cur) then
 			return
 		end
-		clear_evogit_popout()
-		record_evogit_dismiss(cur)
+		clear_popout()
+		record_popout_dismiss(cur)
 		hl.dispatch(hl.dsp.window.close({ window = cur }))
 	end, { timeout = POPOUT_BLUR_DISMISS_MS, type = "oneshot" })
 end
 
-local function on_evogit_closed(win)
-	if not evogit_popout_addr or not win then
+local function on_popout_closed(win)
+	if not popout_addr or not win then
 		return
 	end
-	if window_addr(win) == evogit_popout_addr then
+	if window_addr(win) == popout_addr then
 		os.remove(evopanel_pinned_path)
-		clear_evogit_popout()
+		clear_popout()
 	end
 end
 
 for _, win in ipairs(hl.get_windows() or {}) do
-	if win and win.mapped and win.floating and is_evogit_window(win) then
-		evogit_popout_addr = window_addr(win)
+	if win and win.mapped and win.floating and is_popout_window(win) then
+		popout_addr = window_addr(win)
 		break
 	end
 end
 
 hl.on("window.open", function(win)
-	if track_evogit_open(win) then
+	if track_popout_open(win) then
 		return
 	end
 	if window_mode then
@@ -729,60 +713,60 @@ hl.on("window.open", function(win)
 	pin_dashboard(win)
 end)
 
-hl.on("window.active", dismiss_evogit_if_blurred)
+hl.on("window.active", dismiss_popout_if_blurred)
 
 hl.on("window.update_state", function(win, changes)
-	if not evogit_popout_addr or not win then
+	if not popout_addr or not win then
 		return
 	end
-	if window_addr(win) ~= evogit_popout_addr then
+	if window_addr(win) ~= popout_addr then
 		return
 	end
 	if (changes and changes.float == false) or not win.floating then
-		clear_evogit_popout()
+		clear_popout()
 	end
 end)
 
 hl.on("workspace.active", function(ws)
-	if not evogit_popout_addr or evogit_guard then
+	if not popout_addr or popout_guard then
 		return
 	end
-	local win = hl.get_window("address:" .. evogit_popout_addr)
+	local win = hl.get_window("address:" .. popout_addr)
 	if not win or not win.mapped or not win.floating then
-		clear_evogit_popout()
+		clear_popout()
 		return
 	end
-	if win.pinned or is_evopanel_pinned(win) or is_evogit_drag_moved(win) then
+	if win.pinned or is_evopanel_pinned(win) or is_popout_drag_moved(win) then
 		return
 	end
 	if ws and win.workspace and win.workspace.id ~= ws.id then
-		clear_evogit_popout()
-		record_evogit_dismiss(win)
+		clear_popout()
+		record_popout_dismiss(win)
 		hl.dispatch(hl.dsp.window.close({ window = win }))
 	end
 end)
 
-hl.on("window.close", on_evogit_closed)
-hl.on("window.destroy", on_evogit_closed)
+hl.on("window.close", on_popout_closed)
+hl.on("window.destroy", on_popout_closed)
 
 if not window_mode then
 	-- When a floating TUI bar popout is Super-dragged and released, detach it straight into tiling.
 	hl.bind("mouse:272", function()
-		if not evogit_popout_addr then
-			evogit_drag_origin = nil
+		if not popout_addr then
+			popout_drag_origin = nil
 			return
 		end
-		local win = hl.get_window("address:" .. evogit_popout_addr)
+		local win = hl.get_window("address:" .. popout_addr)
 		if not win or not win.mapped or not win.floating then
-			evogit_drag_origin = nil
+			popout_drag_origin = nil
 			return
 		end
 		local x, y = window_pos(win)
 		local w, h = window_size(win)
 		if x and y then
-			evogit_drag_origin = { addr = evogit_popout_addr, x = x, y = y, w = w, h = h }
+			popout_drag_origin = { addr = popout_addr, x = x, y = y, w = w, h = h }
 		else
-			evogit_drag_origin = nil
+			popout_drag_origin = nil
 		end
 	end, {
 		non_consuming = true,
@@ -791,13 +775,13 @@ if not window_mode then
 	})
 
 	hl.bind("mouse:272", function()
-		local origin = evogit_drag_origin
-		evogit_drag_origin = nil
+		local origin = popout_drag_origin
+		popout_drag_origin = nil
 		if not origin then
 			return
 		end
 		hl.timer(function()
-			if evogit_popout_addr ~= origin.addr then
+			if popout_addr ~= origin.addr then
 				return
 			end
 			local win = hl.get_window("address:" .. origin.addr)
@@ -810,7 +794,7 @@ if not window_mode then
 				return
 			end
 			if nx and ny and (math.abs(nx - origin.x) > 3 or math.abs(ny - origin.y) > 3) then
-				clear_evogit_popout()
+				clear_popout()
 				hl.dispatch(hl.dsp.window.float({ action = "unset", window = win }))
 			end
 		end, { timeout = 20, type = "oneshot" })

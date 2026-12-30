@@ -118,10 +118,13 @@ test "Notification queue bounds, dedup, expiry, and parser" {
     if rc is .Some(rt) {
         assert rt.image == "/tmp/s.png" && rt.right_exec_argv.len() == 2u64 && rt.right_exec_argv[0u64] == "photocraft"
     }
-    let (_, qh) = notif_window_size(q)
-    assert hit_test_notif_y(q, qh, 0.0) == .Some(3)
-    assert hit_test_notif_y(q, qh, 20.0) == .Some(3)
-    assert hit_test_notif_y(q, qh, qh - 20.0) == .Some(6)
+    let qs = sample_overlay_state()
+    qs.notifs = q
+    let (_, qh) = unified_toast_window_size(qs)
+    assert hit_test_notif_y_with_osd(qs.notifs, false, qh, 0.0) == .Some(3)
+    assert hit_test_notif_y_with_osd(qs.notifs, false, qh, 20.0) == .Some(3)
+    assert hit_test_notif_y_with_osd(qs.notifs, false, qh, qh - 20.0) == .Some(6)
+    q = qs.notifs
 
     // Right-click detection matches Wayland EV_DOWN(Right) and EV_MENU, never Left
     let right_bits = 1u32 << ui.engine.BUTTON_SHIFT
@@ -149,6 +152,10 @@ test "IPC command parser and Polkit expectation matcher" {
     assert parse_ipc_cmd("{\"cmd\":\"audio\",\"action\":\"stepUp\"}") is IpcRequest.Audio { .. }
     assert parse_ipc_cmd("{\"cmd\":\"notify\",\"summary\":\"hi\"}") is IpcRequest.Notify { .. }
     assert parse_ipc_cmd("{\"cmd\":\"wallpaper\",\"path\":\"/tmp/w.png\"}") is IpcRequest.WallpaperSet { .. }
+    assert parse_ipc_cmd("{\"cmd\":\"theme_step\",\"action\":\"next\"}") is IpcRequest.ThemeStep { delta: 1 }
+    assert parse_ipc_cmd("{\"cmd\":\"theme_step\",\"action\":\"prev\"}") is IpcRequest.ThemeStep { delta: -1 }
+    assert parse_ipc_cmd("{\"cmd\":\"wallpaper_step\",\"action\":\"next\"}") is IpcRequest.WallpaperStep { delta: 1 }
+    assert parse_ipc_cmd("{\"cmd\":\"wallpaper_step\",\"action\":\"prev\"}") is IpcRequest.WallpaperStep { delta: -1 }
     assert parse_ipc_cmd("{\"cmd\":\"screenshot\",\"path\":\"/tmp/s.png\",\"target\":\"osd\"}") is IpcRequest.Screenshot { .. }
     assert parse_ipc_cmd("{\"cmd\":\"polkit_expect\",\"program\":\"pacman -Syu\",\"label\":\"Update\"}") is IpcRequest.PolkitExpect { .. }
     assert parse_ipc_cmd("{\"cmd\":\"lock\"}") is IpcRequest.LockEngage
@@ -224,15 +231,20 @@ priv fn audit_gpu_surface(s: OverlayUiState, w: f32, h: f32, is_osd: bool) {
 
 test "evodesk OSD and Notification GPU surfaces pass headless ui.lint_layout_frame" {
     let s = sample_overlay_state()
-    let (ow, oh) = osd_window_size(s)
-    audit_gpu_surface(s, ow, oh, true)
+    let s_osd_only = sample_overlay_state()
+    s_osd_only.notifs = NotifQueue.new()
+    let _ = s_osd_only.ctrl.show_osd()
+    let (ow, oh) = unified_toast_window_size(s_osd_only)
+    audit_gpu_surface(s_osd_only, ow, oh, true)
 
     let s_msg = sample_overlay_state()
+    s_msg.notifs = NotifQueue.new()
+    let _ = s_msg.ctrl.show_osd()
     s_msg.osd = parse_osd_payload("{\"icon\":\"copy\",\"message\":\"Copied to clipboard\"}", 1000u64)
-    let (mw, mh) = osd_window_size(s_msg)
+    let (mw, mh) = unified_toast_window_size(s_msg)
     audit_gpu_surface(s_msg, mw, mh, true)
 
-    let (nw, nh) = notif_window_size(s.notifs)
+    let (nw, nh) = unified_toast_window_size(s)
     audit_gpu_surface(s, nw, nh, false)
 
     // Unified stack with both notifications and OSD visible simultaneously

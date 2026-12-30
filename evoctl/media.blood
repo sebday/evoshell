@@ -28,8 +28,7 @@ priv fn is_socket_meta(m: sys.StatMeta) -> bool {
 }
 
 priv fn runtime_dir() -> str needs { std.sys.Env } {
-    let xdg = non_empty_env("XDG_RUNTIME_DIR", "")
-    if xdg.len() > 0u64 { return xdg }
+    if config.env_nonempty("XDG_RUNTIME_DIR") is .Some(xdg) { return xdg }
     let uid = std.os.current_euid() ?? 1000u32
     "/run/user/${uid}"
 }
@@ -47,7 +46,7 @@ priv fn media_usage_text() -> str {
     "usage: evo media play-pause|next|prev\n"
 }
 
-pub fn run_evo_media(args: Vec<str>, p: EvoPaths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sys.Host } {
+pub fn run_evo_media(args: Vec<str>, p: config.Paths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sys.Host } {
     let cmd = if args.len() > 0u64 { args[0u64] } else { "" }
     if cmd == "" || cmd == "-h" || cmd == "--help" || cmd == "help" {
         write_out(media_usage_text())
@@ -59,7 +58,7 @@ pub fn run_evo_media(args: Vec<str>, p: EvoPaths) -> u8 needs { std.sys.Env, std
         return 1u8
     }
 
-    let sock = non_empty_env("EVOPLAYER_SOCKET", "${runtime_dir()}/evoplayer.sock")
+    let sock = config.env_nonempty("EVOPLAYER_SOCKET") ?? "${runtime_dir()}/evoplayer.sock"
     if is_socket_meta(sys.stat_meta(sock, true)) {
         if resolve_player(p) is .Some(player_bin) {
             let sub = if cmd == "play-pause" { "toggle" } else { cmd.clone() }
@@ -102,7 +101,7 @@ priv fn find_recorder_pids() -> Vec<i32> needs { std.sys.Fs } {
         let end = 0u64
         while end < raw.len() && raw[end] != 0u8 { end += 1u64 }
         let argv0_opt: Option<str> = try { .Some(std.bytes.to_str(raw.view_of()[0u64..end])?) } catch { std.Malformed { .. } => .None }
-        if argv0_opt is .Some(argv0) && path_basename(argv0) == "gpu-screen-recorder" {
+        if argv0_opt is .Some(argv0) && config.basename(argv0) == "gpu-screen-recorder" {
             out.push(pid.to_i32())
         }
     }
@@ -157,7 +156,7 @@ pub fn parse_evosnap_pick(raw: str) -> Option<(str, str)> {
     .Some((target.clone(), label))
 }
 
-priv fn resolve_evosnap(p: EvoPaths) -> Option<str> needs { std.sys.Env, sys.Host } {
+priv fn resolve_evosnap(p: config.Paths) -> Option<str> needs { std.sys.Env, sys.Host } {
     if which_in_path("evosnap") is .Some(bin) {
         return .Some(bin)
     }
@@ -192,19 +191,15 @@ priv fn shell_single_quote(s: str) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
-priv fn send_record_toast(p: EvoPaths, args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+priv fn send_record_toast(p: config.Paths, args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let full: Vec<str> = ["send"]
     for i in 0u64..args.len() { full.push(args[i].clone()) }
     let _ = run_evo_notify(full, p)
 }
 
-priv fn stop_recording(p: EvoPaths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, sys.Host } {
+priv fn stop_recording(p: config.Paths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, sys.Host } {
     let state_p = record_state_path()
-    let file_opt: Option<str> = try { .Some(std.sys.Fs.read_text(state_p)?) } catch {
-        std.sys.IoError { .. } => .None,
-        std.Malformed { .. } => .None,
-    }
-    let file_clean = (file_opt ?? "").trim_view().to_owned()
+    let file_clean = (config.read_text_opt(state_p) ?? "").trim_view().to_owned()
 
     let pids = find_recorder_pids()
     for i in 0u64..pids.len() {
@@ -222,7 +217,7 @@ priv fn stop_recording(p: EvoPaths) -> u8 needs { std.sys.Env, std.sys.Fs, std.s
             send_record_toast(p, ["-g", "󰕧", "--exec", keep_cmd, "Recording saved", "Saved in /tmp · click to move to Screenshots"])
         } else {
             let open_cmd = "xdg-open ${shell_single_quote(file_clean)}"
-            send_record_toast(p, ["-g", "󰕧", "--exec", open_cmd, "Recording saved", path_basename(file_clean)])
+            send_record_toast(p, ["-g", "󰕧", "--exec", open_cmd, "Recording saved", config.basename(file_clean)])
         }
     } else {
         send_record_toast(p, ["-g", "󰕧", "Recording stopped"])
@@ -230,7 +225,7 @@ priv fn stop_recording(p: EvoPaths) -> u8 needs { std.sys.Env, std.sys.Fs, std.s
     0u8
 }
 
-priv fn start_recording(p: EvoPaths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, sys.Host } {
+priv fn start_recording(p: config.Paths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, sys.Host } {
     let .Some(gsr) = which_in_path("gpu-screen-recorder") else {
         send_record_toast(p, ["-u", "critical", "-g", "󰕧", "Screen recording", "gpu-screen-recorder is not installed"])
         return 1u8
@@ -266,7 +261,7 @@ priv fn start_recording(p: EvoPaths) -> u8 needs { std.sys.Env, std.sys.Fs, std.
         },
     }
 
-    let out_dir = non_empty_env("EVO_SCREENRECORD_DIR", TEMP_RECORD_DIR)
+    let out_dir = config.env_nonempty("EVO_SCREENRECORD_DIR") ?? TEMP_RECORD_DIR
     let _ = try { std.sys.Fs.make_dir_all(out_dir)?; true } catch { std.sys.IoError { .. } => false }
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     let dt = sys.localtime(now_s)
@@ -286,14 +281,14 @@ priv fn start_recording(p: EvoPaths) -> u8 needs { std.sys.Env, std.sys.Fs, std.
     0u8
 }
 
-priv fn keep_recording(src: str, p: EvoPaths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, sys.Host } {
+priv fn keep_recording(src: str, p: config.Paths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, sys.Host } {
     if !is_valid_temp_recording(src) || !sys.is_regular_file(sys.stat_meta(src, true)) {
         write_err("evo record keep: missing or invalid temp recording: ${src}")
         return 1u8
     }
     let dst_dir = "${p.home}/Pictures/Screenshots"
     let _ = try { std.sys.Fs.make_dir_all(dst_dir)?; true } catch { std.sys.IoError { .. } => false }
-    let leaf = path_basename(src)
+    let leaf = config.basename(src)
     let dst = "${dst_dir}/${leaf}"
     if sys.stat_meta(dst, false).ok {
         let stem: view str = leaf[0u64..(leaf.len() - 4u64)]
@@ -315,7 +310,7 @@ priv fn keep_recording(src: str, p: EvoPaths) -> u8 needs { std.sys.Env, std.sys
         }
     }
     let open_cmd = "xdg-open ${shell_single_quote(dst)}"
-    send_record_toast(p, ["-g", "󰕧", "--exec", open_cmd, "Recording saved to Screenshots", path_basename(dst)])
+    send_record_toast(p, ["-g", "󰕧", "--exec", open_cmd, "Recording saved to Screenshots", config.basename(dst)])
     0u8
 }
 
@@ -323,7 +318,7 @@ priv fn record_usage_text() -> str {
     "usage: evo record [toggle|stop|keep <path>]\n"
 }
 
-pub fn run_evo_record(args: Vec<str>, p: EvoPaths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, sys.Host } {
+pub fn run_evo_record(args: Vec<str>, p: config.Paths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, sys.Host } {
     let sub = if args.len() > 0u64 { args[0u64] } else { "toggle" }
     if sub == "-h" || sub == "--help" || sub == "help" {
         write_out(record_usage_text())

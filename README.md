@@ -70,7 +70,7 @@ bash scripts/link-dotfiles
 bash scripts/install
 ```
 
-`scripts/link-dotfiles` atomically symlinks `.bashrc` and shared `.config/` directories (`hypr`, `bash`, `ghostty`, `fastfetch`, `imv`, `lazygit`, `mise`, `nano`, `yazi`, `mimeapps.list`, browser/Electron flags) into `$HOME`, plus the Sparrow launcher and desktop entry. `scripts/install` links `evoshell/` runtime helpers, built `.build/*` binaries (`evobar`, `evodesk`, `evolock`, `evodash`, `evopanel`, `evorun`, `evoplayer`, `evotop`, `evoctl`, `evocollect`, `evotheme`, and C desktop bridges `evo-clip-bridge`, `evo-idle-bridge`, `evo-notify-bridge`, `evo-polkit-bridge`, `evo-tray-bridge`), `~/.themes`, systemd units (`evoshell`, `evobar`, `evodesk`, `evotheme`, `evosync`), companion repos (`evoplayer`, `evosync`, `evosnap`, `evotorrent`, `evosec`), and seeds missing private machine configs from `pass` when unlocked (`scripts/restore-private-config`). Machine-specific overrides live in gitignored `hosts/<host>/` (applied via `bash scripts/apply-host <host>`) and untracked `~/.config/bash/local`.
+`scripts/link-dotfiles` atomically symlinks `.bashrc` and shared `.config/` directories (`hypr`, `bash`, `ghostty`, `fastfetch`, `imv`, `lazygit`, `mise`, `nano`, `yazi`, `mimeapps.list`, browser/Electron flags) into `$HOME`, plus the Sparrow launcher and desktop entry. `scripts/install` links `evoshell/` runtime helpers, built `.build/*` binaries (`evobar`, `evodesk`, `evolock`, `evodash`, `evopanel`, `evorun`, `evoplayer`, `evotop`, `evoctl`, `evocollect`, `evotheme`, and C desktop bridges `evo-clip-bridge`, `evo-idle-bridge`, `evo-notify-bridge`, `evo-polkit-bridge`, `evo-tray-bridge`), `~/.themes`, systemd units (`evoshell`, `evobar`, `evodesk`, `evotheme`, `evosync`), companion repos (`evoplayer`, `evosync`, `evosnap`, `evotorrent`), and seeds missing private machine configs from `pass` when unlocked (`scripts/restore-private-config`). Machine-specific overrides live in gitignored `hosts/<host>/` (applied via `bash scripts/apply-host <host>`) and untracked `~/.config/bash/local`.
 
 All native Blood terminal UIs (`evodash`, `evopanel`, `evorun`, `evoplayer`, and `evotop` daemon/CLI/TUI) live directly in this workspace and share `evotui/`, `config/`, `ipc/`, `proc/`, and `sys/`. UI design tokens and verification gates are defined in [docs/HIG.md](docs/HIG.md).
 
@@ -116,15 +116,14 @@ blood build --release --lto thin evotheme.main -o .build/evotheme.tmp && mv -f .
 | Cache | `$EVOSHELL_CACHE/` (`~/.cache/evoshell`) | Dashboard data cache, theme/wallpaper thumbnails, chart history |
 | Secrets | `pass` | API tokens under `evoshell/` and `apps/` |
 
-Look settings in `evo.sys.menu` edit `hypr-looks.json`. Hyprland loads `~/.config/hypr-local/monitors.lua` when that file exists. Do not put tokens in JSON.
+`evo looks` edits `hypr-looks.json`. Hyprland loads `~/.config/hypr-local/monitors.lua` when that file exists. Do not put tokens in JSON.
 
 ## Dev
 
 ```bash
-bash -n scripts/* evoshell/bin/*
 scripts/verify-all
 evo system restart
-journalctl --user -t evoshell -f
+journalctl --user -u evobar.service -u evodesk.service -f
 ```
 
 Plugin ids, IPC, and reload rules are in [AGENTS.md](AGENTS.md); UI tokens and layout gates are in [docs/HIG.md](docs/HIG.md).

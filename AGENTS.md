@@ -8,10 +8,10 @@ Native Blood (`0.0.26`) Hyprland desktop shell, TUIs, C bridges, themes, and Arc
 
 - **Shared libs**: `theme/` (GPU tokens/primitives), `evotui/` (TUI palette/fieldset/widgets), `config/`, `ipc/`, `proc/`, `sys/`
 - **GPU daemons**: `bar/` (`evobar`), `overlays/` (`evodesk`), `lock/` (`evolock`), `bridges/` (C bridges spawned by `evodesk`: clip, idle, notify, polkit, tray)
-- **CLI & TUIs**: `evoctl/` (`evo`/`evoctl`), `evopanel/`, `evorun/`, `evodash/`, `evoplayer/` (TUI), `evotop/` (`evotop` daemon/CLI/TUI)
+- **CLI & TUIs**: `evoctl/` (`evo`/`evoctl`), `evocollect/` (dashboard & widget collectors), `evotheme/` (theme/font/wallpaper CLI & `evotheme.service`), `evopanel/`, `evorun/`, `evodash/`, `evoplayer/` (TUI), `evotop/` (`evotop` daemon/CLI/TUI)
 - **Assets & dotfiles**: `evoshell/` (themes, units, helper scripts), `.config/` (Hyprland, Ghostty, Yazi, mimeapps), `.install/`, `scripts/`
 
-Paths (`EVOSHELL_{ROOT,LIB,BIN,CONFIG,STATE,CACHE}`) resolve in [evoshell/bin/evo-paths-lib](evoshell/bin/evo-paths-lib) and [config/lib.blood](config/lib.blood). Secrets go through [evoshell/bin/evo-secrets-lib](evoshell/bin/evo-secrets-lib).
+Paths (`EVOSHELL_{ROOT,LIB,BIN,CONFIG,STATE,CACHE}`) resolve in [evoshell/bin/evo-paths-lib](evoshell/bin/evo-paths-lib) and [config/lib.blood](config/lib.blood). Secrets resolve natively via `pass` in `evocollect/util.blood` (and [evoshell/bin/evo-secrets-lib](evoshell/bin/evo-secrets-lib) for shell helpers).
 
 ## Build, Test, IPC & Reload
 
@@ -25,6 +25,7 @@ scripts/verify-all             # Run all four gates across all 6 Blood repos
 
 # Atomic release builds (never overwrite running binaries in place):
 # Targets: bar.main->evobar, overlays.main->evodesk, evoctl.main->evoctl,
+# evocollect.main->evocollect, evotheme.main->evotheme,
 # evodash.main->evodash, evopanel.main->evopanel, evorun.main->evorun,
 # evoplayer.main->evoplayer, evotop.main->evotop, lock.main->evolock
 blood build --release --lto thin <entry> -o .build/<bin>.tmp && mv -f .build/<bin>.tmp .build/<bin>
@@ -35,6 +36,8 @@ blood build --release --lto thin <entry> -o .build/<bin>.tmp && mv -f .build/<bi
 | `bar/`, `theme/` | Rebuild `bar.main`, `systemctl --user restart evobar.service` |
 | `overlays/`, `theme/`, `bridges/` | Rebuild `overlays.main` / bridge, `systemctl --user restart evodesk.service` |
 | `evoctl/` | Rebuild `evoctl.main` (`~/.local/bin/{evo,evoctl}` symlink here) |
+| `evocollect/` | Rebuild `evocollect.main` (`~/.local/bin/evocollect` symlinks here) |
+| `evotheme/` | Rebuild `evotheme.main`, `systemctl --user restart evotheme.service` |
 | `evotop/` | Rebuild `evotop.main`, `evotop restart` |
 | `evodash/`, `evopanel/`, `evorun/`, `evoplayer/`, `evotui/` | Rebuild affected binary and reopen window |
 | `shell.json`, `theme.json`, `hypr-looks.json` | Live (watched) |
@@ -42,7 +45,7 @@ blood build --release --lto thin <entry> -o .build/<bin>.tmp && mv -f .build/<bi
 
 Runtime CLI:
 ```bash
-evo ipc shell ping|status|reloadConfig|screenshot <path.png> [bar|osd|notify]|summon|hide|toggle <panel> [json]
+evo ipc shell ping|status|reloadConfig|theme next|prev|wallpaper next|prev|screenshot <path.png> [bar|osd|notify]|summon|hide|toggle <panel> [json]
 evo notify send -a <app> [-u low|normal|critical] [-t ms] "Headline" "Body"
 evo clip ping|copy [-n] [-t MIME] [text]|paste|list [N]|select <id>|preview <id>|delete <id>|clear
 evo system restart

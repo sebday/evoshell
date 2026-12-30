@@ -1,0 +1,153 @@
+namespace evodash
+
+// Native Ghostty window launcher (`evodash [--home|--work] --launch [toggle|open|close]`).
+
+pub struct DashLaunchArgs {
+    pub is_launch: bool,
+    pub is_home: bool,
+    pub action: str,
+    pub error: str,
+}
+
+/// Parses CLI arguments for normal TUI startup or `--launch [toggle|open|close]`.
+pub fn parse_dash_launch_args(args: Vec<str>) -> DashLaunchArgs {
+    let is_launch = false
+    let is_home = false
+    let action = "toggle"
+    let saw_action = false
+    let err = ""
+    for i in 0u64..args.len() {
+        let a = args[i]
+        if a == "--launch" {
+            is_launch = true
+        } else if a == "--home" || a == "home" {
+            is_home = true
+        } else if a == "--work" || a == "work" {
+            is_home = false
+        } else if a == "toggle" || a == "open" || a == "close" {
+            action = a.clone()
+            saw_action = true
+        } else if is_launch {
+            err = "usage: evodash [--home|--work] --launch [toggle|open|close]"
+        }
+    }
+    if !is_launch && saw_action {
+        action = "toggle"
+    }
+    DashLaunchArgs {
+        is_launch,
+        is_home,
+        action,
+        error: err,
+    }
+}
+
+priv fn dash_window_spec(is_home: bool) -> (str, Vec<str>, str) {
+    if is_home {
+        ("Dashboard", ["evo.dash", "evodash"], "--home")
+    } else {
+        ("Work", ["evo.dashw", "evodashw"], "--work")
+    }
+}
+
+priv fn self_evodash_bin(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if config.env_nonempty("EVODASH_BIN") is .Some(env_bin) {
+        if std.sys.Fs.exists(env_bin) ?? false {
+            return env_bin
+        }
+    }
+    let fallback = if home.len() > 0u64 { "${home}/.local/bin/evodash" } else { "evodash" }
+    let raw = try {
+        std.sys.Fs.read_link("/proc/self/exe")?
+    } catch {
+        std.sys.IoError { .. } => return fallback,
+    }
+    let suf = " (deleted)"
+    if raw.ends_with(suf) {
+        let cut = raw.len() - suf.len()
+        let v: view str = raw[0u64..cut]
+        return v.to_owned()
+    }
+    raw
+}
+
+priv fn find_dash_windows(is_home: bool) -> Vec<str> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let (title, legacy, _) = dash_window_spec(is_home)
+    sys.hypr_find_windows([title], ["com.mitchellh.ghostty"], legacy)
+}
+
+priv fn close_dash_windows(is_home: bool) -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let addrs = find_dash_windows(is_home)
+    if addrs.len() == 0u64 {
+        return false
+    }
+    for i in 0u64..addrs.len() {
+        let _ = sys.hypr_close_window(addrs[i])
+    }
+    for _ in 0..40 {
+        if find_dash_windows(is_home).len() == 0u64 {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+    }
+    true
+}
+
+priv fn open_dash_window(is_home: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    if find_dash_windows(is_home).len() > 0u64 {
+        return 0u8
+    }
+    let home = config.env_nonempty("HOME") ?? ""
+    let work_dir = config.env_nonempty("EVOSHELL_REPO") ?? (if home.len() > 0u64 { "${home}/Projects/evoshell" } else { "" })
+    let bin = self_evodash_bin(home)
+    let (title, _, mode_flag) = dash_window_spec(is_home)
+    proc.open_ghostty_window(work_dir, title, [bin, mode_flag])
+    0u8
+}
+
+pub fn run_dash_launcher(parsed: DashLaunchArgs) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    if parsed.error.len() > 0u64 {
+        std.sys.Stdio.eprintln(parsed.error)
+        return 1u8
+    }
+    if parsed.action == "close" {
+        let _ = close_dash_windows(parsed.is_home)
+        return 0u8
+    }
+    if parsed.action == "open" {
+        return open_dash_window(parsed.is_home)
+    }
+    if close_dash_windows(parsed.is_home) {
+        return 0u8
+    }
+    open_dash_window(parsed.is_home)
+}
+
+test "parse_dash_launch_args handles home/work and action ordering" {
+    let a = parse_dash_launch_args(["--home", "--launch", "open"])
+    assert a.is_launch && a.is_home && a.action == "open" && a.error.len() == 0u64
+
+    let b = parse_dash_launch_args(["--launch", "close", "--home"])
+    assert b.is_launch && b.is_home && b.action == "close" && b.error.len() == 0u64
+
+    let c = parse_dash_launch_args(["--launch"])
+    assert c.is_launch && !c.is_home && c.action == "toggle" && c.error.len() == 0u64
+
+    let d = parse_dash_launch_args(["--work", "--launch", "toggle"])
+    assert d.is_launch && !d.is_home && d.action == "toggle" && d.error.len() == 0u64
+
+    let e = parse_dash_launch_args(["--home"])
+    assert !e.is_launch && e.is_home
+
+    let bad = parse_dash_launch_args(["--launch", "bogus"])
+    assert bad.is_launch && bad.error.len() > 0u64
+}

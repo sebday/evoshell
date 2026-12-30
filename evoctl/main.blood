@@ -34,9 +34,9 @@ priv fn build_request(cmd: str, arg1: str, arg2: str) -> str {
         w.newline()
         return w.finish()
     }
-    if cmd == "audio" {
+    if cmd == "audio" || cmd == "theme_step" || cmd == "wallpaper_step" {
         w.begin_object()
-        w.field_str("cmd", "audio")
+        w.field_str("cmd", cmd)
         w.field_str("action", arg1)
         w.end_object()
         w.newline()
@@ -81,13 +81,13 @@ priv fn write_out(msg: str) needs { std.sys.Stdio } {
     let _ = try { std.sys.Stdio.write_out(b)?; true } catch { std.sys.IoError { .. } => false }
 }
 
-priv fn send_ipc_request(req: str, err_prefix: str) -> (bool, str) needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+priv fn send_ipc_request_inner(req: str, err_prefix: str, quiet: bool) -> (bool, str) needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let sock_path = config.ipc_socket_path()
     let fd = try {
         std.sys.Unix.connect(sock_path)?
     } catch {
         std.sys.IoError { .. } => {
-            write_err("${err_prefix}: daemon not reachable at ${sock_path}")
+            if !quiet { write_err("${err_prefix}: daemon not reachable at ${sock_path}") }
             return (false, "")
         },
     }
@@ -100,7 +100,7 @@ priv fn send_ipc_request(req: str, err_prefix: str) -> (bool, str) needs { std.s
         std.sys.IoError { .. } => false,
     }
     if !nb_ok {
-        write_err("${err_prefix}: socket setup failed")
+        if !quiet { write_err("${err_prefix}: socket setup failed") }
         return (false, "")
     }
 
@@ -108,7 +108,7 @@ priv fn send_ipc_request(req: str, err_prefix: str) -> (bool, str) needs { std.s
         std.sys.Poll.open()?
     } catch {
         std.sys.IoError { .. } => {
-            write_err("${err_prefix}: poll open failed")
+            if !quiet { write_err("${err_prefix}: poll open failed") }
             return (false, "")
         },
     }
@@ -124,7 +124,7 @@ priv fn send_ipc_request(req: str, err_prefix: str) -> (bool, str) needs { std.s
         std.sys.IoError { .. } => false,
     }
     if !reg_w {
-        write_err("${err_prefix}: poll register failed")
+        if !quiet { write_err("${err_prefix}: poll register failed") }
         return (false, "")
     }
 
@@ -161,7 +161,7 @@ priv fn send_ipc_request(req: str, err_prefix: str) -> (bool, str) needs { std.s
         }
     }
     if sent < tx.len() {
-        write_err("${err_prefix}: write failed")
+        if !quiet { write_err("${err_prefix}: write failed") }
         return (false, "")
     }
 
@@ -172,7 +172,7 @@ priv fn send_ipc_request(req: str, err_prefix: str) -> (bool, str) needs { std.s
         std.sys.IoError { .. } => false,
     }
     if !reg_r {
-        write_err("${err_prefix}: poll modify failed")
+        if !quiet { write_err("${err_prefix}: poll modify failed") }
         return (false, "")
     }
 
@@ -219,7 +219,7 @@ priv fn send_ipc_request(req: str, err_prefix: str) -> (bool, str) needs { std.s
         if saw_nl || out.len() >= 16384u64 { break }
     }
     if timed_out && out.len() == 0u64 {
-        write_err("${err_prefix}: reply timed out")
+        if !quiet { write_err("${err_prefix}: reply timed out") }
         return (false, "")
     }
 
@@ -231,22 +231,18 @@ priv fn send_ipc_request(req: str, err_prefix: str) -> (bool, str) needs { std.s
     match reply {
         .Some(txt) => (txt.contains("\"ok\":true"), txt),
         .None => {
-            write_err("${err_prefix}: invalid utf8 reply")
+            if !quiet { write_err("${err_prefix}: invalid utf8 reply") }
             (false, "")
         },
     }
 }
 
-priv fn path_basename(p: str) -> str {
-    let last_slash: u64 = 0u64
-    let found = false
-    for i in 0u64..p.len() {
-        if p.byte(i) == 47u8 {
-            last_slash = i + 1u64
-            found = true
-        }
-    }
-    if found { p[last_slash..p.len()].clone() } else { p.clone() }
+priv fn send_ipc_request(req: str, err_prefix: str) -> (bool, str) needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    send_ipc_request_inner(req, err_prefix, false)
+}
+
+priv fn ping_shell_quiet() -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    send_ipc_request_inner(build_request("ping", "", ""), "evo system", true).0
 }
 
 priv fn trim_trailing_slash(p: str) -> str {
@@ -257,57 +253,30 @@ priv fn trim_trailing_slash(p: str) -> str {
     p[0u64..end].clone()
 }
 
-priv fn non_empty_env(name: str, fallback: str) -> str needs { std.sys.Env } {
-    match std.sys.Env.var(name) {
-        .Some(v) => if v.len() > 0u64 { v } else { fallback },
-        .None => fallback,
-    }
+priv fn evoshell_bin_dir(p: config.Paths) -> str needs { std.sys.Env } {
+    trim_trailing_slash(config.env_nonempty("EVOSHELL_BIN") ?? "${trim_trailing_slash(p.evoshell_root)}/bin")
 }
 
-priv struct EvoPaths {
-    home: str,
-    evoshell_root: str,
-    evoshell_bin: str,
-    evoshell_lib: str,
-    evoplayer_lib: str,
-    evoshell_config: str,
-    evoshell_state: str,
-    evoshell_cache: str,
+priv fn evoshell_lib_dir(p: config.Paths) -> str needs { std.sys.Env } {
+    trim_trailing_slash(config.env_nonempty("EVOSHELL_LIB") ?? "${p.home}/.local/lib/evoshell/bin")
 }
 
-priv fn resolve_evo_paths() -> EvoPaths needs { std.sys.Env } {
-    let home = non_empty_env("HOME", "")
-    let xdg_cfg = non_empty_env("XDG_CONFIG_HOME", "${home}/.config")
-    let xdg_state = non_empty_env("XDG_STATE_HOME", "${home}/.local/state")
-    let xdg_cache = non_empty_env("XDG_CACHE_HOME", "${home}/.cache")
-    let root = trim_trailing_slash(non_empty_env("EVOSHELL_ROOT", "${home}/Projects/evoshell/evoshell"))
-    let lib = trim_trailing_slash(non_empty_env("EVOSHELL_LIB", "${home}/.local/lib/evoshell/bin"))
-    let bin = trim_trailing_slash(non_empty_env("EVOSHELL_BIN", "${root}/bin"))
-    let player_lib = trim_trailing_slash(non_empty_env("EVOPLAYER_LIB", "${home}/.local/lib/evoplayer"))
-    EvoPaths {
-        home,
-        evoshell_root: root,
-        evoshell_bin: bin,
-        evoshell_lib: lib,
-        evoplayer_lib: player_lib,
-        evoshell_config: non_empty_env("EVOSHELL_CONFIG", "${xdg_cfg}/evoshell"),
-        evoshell_state: non_empty_env("EVOSHELL_STATE", "${xdg_state}/evoshell"),
-        evoshell_cache: non_empty_env("EVOSHELL_CACHE", "${xdg_cache}/evoshell"),
-    }
+priv fn evoplayer_lib_dir(p: config.Paths) -> str needs { std.sys.Env } {
+    trim_trailing_slash(config.env_nonempty("EVOPLAYER_LIB") ?? "${p.home}/.local/lib/evoplayer")
 }
 
-priv fn resolve_lib(p: EvoPaths, name: str) -> Option<str> needs { std.sys.Fs } {
-    let c1 = "${p.evoshell_bin}/${name}"
+priv fn resolve_lib(p: config.Paths, name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let c1 = "${evoshell_bin_dir(p)}/${name}"
     if std.sys.Fs.exists(c1) ?? false { return .Some(c1) }
-    let c2 = "${p.evoshell_lib}/${name}"
+    let c2 = "${evoshell_lib_dir(p)}/${name}"
     if std.sys.Fs.exists(c2) ?? false { return .Some(c2) }
     .None
 }
 
-priv fn resolve_player(p: EvoPaths) -> Option<str> needs { std.sys.Fs } {
-    let c1 = "${p.evoplayer_lib}/evoplayer"
+priv fn resolve_player(p: config.Paths) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let c1 = "${evoplayer_lib_dir(p)}/evoplayer"
     if std.sys.Fs.exists(c1) ?? false { return .Some(c1) }
-    let c2 = "${p.evoshell_root}/vendor/evoplayer/.build/evoplayer"
+    let c2 = "${trim_trailing_slash(p.evoshell_root)}/vendor/evoplayer/.build/evoplayer"
     if std.sys.Fs.exists(c2) ?? false { return .Some(c2) }
     let c3 = "${p.home}/.local/bin/evoplayer"
     if std.sys.Fs.exists(c3) ?? false { return .Some(c3) }
@@ -328,15 +297,15 @@ priv fn set_env_default(move env: std.sys.EnvMap, key: str, val: str) -> std.sys
     }
 }
 
-priv fn exec_prog(prog: str, tail_args: Vec<str>, p: EvoPaths) -> u8 needs { std.sys.Env, std.sys.ProcSys, std.sys.Stdio } {
+priv fn exec_prog(prog: str, tail_args: Vec<str>, p: config.Paths) -> u8 needs { std.sys.Env, std.sys.ProcSys, std.sys.Stdio } {
     let env = std.sys.Env.snapshot()
-    env = set_env_default(move env, "EVOSHELL_LIB", p.evoshell_lib)
-    env = set_env_default(move env, "EVOPLAYER_LIB", p.evoplayer_lib)
-    env = set_env_default(move env, "EVOSHELL_BIN", p.evoshell_bin)
-    env = set_env_default(move env, "EVOSHELL_ROOT", p.evoshell_root)
-    env = set_env_default(move env, "EVOSHELL_CONFIG", p.evoshell_config)
-    env = set_env_default(move env, "EVOSHELL_STATE", p.evoshell_state)
-    env = set_env_default(move env, "EVOSHELL_CACHE", p.evoshell_cache)
+    env = set_env_default(move env, "EVOSHELL_LIB", evoshell_lib_dir(p))
+    env = set_env_default(move env, "EVOPLAYER_LIB", evoplayer_lib_dir(p))
+    env = set_env_default(move env, "EVOSHELL_BIN", evoshell_bin_dir(p))
+    env = set_env_default(move env, "EVOSHELL_ROOT", trim_trailing_slash(p.evoshell_root))
+    env = set_env_default(move env, "EVOSHELL_CONFIG", p.config_dir)
+    env = set_env_default(move env, "EVOSHELL_STATE", p.state_dir)
+    env = set_env_default(move env, "EVOSHELL_CACHE", p.cache_dir)
 
     let argv: Vec<str> = [prog.clone()]
     for a in tail_args {
@@ -376,7 +345,7 @@ priv fn request_bar_screenshot_direct(path: str) -> (bool, str) needs { std.sys.
     }
     let deadline = std.sys.Clock.now() + 2_000_000_000u64
     while std.sys.Clock.now() < deadline {
-        let raw = (try { Option.Some(std.sys.Fs.read_text(res_path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? ""
+        let raw = config.read_text_opt(res_path) ?? ""
         let line = raw.trim()
         if line.len() > 0u64 {
             let _ = try { std.sys.Fs.remove(res_path)?; true } catch { std.sys.IoError { .. } => false }
@@ -392,7 +361,7 @@ priv fn request_bar_screenshot_direct(path: str) -> (bool, str) needs { std.sys.
     (false, "{\"ok\":false,\"error\":\"bar_shot_timeout\"}\n")
 }
 
-priv fn run_evo_ipc(args: Vec<str>, p: EvoPaths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio } {
+priv fn run_evo_ipc(args: Vec<str>, p: config.Paths) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, sys.Host } {
     let target = if args.len() > 1u64 { args[1].clone() } else { "shell" }
     let method = if args.len() > 2u64 { args[2].clone() } else { "ping" }
     let arg1 = if args.len() > 3u64 { args[3].clone() } else { "" }
@@ -444,13 +413,7 @@ priv fn run_evo_ipc(args: Vec<str>, p: EvoPaths) -> u8 needs { std.sys.Env, std.
         }
     } else if target == "evo.sys.lock-screen.lock" {
         if method == "lock" {
-            match resolve_lib(p, "_system") {
-                .Some(sys_bin) => return exec_prog(sys_bin, ["lock"], p),
-                .None => {
-                    write_err("evo ipc: system backend not found")
-                    return 1u8
-                },
-            }
+            return run_evo_system(["lock"], p)
         }
         if method == "status" {
             let (ok, txt) = send_ipc_request(build_request("status", "", ""), "evo ipc")
@@ -486,14 +449,18 @@ priv fn run_evo_ipc(args: Vec<str>, p: EvoPaths) -> u8 needs { std.sys.Env, std.
             if txt.len() > 0u64 { write_out(txt) }
             return if ok { 0u8 } else { 1u8 }
         }
+        if method == "theme" && (arg1 == "next" || arg1 == "prev") {
+            let (ok, txt) = send_ipc_request(build_request("theme_step", arg1, ""), "evo ipc")
+            if txt.len() > 0u64 { write_out(txt) }
+            return if ok { 0u8 } else { 1u8 }
+        }
+        if method == "wallpaper" && (arg1 == "next" || arg1 == "prev") {
+            let (ok, txt) = send_ipc_request(build_request("wallpaper_step", arg1, ""), "evo ipc")
+            if txt.len() > 0u64 { write_out(txt) }
+            return if ok { 0u8 } else { 1u8 }
+        }
         if method == "reloadConfig" {
-            match resolve_lib(p, "_system") {
-                .Some(sys_bin) => return exec_prog(sys_bin, ["restart"], p),
-                .None => {
-                    write_err("evo ipc: system backend not found")
-                    return 1u8
-                },
-            }
+            return run_evo_system(["restart"], p)
         }
         if method == "toggle" || method == "summon" || method == "hide" {
             let panel_action = if method == "summon" { "open" } else if method == "hide" { "close" } else { "toggle" }
@@ -520,45 +487,48 @@ priv fn run_evo_ipc(args: Vec<str>, p: EvoPaths) -> u8 needs { std.sys.Env, std.
                 }
             }
             if arg1 == "evo.power" || arg1 == "power" {
-                match resolve_lib(p, "evopanel") {
-                    .Some(h_bin) => return exec_prog(h_bin, [panel_action, "power"], p),
-                    .None => {
-                        write_err("evo ipc: panel helper not found: evopanel")
-                        return 1u8
-                    },
+                let panel_bin = "${p.home}/.local/bin/evopanel"
+                if std.sys.Fs.exists(panel_bin) ?? false {
+                    return exec_prog(panel_bin, [panel_action, "power"], p)
                 }
+                write_err("evo ipc: panel binary not found: ${panel_bin}")
+                return 1u8
             }
             if arg1 == "evo.git" || arg1 == "evo.github" || arg1 == "evo.panels.github" {
-                match resolve_lib(p, "evopanel") {
-                    .Some(h_bin) => return exec_prog(h_bin, [panel_action, "github"], p),
+                let panel_bin = "${p.home}/.local/bin/evopanel"
+                if std.sys.Fs.exists(panel_bin) ?? false {
+                    return exec_prog(panel_bin, [panel_action, "github"], p)
+                }
+                write_err("evo ipc: panel binary not found: ${panel_bin}")
+                return 1u8
+            }
+            if arg1 == "evo.panels.top" || arg1 == "evo.top" {
+                let top_bin = "${p.home}/.local/bin/evotop"
+                if std.sys.Fs.exists(top_bin) ?? false {
+                    return exec_prog(top_bin, ["--launch", panel_action], p)
+                }
+                write_err("evo ipc: panel binary not found: ${top_bin}")
+                return 1u8
+            }
+            if arg1 == "evo.shopify" || arg1 == "evo.dash" || arg1 == "evo.dashw" || arg1 == "evo.panels.dash" {
+                let dash_bin = "${p.home}/.local/bin/evodash"
+                if std.sys.Fs.exists(dash_bin) ?? false {
+                    return exec_prog(dash_bin, ["--work", "--launch", panel_action], p)
+                }
+                write_err("evo ipc: panel binary not found: ${dash_bin}")
+                return 1u8
+            }
+            if arg1 == "evo.panels.player" || arg1 == "evo.player" {
+                match resolve_lib(p, "evoplayer") {
+                    .Some(h_bin) => return exec_prog(h_bin, [panel_action], p),
                     .None => {
-                        write_err("evo ipc: panel helper not found: evopanel")
+                        write_err("evo ipc: panel helper not found: evoplayer")
                         return 1u8
                     },
                 }
             }
-            let helper: Option<str> = if arg1 == "evo.panels.player" || arg1 == "evo.player" {
-                .Some("evoplayer")
-            } else if arg1 == "evo.panels.top" || arg1 == "evo.top" {
-                .Some("evotop")
-            } else if arg1 == "evo.shopify" || arg1 == "evo.dash" || arg1 == "evo.dashw" || arg1 == "evo.panels.dash" {
-                .Some("evodashw")
-            } else {
-                .None
-            }
-            match helper {
-                .Some(h) => match resolve_lib(p, h) {
-                    .Some(h_bin) => return exec_prog(h_bin, [panel_action], p),
-                    .None => {
-                        write_err("evo ipc: panel helper not found: ${h}")
-                        return 1u8
-                    },
-                },
-                .None => {
-                    let (ok, _) = send_ipc_request(build_request(method, arg1, arg2), "evo ipc")
-                    return if ok { 0u8 } else { 1u8 }
-                },
-            }
+            let (ok, _) = send_ipc_request(build_request(method, arg1, arg2), "evo ipc")
+            return if ok { 0u8 } else { 1u8 }
         }
     }
 
@@ -580,7 +550,7 @@ priv fn run_evo_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.s
         return 0u8
     }
 
-    let p = resolve_evo_paths()
+    let p = config.load_paths()
     if group == "ipc" {
         return run_evo_ipc(args, p)
     }
@@ -600,13 +570,7 @@ priv fn run_evo_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.s
         }
     }
     if group == "system" {
-        match resolve_lib(p, "_system") {
-            .Some(bin) => return exec_prog(bin, tail, p),
-            .None => {
-                write_err("evo: system backend not found")
-                return 1u8
-            },
-        }
+        return run_evo_system(tail, p)
     }
     if group == "notify" {
         return run_evo_notify(tail, p)
@@ -654,13 +618,13 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.ProcSys, sys.Host } {
         std.sys.Process.ignore_sigpipe()
         let prog_name = match std.os.argv0_bytes() {
-            .Some(b) => path_basename(std.bytes.Bytes.into_str_lossy(move b)),
+            .Some(b) => config.basename(std.bytes.Bytes.into_str_lossy(move b)),
             .None => "evoctl",
         }
         if prog_name == "evo" {
             run_evo_cli()
         } else if prog_name == "clean" {
-            let p = resolve_evo_paths()
+            let p = config.load_paths()
             run_evo_clean(std.os.args(), p)
         } else {
             run_evoctl_cli()
@@ -668,12 +632,14 @@ pub fn main() -> u8 {
     }
 }
 
-test "path_basename and build_request" {
-    assert path_basename("/home/seb/.local/bin/evo") == "evo"
-    assert path_basename("evo") == "evo"
-    assert path_basename("/home/seb/.local/bin/evoctl") == "evoctl"
+test "basename and build_request" {
+    assert config.basename("/home/seb/.local/bin/evo") == "evo"
+    assert config.basename("evo") == "evo"
+    assert config.basename("/home/seb/.local/bin/evoctl") == "evoctl"
     assert build_request("ping", "", "") == "{\"cmd\":\"ping\"}\n"
     assert build_request("audio", "stepUp", "") == "{\"cmd\":\"audio\",\"action\":\"stepUp\"}\n"
+    assert build_request("theme_step", "next", "") == "{\"cmd\":\"theme_step\",\"action\":\"next\"}\n"
+    assert build_request("wallpaper_step", "prev", "") == "{\"cmd\":\"wallpaper_step\",\"action\":\"prev\"}\n"
     assert build_request("bogus", "", "") == ""
     assert build_request("screenshot", "/tmp/bar.png", "bar") == "{\"cmd\":\"screenshot\",\"path\":\"/tmp/bar.png\",\"target\":\"bar\"}\n"
 }

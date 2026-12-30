@@ -3,6 +3,8 @@
 local home = os.getenv("HOME") or ""
 local evo = home .. "/.local/bin/evo"
 local evorun = home .. "/.local/bin/evorun"
+local evodash = home .. "/.local/bin/evodash"
+local evotop = home .. "/.local/bin/evotop"
 local lib = os.getenv("EVOSHELL_BIN") or (home .. "/.local/lib/evoshell/bin")
 local shell_ipc = evo .. " ipc"
 
@@ -127,20 +129,20 @@ end
 
 -- Evoshell panels and system
 bindd("SUPER + Escape", "Power", hl.dsp.exec_cmd(lib .. "/evopanel toggle power"))
-bindd("SUPER + minus", "Previous wallpaper", hl.dsp.exec_cmd(lib .. "/evo-wallpaper prev"))
-bindd("SUPER + equal", "Next wallpaper", hl.dsp.exec_cmd(lib .. "/evo-wallpaper next"))
-bindd("SUPER + ALT + minus", "Previous theme", hl.dsp.exec_cmd(lib .. "/evo-theme prev"))
-bindd("SUPER + ALT + equal", "Next theme", hl.dsp.exec_cmd(lib .. "/evo-theme next"))
+bindd("SUPER + minus", "Previous wallpaper", hl.dsp.exec_cmd(shell_ipc .. " shell wallpaper prev"))
+bindd("SUPER + equal", "Next wallpaper", hl.dsp.exec_cmd(shell_ipc .. " shell wallpaper next"))
+bindd("SUPER + ALT + minus", "Previous theme", hl.dsp.exec_cmd(shell_ipc .. " shell theme prev"))
+bindd("SUPER + ALT + equal", "Next theme", hl.dsp.exec_cmd(shell_ipc .. " shell theme next"))
 bindd("SUPER + Home", "Theme picker", hl.dsp.exec_cmd(shell_ipc .. " shell toggle themes"))
 bindd("SUPER + L", "Lock Screen", hl.dsp.exec_cmd(evo .. " system lock"))
 bindd("SUPER + F5", "Restart evoshell", hl.dsp.exec_cmd(evo .. " system restart"))
 bindd("SUPER + I", "Colour Picker", hl.dsp.exec_cmd("hyprpicker -al"))
 bindd("SUPER + V", "Clipboard", hl.dsp.exec_cmd(evorun .. " --launch toggle --view clipboard"))
 bindd("SUPER + R", "Runner", hl.dsp.exec_cmd(evorun .. " --launch toggle"))
-bindd("SUPER + ALT + H", "Home Dashboard", hl.dsp.exec_cmd(lib .. "/evodash"))
-bindd("SUPER + ALT + D", "Work Dashboard", hl.dsp.exec_cmd(lib .. "/evodashw"))
+bindd("SUPER + ALT + H", "Home Dashboard", hl.dsp.exec_cmd(evodash .. " --home --launch toggle"))
+bindd("SUPER + ALT + D", "Work Dashboard", hl.dsp.exec_cmd(evodash .. " --work --launch toggle"))
 bindd("SUPER + ALT + P", "Evoplayer", hl.dsp.exec_cmd(lib .. "/evoplayer"))
-bindd("SUPER + ALT + T", "Evotop", hl.dsp.exec_cmd(lib .. "/evotop"))
+bindd("SUPER + ALT + T", "Evotop", hl.dsp.exec_cmd(evotop .. " --launch toggle"))
 
 bindd("SUPER + PRINT", "Record screen, window, or region", hl.dsp.exec_cmd(evo .. " record"))
 

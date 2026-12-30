@@ -18,23 +18,19 @@ priv struct DeskItem {
 }
 
 priv fn parse_hex_rgb(val: str) -> Option<Rgb> {
-    let t = val.trim_view().to_owned()
-    let s = if t.starts_with("#") {
-        let v: view str = t[1u64..t.len()]
-        v.to_owned()
-    } else {
-        t
+    match config.parse_hex_rgb_loose(val) {
+        .Some(rgb) => .Some(Rgb {
+            r: ((rgb >> 16u32) & 0xffu32).to_u8(),
+            g: ((rgb >> 8u32) & 0xffu32).to_u8(),
+            b: (rgb & 0xffu32).to_u8(),
+        }),
+        .None => .None,
     }
-    if s.len() < 6u64 { return .None }
-    let v6: view str = s[0u64..6u64]
-    let bytes = match hex_decode(v6) { .Some(b) => b, .None => return .None }
-    if bytes.len() < 3u64 { return .None }
-    .Some(Rgb { r: bytes[0u64], g: bytes[1u64], b: bytes[2u64] })
 }
 
 priv fn rgb_hex(c: Rgb) -> str {
     let arr: Vec<u8> = [c.r, c.g, c.b]
-    "#${hex_lower(arr.view_of())}"
+    "#${config.hex_lower(arr.view_of())}"
 }
 
 priv fn toml_str_field(text: str, key: str) -> str {
@@ -102,7 +98,7 @@ priv fn scan_desktop_entries(home: str) -> Vec<DeskItem> needs { std.sys.Fs } {
         for ei in 0u64..list.len() {
             let fn_name = list[ei].name
             if !fn_name.ends_with(".desktop") || fn_name.len() <= 8u64 { continue }
-            let txt = read_text_opt("${dir}/${fn_name}") ?? ""
+            let txt = config.read_text_opt("${dir}/${fn_name}") ?? ""
             if txt.len() == 0u64 { continue }
             let cut = txt.len()
             let found_sec: Option<u64> = try { Option.Some(txt.find("\n[")?) } catch { std.NotFound { .. } => .None }
@@ -128,7 +124,7 @@ priv fn scan_desktop_entries(home: str) -> Vec<DeskItem> needs { std.sys.Fs } {
 priv fn match_dock_pin(pin: str, entries: Vec<DeskItem>) -> Option<DeskItem> {
     let wanted = pin.trim_view().to_owned()
     if wanted.len() == 0u64 { return .None }
-    let lowered = ascii_lower(wanted)
+    let lowered = config.ascii_lower(wanted)
     if lowered.ends_with(".desktop") && wanted.len() > 8u64 {
         let lv: view str = lowered[0u64..(lowered.len() - 8u64)]
         let wv: view str = wanted[0u64..(wanted.len() - 8u64)]
@@ -137,12 +133,12 @@ priv fn match_dock_pin(pin: str, entries: Vec<DeskItem>) -> Option<DeskItem> {
     }
     let folded = dock_norm(wanted)
     for i in 0u64..entries.len() {
-        if entries[i].id == wanted || ascii_lower(entries[i].id.clone()) == lowered {
+        if entries[i].id == wanted || config.ascii_lower(entries[i].id.clone()) == lowered {
             return .Some(entries[i].clone())
         }
     }
     for i in 0u64..entries.len() {
-        if ascii_lower(entries[i].name.clone()) == lowered || entries[i].norm_name == folded || entries[i].norm_id == folded {
+        if config.ascii_lower(entries[i].name.clone()) == lowered || entries[i].norm_name == folded || entries[i].norm_id == folded {
             return .Some(entries[i].clone())
         }
     }
@@ -271,14 +267,14 @@ priv fn lerp_u8(a: u8, b: u8, t: f64) -> u8 {
 }
 
 priv fn render_duotone_png(source: str, dest: str, shadow: Rgb, mid: Rgb, highlight: Rgb) -> bool needs { std.sys.Fs, std.sys.Process, sys.Host } {
-    let src_bytes: Option<Vec<u8>> = if ascii_lower(source).ends_with(".svg") {
+    let src_bytes: Option<Vec<u8>> = if config.ascii_lower(source).ends_with(".svg") {
         let tmp_svg = "/tmp/evo-dock-rsvg-${sys.getpid()}.png"
-        let (ok, _) = capture_cmd("rsvg-convert", ["-w", "256", "-h", "256", "-o", tmp_svg.clone(), source.clone()], 4096u64, 5000u64)
-        let bytes: Option<Vec<u8>> = if ok { read_bytes_opt(tmp_svg) } else { .None }
+        let (ok, _) = proc.capture_cmd("rsvg-convert", ["-w", "256", "-h", "256", "-o", tmp_svg.clone(), source.clone()], 4096u64, 5000u64)
+        let bytes: Option<Vec<u8>> = if ok { config.read_bytes_opt(tmp_svg) } else { .None }
         let _ = try { std.sys.Fs.remove(tmp_svg)?; true } catch { std.sys.IoError { .. } => false }
         bytes
     } else {
-        read_bytes_opt(source)
+        config.read_bytes_opt(source)
     }
     let .Some(raw) = src_bytes else { return false }
     let img_opt: Option<image.Image> = try {
@@ -349,7 +345,7 @@ pub fn run_dock_icons() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, 
     let out_dir = "${xdg_cache}/evo-icons/dock"
     let custom_dir = "${paths.evoshell_root}/modules/dock/icons"
 
-    let toml_txt = read_text_opt(toml_path) ?? ""
+    let toml_txt = config.read_text_opt(toml_path) ?? ""
     if toml_txt.len() == 0u64 {
         std.sys.Stdio.eprintln("evo-dock-icons: no colours at ${toml_path}")
         return 1u8
@@ -361,7 +357,7 @@ pub fn run_dock_icons() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, 
     let user_pins = "${xdg_cfg}/evoshell/pins.json"
     let def_pins = "${paths.evoshell_root}/modules/dock/pins.json"
     let pins_path = if sys.is_regular_file(sys.stat_meta(user_pins, true)) { user_pins } else { def_pins }
-    let pins_txt = read_text_opt(pins_path) ?? ""
+    let pins_txt = config.read_text_opt(pins_path) ?? ""
     if pins_txt.len() == 0u64 {
         std.sys.Stdio.eprintln("evo-dock-icons: no pins at ${pins_path}")
         return 1u8
@@ -406,13 +402,13 @@ pub fn run_dock_icons() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, 
         stamp_b.push_byte(9u8)
         stamp_b.push_i64(mt)
     }
-    let digest = sha256_hex(stamp_b.view_of())
+    let digest = config.sha256_hex(stamp_b.view_of())
 
     let stamp_path = "${out_dir}/.stamp"
     let index_path = "${out_dir}/index.json"
-    let prev_stamp = (read_text_opt(stamp_path) ?? "").trim_view().to_owned()
+    let prev_stamp = (config.read_text_opt(stamp_path) ?? "").trim_view().to_owned()
     if prev_stamp == digest {
-        if read_text_opt(index_path) is .Some(itxt) {
+        if config.read_text_opt(index_path) is .Some(itxt) {
             let idoc_opt: Option<std.json.Doc> = try { Option.Some(std.json.Doc.parse(itxt)?) } catch { std.json.Bad { .. } => .None }
             if idoc_opt is .Some(idoc) {
                 let ir = idoc.root()
@@ -454,9 +450,9 @@ pub fn run_dock_icons() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, 
         let v = idx_map.lookup(k) ?? ""
         if !first { j_out.push_byte(44u8) }
         first = false
-        j_out.push_str(j_esc(k))
+        j_out.push_str(config.j_esc(k))
         j_out.push_byte(58u8)
-        j_out.push_str(j_esc(v))
+        j_out.push_str(config.j_esc(v))
     }
     j_out.push_byte(125u8)
     let j_str_out = try { j_out.to_str()? } catch { std.Malformed { .. } => "{}" }

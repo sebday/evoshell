@@ -8,7 +8,7 @@ pub fn resolve_theme_dir(paths: config.Paths) -> str needs { std.sys.Env, sys.Ho
 }
 
 pub fn current_theme_name(theme_dir: str) -> str needs { std.sys.Fs } {
-    (read_text_opt("${theme_dir}/current/.theme-name") ?? "").trim_view().to_owned()
+    (config.read_text_opt("${theme_dir}/current/.theme-name") ?? "").trim_view().to_owned()
 }
 
 pub fn list_theme_names(theme_dir: str) -> Vec<str> needs { std.sys.Fs, sys.Host } {
@@ -27,9 +27,9 @@ pub fn list_theme_names(theme_dir: str) -> Vec<str> needs { std.sys.Fs, sys.Host
 }
 
 priv fn compute_build_stamp(theme_name: str, theme_dir: str) -> str needs { std.sys.Fs, sys.Host } {
-    let toml_b = read_bytes_opt("${theme_dir}/${theme_name}/colors.toml") ?? []
+    let toml_b = config.read_bytes_opt("${theme_dir}/${theme_name}/colors.toml") ?? []
     if toml_b.len() == 0u64 { return "" }
-    let toml_h = sha256_hex(toml_b.view_of())
+    let toml_h = config.sha256_hex(toml_b.view_of())
     let gtk_h = if sys.is_dir(sys.stat_meta("${theme_dir}/shared/gtk-3.0", true)) {
         "${hash_dir_tree("${theme_dir}/shared/gtk-3.0")}:${hash_dir_tree("${theme_dir}/shared/gtk-4.0")}"
     } else { "none" }
@@ -42,12 +42,12 @@ priv fn compute_build_stamp(theme_name: str, theme_dir: str) -> str needs { std.
         let wb = std.bytes.Bytes.with_capacity(ws.len() * 48u64)
         for i in 0u64..ws.len() {
             let st = sys.stat_meta(ws[i], true)
-            wb.push_str(basename(ws[i]))
+            wb.push_str(config.basename(ws[i]))
             wb.push_byte(58u8)
             wb.push_u64(st.size)
             wb.push_byte(10u8)
         }
-        sha256_hex(wb.view_of())
+        config.sha256_hex(wb.view_of())
     } else { "none" }
     "v3|${toml_h}|${gtk_h}|${tmpl_h}|${wall_h}"
 }
@@ -66,7 +66,7 @@ priv fn expand_all_templates(stage_dir: str, theme_dir: str, colors: Map<str, st
         if !force_overwrite && sys.is_regular_file(sys.stat_meta(out_path, true)) {
             continue
         }
-        if read_text_opt("${tpl_dir}/${nm}") is .Some(tpl_txt) {
+        if config.read_text_opt("${tpl_dir}/${nm}") is .Some(tpl_txt) {
             let expanded = expand_template(tpl_txt, colors)
             let _ = atomic_write_text(out_path, expanded, 420u32)
         }
@@ -79,7 +79,7 @@ priv fn ensure_and_promote_theme(theme_name: str, theme_dir: str, next_path: str
     let cache_root = "${theme_dir}/.build-cache"
     let cache_dir = "${cache_root}/${theme_name}"
     let stamp = compute_build_stamp(theme_name, theme_dir)
-    let cached_stamp = (read_text_opt("${cache_dir}/.stamp") ?? "").trim_view().to_owned()
+    let cached_stamp = (config.read_text_opt("${cache_dir}/.stamp") ?? "").trim_view().to_owned()
     let cache_hit = stamp.len() > 0u64
         && cached_stamp == stamp
         && sys.is_regular_file(sys.stat_meta("${cache_dir}/.theme-name", true))
@@ -92,7 +92,7 @@ priv fn ensure_and_promote_theme(theme_name: str, theme_dir: str, next_path: str
         rm_rf(next_path)
         copy_tree("${theme_dir}/${theme_name}", next_path, false)
         let _ = atomic_write_text("${next_path}/.theme-name", "${theme_name}\n", 420u32)
-        let toml_txt = read_text_opt("${next_path}/colors.toml") ?? ""
+        let toml_txt = config.read_text_opt("${next_path}/colors.toml") ?? ""
         let colors = parse_colors_toml(toml_txt)
         expand_all_templates(next_path, theme_dir, colors)
         build_gtk_theme(next_path, theme_dir)
@@ -129,7 +129,7 @@ priv fn ensure_and_promote_theme(theme_name: str, theme_dir: str, next_path: str
     }
 
     if old_target.len() > 0u64 && old_target.starts_with("${live_root}/") && old_target.ends_with("/current") {
-        proc.spawn_detached("rm", ["-rf", parent_dir(old_target)])
+        proc.spawn_detached("rm", ["-rf", config.parent_dir(old_target)])
     }
 }
 
@@ -142,7 +142,7 @@ priv fn activate_theme(theme_name: str, wp_override: str, theme_dir: str, paths:
         if ws.len() > 0u64 { ws[0u64].clone() } else { "" }
     }
     if wp.len() > 0u64 {
-        let cur_wp = (read_text_opt("${paths.state_dir}/wallpaper") ?? "").trim_view().to_owned()
+        let cur_wp = (config.read_text_opt("${paths.state_dir}/wallpaper") ?? "").trim_view().to_owned()
         if wp != cur_wp {
             let evoctl = "${paths.home}/.local/bin/evoctl"
             if sys.is_regular_file(sys.stat_meta(evoctl, true)) {
@@ -151,7 +151,7 @@ priv fn activate_theme(theme_name: str, wp_override: str, theme_dir: str, paths:
         }
     }
 
-    let toml_txt = read_text_opt("${cur_path}/colors.toml") ?? ""
+    let toml_txt = config.read_text_opt("${cur_path}/colors.toml") ?? ""
     let colors = parse_colors_toml(toml_txt)
 
     install_manifest_and_hypr_with_colors(cur_path, paths, colors)
@@ -179,7 +179,7 @@ priv fn read_pending(path: str, now_s: i64) -> (i64, str, str, str) needs { std.
         let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
         return (0, "", "", "")
     }
-    let raw = (read_text_opt(path) ?? "").trim_view().to_owned()
+    let raw = (config.read_text_opt(path) ?? "").trim_view().to_owned()
     let parts = raw.split("\t")
     if parts.len() < 3u64 { return (0, "", "", "") }
     let seq: i64 = (try std.num.parse_i64(parts[0])).ok() ?? 0
@@ -323,9 +323,9 @@ pub fn main() -> u8 {
         }
         if cmd == "wallpaper" {
             if rest.len() == 0u64 {
-                let evorun = "${paths.home}/.local/bin/evorun"
-                if sys.is_regular_file(sys.stat_meta(evorun, true)) {
-                    let _ = capture_cmd(evorun, ["--launch", "toggle", "--view", "wallpapers"], 256u64, 3000u64)
+                let evo = "${paths.home}/.local/bin/evo"
+                if sys.is_regular_file(sys.stat_meta(evo, true)) {
+                    let _ = proc.capture_cmd(evo, ["ipc", "shell", "toggle", "themes"], 256u64, 3000u64)
                 }
                 return 0u8
             }
