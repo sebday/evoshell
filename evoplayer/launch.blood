@@ -12,16 +12,23 @@ priv fn resolve_daemon_bin(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
     if env_bin.len() > 0u64 && (std.sys.Fs.exists(env_bin) ?? false) {
         return env_bin
     }
-    let repo = std.sys.Env.var("EVOPLAYER_REPO") ?? "${home}/Projects/evoplayer"
-    let built = "${repo}/.build/evoplayer"
-    if std.sys.Fs.exists(built) ?? false {
-        return built
-    }
     let local = "${home}/.local/bin/evoplayer"
     if std.sys.Fs.exists(local) ?? false {
-        return try { std.sys.Fs.read_link(local)? } catch { std.sys.IoError { .. } => local }
+        return local
     }
-    built
+    let fallback = "${home}/Projects/evoshell/.build/evo"
+    try { std.sys.Fs.read_link("/proc/self/exe")? } catch { std.sys.IoError { .. } => fallback }
+}
+
+priv fn daemon_args(dbin: str, rest: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if dbin.ends_with("/evo") || dbin == "evo" {
+        out.push("player")
+    }
+    for i in 0u64..rest.len() {
+        out.push(rest[i].clone())
+    }
+    out
 }
 
 priv fn resolve_tui_bin() -> str needs { std.sys.Env, std.sys.Fs } {
@@ -51,7 +58,7 @@ priv fn ensure_daemon_running(sock_path: str, home: str) -> bool needs {
         return false
     }
     if std.sys.Fs.exists(sock_path) ?? false {
-        let _ = try { proc.capture_output(dbin, ["daemon", "stop"], 256u64, 2000000000u64)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { proc.capture_output(dbin, daemon_args(dbin, ["daemon", "stop"]), 256u64, 2000000000u64)?; true } catch { std.sys.IoError { .. } => false }
         for _ in 0u64..20u64 {
             if !(std.sys.Fs.exists(sock_path) ?? false) { break }
             std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
@@ -59,7 +66,7 @@ priv fn ensure_daemon_running(sock_path: str, home: str) -> bool needs {
     }
     let st_home = std.sys.Env.var("XDG_STATE_HOME") ?? "${home}/.local/state"
     let _ = try { std.sys.Fs.make_dir_all("${st_home}/evoplayer")?; true } catch { std.sys.IoError { .. } => false }
-    proc.spawn_detached(dbin, ["serve"])
+    proc.spawn_detached(dbin, daemon_args(dbin, ["serve"]))
     for _ in 0u64..40u64 {
         if daemon_ready(sock_path) {
             return true

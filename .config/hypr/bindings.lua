@@ -2,10 +2,11 @@
 
 local home = os.getenv("HOME") or ""
 local evo = home .. "/.local/bin/evo"
+local evopanel = home .. "/.local/bin/evopanel"
 local evorun = home .. "/.local/bin/evorun"
 local evodash = home .. "/.local/bin/evodash"
+local evoplayer = home .. "/.local/bin/evoplayer"
 local evotop = home .. "/.local/bin/evotop"
-local lib = os.getenv("EVOSHELL_BIN") or (home .. "/.local/lib/evoshell/bin")
 local shell_ipc = evo .. " ipc"
 
 local browser = "brave"
@@ -34,7 +35,7 @@ bindd("XF86AudioNext", "Next media track", hl.dsp.exec_cmd(evo .. " media next")
 bindd("XF86AudioPrev", "Previous media track", hl.dsp.exec_cmd(evo .. " media prev"), { locked = true })
 bindd("XF86MonBrightnessUp", "Brightness up", hl.dsp.exec_cmd("brightnessctl set +5%"), { locked = true, repeating = true })
 bindd("XF86MonBrightnessDown", "Brightness down", hl.dsp.exec_cmd("brightnessctl set 5%-"), { locked = true, repeating = true })
-bindd("XF86PowerOff", "Power menu", hl.dsp.exec_cmd(lib .. "/evopanel toggle power"), { locked = true })
+bindd("XF86PowerOff", "Power menu", hl.dsp.exec_cmd(evopanel .. " toggle power"), { locked = true })
 bindd("PRINT", "Screenshot", hl.dsp.exec_cmd("evosnap"))
 -- Lid close locks even when logind ignores the switch, such as while docked.
 -- Suspend still belongs to logind; the lock service locks again before sleep.
@@ -80,7 +81,7 @@ if window_mode then
 	local win_start_toggle = "bash -c 'mkdir -p \"${XDG_RUNTIME_DIR:-/tmp}/evoshell\" && touch \"${XDG_RUNTIME_DIR:-/tmp}/evoshell/start-toggle\"'"
 	bindd("SUPER + Super_L", "Start Menu", hl.dsp.exec_cmd(win_start_toggle), { release = true })
 	bindd("SUPER + R", "Start Menu / Run", hl.dsp.exec_cmd(win_start_toggle))
-	bindd("SUPER + Escape", "Power", hl.dsp.exec_cmd(lib .. "/evopanel toggle power"))
+	bindd("SUPER + Escape", "Power", hl.dsp.exec_cmd(evopanel .. " toggle power"))
 	bindd("SUPER + L", "Lock Screen", hl.dsp.exec_cmd(evo .. " system lock"))
 	bindd("SUPER + F5", "Restart evoshell", hl.dsp.exec_cmd(evo .. " system restart"))
 	bindd("SUPER + V", "Clipboard", hl.dsp.exec_cmd(evorun .. " --launch toggle --view clipboard"))
@@ -128,7 +129,7 @@ if window_mode then
 end
 
 -- Evoshell panels and system
-bindd("SUPER + Escape", "Power", hl.dsp.exec_cmd(lib .. "/evopanel toggle power"))
+bindd("SUPER + Escape", "Power", hl.dsp.exec_cmd(evopanel .. " toggle power"))
 bindd("SUPER + minus", "Previous wallpaper", hl.dsp.exec_cmd(shell_ipc .. " shell wallpaper prev"))
 bindd("SUPER + equal", "Next wallpaper", hl.dsp.exec_cmd(shell_ipc .. " shell wallpaper next"))
 bindd("SUPER + ALT + minus", "Previous theme", hl.dsp.exec_cmd(shell_ipc .. " shell theme prev"))
@@ -141,7 +142,7 @@ bindd("SUPER + V", "Clipboard", hl.dsp.exec_cmd(evorun .. " --launch toggle --vi
 bindd("SUPER + R", "Runner", hl.dsp.exec_cmd(evorun .. " --launch toggle"))
 bindd("SUPER + ALT + D", "Home Dashboard", hl.dsp.exec_cmd(evodash .. " --home --launch toggle"))
 bindd("SUPER + ALT + W", "Work Dashboard", hl.dsp.exec_cmd(evodash .. " --work --launch toggle"))
-bindd("SUPER + ALT + P", "Evoplayer", hl.dsp.exec_cmd(lib .. "/evoplayer"))
+bindd("SUPER + ALT + P", "Evoplayer", hl.dsp.exec_cmd(evoplayer .. " --launch toggle"))
 bindd("SUPER + ALT + T", "Evotop", hl.dsp.exec_cmd(evotop .. " --launch toggle"))
 
 bindd("SUPER + PRINT", "Record screen, window, or region", hl.dsp.exec_cmd(evo .. " record"))
