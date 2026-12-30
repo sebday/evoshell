@@ -1,0 +1,589 @@
+namespace evodash
+
+// Pure 2x4 Braille line/area charts, half-block truecolor RainViewer radar,
+// and fieldset notch painting for `evodash --home`.
+
+priv fn home_paint_braille_area(
+    mut g: terminal.Grid,
+    area: ui.tokens.Area,
+    values: [f64],
+    labels: [str],
+    y_top_lbl: str,
+    y_mid_lbl: str,
+    y_bot_lbl: str,
+    line_col: ui.tokens.PackedColor,
+    pal: evotui.TuiPalette,
+) {
+    let w = area.w.to_u64()
+    let h = area.h.to_u64()
+    if w < 10u64 || h < 2u64 || g.cols == 0u64 || g.rows == 0u64 { return }
+    let ax = area.x.to_u64()
+    let ay = area.y.to_u64()
+    let eff_w = if ax + w > g.cols { g.cols - ax } else { w }
+    let eff_h = if ay + h > g.rows { g.rows - ay } else { h }
+    if eff_w < 10u64 || eff_h < 2u64 { return }
+
+    let bg_t = evotui.to_term_color(pal.bg)
+    let clear_st = terminal.style_fg_bg(evotui.to_term_color(pal.fg), bg_t)
+    terminal.clear_rect(mut g, ui.tokens.Area { x: ax.to_u16(), y: ay.to_u16(), w: eff_w.to_u16(), h: eff_h.to_u16() }, clear_st)
+
+    if values.len() < 2u64 {
+        let st = terminal.style_fg_bg(evotui.to_term_color(muted_text_color(pal)), bg_t)
+        let _ = terminal.put_str_clipped(mut g, ax, ay, eff_w, "Waiting for chart data…", st)
+        return
+    }
+
+    let has_x_axis = eff_h >= 3u64 && labels.len() >= 2u64
+    let ph = if has_x_axis { eff_h - 1u64 } else { eff_h }
+    let lw_top = std.text.str_width(y_top_lbl)
+    let lw_mid = std.text.str_width(y_mid_lbl)
+    let lw_bot = std.text.str_width(y_bot_lbl)
+    let yw: u64 = if lw_top >= lw_mid && lw_top >= lw_bot { lw_top } else if lw_mid >= lw_bot { lw_mid } else { lw_bot }
+    let show_y = yw > 0u64 && eff_w > yw + 8u64
+    let plot_x = if show_y { ax + yw + 1u64 } else { ax }
+    let pw = if show_y { eff_w - yw - 1u64 } else { eff_w }
+    if pw < 4u64 || ph == 0u64 { return }
+
+    let vmin = values[0u64]
+    let vmax = values[0u64]
+    for i in 1u64..values.len() {
+        if values[i] < vmin { vmin = values[i] }
+        if values[i] > vmax { vmax = values[i] }
+    }
+    let span = vmax - vmin
+    let pad = if span > 0.0001 { span * 0.08 } else { 1.0 }
+    let lo = vmin - pad
+    let hi = vmax + pad
+    let range = hi - lo
+
+    let sub_w = pw * 2u64
+    let sub_h = ph * 4u64
+    let n = values.len()
+    let xs: Vec<f64> = Vec.with_capacity<f64>(n)
+    let ys: Vec<f64> = Vec.with_capacity<f64>(n)
+    let denom_x = (n - 1u64).to_f64()
+    for i in 0u64..n {
+        xs.push(i.to_f64() / denom_x)
+        ys.push(clamp_unit((values[i] - lo) / range))
+    }
+    let tangents = compute_monotone_tangents(xs.view_of(), ys.view_of())
+
+    let masks = make_zero_masks(pw * ph)
+    let seg_k: u64 = 0u64
+    for sx in 0u64..sub_w {
+        let fx = if sub_w > 1u64 { sx.to_f64() / (sub_w - 1u64).to_f64() } else { 0.0 }
+        let norm = eval_monotone_spline_at(xs.view_of(), ys.view_of(), tangents.view_of(), fx, mut seg_k)
+        let top_sy_f = (1.0 - norm) * (sub_h - 1u64).to_f64()
+        let top_sy = if top_sy_f < 0.0 { 0u64 } else if top_sy_f.to_u64() >= sub_h { sub_h - 1u64 } else { top_sy_f.to_u64() }
+        for sy in top_sy..sub_h {
+            set_subpixel(mut masks, pw, ph, sx, sy)
+        }
+    }
+
+    // Vertical gradient from crisp line color at top to softer wash at bottom
+    let bot_col = evotui.mix_color(pal.bg, line_col, 0.38)
+    for cy in 0u64..ph {
+        let t = if ph > 1u64 { cy.to_f64() / (ph - 1u64).to_f64() } else { 0.0 }
+        let row_col = evotui.mix_color(line_col, bot_col, t)
+        let st = terminal.style_fg_bg(evotui.to_term_color(row_col), bg_t)
+        for cx in 0u64..pw {
+            let m = masks[cy * pw + cx]
+            if m != 0u8 {
+                evotui.put_scalar_safe(mut g, plot_x + cx, ay + cy, 0x2800u32 + m.to_u32(), st)
+            }
+        }
+    }
+
+    let axis_st = terminal.style_fg_bg(evotui.to_term_color(muted_text_color(pal)), bg_t)
+    if show_y {
+        put_str_right_aligned(mut g, ax, ay, yw, y_top_lbl, axis_st)
+        if ph >= 3u64 && y_mid_lbl.len() > 0u64 {
+            put_str_right_aligned(mut g, ax, ay + ph / 2u64, yw, y_mid_lbl, axis_st)
+        }
+        if ph >= 2u64 {
+            put_str_right_aligned(mut g, ax, ay + ph - 1u64, yw, y_bot_lbl, axis_st)
+        }
+    }
+    if has_x_axis {
+        let axis_y = ay + ph
+        let first_l = labels[0u64]
+        let mid_l = labels[labels.len() / 2u64]
+        let last_l = labels[labels.len() - 1u64]
+        let _ = terminal.put_str_clipped(mut g, plot_x, axis_y, pw, first_l, axis_st)
+        let mw = std.text.str_width(mid_l)
+        if pw >= mw + 16u64 && mid_l.len() > 0u64 {
+            let mx = plot_x + (pw - mw) / 2u64
+            let _ = terminal.put_str_clipped(mut g, mx, axis_y, mw, mid_l, axis_st)
+        }
+        let lw = std.text.str_width(last_l)
+        if pw > lw + 6u64 && last_l.len() > 0u64 {
+            put_str_right_aligned(mut g, plot_x, axis_y, pw, last_l, axis_st)
+        }
+    }
+}
+
+priv fn paint_home_market_chart(mut g: terminal.Grid, area: ui.tokens.Area, m: HomeMarketData, pal: evotui.TuiPalette) {
+    let mid_v = (m.min_close + m.max_close) * 0.5
+    let y_top = home_fmt_usd_compact(m.max_close, m.is_btc)
+    let y_mid = home_fmt_usd_compact(mid_v, m.is_btc)
+    let y_bot = home_fmt_usd_compact(m.min_close, m.is_btc)
+    let col = if m.chg_pct > 0.005 {
+        pal.green
+    } else if m.chg_pct < -0.005 {
+        pal.urgent
+    } else {
+        home_market_hue(m, pal)
+    }
+    home_paint_braille_area(mut g, area, m.closes.view_of(), m.dates.view_of(), y_top, y_mid, y_bot, col, pal)
+}
+
+// ---- High-Res Kitty Graphics Protocol + Half-Block Fallback RainViewer Radar ----
+
+priv fn hr_pow2(z: i64) -> f64 {
+    let p: f64 = 1.0
+    for _ in 0..z { p = p * 2.0 }
+    p
+}
+
+priv fn hr_lon_tile(lon: f64, zoom: i64) -> f64 {
+    ((lon + 180.0) / 360.0) * hr_pow2(zoom)
+}
+
+priv fn hr_lat_tile(lat: f64, zoom: i64) -> f64 {
+    let rad = (lat * 3.141592653589793) / 180.0
+    let sec = 1.0 / std.f64.cos(rad)
+    let merc = std.f64.ln(std.f64.tan(rad) + sec)
+    ((1.0 - merc / 3.141592653589793) / 2.0) * hr_pow2(zoom)
+}
+
+priv fn hr_project(lat: f64, lon: f64, olat: f64, olon: f64, pw: f64, ph: f64, zoom: i64) -> (f64, f64) {
+    let x = (hr_lon_tile(lon, zoom) - hr_lon_tile(olon, zoom)) * pw + pw * 0.5
+    let y = (hr_lat_tile(lat, zoom) - hr_lat_tile(olat, zoom)) * pw + ph * 0.5
+    (x, y)
+}
+
+priv fn hr_blend(bg_r: u8, bg_g: u8, bg_b: u8, fg_r: u8, fg_g: u8, fg_b: u8, alpha: u8) -> (u8, u8, u8) {
+    if alpha == 0u8 { return (bg_r, bg_g, bg_b) }
+    if alpha == 255u8 { return (fg_r, fg_g, fg_b) }
+    let a = alpha.to_u32()
+    let inv = 255u32 - a
+    (
+        ((fg_r.to_u32() * a + bg_r.to_u32() * inv + 127u32) / 255u32).to_u8(),
+        ((fg_g.to_u32() * a + bg_g.to_u32() * inv + 127u32) / 255u32).to_u8(),
+        ((fg_b.to_u32() * a + bg_b.to_u32() * inv + 127u32) / 255u32).to_u8(),
+    )
+}
+
+priv fn hr_pixel(
+    px: u64,
+    py: u64,
+    pw: u64,
+    ph: u64,
+    radar: HomeRadarData,
+    y0: u64,
+    crop_h: u64,
+    g_sz: u64,
+    has_cells: bool,
+    ring_radii: [f64],
+    base_rgb: (u8, u8, u8),
+    ring_rgb: (u8, u8, u8),
+) -> (u8, u8, u8) {
+    let rgb = base_rgb
+    let dx = (px.to_f64() + 0.5) - pw.to_f64() * 0.5
+    let dy = (py.to_f64() + 0.5) - ph.to_f64() * 0.5
+    let dist = std.f64.sqrt(dx * dx + dy * dy)
+    for ri in 0u64..ring_radii.len() {
+        let rr = ring_radii[ri]
+        let diff = if dist >= rr { dist - rr } else { rr - dist }
+        if diff <= 0.65 {
+            rgb = hr_blend(rgb.0, rgb.1, rgb.2, ring_rgb.0, ring_rgb.1, ring_rgb.2, 115u8)
+            break
+        }
+    }
+    if has_cells && pw > 0u64 && ph > 0u64 {
+        let gx = (px * g_sz) / pw
+        let gy = y0 + (py * crop_h) / ph
+        let gx_c = if gx >= g_sz { g_sz - 1u64 } else { gx }
+        let gy_c = if gy >= g_sz { g_sz - 1u64 } else { gy }
+        let packed = radar.cells[gy_c * g_sz + gx_c]
+        let a = (packed & 0xFFu32).to_u8()
+        if a > 0u8 {
+            let rr = ((packed >> 24u32) & 0xFFu32).to_u8()
+            let gg = ((packed >> 16u32) & 0xFFu32).to_u8()
+            let bb = ((packed >> 8u32) & 0xFFu32).to_u8()
+            rgb = hr_blend(rgb.0, rgb.1, rgb.2, rr, gg, bb, a)
+        }
+    }
+    rgb
+}
+
+priv fn paint_home_radar(mut g: terminal.Grid, area: ui.tokens.Area, s: HomeState) {
+    let aw = area.w.to_u64()
+    let ah = area.h.to_u64()
+    if aw < 6u64 || ah < 2u64 || g.cols == 0u64 || g.rows == 0u64 { return }
+    let ax = area.x.to_u64()
+    let ay = area.y.to_u64()
+    let eff_w = if ax + aw > g.cols { g.cols - ax } else { aw }
+    let eff_h = if ay + ah > g.rows { g.rows - ay } else { ah }
+    if eff_w < 6u64 || eff_h < 2u64 { return }
+
+    let pal = s.pal
+    let w = s.weather
+    let radar = w.radar
+    let pw = eff_w
+    let ph = eff_h * 2u64
+    let g_sz: u64 = if radar.grid >= 16 && radar.grid <= 64 { radar.grid.to_u64() } else { 64u64 }
+    let has_cells = radar.ok && radar.cells.len() == g_sz * g_sz
+    let ratio_raw = ph.to_f64() / pw.to_f64()
+    let ratio = if ratio_raw < 0.25 { 0.25 } else if ratio_raw > 1.0 { 1.0 } else { ratio_raw }
+    let crop_i = (g_sz.to_f64() * ratio + 0.5).to_u64()
+    let crop_h: u64 = if crop_i < 8u64 { 8u64 } else if crop_i > g_sz { g_sz } else { crop_i }
+    let y0: u64 = (g_sz - crop_h) / 2u64
+
+    let ring_radii: Vec<f64> = []
+    let tile_m = (std.f64.cos((radar.lat * 3.141592653589793) / 180.0) * 40075016.686) / hr_pow2(radar.zoom)
+    let mpp = tile_m / pw.to_f64()
+    if mpp > 0.0 {
+        ring_radii.push(25000.0 / mpp)
+        ring_radii.push(50000.0 / mpp)
+        ring_radii.push(100000.0 / mpp)
+    }
+
+    let base_rgb = evotui.color_rgb(evotui.mix_color(pal.bg, pal.surface, 0.70))
+    let ring_rgb = evotui.color_rgb(evotui.mix_color(pal.border, pal.fg, 0.35))
+    let cell_bg_r: Vec<u8> = Vec.with_capacity<u8>(eff_w * eff_h)
+    let cell_bg_g: Vec<u8> = Vec.with_capacity<u8>(eff_w * eff_h)
+    let cell_bg_b: Vec<u8> = Vec.with_capacity<u8>(eff_w * eff_h)
+
+    if s.radar_kitty {
+        // High-res Kitty image renders at z=-1 behind the cells: clear to transparent bg.
+        let clear_st = terminal.style_fg_bg(terminal.Color.Default, terminal.Color.Default)
+        terminal.clear_rect(mut g, ui.tokens.Area { x: ax.to_u16(), y: ay.to_u16(), w: eff_w.to_u16(), h: eff_h.to_u16() }, clear_st)
+    } else {
+        let cy: u64 = 0u64
+        while cy < eff_h {
+            let py_top = cy * 2u64
+            let py_bot = py_top + 1u64
+            let cx: u64 = 0u64
+            while cx < eff_w {
+                let t_rgb = hr_pixel(cx, py_top, pw, ph, radar, y0, crop_h, g_sz, has_cells, ring_radii.view_of(), base_rgb, ring_rgb)
+                let b_rgb = hr_pixel(cx, py_bot, pw, ph, radar, y0, crop_h, g_sz, has_cells, ring_radii.view_of(), base_rgb, ring_rgb)
+                let fg_t = evotui.to_term_color(ui.tokens.PackedColor.rgb(t_rgb.0, t_rgb.1, t_rgb.2))
+                let bg_t = evotui.to_term_color(ui.tokens.PackedColor.rgb(b_rgb.0, b_rgb.1, b_rgb.2))
+                evotui.put_scalar_safe(mut g, ax + cx, ay + cy, 0x2580u32, terminal.style_fg_bg(fg_t, bg_t))
+                cell_bg_r.push(((t_rgb.0.to_u32() + b_rgb.0.to_u32()) / 2u32).to_u8())
+                cell_bg_g.push(((t_rgb.1.to_u32() + b_rgb.1.to_u32()) / 2u32).to_u8())
+                cell_bg_b.push(((t_rgb.2.to_u32() + b_rgb.2.to_u32()) / 2u32).to_u8())
+                cx += 1u64
+            }
+            cy += 1u64
+        }
+    }
+
+    // Nearby UK towns via Mercator projection
+    let home_cx = eff_w / 2u64
+    let home_cy = eff_h / 2u64
+    let t_names: Vec<str> = ["Nottingham", "Leicester", "Birmingham", "Sheffield"]
+    let t_lats: Vec<f64> = [52.9548, 52.6369, 52.4862, 53.3811]
+    let t_lons: Vec<f64> = [-1.1505, -1.1398, -1.8904, -1.4701]
+    for ti in 0u64..t_names.len() {
+        let (txf, tyf) = hr_project(t_lats[ti], t_lons[ti], radar.lat, radar.lon, pw.to_f64(), ph.to_f64(), radar.zoom)
+        if txf >= 1.0 && tyf >= 0.0 {
+            let tx = (txf + 0.5).to_u64()
+            let ty = ((tyf + 0.5).to_u64()) / 2u64
+            let nm = t_names[ti]
+            let lbl_w = std.text.str_width(nm)
+            if ty < eff_h && tx + 1u64 + lbl_w < eff_w {
+                let near_home = ty == home_cy && tx + lbl_w + 2u64 >= home_cx && tx <= home_cx + 8u64
+                if !near_home {
+                    let dot_bg = if s.radar_kitty {
+                        ui.tokens.PackedColor.default()
+                    } else {
+                        let ix = ty * eff_w + tx
+                        ui.tokens.PackedColor.rgb(cell_bg_r[ix], cell_bg_g[ix], cell_bg_b[ix])
+                    }
+                    evotui.put_scalar_safe(mut g, ax + tx, ay + ty, 0x2022u32, tui.to_term_style(pal.fg, dot_bg, 1u16))
+                    let lx = tx + 1u64
+                    for ci in 0u64..nm.len() {
+                        if lx + ci >= eff_w { break }
+                        let cbg = if s.radar_kitty {
+                            ui.tokens.PackedColor.default()
+                        } else {
+                            let cix = ty * eff_w + (lx + ci)
+                            ui.tokens.PackedColor.rgb(cell_bg_r[cix], cell_bg_g[cix], cell_bg_b[cix])
+                        }
+                        evotui.put_scalar_safe(mut g, ax + lx + ci, ay + ty, nm.byte(ci).to_u32(), tui.to_term_style(pal.fg, cbg, 0u16))
+                    }
+                }
+            }
+        }
+    }
+
+    // Center home crosshair (`+`) and bold home city label
+    let h_bg = if s.radar_kitty {
+        ui.tokens.PackedColor.default()
+    } else {
+        let h_ix = home_cy * eff_w + home_cx
+        ui.tokens.PackedColor.rgb(cell_bg_r[h_ix], cell_bg_g[h_ix], cell_bg_b[h_ix])
+    }
+    evotui.put_scalar_safe(mut g, ax + home_cx, ay + home_cy, 0x002Bu32, tui.to_term_style(pal.accent, h_bg, 1u16))
+    let hlx = home_cx + 1u64
+    let h_col: u64 = 0u64
+    for ch in w.location.chars() {
+        if hlx + h_col >= eff_w { break }
+        let cbg = if s.radar_kitty {
+            ui.tokens.PackedColor.default()
+        } else {
+            let cix = home_cy * eff_w + (hlx + h_col)
+            ui.tokens.PackedColor.rgb(cell_bg_r[cix], cell_bg_g[cix], cell_bg_b[cix])
+        }
+        terminal.put_char(mut g, ax + hlx + h_col, ay + home_cy, ch, tui.to_term_style(pal.blue, cbg, 1u16))
+        h_col += 1u64
+    }
+}
+
+/// Renders a high-resolution PNG (10x20 px per cell) for Ghostty Kitty Graphics Protocol
+/// directly from the cached 512x512 RainViewer tile with antialiased 25/50/100km range rings.
+pub fn build_home_radar_kitty_b64(s: HomeState, cols: u16, rows: u16) -> str {
+    if cols < 4u16 || rows < 2u16 { return "" }
+    let pw = cols.to_u32() * 10u32
+    let ph = rows.to_u32() * 20u32
+    let pwu = pw.to_u64()
+    let phu = ph.to_u64()
+
+    let pal = s.pal
+    let radar = s.weather.radar
+    let base_rgb = evotui.color_rgb(evotui.mix_color(pal.bg, pal.surface, 0.70))
+    let ring_rgb = evotui.color_rgb(evotui.mix_color(pal.border, pal.fg, 0.35))
+
+    let src_w: u64 = 0u64
+    let src_h: u64 = 0u64
+    let src_px: Vec<u8> = []
+    if s.radar_png.len() > 64u64 {
+        let dec: Option<image.Image> = try {
+            .Some(image.decode(s.radar_png.view_of(), image.Caps.default())?)
+        } catch {
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
+        }
+        if dec is .Some(im) && im.w >= 64u32 && im.h >= 64u32 && im.pixels.len() >= im.w.to_u64() * im.h.to_u64() * 4u64 {
+            src_w = im.w.to_u64()
+            src_h = im.h.to_u64()
+            src_px = im.pixels
+        }
+    }
+    let has_png = src_w >= 64u64 && src_h >= 64u64
+    let g_sz: u64 = if radar.grid >= 16 && radar.grid <= 64 { radar.grid.to_u64() } else { 64u64 }
+    let has_cells = !has_png && radar.ok && radar.cells.len() == g_sz * g_sz
+
+    let fine_grid: u64 = if has_png { 256u64 } else { g_sz }
+    let ratio_raw = phu.to_f64() / pwu.to_f64()
+    let ratio = if ratio_raw < 0.25 { 0.25 } else if ratio_raw > 1.0 { 1.0 } else { ratio_raw }
+    let crop_i = (fine_grid.to_f64() * ratio + 0.5).to_u64()
+    let crop_h: u64 = if crop_i < 8u64 { 8u64 } else if crop_i > fine_grid { fine_grid } else { crop_i }
+    let y0: u64 = (fine_grid - crop_h) / 2u64
+
+    let ring_radii: Vec<f64> = []
+    let tile_m = (std.f64.cos((radar.lat * 3.141592653589793) / 180.0) * 40075016.686) / hr_pow2(radar.zoom)
+    let mpp = tile_m / pwu.to_f64()
+    if mpp > 0.0 {
+        ring_radii.push(25000.0 / mpp)
+        ring_radii.push(50000.0 / mpp)
+        ring_radii.push(100000.0 / mpp)
+    }
+
+    let cx_f = pwu.to_f64() * 0.5
+    let cy_f = phu.to_f64() * 0.5
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(pwu * phu * 4u64)
+
+    let py: u64 = 0u64
+    while py < phu {
+        let dy = (py.to_f64() + 0.5) - cy_f
+        let dy2 = dy * dy
+        let gy = y0 + (py * crop_h) / phu
+        let gy_c = if gy >= fine_grid { fine_grid - 1u64 } else { gy }
+        let sy_png = if has_png { ((gy_c * 2u64 + 1u64) * src_h) / (fine_grid * 2u64) } else { 0u64 }
+        let sy_c = if has_png && sy_png >= src_h { src_h - 1u64 } else { sy_png }
+
+        let px: u64 = 0u64
+        while px < pwu {
+            let rgb = base_rgb
+            let dx = (px.to_f64() + 0.5) - cx_f
+            let dist = std.f64.sqrt(dx * dx + dy2)
+
+            for ri in 0u64..ring_radii.len() {
+                let rr = ring_radii[ri]
+                let diff = if dist >= rr { dist - rr } else { rr - dist }
+                if diff <= 1.35 {
+                    let cov = if diff <= 0.45 { 1.0 } else { (1.35 - diff) / 0.9 }
+                    let a_ring = (115.0 * cov + 0.5).to_i64().to_u8()
+                    rgb = hr_blend(rgb.0, rgb.1, rgb.2, ring_rgb.0, ring_rgb.1, ring_rgb.2, a_ring)
+                    break
+                }
+            }
+
+            if has_png {
+                let gx = (px * fine_grid) / pwu
+                let gx_c = if gx >= fine_grid { fine_grid - 1u64 } else { gx }
+                let sx_png = ((gx_c * 2u64 + 1u64) * src_w) / (fine_grid * 2u64)
+                let sx_c = if sx_png >= src_w { src_w - 1u64 } else { sx_png }
+                let off = (sy_c * src_w + sx_c) * 4u64
+                let a = src_px[off + 3u64]
+                if a >= 28u8 {
+                    rgb = hr_blend(rgb.0, rgb.1, rgb.2, src_px[off], src_px[off + 1u64], src_px[off + 2u64], a)
+                }
+            } else if has_cells {
+                let gx = (px * g_sz) / pwu
+                let gx_c = if gx >= g_sz { g_sz - 1u64 } else { gx }
+                let packed = radar.cells[gy_c * g_sz + gx_c]
+                let a = (packed & 0xFFu32).to_u8()
+                if a > 0u8 {
+                    let rr = ((packed >> 24u32) & 0xFFu32).to_u8()
+                    let gg = ((packed >> 16u32) & 0xFFu32).to_u8()
+                    let bb = ((packed >> 8u32) & 0xFFu32).to_u8()
+                    rgb = hr_blend(rgb.0, rgb.1, rgb.2, rr, gg, bb, a)
+                }
+            }
+
+            pixels.push(rgb.0)
+            pixels.push(rgb.1)
+            pixels.push(rgb.2)
+            pixels.push(255u8)
+            px += 1u64
+        }
+        py += 1u64
+    }
+
+    let img = image.Image { w: pw, h: ph, pixels: move pixels }
+    let png_opt: Option<Vec<u8>> = try {
+        .Some(image.png_encode(img)?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
+    }
+    match png_opt {
+        .Some(raw) => std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard),
+        .None => "",
+    }
+}
+
+pub fn home_kitty_transmit(id: u32, png_b64: str) -> str {
+    let out = ""
+    if png_b64.len() == 0u64 { return out }
+    let chunk_n = 4096u64
+    let total = png_b64.len()
+    let at: u64 = 0u64
+    while at < total {
+        let end = if at + chunk_n > total { total } else { at + chunk_n }
+        let more = end < total
+        out.push("\u{1b}_G")
+        if at == 0u64 {
+            out.push("a=t,f=100,i=")
+            std.text.push_u64(mut out, id.to_u64())
+            out.push(",q=2,")
+        } else {
+            out.push("q=2,")
+        }
+        if more { out.push("m=1;") } else { out.push("m=0;") }
+        out.push(png_b64[at..end].clone())
+        out.push("\u{1b}\\")
+        at = end
+    }
+    out
+}
+
+pub fn home_kitty_place(id: u32, col: u16, row: u16, cols: u16, rows: u16) -> str {
+    let out = "\u{1b}["
+    std.text.push_u64(mut out, row.to_u64() + 1u64)
+    out.push(";")
+    std.text.push_u64(mut out, col.to_u64() + 1u64)
+    out.push("H\u{1b}_Ga=p,i=")
+    std.text.push_u64(mut out, id.to_u64())
+    out.push(",p=1,c=")
+    std.text.push_u64(mut out, cols.to_u64())
+    out.push(",r=")
+    std.text.push_u64(mut out, rows.to_u64())
+    out.push(",z=-1,q=2,C=1\u{1b}\\")
+    out
+}
+
+pub fn home_kitty_clear() -> str {
+    "\u{1b}_Ga=d,d=A,q=2\u{1b}\\"
+}
+
+// ---- Home Fieldsets & Master Canvas Dispatcher ----
+
+priv fn paint_home_fieldsets(
+    decl: tui.engine.Decl,
+    laid: tui.engine.Laid,
+    mut grid: terminal.Grid,
+    s: HomeState,
+) {
+    let pal = s.pal
+    let btc_hue = pal.orange
+    let btc_f = s.focused_section == HOME_SEC_BTC
+    let _ = evotui.paint_top_notch(
+        decl, laid, mut grid,
+        evotui.NotchText { key: "home_btc", hotkey: "¹", left: "BTC", right: s.btc.pair.clone() },
+        evotui.border_color(pal, btc_hue, btc_f),
+        evotui.title_color(pal, btc_hue, btc_f),
+        pal.urgent, muted_text_color(pal), pal.bg,
+    )
+
+    let spcx_hue = pal.green
+    let spcx_f = s.focused_section == HOME_SEC_SPCX
+    let _ = evotui.paint_top_notch(
+        decl, laid, mut grid,
+        evotui.NotchText { key: "home_spcx", hotkey: "²", left: "SPCX", right: s.spcx.pair.clone() },
+        evotui.border_color(pal, spcx_hue, spcx_f),
+        evotui.title_color(pal, spcx_hue, spcx_f),
+        pal.urgent, muted_text_color(pal), pal.bg,
+    )
+
+    let clk_hue = pal.accent
+    let clk_f = s.focused_section == HOME_SEC_CLOCK
+    let _ = evotui.paint_top_notch(
+        decl, laid, mut grid,
+        evotui.NotchText { key: "home_clock", hotkey: "³", left: "Clock", right: "" },
+        evotui.border_color(pal, clk_hue, clk_f),
+        evotui.title_color(pal, clk_hue, clk_f),
+        pal.urgent, muted_text_color(pal), pal.bg,
+    )
+
+    let cal_hue = pal.cyan
+    let cal_f = s.focused_section == HOME_SEC_CALENDAR
+    let _ = evotui.paint_top_notch(
+        decl, laid, mut grid,
+        evotui.NotchText { key: "home_cal", hotkey: "⁴", left: "Calendar", right: "" },
+        evotui.border_color(pal, cal_hue, cal_f),
+        evotui.title_color(pal, cal_hue, cal_f),
+        pal.urgent, muted_text_color(pal), pal.bg,
+    )
+
+    let wx_hue = pal.yellow
+    let wx_f = s.focused_section == HOME_SEC_WEATHER
+    let wx_right = if s.weather.ok { "${s.weather.location} · ${s.weather.condition}" } else { s.weather.location.clone() }
+    let _ = evotui.paint_top_notch(
+        decl, laid, mut grid,
+        evotui.NotchText { key: "home_weather", hotkey: "⁵", left: "Weather", right: wx_right },
+        evotui.border_color(pal, wx_hue, wx_f),
+        evotui.title_color(pal, wx_hue, wx_f),
+        pal.urgent, muted_text_color(pal), pal.bg,
+    )
+}
+
+pub fn paint_home_canvases(
+    decl: tui.engine.Decl,
+    laid: tui.engine.Laid,
+    mut grid: terminal.Grid,
+    s: HomeState,
+) {
+    tui.paint_each_canvas(decl, laid, mut grid) { slot, area, mut g =>
+        if slot.tag == CANVAS_HOME_BTC {
+            paint_home_market_chart(mut g, area, s.btc, s.pal)
+        } else if slot.tag == CANVAS_HOME_SPCX {
+            paint_home_market_chart(mut g, area, s.spcx, s.pal)
+        } else if slot.tag == CANVAS_HOME_RADAR {
+            paint_home_radar(mut g, area, s)
+        }
+    }
+    paint_home_fieldsets(decl, laid, mut grid, s)
+}

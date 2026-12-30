@@ -170,6 +170,7 @@ local EVOPANEL_POPOUT_SPECS = {
 local has_hyprbars = window_mode and hl.plugin ~= nil and hl.plugin.hyprbars ~= nil
 
 local function popout_window_rule(rule)
+	rule.opacity = rule.opacity or "1 override 1 override"
 	if has_hyprbars then
 		rule["hyprbars:no_bar"] = true
 	end
@@ -379,7 +380,7 @@ local evogit_guard = false
 local evogit_drag_origin = nil
 local evogit_blur_seq = 0
 local evogit_blur_pending = false
-local POPOUT_BLUR_DISMISS_MS = 400
+local POPOUT_BLUR_DISMISS_MS = 1000
 
 local evogit_dismiss_path = (function()
 	local runtime = os.getenv("XDG_RUNTIME_DIR")

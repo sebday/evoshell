@@ -26,7 +26,7 @@ priv fn cached_wl_output_index(mut cache: Map<str, i32>, name: str) -> Option<u3
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, ui.WaylandHost, sys.Host, WpHost } {
+    provide { std.sys.Host, ui.WindowHost, ui.WaylandHost, sys.Host, WpHost, WipeHost } {
         std.sys.Process.ignore_sigpipe()
         let wayland_disp = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
         if wayland_disp.len() == 0u64 {
@@ -190,19 +190,22 @@ pub fn main() -> u8 {
         let theme_scrim_scene = ui.Scene.open<Msg>(16u64, 1920.0, 1080.0)
         let theme_scrim_painted = false
         let theme_win = ui.Window.headless(.Dark)
-        let theme_scene = ui.Scene.open<Msg>(2048u64, 972.0, 510.0)
+        let theme_scene = ui.Scene.open<Msg>(512u64, THEME_PILL_W, THEME_PILL_H)
         let theme_open = false
         let theme_open_w: f32 = 0.0
         let theme_open_h: f32 = 0.0
+        let theme_open_mon = ""
         let last_theme_rev: u64 = 0u64
+        let wipe_ctrl = ThemeWipeCtrl {}
 
         let poll_evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(16u64)
 
         defer {
+            close_wipe_ctrl(move wipe_ctrl)
             remove_polkit_prompt_file()
             cancel_polkit_if_active(mut s, home)
             if theme_open && theme_win.is_open() { theme_win.close() }
-            if theme_open && theme_scrim.is_open() { theme_scrim.close() }
+            if theme_scrim.is_open() { theme_scrim.close() }
             if toast_open && toast_win.is_open() { toast_win.close() }
             if wp_ok { WpHost.close() }
             let _ = try { std.sys.Signals.close(move sig_watcher)?; true } catch { std.sys.IoError { .. } => false }
@@ -339,54 +342,49 @@ pub fn main() -> u8 {
                 }
             }
 
-            // Reconcile Visual Theme Switcher overlay + transparent click-outside scrim (0 VRAM when closed)
+            // Reconcile Floating Theme Switcher pill + transparent click-outside scrim + live multi-monitor wipe
+            if s.ctrl.locked && wipe_ctrl.phase != WIPE_IDLE {
+                abort_wipe_all(mut wipe_ctrl)
+            }
             let want_theme = !s.ctrl.locked && s.themes.open
             if !want_theme && theme_open {
                 if theme_win.is_open() { theme_win.close() }
                 if theme_scrim.is_open() { theme_scrim.close() }
-                s.themes.tex_map.clear()
-                s.themes.failed_thumbs.clear()
-                s.themes.tex_dirty = false
                 theme_open = false
                 theme_scrim_painted = false
                 theme_open_w = 0.0
                 theme_open_h = 0.0
+                theme_open_mon = ""
                 last_theme_rev = 0u64
             } else if want_theme {
-                let (pw, ph) = theme_picker_size(s.themes)
-                let need_reopen_theme = !theme_open || theme_open_w != pw || theme_open_h != ph
+                let (pw, ph) = theme_picker_size(s)
+                let need_reopen_theme = !theme_open || theme_open_w != pw || theme_open_h != ph || theme_open_mon != s.mon_name
                 if need_reopen_theme {
                     if theme_open && theme_win.is_open() { theme_win.close() }
+                    if theme_scrim.is_open() { theme_scrim.close() }
                     let p_out = cached_wl_output_index(mut wl_out_cache, s.mon_name)
-                    if !theme_open || !theme_scrim.is_open() {
-                        let sw = if s.mon_w > 0 { s.mon_w.to_f32() } else { 1920.0 }
-                        let sh = if s.mon_h > 0 { s.mon_h.to_f32() } else { 1080.0 }
-                        theme_scrim = open_theme_scrim_window(sw, sh, p_out)
-                        theme_scrim_scene = ui.Scene.open<Msg>(16u64, sw, sh)
-                        theme_scrim_painted = false
-                    }
-                    if theme_scrim.is_open() && !theme_scrim_painted {
-                        theme_scrim_scene.invalidate()
-                        let sk = theme_scrim_scene.step_host_with(s, mut theme_scrim, draw_theme_scrim)
-                        if !(sk is ui.engine.FrameKind.Idle) {
-                            let _ = ui.Window.present(mut theme_scrim, mut theme_scrim_scene, sk, false)
-                            theme_scrim_painted = true
-                        }
-                    }
-                    s.themes.tex_map.clear()
-                    s.themes.failed_thumbs.clear()
-                    s.themes.tex_dirty = true
+                    let smw = if s.mon_w > 0 { s.mon_w.to_f32() } else { 1920.0 }
+                    let smh = if s.mon_h > 0 { s.mon_h.to_f32() } else { 1080.0 }
+                    theme_scrim = open_theme_scrim_window(smw, smh, p_out)
+                    theme_scrim_scene = ui.Scene.open<Msg>(16u64, smw, smh)
+                    theme_scrim_painted = false
                     theme_win = open_theme_picker_window(pw, ph, p_out)
-                    theme_scene = ui.Scene.open<Msg>(2048u64, pw, ph)
+                    theme_scene = ui.Scene.open<Msg>(512u64, pw, ph)
                     theme_open = theme_win.is_open()
                     theme_open_w = pw
                     theme_open_h = ph
+                    theme_open_mon = s.mon_name.clone()
                     last_theme_rev = 0u64
                 }
-                if theme_open && theme_win.is_open() {
-                    if s.themes.tex_dirty {
-                        sync_theme_picker_textures(mut theme_win, mut s)
+                if theme_scrim.is_open() && !theme_scrim_painted {
+                    theme_scrim_scene.invalidate()
+                    let sk = theme_scrim_scene.step_host_with(s, mut theme_scrim, draw_theme_scrim)
+                    if !(sk is ui.engine.FrameKind.Idle) {
+                        let _ = ui.Window.present(mut theme_scrim, mut theme_scrim_scene, sk, false)
+                        theme_scrim_painted = true
                     }
+                }
+                if theme_open && theme_win.is_open() {
                     if last_theme_rev != s.themes.rev {
                         last_theme_rev = s.themes.rev
                         theme_scene.invalidate()
@@ -397,16 +395,16 @@ pub fn main() -> u8 {
                     }
                     let th_rev_before = s.themes.rev
                     pump_theme_scrim(mut theme_scrim, mut s, mut notif_evs)
-                    if s.themes.open {
-                        pump_theme_picker(mut theme_win, mut theme_scene, mut s, mut notif_evs, home)
-                    }
+                    pump_theme_picker(mut theme_win, mut theme_scene, mut wipe_ctrl, mut s, mut notif_evs, home, now_ns)
                     if s.themes.rev != th_rev_before || !s.themes.open {
                         continue
                     }
                 }
             }
 
-            let wait_opt: Option<u64> = match compute_idle_wait_ms(now_ns, toast_open && s.ctrl.osd_visible, s.osd.deadline_ns, toast_open && s.notifs.items.len() > 0u64, s.notifs, theme_open) {
+            let wipe_active = tick_theme_wipe(mut wipe_ctrl, now_ns)
+
+            let wait_opt: Option<u64> = match compute_idle_wait_ms(now_ns, toast_open && s.ctrl.osd_visible, s.osd.deadline_ns, toast_open && s.notifs.items.len() > 0u64, s.notifs, theme_open, wipe_active) {
                 .Some(ms) => .Some(ms * 1_000_000u64),
                 .None => .None,
             }

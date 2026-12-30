@@ -1,0 +1,524 @@
+namespace evodash
+
+// Cache loaders, JSON parsers, local clock updater, and background refreshers for `evodash --home`.
+
+priv fn hj_str(node: std.json.DocNode, key: str) -> str {
+    match node.get(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn hj_num_node(v: std.json.DocNode) -> i64 {
+    match v.as_i64() {
+        .Some(n) => n,
+        .None => match v.as_f64() {
+            .Some(f) => home_round_i64(f),
+            .None => 0,
+        },
+    }
+}
+
+priv fn hj_i64(node: std.json.DocNode, key: str) -> i64 {
+    match node.get(key) {
+        .Some(v) => hj_num_node(v),
+        .None => 0,
+    }
+}
+
+priv fn hj_f64(node: std.json.DocNode, key: str) -> f64 {
+    match node.get(key) {
+        .Some(v) => match v.as_f64() {
+            .Some(f) => if std.f64.is_finite(f) { f } else { 0.0 },
+            .None => match v.as_i64() {
+                .Some(n) => n.to_f64(),
+                .None => 0.0,
+            },
+        },
+        .None => 0.0,
+    }
+}
+
+priv fn hj_bool(node: std.json.DocNode, key: str) -> bool {
+    match node.get(key) {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+priv fn h_parse_2d(s: str, off: u64) -> i64 {
+    if off + 2u64 > s.len() { return -1 }
+    let a = s.byte(off)
+    let b = s.byte(off + 1u64)
+    if a < 48u8 || a > 57u8 || b < 48u8 || b > 57u8 { return -1 }
+    (a - 48u8).to_i64() * 10 + (b - 48u8).to_i64()
+}
+
+priv fn h_parse_4d(s: str, off: u64) -> i64 {
+    if off + 4u64 > s.len() { return -1 }
+    let acc: i64 = 0
+    for i in 0u64..4u64 {
+        let b = s.byte(off + i)
+        if b < 48u8 || b > 57u8 { return -1 }
+        acc = acc * 10 + (b - 48u8).to_i64()
+    }
+    acc
+}
+
+priv fn h_iso_short_date(iso: str) -> str {
+    if iso.len() < 10u64 { return "" }
+    let m = h_parse_2d(iso, 5u64)
+    let d = h_parse_2d(iso, 8u64)
+    if m < 1 || m > 12 || d <= 0 { return "" }
+    "${home_month_short(m)} ${d}"
+}
+
+priv fn h_iso_wday_short(iso: str) -> str {
+    if iso.len() < 10u64 { return "" }
+    let y = h_parse_4d(iso, 0u64)
+    let m = h_parse_2d(iso, 5u64)
+    let d = h_parse_2d(iso, 8u64)
+    if y <= 0 || m < 1 || m > 12 || d <= 0 { return "" }
+    let days = home_days_from_civil(y, m, d)
+    "${home_wday_short(home_monday_wday(days))} ${d}"
+}
+
+priv fn h_weather_cond(wmo: i64) -> str {
+    if wmo == 0 { return "Clear" }
+    if wmo == 1 { return "Mainly clear" }
+    if wmo == 2 { return "Partly cloudy" }
+    if wmo == 3 { return "Overcast" }
+    if wmo == 45 || wmo == 48 { return "Fog" }
+    if wmo >= 51 && wmo <= 55 { return "Drizzle" }
+    if wmo == 56 || wmo == 57 { return "Freezing drizzle" }
+    if wmo == 61 { return "Light rain" }
+    if wmo == 63 { return "Rain" }
+    if wmo == 65 { return "Heavy rain" }
+    if wmo == 66 || wmo == 67 { return "Freezing rain" }
+    if wmo >= 71 && wmo <= 77 { return "Snow" }
+    if wmo >= 80 && wmo <= 82 { return "Showers" }
+    if wmo == 85 || wmo == 86 { return "Snow showers" }
+    if wmo == 95 || wmo == 96 || wmo == 99 { return "Thunderstorm" }
+    "Cloudy"
+}
+
+priv fn h_weather_glyph(wmo: i64, is_day: bool) -> str {
+    if wmo == 0 { return if is_day { "" } else { "" } }
+    if wmo == 1 || wmo == 2 { return if is_day { "" } else { "" } }
+    if wmo == 3 { return "" }
+    if wmo == 45 || wmo == 48 { return if is_day { "" } else { "" } }
+    if (wmo >= 51 && wmo <= 67) || (wmo >= 80 && wmo <= 82) { return "" }
+    if (wmo >= 71 && wmo <= 77) || wmo == 85 || wmo == 86 { return "" }
+    if wmo == 95 || wmo == 96 || wmo == 99 { return "" }
+    ""
+}
+
+// ---- Pure Parsers ----
+
+pub fn parse_home_market(raw: str, news_raw: str, is_btc: bool) -> HomeMarketData {
+    let m = HomeMarketData {
+        is_btc,
+        pair: if is_btc { "BTC/USD" } else { "SPCX/USD" },
+        source: if is_btc { "Kraken" } else { "Trading 212" },
+    }
+    let has_chg24 = false
+    let chg24: f64 = 0.0
+    let high24: f64 = 0.0
+    let low24: f64 = 0.0
+    let p_high: f64 = 0.0
+    let p_low: f64 = 0.0
+
+    let trimmed = std.text.trim_view(raw)
+    if trimmed.len() > 0u64 {
+        let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
+        if d_opt is .Some(d) {
+            let doc = d.root()
+            let src = config.plain_text(hj_str(doc, "source"), 24u64)
+            if src.len() > 0u64 { m.source = src }
+
+            if doc.get("quote") is .Some(q) {
+                m.price = hj_f64(q, "price")
+                let pr = config.plain_text(hj_str(q, "pair"), 16u64)
+                if pr.len() > 0u64 { m.pair = pr }
+                if q.get("changePct") is .Some(cv) {
+                    chg24 = cv.as_f64() ?? 0.0
+                    has_chg24 = true
+                }
+                high24 = hj_f64(q, "high24h")
+                low24 = hj_f64(q, "low24h")
+            }
+            if doc.get("period") is .Some(per) {
+                let pd = hj_i64(per, "days")
+                if pd > 0 { m.p_days = pd }
+                p_high = hj_f64(per, "high")
+                p_low = hj_f64(per, "low")
+                if per.get("changePct") is .Some(cv) {
+                    m.p_chg = cv.as_f64() ?? 0.0
+                    m.has_p_chg = true
+                }
+            }
+            if doc.get("position") is .Some(pos) {
+                m.pos_val = hj_f64(pos, "value")
+                let q1 = hj_f64(pos, "quantity")
+                let q2 = hj_f64(pos, "balance")
+                let qty = if q1 > 0.0 { q1 } else { q2 }
+                m.pos_upnl = hj_f64(pos, "upnlPct")
+                m.has_pos = m.pos_val > 0.0 || qty > 0.0
+            }
+            if doc.get("bars") is .Some(arr) {
+                if arr.is_array() {
+                    let n = arr.len()
+                    let start = if n > 30u64 { n - 30u64 } else { 0u64 }
+                    let it = arr.elems()
+                    let idx: u64 = 0u64
+                    while it.next(arr) is .Some(b) {
+                        if idx >= start {
+                            let cl = hj_f64(b, "close")
+                            let v = if cl > 0.0 { cl } else { hj_f64(b, "value") }
+                            let dt = config.plain_text(hj_str(b, "date"), 16u64)
+                            if v > 0.0 {
+                                if m.closes.len() == 0u64 {
+                                    m.min_close = v
+                                    m.max_close = v
+                                } else {
+                                    if v < m.min_close { m.min_close = v }
+                                    if v > m.max_close { m.max_close = v }
+                                }
+                                m.closes.push(v)
+                                m.dates.push(h_iso_short_date(dt))
+                            }
+                        }
+                        idx += 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    if m.price <= 0.0 && m.closes.len() > 0u64 {
+        m.price = m.closes[m.closes.len() - 1u64]
+    }
+    m.high_val = if high24 > 0.0 { high24 } else if p_high > 0.0 { p_high } else { m.max_close }
+    m.low_val = if low24 > 0.0 { low24 } else if p_low > 0.0 { p_low } else { m.min_close }
+
+    let cn = m.closes.len()
+    if has_chg24 {
+        m.chg_pct = chg24
+        m.chg_label = "24h"
+    } else if cn >= 2u64 && m.closes[cn - 2u64] > 0.0 && m.closes[cn - 1u64] != m.closes[cn - 2u64] {
+        m.chg_pct = ((m.closes[cn - 1u64] - m.closes[cn - 2u64]) / m.closes[cn - 2u64]) * 100.0
+        m.chg_label = "24h"
+    } else if m.has_p_chg {
+        m.chg_pct = m.p_chg
+        m.chg_label = "${m.p_days}d"
+    } else if cn >= 2u64 && m.closes[0u64] > 0.0 {
+        m.chg_pct = ((m.closes[cn - 1u64] - m.closes[0u64]) / m.closes[0u64]) * 100.0
+        m.chg_label = "${m.p_days}d"
+    }
+
+    if !m.has_p_chg && cn >= 2u64 && m.closes[0u64] > 0.0 {
+        m.p_chg = ((m.closes[cn - 1u64] - m.closes[0u64]) / m.closes[0u64]) * 100.0
+        m.has_p_chg = true
+    }
+
+    m.ok = m.price > 0.0 || m.closes.len() > 0u64
+
+    let nt = std.text.trim_view(news_raw)
+    if nt.len() > 0u64 {
+        let nd: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(nt)?) } catch { std.json.Bad { .. } => .None }
+        if nd is .Some(dn) {
+            let root = dn.root()
+            let arr_opt = if root.is_array() { Option.Some(root) } else { root.get("items") }
+            if arr_opt is .Some(arr) && arr.is_array() {
+                let it = arr.elems()
+                while it.next(arr) is .Some(item) {
+                    if m.news.len() >= 4u64 { break }
+                    let title = config.plain_text(hj_str(item, "title"), 80u64)
+                    let source = config.plain_text(hj_str(item, "source"), 18u64)
+                    let url = config.sanitize_https_url(hj_str(item, "url"))
+                    if title.len() > 0u64 {
+                        m.news.push(HomeNewsItem { title, source, url })
+                    }
+                }
+            }
+        }
+    }
+    m
+}
+
+pub fn parse_home_radar(raw: str, fb_lat: f64, fb_lon: f64) -> HomeRadarData {
+    let empty = HomeRadarData { lat: fb_lat, lon: fb_lon }
+    let trimmed = std.text.trim_view(raw)
+    if trimmed.len() == 0u64 { return empty }
+    let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(d) = d_opt else { return empty }
+    let doc = d.root()
+    if !hj_bool(doc, "ok") { return empty }
+    let grid = hj_i64(doc, "grid")
+    if grid < 16 || grid > 64 { return empty }
+    let zoom_raw = hj_i64(doc, "zoom")
+    let zoom = if zoom_raw >= 3 && zoom_raw <= 8 { zoom_raw } else { 7 }
+    let lat = match doc.get("lat") { .Some(v) => v.as_f64() ?? fb_lat, .None => fb_lat }
+    let lon = match doc.get("lon") { .Some(v) => v.as_f64() ?? fb_lon, .None => fb_lon }
+    let time = hj_i64(doc, "time")
+    let expected = (grid * grid).to_u64()
+    let cells: Vec<u32> = Vec.with_capacity<u32>(expected)
+    if doc.get("cells") is .Some(arr) && arr.is_array() && arr.len() == expected {
+        let it = arr.elems()
+        while it.next(arr) is .Some(c) {
+            let packed: u32 = 0u32
+            if c.is_array() && c.len() >= 4u64 {
+                let cit = c.elems()
+                let r = match cit.next(c) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+                let g = match cit.next(c) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+                let b = match cit.next(c) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+                let a = match cit.next(c) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+                if a > 0 && r >= 0 && r <= 255 && g >= 0 && g <= 255 && b >= 0 && b <= 255 && a <= 255 {
+                    packed = (r.to_u32() << 24u32) | (g.to_u32() << 16u32) | (b.to_u32() << 8u32) | a.to_u32()
+                }
+            }
+            cells.push(packed)
+        }
+        return HomeRadarData { ok: true, time, grid, zoom, lat, lon, cells }
+    }
+    empty
+}
+
+pub struct HomeWeatherRaw {
+    pub loc: str,
+    pub hourly: str,
+    pub current: str,
+    pub radar: str,
+}
+
+pub fn parse_home_weather(raw: HomeWeatherRaw) -> HomeWeatherData {
+    let w = HomeWeatherData {}
+    let lt = std.text.trim_view(raw.loc)
+    if lt.len() > 0u64 {
+        let ld: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(lt)?) } catch { std.json.Bad { .. } => .None }
+        if ld is .Some(d) {
+            let root = d.root()
+            let nm = config.plain_text(hj_str(root, "name"), 32u64)
+            if nm.len() > 0u64 { w.location = nm }
+            let la = hj_f64(root, "latitude")
+            let lo = hj_f64(root, "longitude")
+            if la != 0.0 || lo != 0.0 { w.lat = la; w.lon = lo }
+        }
+    }
+    w.radar = parse_home_radar(raw.radar, w.lat, w.lon)
+
+    let hrt = std.text.trim_view(raw.hourly)
+    let crt = std.text.trim_view(raw.current)
+    let doc_opt: Option<std.json.Doc> = if hrt.len() > 0u64 {
+        let d1: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(hrt)?) } catch { std.json.Bad { .. } => .None }
+        match move d1 {
+            .Some(dh) => .Some(move dh),
+            .None => if crt.len() > 0u64 {
+                try { .Some(std.json.Doc.parse(crt)?) } catch { std.json.Bad { .. } => .None }
+            } else { .None },
+        }
+    } else if crt.len() > 0u64 {
+        try { .Some(std.json.Doc.parse(crt)?) } catch { std.json.Bad { .. } => .None }
+    } else {
+        .None
+    }
+    let .Some(doc_w) = move doc_opt else { return w }
+    let doc = doc_w.root()
+
+    if doc.get("current") is .Some(c) {
+        w.temp_c = home_round_i64(hj_f64(c, "temperature_2m"))
+        w.feels_c = home_round_i64(hj_f64(c, "apparent_temperature"))
+        w.wind_kmh = home_round_i64(hj_f64(c, "wind_speed_10m"))
+        w.humidity = hj_i64(c, "relative_humidity_2m")
+        w.wmo_code = hj_i64(c, "weather_code")
+        w.is_day = hj_i64(c, "is_day") != 0
+        w.condition = h_weather_cond(w.wmo_code)
+        w.glyph = h_weather_glyph(w.wmo_code, w.is_day)
+        w.ok = true
+    }
+
+    if doc.get("daily") is .Some(daily) {
+        let times = daily.get("time")
+        let highs = daily.get("temperature_2m_max")
+        let lows = daily.get("temperature_2m_min")
+        let codes = daily.get("weather_code")
+        let precips = daily.get("precipitation_probability_max")
+        if times is .Some(tarr) && highs is .Some(harr) && lows is .Some(larr) && tarr.is_array() {
+            let n = tarr.len()
+            let i: u64 = 0u64
+            while i < n && i < 6u64 {
+                let d_raw = match tarr.at(i) { .Some(v) => v.as_str() ?? "", .None => "" }
+                let hi = match harr.at(i) { .Some(v) => hj_num_node(v), .None => 0 }
+                let lo = match larr.at(i) { .Some(v) => hj_num_node(v), .None => 0 }
+                let wc = match codes {
+                    .Some(carr) => match carr.at(i) { .Some(v) => hj_num_node(v), .None => 3 },
+                    .None => 3,
+                }
+                let pp = match precips {
+                    .Some(parr) => match parr.at(i) { .Some(v) => hj_num_node(v), .None => -1 },
+                    .None => -1,
+                }
+                let lbl = if i == 0u64 { "Today" } else { h_iso_wday_short(d_raw) }
+                w.daily.push(HomeForecastDay {
+                    label: lbl,
+                    cond: h_weather_cond(wc),
+                    glyph: h_weather_glyph(wc, true),
+                    precip_pct: pp,
+                    lo_c: lo,
+                    hi_c: hi,
+                    is_today: i == 0u64,
+                })
+                i += 1u64
+            }
+        }
+    }
+    w
+}
+
+// ---- Clock & Host Cache Loader ----
+
+pub fn update_home_clock(mut clk: HomeClockData) -> bool needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall().ns
+    let zoff: i64 = try { std.sys.Clock.zone_offset(std.time.Timestamp { ns: wall })? } catch { std.sys.IoError { .. } => 0 }
+    let local_secs = (wall / 1_000_000_000) + zoff
+    let days = if local_secs >= 0 { local_secs / 86400 } else { (local_secs - 86399) / 86400 }
+    let (y, m, d) = home_civil_from_days(days)
+    let day_secs = ((local_secs % 86400) + 86400) % 86400
+    let hh = day_secs / 3600
+    let mm = (day_secs % 3600) / 60
+    let ss = day_secs % 60
+    let wday = home_monday_wday(days)
+    let jan1 = home_days_from_civil(y, 1, 1)
+    let doy = (days - jan1) + 1
+    let diy: i64 = if home_is_leap(y) { 366 } else { 365 }
+
+    let changed = clk.hh != hh || clk.mm != mm || clk.today_year != y || clk.today_month != m || clk.today_day != d
+    let init_cal = clk.today_year == 2026 && clk.today_month == 1 && clk.today_day == 1 && clk.cal_year == 2026 && clk.cal_month == 1
+    if init_cal || (clk.cal_year == clk.today_year && clk.cal_month == clk.today_month && (y != clk.today_year || m != clk.today_month)) {
+        clk.cal_year = y
+        clk.cal_month = m
+    }
+    clk.hh = hh
+    clk.mm = mm
+    clk.ss = ss
+    clk.today_year = y
+    clk.today_month = m
+    clk.today_day = d
+    clk.wday = wday
+    clk.doy = doy
+    clk.diy = diy
+    changed
+}
+
+pub fn load_home_state(move p: config.Paths) -> HomeState needs { std.sys.Fs, std.sys.Clock, sys.Host } {
+    let pal = evotui.load_live_palette_dirs(p.theme_dir, p.state_dir)
+    let clk = HomeClockData {}
+    let _ = update_home_clock(mut clk)
+    clk.cal_year = clk.today_year
+    clk.cal_month = clk.today_month
+    let s = HomeState {
+        paths: move p,
+        pal,
+        btc: HomeMarketData { is_btc: true },
+        spcx: HomeMarketData { is_btc: false },
+        weather: HomeWeatherData {},
+        clock: clk,
+    }
+    let _ = reload_home_caches(mut s)
+    s
+}
+
+pub fn reload_home_caches(mut s: HomeState) -> bool needs { std.sys.Fs, std.sys.Clock, sys.Host } {
+    let changed = update_home_clock(mut s.clock)
+
+    let btc_p = "${s.paths.cache_dir}/stocks/bar/btc-30.json"
+    let btc_np = "${s.paths.cache_dir}/stocks/bar/news-btc.json"
+    let spcx_p = "${s.paths.cache_dir}/stocks/bar/spcx-30.json"
+    let spcx_np = "${s.paths.cache_dir}/stocks/bar/news-spcx.json"
+    let loc_p = "${s.paths.state_dir}/weather/location.json"
+    let hr_p = "${s.paths.cache_dir}/weather/hourly.json"
+    let cur_p = "${s.paths.cache_dir}/weather/current.json"
+    let rad_p = "${s.paths.cache_dir}/weather/weather-radar.json"
+    let png_p = "${s.paths.cache_dir}/weather/weather-radar.png"
+
+    let (bm, bs) = stat_mtime_size(btc_p)
+    let (bnm, bns) = stat_mtime_size(btc_np)
+    if bm != s.btc_mtime || bs != s.btc_size || bnm != s.btc_news_mtime || bns != s.btc_news_size {
+        s.btc_mtime = bm; s.btc_size = bs
+        s.btc_news_mtime = bnm; s.btc_news_size = bns
+        let raw = if bm >= 0 { read_optional(btc_p) ?? "" } else { "" }
+        let nraw = if bnm >= 0 { read_optional(btc_np) ?? "" } else { "" }
+        s.btc = parse_home_market(raw, nraw, true)
+        changed = true
+    }
+
+    let (sm, ss) = stat_mtime_size(spcx_p)
+    let (snm, sns) = stat_mtime_size(spcx_np)
+    if sm != s.spcx_mtime || ss != s.spcx_size || snm != s.spcx_news_mtime || sns != s.spcx_news_size {
+        s.spcx_mtime = sm; s.spcx_size = ss
+        s.spcx_news_mtime = snm; s.spcx_news_size = sns
+        let raw = if sm >= 0 { read_optional(spcx_p) ?? "" } else { "" }
+        let nraw = if snm >= 0 { read_optional(spcx_np) ?? "" } else { "" }
+        s.spcx = parse_home_market(raw, nraw, false)
+        changed = true
+    }
+
+    let (lm, ls) = stat_mtime_size(loc_p)
+    let (hm, hs) = stat_mtime_size(hr_p)
+    let (cm, cs) = stat_mtime_size(cur_p)
+    let (rm, rs) = stat_mtime_size(rad_p)
+    let (pm, ps) = stat_mtime_size(png_p)
+    if pm != s.wx_png_mtime || ps != s.wx_png_size {
+        s.wx_png_mtime = pm; s.wx_png_size = ps
+        s.radar_png = if pm >= 0 { std.sys.Fs.read(png_p) ?? [] } else { [] }
+        changed = true
+    }
+    if lm != s.wx_loc_mtime || ls != s.wx_loc_size
+        || hm != s.wx_hr_mtime || hs != s.wx_hr_size
+        || cm != s.wx_cur_mtime || cs != s.wx_cur_size
+        || rm != s.wx_rad_mtime || rs != s.wx_rad_size
+    {
+        s.wx_loc_mtime = lm; s.wx_loc_size = ls
+        s.wx_hr_mtime = hm; s.wx_hr_size = hs
+        s.wx_cur_mtime = cm; s.wx_cur_size = cs
+        s.wx_rad_mtime = rm; s.wx_rad_size = rs
+        let lraw = if lm >= 0 { read_optional(loc_p) ?? "" } else { "" }
+        let hraw = if hm >= 0 { read_optional(hr_p) ?? "" } else { "" }
+        let craw = if cm >= 0 { read_optional(cur_p) ?? "" } else { "" }
+        let rraw = if rm >= 0 { read_optional(rad_p) ?? "" } else { "" }
+        s.weather = parse_home_weather(HomeWeatherRaw { loc: lraw, hourly: hraw, current: craw, radar: rraw })
+        changed = true
+    }
+    if s.radar_kitty && s.radar_png.len() > 64u64 && s.wx_png_mtime > 0 {
+        s.weather.radar.time = s.wx_png_mtime
+    }
+    changed
+}
+
+pub fn reload_home_theme(mut s: HomeState) -> bool needs { std.sys.Fs } {
+    let next = evotui.load_live_palette_dirs(s.paths.theme_dir, s.paths.state_dir)
+    let same = next.bg == s.pal.bg && next.fg == s.pal.fg && next.accent == s.pal.accent
+        && next.green == s.pal.green && next.cyan == s.pal.cyan && next.is_light == s.pal.is_light
+    if same { return false }
+    s.pal = next
+    true
+}
+
+pub fn spawn_home_refreshes(s: HomeState, force_radar: bool) needs { std.sys.Process } {
+    if s.paths.home.len() == 0u64 { return }
+    let coll = "${s.paths.home}/.local/bin/evocollect"
+    proc.spawn_detached(coll, ["btc"])
+    proc.spawn_detached(coll, ["spcx"])
+    let rad_args: Vec<str> = ["weather-radar", "${s.weather.lat}", "${s.weather.lon}"]
+    if force_radar { rad_args.push("--force") }
+    proc.spawn_detached(coll, rad_args)
+    let url = "https://api.open-meteo.com/v1/forecast?latitude=${s.weather.lat}&longitude=${s.weather.lon}&hourly=temperature_2m,precipitation_probability,uv_index&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,uv_index_max,sunrise,sunset&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code,is_day&forecast_days=7&timezone=auto"
+    let dest = "${s.paths.cache_dir}/weather/hourly.json"
+    proc.spawn_detached("/usr/bin/bash", [
+        "-c",
+        "mkdir -p \"$(dirname \"$2\")\" && curl -fsSL --max-time 6 \"$1\" -o \"$2.tmp\" && mv -f \"$2.tmp\" \"$2\"",
+        "_",
+        url,
+        dest,
+    ])
+}

@@ -1,0 +1,336 @@
+namespace evodash
+
+// Pure models, date/calendar helpers, formatting, and state transitions for `evodash --home`.
+
+pub const CANVAS_HOME_BTC: u32 = 10u32
+pub const CANVAS_HOME_SPCX: u32 = 11u32
+pub const CANVAS_HOME_RADAR: u32 = 13u32
+
+pub const HOME_SEC_COUNT: u8 = 5u8
+pub const HOME_SEC_BTC: u8 = 0u8
+pub const HOME_SEC_SPCX: u8 = 1u8
+pub const HOME_SEC_CLOCK: u8 = 2u8
+pub const HOME_SEC_CALENDAR: u8 = 3u8
+pub const HOME_SEC_WEATHER: u8 = 4u8
+
+@derive(Eq)
+pub enum HomeMsg {
+    Refresh
+    ManualRefresh
+    FocusNext
+    FocusPrev
+    FocusSection { idx: u8 }
+    CalStep { delta: i64 }
+    CalToday
+    ScrollBy { delta: i32 }
+    ToggleHelp
+    CloseHelp
+    OpenUrl { url: str }
+    Quit
+}
+
+pub struct HomeNewsItem {
+    pub title: str,
+    pub source: str,
+    pub url: str,
+}
+
+pub struct HomeMarketData {
+    pub ok: bool = false,
+    pub is_btc: bool = true,
+    pub pair: str = "",
+    pub source: str = "",
+    pub price: f64 = 0.0,
+    pub chg_pct: f64 = 0.0,
+    pub chg_label: str = "24h",
+    pub has_pos: bool = false,
+    pub pos_val: f64 = 0.0,
+    pub pos_upnl: f64 = 0.0,
+    pub high_val: f64 = 0.0,
+    pub low_val: f64 = 0.0,
+    pub p_days: i64 = 30,
+    pub p_chg: f64 = 0.0,
+    pub has_p_chg: bool = false,
+    pub min_close: f64 = 0.0,
+    pub max_close: f64 = 0.0,
+    pub closes: Vec<f64> = [],
+    pub dates: Vec<str> = [],
+    pub news: Vec<HomeNewsItem> = [],
+}
+
+pub struct HomeForecastDay {
+    pub label: str,
+    pub cond: str,
+    pub glyph: str,
+    pub precip_pct: i64,
+    pub lo_c: i64,
+    pub hi_c: i64,
+    pub is_today: bool,
+}
+
+pub struct HomeRadarData {
+    pub ok: bool = false,
+    pub time: i64 = 0,
+    pub grid: i64 = 64,
+    pub zoom: i64 = 7,
+    pub lat: f64 = 52.92277,
+    pub lon: f64 = -1.47663,
+    pub cells: Vec<u32> = [],
+}
+
+pub struct HomeWeatherData {
+    pub ok: bool = false,
+    pub location: str = "Derby",
+    pub lat: f64 = 52.92277,
+    pub lon: f64 = -1.47663,
+    pub temp_c: i64 = 0,
+    pub feels_c: i64 = 0,
+    pub wind_kmh: i64 = 0,
+    pub humidity: i64 = 0,
+    pub wmo_code: i64 = 3,
+    pub is_day: bool = true,
+    pub condition: str = "Cloudy",
+    pub glyph: str = "",
+    pub daily: Vec<HomeForecastDay> = [],
+    pub radar: HomeRadarData = HomeRadarData {},
+}
+
+pub struct HomeClockData {
+    pub hh: i64 = 0,
+    pub mm: i64 = 0,
+    pub ss: i64 = 0,
+    pub today_year: i64 = 2026,
+    pub today_month: i64 = 1,
+    pub today_day: i64 = 1,
+    pub cal_year: i64 = 2026,
+    pub cal_month: i64 = 1,
+    pub wday: i64 = 0,
+    pub doy: i64 = 1,
+    pub diy: i64 = 365,
+}
+
+pub struct HomeState {
+    pub paths: config.Paths,
+    pub pal: evotui.TuiPalette,
+    pub btc: HomeMarketData,
+    pub spcx: HomeMarketData,
+    pub weather: HomeWeatherData,
+    pub clock: HomeClockData,
+    pub btc_mtime: i64 = -1,
+    pub btc_size: u64 = 0u64,
+    pub btc_news_mtime: i64 = -1,
+    pub btc_news_size: u64 = 0u64,
+    pub spcx_mtime: i64 = -1,
+    pub spcx_size: u64 = 0u64,
+    pub spcx_news_mtime: i64 = -1,
+    pub spcx_news_size: u64 = 0u64,
+    pub wx_loc_mtime: i64 = -1,
+    pub wx_loc_size: u64 = 0u64,
+    pub wx_hr_mtime: i64 = -1,
+    pub wx_hr_size: u64 = 0u64,
+    pub wx_cur_mtime: i64 = -1,
+    pub wx_cur_size: u64 = 0u64,
+    pub wx_rad_mtime: i64 = -1,
+    pub wx_rad_size: u64 = 0u64,
+    pub wx_png_mtime: i64 = -1,
+    pub wx_png_size: u64 = 0u64,
+    pub radar_png: Vec<u8> = [],
+    pub radar_kitty: bool = false,
+    pub focused_section: u8 = HOME_SEC_BTC,
+    pub scroll_y: u32 = 0u32,
+    pub help_open: bool = false,
+    pub last_refresh_ns: i64 = 0,
+}
+
+// ---- Formatting & Civil Calendar Helpers ----
+
+pub fn home_pad2(n: i64) -> str {
+    let v = if n < 0 { 0 } else { n }
+    if v < 10 { "0${v}" } else { "${v}" }
+}
+
+pub fn home_round_i64(x: f64) -> i64 {
+    if !std.f64.is_finite(x) { return 0 }
+    if x >= 0.0 { (x + 0.5).to_i64() } else { (x - 0.5).to_i64() }
+}
+
+pub fn home_fmt_usd(price: f64, is_btc: bool) -> str {
+    if price <= 0.0 { return "—" }
+    let dl = "$"
+    if is_btc || price >= 1000.0 {
+        return "${dl}${format_commas(home_round_i64(price))}"
+    }
+    let cents = home_round_i64(price * 100.0)
+    "${dl}${format_commas(cents / 100)}.${home_pad2(cents % 100)}"
+}
+
+pub fn home_fmt_usd_compact(price: f64, is_btc: bool) -> str {
+    if price <= 0.0 { return "—" }
+    let dl = "$"
+    if is_btc && price >= 10000.0 {
+        let tenths = home_round_i64(price / 100.0)
+        return "${dl}${tenths / 10}.${tenths % 10}k"
+    }
+    home_fmt_usd(price, is_btc)
+}
+
+pub fn home_fmt_gbp(val: f64) -> str {
+    if val <= 0.0 { return "—" }
+    "£${format_commas(home_round_i64(val))}"
+}
+
+pub fn home_fmt_signed_pct(pct: f64) -> str {
+    let neg = pct < 0.0
+    let mag = if neg { -pct } else { pct }
+    let h = home_round_i64(mag * 100.0)
+    let sign = if neg { "-" } else { "+" }
+    "${sign}${h / 100}.${home_pad2(h % 100)}%"
+}
+
+pub fn home_is_leap(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+pub fn home_days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y_in - 1 } else { y_in }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+pub fn home_civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    (year, m, d)
+}
+
+pub fn home_monday_wday(days: i64) -> i64 {
+    let wd = (days + 3) % 7
+    if wd < 0 { wd + 7 } else { wd }
+}
+
+pub fn home_iso_week(days: i64) -> i64 {
+    let wd = home_monday_wday(days)
+    let thu = days + (3 - wd)
+    let (ty, _, _) = home_civil_from_days(thu)
+    let jan4 = home_days_from_civil(ty, 1, 4)
+    let jan4_wd = home_monday_wday(jan4)
+    let week1_mon = jan4 - jan4_wd
+    ((thu - week1_mon) / 7) + 1
+}
+
+pub fn home_month_short(m: i64) -> str {
+    match m {
+        1 => "Jan", 2 => "Feb", 3 => "Mar", 4 => "Apr", 5 => "May", 6 => "Jun",
+        7 => "Jul", 8 => "Aug", 9 => "Sep", 10 => "Oct", 11 => "Nov", 12 => "Dec",
+        _ => "Jan",
+    }
+}
+
+pub fn home_month_long(m: i64) -> str {
+    match m {
+        1 => "January", 2 => "February", 3 => "March", 4 => "April", 5 => "May", 6 => "June",
+        7 => "July", 8 => "August", 9 => "September", 10 => "October", 11 => "November", 12 => "December",
+        _ => "January",
+    }
+}
+
+pub fn home_wday_short(wd: i64) -> str {
+    match wd {
+        0 => "Mon", 1 => "Tue", 2 => "Wed", 3 => "Thu", 4 => "Fri", 5 => "Sat",
+        _ => "Sun",
+    }
+}
+
+pub fn home_market_hue(m: HomeMarketData, pal: evotui.TuiPalette) -> ui.tokens.PackedColor {
+    if m.is_btc { pal.orange } else { pal.green }
+}
+
+pub fn home_delta_color(v: f64, pal: evotui.TuiPalette) -> ui.tokens.PackedColor {
+    if v > 0.005 { pal.green } else if v < -0.005 { pal.urgent } else { muted_text_color(pal) }
+}
+
+pub fn apply_home_scroll(mut s: HomeState, delta: i32, max_y: u32) -> tui.Action {
+    let cur = s.scroll_y.to_i64()
+    let next_i = cur + delta.to_i64()
+    let limit = max_y.to_i64()
+    let clamped: u32 = if next_i <= 0 || limit <= 0 {
+        0u32
+    } else if next_i > limit {
+        max_y
+    } else {
+        next_i.to_u32()
+    }
+    if clamped != s.scroll_y {
+        s.scroll_y = clamped
+        tui.Action.Redraw
+    } else {
+        tui.Action.None
+    }
+}
+
+pub fn apply_home_ui_msg(mut s: HomeState, move msg: HomeMsg) -> tui.Action {
+    match msg {
+        HomeMsg.FocusNext => {
+            s.focused_section = (s.focused_section + 1u8) % HOME_SEC_COUNT
+            tui.Action.Redraw
+        },
+        HomeMsg.FocusPrev => {
+            s.focused_section = if s.focused_section == 0u8 { HOME_SEC_COUNT - 1u8 } else { s.focused_section - 1u8 }
+            tui.Action.Redraw
+        },
+        HomeMsg.FocusSection { idx } => {
+            let c = if idx >= HOME_SEC_COUNT { HOME_SEC_COUNT - 1u8 } else { idx }
+            if s.focused_section != c {
+                s.focused_section = c
+                tui.Action.Redraw
+            } else {
+                tui.Action.None
+            }
+        },
+        HomeMsg.CalStep { delta } => {
+            let m = s.clock.cal_month + delta
+            let y = s.clock.cal_year
+            while m < 1 { m += 12; y -= 1 }
+            while m > 12 { m -= 12; y += 1 }
+            s.clock.cal_month = m
+            s.clock.cal_year = y
+            tui.Action.Redraw
+        },
+        HomeMsg.CalToday => {
+            if s.clock.cal_year != s.clock.today_year || s.clock.cal_month != s.clock.today_month {
+                s.clock.cal_year = s.clock.today_year
+                s.clock.cal_month = s.clock.today_month
+                tui.Action.Redraw
+            } else {
+                tui.Action.None
+            }
+        },
+        HomeMsg.ScrollBy { delta } => apply_home_scroll(mut s, delta, 2000u32),
+        HomeMsg.ToggleHelp => {
+            s.help_open = !s.help_open
+            tui.Action.Redraw
+        },
+        HomeMsg.CloseHelp => {
+            if s.help_open {
+                s.help_open = false
+                tui.Action.Redraw
+            } else {
+                tui.Action.None
+            }
+        },
+        HomeMsg.Quit => tui.Action.Quit,
+        _ => tui.Action.None,
+    }
+}
