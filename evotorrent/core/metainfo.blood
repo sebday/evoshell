@@ -1,0 +1,335 @@
+namespace evotorrent_core
+
+pub const MAX_PIECE_LENGTH: i64 = 67_108_864
+
+pub struct TorrentFile {
+    pub path: str,
+    pub length: i64,
+}
+
+pub struct Metainfo {
+    pub name: str,
+    pub info_hash: Vec<u8>,
+    pub piece_length: i64,
+    pub pieces: Vec<u8>,
+    pub files: Vec<TorrentFile>,
+    pub total_size: i64,
+    pub announce: str,
+    pub announce_list: Vec<str>,
+    pub webseeds: Vec<str>,
+}
+
+pub struct MagnetLink {
+    pub info_hash: Vec<u8>,
+    pub name: str,
+    pub trackers: Vec<str>,
+}
+
+pub fn hex_of(data: [u8]) -> str {
+    std.enc.hex_str(data)
+}
+
+pub fn sha1_bytes(data: [u8]) -> Vec<u8> {
+    let digest = std.crypto.sha1(data)
+    let out: Vec<u8> = Vec.with_capacity(20u64)
+    for i in 0u64..20u64 {
+        out.push(digest[i])
+    }
+    out
+}
+
+priv fn node_str(n: BencodeNode) -> str {
+    if !n.is_str() { return "" }
+    bytes_to_str_lossy(n.bytes.view_of())
+}
+
+priv fn collect_trackers(root: BencodeNode) -> (str, Vec<str>) {
+    let announce = ""
+    match root.dict_get("announce") {
+        .Some(n) => { announce = node_str(n) },
+        .None => {},
+    }
+    let out: Vec<str> = []
+    if announce.len() > 0u64 { out.push(announce.clone()) }
+    match root.dict_get("announce-list") {
+        .Some(list) => {
+            if list.is_list() {
+                for i in 0u64..list.items.len() {
+                    let tier = list.items[i]
+                    if tier.is_list() {
+                        for j in 0u64..tier.items.len() {
+                            let u = node_str(tier.items[j])
+                            if u.len() > 0u64 && !str_vec_has(out, u) { out.push(u) }
+                        }
+                    } else {
+                        let u = node_str(tier)
+                        if u.len() > 0u64 && !str_vec_has(out, u) { out.push(u) }
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    (announce, out)
+}
+
+priv fn str_vec_has(xs: Vec<str>, want: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == want { return true }
+    }
+    false
+}
+
+priv fn sanitize_segment(raw: str) -> str {
+    let out = ""
+    for ch in raw.chars() {
+        if ch == '/' || ch == '\\' || ch < ' ' || ch == '\u{007F}' { continue }
+        out.push_char(ch)
+    }
+    let trimmed = out.trim()
+    if trimmed.len() == 0u64 || trimmed == "." || trimmed == ".." { return "" }
+    trimmed
+}
+
+pub fn sanitize_rel_path(parts: Vec<str>) -> str {
+    let out = ""
+    for i in 0u64..parts.len() {
+        let unified = parts[i].replace("\\", "/")
+        for seg in unified.split("/") {
+            let clean = sanitize_segment(seg)
+            if clean.len() == 0u64 { continue }
+            if out.len() > 0u64 { out.push("/") }
+            out.push(clean)
+        }
+    }
+    out
+}
+
+pub fn parse_metainfo(raw: [u8]) -> Metainfo fails { TorrentError } {
+    let root = bencode_parse(raw)?
+    if !root.is_dict() { fail TorrentError.Failed { message: "torrent root is not a dict" } }
+    let .Some(info) = root.dict_get("info") else {
+        fail TorrentError.Failed { message: "torrent missing info dict" }
+    }
+    if !info.is_dict() { fail TorrentError.Failed { message: "torrent info is not a dict" } }
+    let info_raw = slice_bytes(raw, info.start, info.end)
+    let info_hash = sha1_bytes(info_raw.view_of())
+    let raw_name = match info.dict_get("name") {
+        .Some(n) => node_str(n),
+        .None => "torrent",
+    }
+    let clean_name = sanitize_rel_path([raw_name]).replace("/", "_")
+    let name = if clean_name.len() > 0u64 { clean_name } else { "torrent" }
+    let piece_length = match info.dict_get("piece length") {
+        .Some(n) => if n.is_int() { n.int_val } else { 0 },
+        .None => 0,
+    }
+    if piece_length <= 0 || piece_length > MAX_PIECE_LENGTH { fail TorrentError.Failed { message: "torrent piece length invalid" } }
+    let pieces = match info.dict_get("pieces") {
+        .Some(n) => if n.is_str() { n.bytes.clone() } else { [] },
+        .None => [],
+    }
+    if pieces.len() < 20u64 || pieces.len() % 20u64 != 0u64 {
+        fail TorrentError.Failed { message: "torrent pieces hash list invalid" }
+    }
+    let files: Vec<TorrentFile> = []
+    let total: i64 = 0
+    match info.dict_get("files") {
+        .Some(list) => {
+            if !list.is_list() { fail TorrentError.Failed { message: "torrent files is not a list" } }
+            for i in 0u64..list.items.len() {
+                let f = list.items[i]
+                let length = match f.dict_get("length") {
+                    .Some(n) => if n.is_int() { n.int_val } else { -1 },
+                    .None => -1,
+                }
+                if length < 0 { fail TorrentError.Failed { message: "torrent file length invalid" } }
+                let parts: Vec<str> = []
+                match f.dict_get("path") {
+                    .Some(p) => {
+                        if p.is_list() {
+                            for j in 0u64..p.items.len() {
+                                parts.push(node_str(p.items[j]))
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+                let rel = sanitize_rel_path(parts)
+                if rel.len() == 0u64 { fail TorrentError.Failed { message: "torrent file path empty" } }
+                files.push(TorrentFile { path: rel, length: length })
+                total += length
+            }
+        },
+        .None => {
+            let length = match info.dict_get("length") {
+                .Some(n) => if n.is_int() { n.int_val } else { 0 },
+                .None => 0,
+            }
+            files.push(TorrentFile { path: name.clone(), length: length })
+            total = length
+        },
+    }
+    if total <= 0 { fail TorrentError.Failed { message: "torrent size invalid" } }
+    let expect_pieces = ((total + piece_length - 1) / piece_length) * 20
+    if pieces.len().to_i64() != expect_pieces {
+        fail TorrentError.Failed { message: "torrent piece count does not match size" }
+    }
+    let (announce, announce_list) = collect_trackers(root)
+    Metainfo {
+        name: name,
+        info_hash: info_hash,
+        piece_length: piece_length,
+        pieces: pieces,
+        files: files,
+        total_size: total,
+        announce: announce,
+        announce_list: announce_list,
+        webseeds: collect_webseeds(root),
+    }
+}
+
+priv fn collect_webseeds(root: BencodeNode) -> Vec<str> {
+    let out: Vec<str> = []
+    match root.dict_get("url-list") {
+        .Some(n) => {
+            if n.is_str() {
+                let u = node_str(n)
+                if u.len() > 0u64 { out.push(u) }
+            } else if n.is_list() {
+                for i in 0u64..n.items.len() {
+                    let u = node_str(n.items[i])
+                    if u.len() > 0u64 && !str_vec_has(out, u) { out.push(u) }
+                }
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn hex_nibble_val(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i64() }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_i64() }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_i64() }
+    -1
+}
+
+pub fn parse_info_hash_hex(hex: str) -> Vec<u8> fails { TorrentError } {
+    if hex.len() != 40u64 { fail TorrentError.Failed { message: "info hash hex must be 40 chars" } }
+    let out: Vec<u8> = Vec.with_capacity(20u64)
+    let i: u64 = 0u64
+    while i < 40u64 {
+        let hi = hex_nibble_val(hex.byte(i))
+        let lo = hex_nibble_val(hex.byte(i + 1u64))
+        if hi < 0 || lo < 0 { fail TorrentError.Failed { message: "info hash hex invalid" } }
+        out.push(((hi << 4) | lo).to_u8())
+        i += 2u64
+    }
+    out
+}
+
+priv fn base32_val(b: u8) -> i64 {
+    if b >= 65u8 && b <= 90u8 { return (b - 65u8).to_i64() }
+    if b >= 97u8 && b <= 122u8 { return (b - 97u8).to_i64() }
+    if b >= 50u8 && b <= 55u8 { return (b - 24u8).to_i64() }
+    -1
+}
+
+pub fn parse_info_hash_base32(text: str) -> Vec<u8> fails { TorrentError } {
+    if text.len() != 32u64 { fail TorrentError.Failed { message: "info hash base32 must be 32 chars" } }
+    let out: Vec<u8> = []
+    let buffer: i64 = 0
+    let bits: i64 = 0
+    for i in 0u64..text.len() {
+        let v = base32_val(text.byte(i))
+        if v < 0 { fail TorrentError.Failed { message: "info hash base32 invalid" } }
+        buffer = (buffer << 5) | v
+        bits += 5
+        if bits >= 8 {
+            bits -= 8
+            out.push(((buffer >> bits) & 255).to_u8())
+        }
+    }
+    if out.len() != 20u64 { fail TorrentError.Failed { message: "info hash base32 length invalid" } }
+    out
+}
+
+priv fn query_param(query: str, key: str, plus_as_space: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in query.split("&") {
+        let p = part.clone()
+        let eq_opt: Option<u64> = try { .Some(p.find("=")?) } catch { std.NotFound { .. } => .None }
+        match eq_opt {
+            .Some(eq) => {
+                let k = slice_str_local(p, 0u64, eq)
+                if k == key {
+                    let raw0 = slice_str_local(p, eq + 1u64, p.len())
+                    let raw = if plus_as_space { raw0.replace("+", " ") } else { raw0 }
+                    let decoded = ""
+                    try {
+                        std.enc.push_percent_decode(mut decoded, raw)?
+                        out.push(decoded)
+                    } catch {
+                        std.Malformed { .. } => out.push(raw),
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+priv fn slice_str_local(s: str, start: u64, end: u64) -> str {
+    if start >= s.len() || end > s.len() || start > end { return "" }
+    let v: view str = s[start..end]
+    v.to_owned()
+}
+
+pub fn parse_magnet(uri: str) -> MagnetLink fails { TorrentError } {
+    let lower = std.text.lower(uri)
+    if !lower.starts_with("magnet:?") {
+        fail TorrentError.Failed { message: "not a magnet URI" }
+    }
+    let q = slice_str_local(uri, 8u64, uri.len())
+    let xts = query_param(q, "xt", false)
+    let hash: Vec<u8> = []
+    for i in 0u64..xts.len() {
+        let xt = xts[i]
+        let xtl = std.text.lower(xt)
+        if xtl.starts_with("urn:btih:") {
+            let raw = slice_str_local(xt, 9u64, xt.len())
+            if raw.len() == 40u64 {
+                hash = parse_info_hash_hex(std.text.lower(raw))?
+            } else if raw.len() == 32u64 {
+                hash = parse_info_hash_base32(raw)?
+            }
+        }
+    }
+    if hash.len() != 20u64 { fail TorrentError.Failed { message: "magnet missing btih info hash" } }
+    let names = query_param(q, "dn", true)
+    let name = if names.len() > 0u64 { names[0].clone() } else { hex_of(hash.view_of()) }
+    MagnetLink { info_hash: hash, name: name, trackers: query_param(q, "tr", false) }
+}
+
+pub fn piece_count(meta: Metainfo) -> i64 {
+    if meta.piece_length <= 0 { return 0 }
+    (meta.total_size + meta.piece_length - 1) / meta.piece_length
+}
+
+pub fn piece_size(meta: Metainfo, index: i64) -> i64 {
+    let n = piece_count(meta)
+    if index < 0 || index >= n { return 0 }
+    if index + 1 == n {
+        let rem = meta.total_size % meta.piece_length
+        if rem == 0 { return meta.piece_length }
+        return rem
+    }
+    meta.piece_length
+}
+
+pub fn piece_hash(meta: Metainfo, index: i64) -> Vec<u8> {
+    let start = (index * 20).to_u64()
+    slice_bytes(meta.pieces.view_of(), start, start + 20u64)
+}

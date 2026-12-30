@@ -1,0 +1,181 @@
+namespace evotorrent
+
+priv fn snapshot_from_status_json(raw: str) -> evotorrent_core.StatusSnapshot fails { evotorrent_core.TorrentError } {
+    let cur = std.json.Cursor.new(raw)
+    let ok = match try cur.opt_bool("ok") {
+        .Ok(.Some(v)) => v,
+        _ => false,
+    }
+    if !ok {
+        let err = match try cur.opt_str("error") {
+            .Ok(.Some(v)) => v,
+            _ => "daemon offline",
+        }
+        return evotorrent_core.StatusSnapshot.offline(err)
+    }
+    let items: Vec<evotorrent_core.TorrentItem> = []
+    let arr = cur.field("torrents") catch {
+        std.json.Bad { .. } => fail evotorrent_core.TorrentError.Failed { message: "status missing torrents" },
+    }
+    loop {
+        let .Ok(.Some(el)) = try arr.next_elem() else { break }
+        let status_s = match try el.opt_str("status") {
+            .Ok(.Some(v)) => v,
+            _ => "stopped",
+        }
+        items.push(evotorrent_core.TorrentItem {
+            id: json_i(el, "id"),
+            name: json_s(el, "name"),
+            status: status_from_str(status_s),
+            percent_done: json_f(el, "progress"),
+            total_size: json_i(el, "sizeBytes"),
+            left_until_done: json_i(el, "sizeBytes") - json_i(el, "downloadedBytes"),
+            rate_download: json_i(el, "downBps"),
+            rate_upload: json_i(el, "upBps"),
+            eta: json_i(el, "etaSec"),
+            queue_position: json_i(el, "queuePos"),
+            peers_connected: json_i(el, "peers"),
+            seeders: json_i(el, "seeders"),
+            leechers: json_i(el, "leechers"),
+            download_dir: json_s(el, "downloadDir"),
+            error_string: json_s(el, "error"),
+        })
+    }
+    let sess = evotorrent_core.SessionInfo {
+        version: json_s(cur, "version"),
+        download_dir: json_s(cur, "defaultDir"),
+        download_queue_enabled: true,
+        download_queue_size: json_i(cur, "downloadQueueSize"),
+        alt_speed_enabled: false,
+        speed_limit_down_enabled: false,
+        speed_limit_down_kbps: 0,
+    }
+    evotorrent_core.StatusSnapshot.from_live(sess, move items)
+}
+
+priv fn status_from_str(s: str) -> evotorrent_core.TorrentStatus {
+    if s == "metadata" { return .Metadata }
+    if s == "downloading" { return .Downloading }
+    if s == "seeding" { return .Seeding }
+    if s == "queued" { return .DownloadWait }
+    if s == "checking" { return .Checking }
+    if s == "check_wait" { return .CheckWait }
+    if s == "seed_wait" { return .SeedWait }
+    .Stopped
+}
+
+priv fn json_s(cur: std.json.Cursor, key: str) -> str {
+    match try cur.opt_str(key) {
+        .Ok(.Some(v)) => v,
+        _ => "",
+    }
+}
+
+priv fn json_i(cur: std.json.Cursor, key: str) -> i64 {
+    match try cur.opt_i64(key) {
+        .Ok(.Some(v)) => v,
+        _ => 0,
+    }
+}
+
+priv fn json_f(cur: std.json.Cursor, key: str) -> f64 {
+    match try cur.opt_f64(key) {
+        .Ok(.Some(v)) => v,
+        _ => 0.0,
+    }
+}
+
+priv const MAX_IPC_RESP: u64 = 1_048_576u64
+
+priv fn bytes_has_newline(buf: std.bytes.Bytes) -> bool {
+    let v = buf.view_of()
+    for i in 0u64..v.len() {
+        if v[i] == 10u8 { return true }
+    }
+    false
+}
+
+priv fn check_ipc_ok(raw: str) -> str fails { evotorrent_core.TorrentError } {
+    if raw.is_empty() {
+        fail evotorrent_core.TorrentError.Failed { message: "empty response from daemon" }
+    }
+    let cur = std.json.Cursor.new(raw)
+    let ok = match try cur.opt_bool("ok") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => fail evotorrent_core.TorrentError.Failed { message: "invalid daemon response" },
+        .Err(std.json.Bad { .. }) => fail evotorrent_core.TorrentError.Failed { message: "invalid daemon response" },
+    }
+    if !ok {
+        let msg = match try cur.opt_str("error") {
+            .Ok(.Some(v)) => if v.is_empty() { "daemon command failed" } else { v },
+            _ => "daemon command failed",
+        }
+        fail evotorrent_core.TorrentError.Failed { message: msg }
+    }
+    raw.clone()
+}
+
+priv fn ipc_call(line: str) -> str needs { std.sys.Env, std.sys.Net, std.sys.Unix } fails { evotorrent_core.TorrentError } {
+    let path = runtime_socket_path()
+    let conn = std.sys.Unix.connect(path) catch {
+        std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "connect ${path}: ${kind.message()}" },
+    }
+    defer std.sys.Net.close_quiet(move conn)
+    std.sys.Net.send(conn, "${line}\n") catch {
+        std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "ipc send: ${kind.message()}" },
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    while buf.len() < MAX_IPC_RESP {
+        let remain = MAX_IPC_RESP - buf.len()
+        let got = match try std.sys.Net.recv_upto(conn, mut buf, remain) {
+            .Ok(n) => n,
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind.is_interrupted() { continue }
+                fail evotorrent_core.TorrentError.Failed { message: "ipc recv: ${kind.message()}" }
+            },
+        }
+        if got == 0u64 || bytes_has_newline(buf) { break }
+    }
+    std.bytes.Bytes.into_str_lossy(move buf).trim()
+}
+
+priv fn serve_running() -> bool needs { std.sys.Env, std.sys.Net, std.sys.Unix } {
+    let path = runtime_socket_path()
+    match try std.sys.Unix.connect(path) {
+        .Ok(conn) => {
+            std.sys.Net.close_quiet(move conn)
+            true
+        },
+        .Err(std.sys.IoError { .. }) => false,
+    }
+}
+
+priv fn ensure_serve() needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Unix } fails { evotorrent_core.TorrentError } {
+    if serve_running() { return }
+    let exe = std.sys.Env.var_non_empty("EVOTORRENT_BIN") ?? "${std.sys.Env.var_non_empty("HOME") ?? "."}/.local/bin/evotorrent"
+    let cmd = std.sys.command(exe)
+    std.sys.arg(mut cmd, "serve")
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "start serve: ${kind.message()}" },
+    }
+    match move std.sys.IoChild.detach(move child) {
+        .Ok(_) => {},
+        .Err(de) => {
+            let std.sys.IoDetachError { child: ch2, error: _ } = move de
+            std.sys.IoChild.abort(move ch2)
+        },
+    }
+    for _ in 0..20 {
+        if serve_running() { return }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail evotorrent_core.TorrentError.Failed { message: "evotorrent serve did not start" }
+}

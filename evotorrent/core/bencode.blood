@@ -1,0 +1,174 @@
+namespace evotorrent_core
+
+pub struct BencodeNode {
+    pub kind: u8,
+    pub start: u64,
+    pub end: u64,
+    pub int_val: i64,
+    pub bytes: Vec<u8>,
+    pub items: Vec<BencodeNode>,
+    pub keys: Vec<Vec<u8>>,
+    pub vals: Vec<BencodeNode>,
+}
+
+priv const KIND_INT: u8 = 1u8
+priv const KIND_STR: u8 = 2u8
+priv const KIND_LIST: u8 = 3u8
+priv const KIND_DICT: u8 = 4u8
+
+pub fn BencodeNode.is_int(n: BencodeNode) -> bool { n.kind == KIND_INT }
+pub fn BencodeNode.is_str(n: BencodeNode) -> bool { n.kind == KIND_STR }
+pub fn BencodeNode.is_list(n: BencodeNode) -> bool { n.kind == KIND_LIST }
+pub fn BencodeNode.is_dict(n: BencodeNode) -> bool { n.kind == KIND_DICT }
+
+pub fn BencodeNode.dict_get(n: BencodeNode, key: str) -> Option<BencodeNode> {
+    if n.kind != KIND_DICT { return .None }
+    let want: [u8] = key
+    for i in 0u64..n.keys.len() {
+        if bytes_eq(n.keys[i].view_of(), want) {
+            return .Some(n.vals[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn bytes_to_str_lossy(data: [u8]) -> str {
+    std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(bytes_to_vec(data)))
+}
+
+pub fn bytes_to_vec(data: [u8]) -> Vec<u8> {
+    if data.len() == 0u64 { return [] }
+    let out: Vec<u8> = std.Vec.zeroed_u8(data.len())
+    std.Vec.copy_from_slice(mut out, 0u64, data, 0u64, data.len())
+    out
+}
+
+pub fn slice_bytes(data: [u8], start: u64, end: u64) -> Vec<u8> {
+    if start >= data.len() || end > data.len() || start >= end { return [] }
+    let len = end - start
+    let out: Vec<u8> = std.Vec.zeroed_u8(len)
+    std.Vec.copy_from_slice(mut out, 0u64, data, start, len)
+    out
+}
+
+priv fn parse_int(data: [u8], at: u64) -> (BencodeNode, u64) fails { TorrentError } {
+    if at >= data.len() || data[at] != 105u8 {
+        fail TorrentError.Failed { message: "bencode integer expected" }
+    }
+    let i = at + 1u64
+    let neg = false
+    if i < data.len() && data[i] == 45u8 {
+        neg = true
+        i += 1u64
+    }
+    if i >= data.len() || data[i] < 48u8 || data[i] > 57u8 {
+        fail TorrentError.Failed { message: "bencode integer digits missing" }
+    }
+    let limit: u64 = if neg { 9_223_372_036_854_775_808u64 } else { 9_223_372_036_854_775_807u64 }
+    let acc: u64 = 0u64
+    while i < data.len() && data[i] >= 48u8 && data[i] <= 57u8 {
+        let d = (data[i] - 48u8).to_u64()
+        if acc > (limit - d) / 10u64 {
+            fail TorrentError.Failed { message: "bencode integer overflow" }
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    if i >= data.len() || data[i] != 101u8 {
+        fail TorrentError.Failed { message: "bencode integer not terminated" }
+    }
+    let n: i64 = if neg {
+        if acc == 9_223_372_036_854_775_808u64 {
+            -9_223_372_036_854_775_807 - 1
+        } else {
+            0 - acc.to_i64()
+        }
+    } else {
+        acc.to_i64()
+    }
+    (BencodeNode { kind: KIND_INT, start: at, end: i + 1u64, int_val: n, bytes: [], items: [], keys: [], vals: [] }, i + 1u64)
+}
+
+priv fn parse_str(data: [u8], at: u64) -> (BencodeNode, u64) fails { TorrentError } {
+    let i = at
+    if i >= data.len() || data[i] < 48u8 || data[i] > 57u8 {
+        fail TorrentError.Failed { message: "bencode string length missing" }
+    }
+    let max_len = data.len() - at
+    let n: u64 = 0u64
+    while i < data.len() && data[i] >= 48u8 && data[i] <= 57u8 {
+        let d = (data[i] - 48u8).to_u64()
+        if d > max_len || n > (max_len - d) / 10u64 {
+            fail TorrentError.Failed { message: "bencode string length overflow" }
+        }
+        n = n * 10u64 + d
+        i += 1u64
+    }
+    if i >= data.len() || data[i] != 58u8 {
+        fail TorrentError.Failed { message: "bencode string colon missing" }
+    }
+    i += 1u64
+    if n > data.len() - i {
+        fail TorrentError.Failed { message: "bencode string truncated" }
+    }
+    let bytes = slice_bytes(data, i, i + n)
+    (BencodeNode { kind: KIND_STR, start: at, end: i + n, int_val: 0, bytes: bytes, items: [], keys: [], vals: [] }, i + n)
+}
+
+priv fn parse_node(data: [u8], at: u64, depth: u64) -> (BencodeNode, u64) fails { TorrentError } {
+    if depth > 32u64 { fail TorrentError.Failed { message: "bencode nesting too deep" } }
+    if at >= data.len() { fail TorrentError.Failed { message: "bencode truncated" } }
+    let b = data[at]
+    if b == 105u8 { return parse_int(data, at)? }
+    if b >= 48u8 && b <= 57u8 { return parse_str(data, at)? }
+    if b == 108u8 {
+        let i = at + 1u64
+        let items: Vec<BencodeNode> = []
+        while i < data.len() && data[i] != 101u8 {
+            let (node, next) = parse_node(data, i, depth + 1u64)?
+            items.push(node)
+            i = next
+        }
+        if i >= data.len() || data[i] != 101u8 {
+            fail TorrentError.Failed { message: "bencode list not terminated" }
+        }
+        return (BencodeNode { kind: KIND_LIST, start: at, end: i + 1u64, int_val: 0, bytes: [], items: items, keys: [], vals: [] }, i + 1u64)
+    }
+    if b == 100u8 {
+        let i = at + 1u64
+        let keys: Vec<Vec<u8>> = []
+        let vals: Vec<BencodeNode> = []
+        while i < data.len() && data[i] != 101u8 {
+            let (k, nextk) = parse_str(data, i)?
+            let (v, nextv) = parse_node(data, nextk, depth + 1u64)?
+            keys.push(k.bytes)
+            vals.push(v)
+            i = nextv
+        }
+        if i >= data.len() || data[i] != 101u8 {
+            fail TorrentError.Failed { message: "bencode dict not terminated" }
+        }
+        return (BencodeNode { kind: KIND_DICT, start: at, end: i + 1u64, int_val: 0, bytes: [], items: [], keys: keys, vals: vals }, i + 1u64)
+    }
+    fail TorrentError.Failed { message: "bencode type byte invalid" }
+}
+
+pub fn bencode_parse(data: [u8]) -> BencodeNode fails { TorrentError } {
+    let (node, next) = parse_node(data, 0u64, 0u64)?
+    if next != data.len() {
+        fail TorrentError.Failed { message: "bencode trailing bytes" }
+    }
+    node
+}
+
+pub fn bencode_parse_prefix(data: [u8]) -> (BencodeNode, u64) fails { TorrentError } {
+    parse_node(data, 0u64, 0u64)?
+}

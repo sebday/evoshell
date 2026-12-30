@@ -1,0 +1,190 @@
+namespace sync_watcher
+
+priv fn make_pair(id: str, local_dir: str) -> sync_config.Pair {
+    sync_config.Pair {
+        id: id.clone(),
+        name: id.clone(),
+        email: "t@example.com",
+        provider: "Google Drive",
+        remote: "gdrive-test",
+        remote_path: "",
+        local: local_dir.clone(),
+        engine: "drive",
+        exclude: [],
+        folder_locals: Map.new(),
+        needs_resync: false,
+    }
+}
+
+test "watcher: per-pair debounce cap prevents starvation and quiet pairs flush independently" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let dir_a = std.path.join(dir.path(), "pairA")
+        let dir_b = std.path.join(dir.path(), "pairB")
+        std.sys.Fs.make_dir_all(dir_a)?
+        std.sys.Fs.make_dir_all(dir_b)?
+        let file_a = std.path.join(dir_a, "noisy.log")
+        let file_b = std.path.join(dir_b, "quiet.txt")
+        std.sys.Fs.write(file_a, std.bytes.of_str("a"))?
+        std.sys.Fs.write(file_b, std.bytes.of_str("b"))?
+
+        let w = DriveWatcher.open()?
+        defer DriveWatcher.close(move w)
+        w.sync_pairs([make_pair("A", dir_a), make_pair("B", dir_b)])
+
+        let t0: u64 = 1000000000000u64 // 1000s monotonic
+        w.process_event(file_a, watch.Kind.Update, t0)
+        w.process_event(file_b, watch.Kind.Update, t0)
+
+        // Pair A keeps firing every 1000ms (resetting its 1500ms debounce), while Pair B stays quiet.
+        let t1 = t0 + 1000000000u64
+        w.process_event(file_a, watch.Kind.Update, t1)
+        assert !w.has_ready_dirty(t1)
+
+        // At t0 + 1600ms, Pair B is ready while Pair A is still debouncing!
+        let t2 = t0 + 1600000000u64
+        assert w.has_ready_dirty(t2)
+        let ready_b = w.take_ready_dirty(t2)
+        assert ready_b.contains("B")
+        assert !ready_b.contains("A")
+        match ready_b.get_view("B") {
+            .Some(b) => assert !b.full && b.rels.len() == 1u64 && b.rels[0u64] == "quiet.txt",
+            .None => assert false,
+        }
+
+        // Keep hammering Pair A every 1000ms past WATCH_MAX_DEBOUNCE_MS (10s): Pair A MUST still flush at t0 + 10s!
+        let step: u64 = 2u64
+        while step <= 11u64 {
+            let tn = t0 + step * 1000000000u64
+            w.process_event(file_a, watch.Kind.Update, tn)
+            step += 1u64
+        }
+        let t_cap = t0 + WATCH_MAX_DEBOUNCE_MS * 1000000u64
+        assert w.has_ready_dirty(t_cap)
+        let ready_a = w.take_ready_dirty(t_cap)
+        assert ready_a.contains("A")
+    }
+}
+
+test "watcher: Delete queues targeted rel while overflow forces dirty_full; daemon logs and partial downloads are ignored" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let dir_a = std.path.join(dir.path(), "root")
+        std.sys.Fs.make_dir_all(dir_a)?
+
+        let w = DriveWatcher.open()?
+        defer DriveWatcher.close(move w)
+        w.sync_pairs([make_pair("A", dir_a)])
+
+        // 1. Delete event queues targeted rel so try_sync_drive_targeted handles single-file deletes
+        // via indexed DB lookup without spawning a full-scan subprocess.
+        let gone_path = std.path.join(dir_a, "deleted-file.txt")
+        let t0: u64 = 500000000000u64
+        w.process_event(gone_path, watch.Kind.Delete, t0)
+        let d1 = w.take_dirty()
+        match d1.get_view("A") {
+            .Some(batch) => assert !batch.full && batch.rels.len() == 1u64 && batch.rels[0u64] == "deleted-file.txt",
+            .None => assert false,
+        }
+
+        // 2. Daemon logs (e.g. Music/.evoplayer/daemon-blood.log) and partial downloads are ignored.
+        w.process_event(std.path.join(dir_a, "Music/.evoplayer/daemon-blood.log"), watch.Kind.Update, t0 + 1000u64)
+        w.process_event(std.path.join(dir_a, "Music/.evoplayer/daemon-blood.log.1"), watch.Kind.Update, t0 + 2000u64)
+        w.process_event(std.path.join(dir_a, "Downloads/video.mp4.part"), watch.Kind.Update, t0 + 3000u64)
+        assert !w.has_pending_dirty()
+
+        // 3. Overflow event must still force dirty_full = true.
+        w.handle_overflow_roots([9999u32], t0 + 1000000000u64)
+        let d2 = w.take_dirty()
+        match d2.get_view("A") {
+            .Some(batch) => assert batch.full,
+            .None => assert false,
+        }
+    }
+}
+
+test "watcher: path/mtime-aware suppression drops only exact self-writes and preserves concurrent user edits" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.path.join(dir.path(), "root")
+        std.sys.Fs.make_dir_all(root)?
+        let f_self = std.path.join(root, "synced.txt")
+        let f_other = std.path.join(root, "user.txt")
+        std.sys.Fs.write(f_self, std.bytes.of_str("from drive"))?
+        std.sys.Fs.write(f_other, std.bytes.of_str("user edit"))?
+        let st_self = std.sys.Fs.lstat(f_self)?
+
+        let w = DriveWatcher.open()?
+        defer DriveWatcher.close(move w)
+        w.sync_pairs([make_pair("A", root)])
+
+        // Record exact self-write for synced.txt.
+        w.record_self_write("A", "synced.txt", st_self.len.to_i64(), st_self.modified.ns, 5000u64)
+        let now = sync_paths.mono_ns()
+
+        // 1. Event matching exact self-write (size & mtime) is suppressed.
+        w.process_event(f_self, watch.Kind.Update, now)
+        assert !w.has_pending_dirty()
+
+        // 2. Concurrent user edit to an unrelated file is NOT suppressed!
+        w.process_event(f_other, watch.Kind.Update, now)
+        assert w.has_pending_dirty()
+        let d_other = w.take_dirty()
+        match d_other.get_view("A") {
+            .Some(b) => assert !b.full && b.rels.len() == 1u64 && b.rels[0u64] == "user.txt",
+            .None => assert false,
+        }
+
+        // 3. Concurrent user edit to synced.txt itself (changing content/size) is NOT suppressed!
+        std.sys.Fs.write(f_self, std.bytes.of_str("user concurrently modified synced.txt!"))?
+        w.process_event(f_self, watch.Kind.Update, now)
+        assert w.has_pending_dirty()
+        let d_mod = w.take_dirty()
+        match d_mod.get_view("A") {
+            .Some(b) => assert !b.full && b.rels.len() == 1u64 && b.rels[0u64] == "synced.txt",
+            .None => assert false,
+        }
+    }
+}
+
+test "watcher: record_self_dir suppresses dir self-writes and sync_pairs detaches removed/excluded roots" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root_a = std.path.join(dir.path(), "pairA")
+        let root_b = std.path.join(dir.path(), "pairB")
+        let reloc_vids = std.path.join(dir.path(), "relocVideos")
+        let sub_dir = std.path.join(root_a, "NewRemoteDir")
+        std.sys.Fs.make_dir_all(sub_dir)?
+        std.sys.Fs.make_dir_all(root_b)?
+        std.sys.Fs.make_dir_all(reloc_vids)?
+        let st_dir = std.sys.Fs.lstat(sub_dir)?
+
+        let w = DriveWatcher.open()?
+        defer DriveWatcher.close(move w)
+        let pa = make_pair("A", root_a)
+        pa.folder_locals.insert("Videos", reloc_vids.clone())
+        let pb = make_pair("B", root_b)
+        w.sync_pairs([pa.clone(), pb])
+        assert w.attached.contains(root_a)
+        assert w.attached.contains(root_b)
+        assert w.attached.contains(reloc_vids)
+
+        // 1. Self-dir record suppresses matching directory event.
+        w.record_self_dir("A", "NewRemoteDir", st_dir.modified.ns, 5000u64)
+        let now = sync_paths.mono_ns()
+        w.process_event(sub_dir, watch.Kind.Create, now)
+        assert !w.has_pending_dirty()
+
+        // 2. Removing pair B and excluding relocated Videos detaches their watches!
+        let pa_excl = pa
+        pa_excl.exclude = ["Videos"]
+        w.sync_pairs([pa_excl])
+        assert w.attached.contains(root_a)
+        assert !w.attached.contains(root_b)
+        assert !w.attached.contains(reloc_vids)
+    }
+}

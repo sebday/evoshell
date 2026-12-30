@@ -5,9 +5,6 @@ set -euo pipefail
 
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 EVOSHELL_REPO="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
-PROJECTS_DIR="$(dirname "$EVOSHELL_REPO")"
-EVOSYNC_REPO="${EVOLAPTOP_EVOSYNC:-${PROJECTS_DIR}/evosync}"
-EVOTORRENT_REPO="${EVOLAPTOP_EVOTORRENT:-${PROJECTS_DIR}/evotorrent}"
 CONF_FILE="${EVOLAPTOP_CONF:-${XDG_CONFIG_HOME:-${HOME}/.config}/evoshell/laptop.conf}"
 WGPU_LIB="/usr/local/lib/libwgpu_native.so"
 
@@ -165,21 +162,6 @@ build_local_binaries() {
       -o .build/evoplayer-mpris.tmp $(pkg-config --cflags --libs dbus-1)
     mv -f .build/evoplayer-mpris.tmp .build/evoplayer-mpris
   )
-
-  if [[ -f "${EVOSYNC_REPO}/Makefile" ]]; then
-    echo "==> Building evosync..."
-    make -C "$EVOSYNC_REPO" BLOOD="$blood_bin" build
-  fi
-
-  if [[ -f "${EVOTORRENT_REPO}/workspace.blood" ]]; then
-    echo "==> Building evotorrent..."
-    mkdir -p "${EVOTORRENT_REPO}/.build"
-    (
-      cd "$EVOTORRENT_REPO"
-      "$blood_bin" build --release --lto thin evotorrent.main -o .build/evotorrent.tmp
-      mv -f .build/evotorrent.tmp .build/evotorrent
-    )
-  fi
 }
 
 sync_wgpu_lib() {
@@ -430,7 +412,6 @@ cmd_push() {
 deployed_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 source_host=$(uname -n)
 evoshell_sha=$(repo_sha "$EVOSHELL_REPO")
-evosync_sha=$(repo_sha "$EVOSYNC_REPO")
 EOF
 
   # Runtime assets, themes, scripts, modules (excluding vendor symlink and host-local theme state)
@@ -448,22 +429,6 @@ EOF
   if [[ -d "${EVOSHELL_REPO}/hosts/laptop" ]]; then
     mkdir -p "${stage_local}/evoshell/hosts"
     rsync -a "${EVOSHELL_REPO}/hosts/laptop/" "${stage_local}/evoshell/hosts/laptop/"
-  fi
-
-  # Companion prebuilt binaries
-  if [[ -x "${EVOSYNC_REPO}/.build/evosync" ]]; then
-    mkdir -p "${stage_local}/companions/evosync/.build" "${stage_local}/companions/evosync/share"
-    cp -a "${EVOSYNC_REPO}/.build/evosync" "${stage_local}/companions/evosync/.build/evosync"
-    if [[ -f "${EVOSYNC_REPO}/share/evosync.service" ]]; then
-      cp -a "${EVOSYNC_REPO}/share/evosync.service" "${stage_local}/companions/evosync/share/evosync.service"
-    fi
-  fi
-  if [[ -x "${EVOTORRENT_REPO}/.build/evotorrent" ]]; then
-    mkdir -p "${stage_local}/companions/evotorrent/.build"
-    cp -a "${EVOTORRENT_REPO}/.build/evotorrent" "${stage_local}/companions/evotorrent/.build/evotorrent"
-    if [[ -d "${EVOTORRENT_REPO}/deploy" ]]; then
-      rsync -a "${EVOTORRENT_REPO}/deploy/" "${stage_local}/companions/evotorrent/deploy/"
-    fi
   fi
 
   echo "==> Uploading staged payload to ${HOST}:${stage_remote}..."
@@ -555,16 +520,6 @@ for u in "$@"; do
     run_root rsync -a --delete "${stage}/evoshell/hosts/laptop/" "${evoshell_dst}/hosts/laptop/"
   fi
 
-  # Companion prebuilt binaries
-  if [[ -d "${stage}/companions/evosync" ]]; then
-    run_root mkdir -p "${uhome}/Projects/evosync"
-    run_root rsync -a "${stage}/companions/evosync/" "${uhome}/Projects/evosync/"
-  fi
-  if [[ -d "${stage}/companions/evotorrent" ]]; then
-    run_root mkdir -p "${uhome}/Projects/evotorrent"
-    run_root rsync -a "${stage}/companions/evotorrent/" "${uhome}/Projects/evotorrent/"
-  fi
-
   if [[ "$u" != "$ssh_user" ]]; then
     sudo chown -R "${uid}:${gid}" "${uhome}/Projects"
   fi
@@ -609,25 +564,8 @@ for u in "$@"; do
     run_as pkill -u "$u" -f 'hyprdots/evoshell/modules/lock/bin/sleep-lock' >/dev/null 2>&1 || true
   fi
 
-  # Link evoshell runtime + companion binaries for target user
+  # Link unified evoshell runtime for target user
   run_as env HOME="$uhome" bash "${evoshell_dst}/scripts/link-runtime"
-
-  run_as mkdir -p "${uhome}/.local/bin" "${uhome}/.local/lib/evoplayer" "${uhome}/.config/systemd/user"
-  if run_root test -x "${uhome}/Projects/evosync/.build/evosync"; then
-    run_as ln -sfn "${uhome}/Projects/evosync/.build/evosync" "${uhome}/.local/bin/evosync"
-    if run_root test -f "${uhome}/Projects/evosync/share/evosync.service"; then
-      run_as ln -sfn "${uhome}/Projects/evosync/share/evosync.service" "${uhome}/.config/systemd/user/evosync.service"
-    fi
-    run_as rm -f "${uhome}/.config/systemd/user/evosync.service.d/override.conf"
-    run_as rmdir "${uhome}/.config/systemd/user/evosync.service.d" 2>/dev/null || true
-  fi
-  if run_root test -x "${uhome}/Projects/evotorrent/.build/evotorrent"; then
-    run_as ln -sfn "${uhome}/Projects/evotorrent/.build/evotorrent" "${uhome}/.local/bin/evotorrent"
-    if run_root test -f "${uhome}/Projects/evotorrent/deploy/evotorrent-magnet.desktop"; then
-      run_as install -Dm644 "${uhome}/Projects/evotorrent/deploy/evotorrent-magnet.desktop" \
-        "${uhome}/.local/share/applications/evotorrent-magnet.desktop"
-    fi
-  fi
   if run_root test -x "${uhome}/.local/bin/evotheme"; then
     run_as env HOME="$uhome" "${uhome}/.local/bin/evotheme" refresh >/dev/null 2>&1 || true
   fi

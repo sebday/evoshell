@@ -1,0 +1,389 @@
+namespace evotorrent_engine
+
+priv const BLOCK: i64 = 16384
+priv const OUR_UT_PEX_ID: u8 = 1u8
+pub const MAX_INFLIGHT_BLOCKS: u64 = 48u64
+pub const MAX_PEER_PIECES: u64 = 4u64
+
+@derive(Copy)
+pub struct BlockReq {
+    pub index: i64,
+    pub begin: i64,
+}
+
+pub struct PieceWork {
+    pub index: i64,
+    pub psz: i64,
+    pub buf: Vec<u8>,
+    pub block_got: Vec<u8>,
+    pub blocks_got: u64,
+    pub total_blocks: u64,
+}
+
+pub fn handshake_bytes(info_hash: [u8], peer_id: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(68u64)
+    out.push(19u8)
+    let proto: [u8] = "BitTorrent protocol"
+    for i in 0u64..proto.len() { out.push(proto[i]) }
+    for _ in 0u64..8u64 { out.push(0u8) }
+    out[25] = 16u8
+    out[27] = 5u8
+    for i in 0u64..info_hash.len() { out.push(info_hash[i]) }
+    for i in 0u64..peer_id.len() { out.push(peer_id[i]) }
+    out
+}
+
+priv fn wait_readable_on(mut poller: std.sys.Poller, timeout_ns: u64) -> bool needs { std.sys.Poll } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+    let n = match try std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns)) {
+        .Ok(v) => v,
+        .Err(std.sys.IoError { .. }) => 0u64,
+    }
+    n > 0u64
+}
+
+pub fn recv_exact_on(fd: std.os.Fd, mut poller: std.sys.Poller, n: u64) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll }
+    fails { evotorrent_core.TorrentError }
+{
+    let buf = std.bytes.Bytes.with_capacity(n)
+    while buf.len() < n {
+        if !wait_readable_on(mut poller, 2_000_000_000u64) {
+            fail evotorrent_core.TorrentError.Failed { message: "peer recv timed out" }
+        }
+        let got = std.sys.Net.recv_upto(fd, mut buf, n - buf.len()) catch {
+            std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "peer recv: ${kind.message()}" },
+        }
+        if got == 0u64 { fail evotorrent_core.TorrentError.Failed { message: "peer closed" } }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+pub fn send_all(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } fails { evotorrent_core.TorrentError } {
+    std.sys.Net.send(fd, bytes) catch {
+        std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "peer send: ${kind.message()}" },
+    }
+}
+
+pub fn connect_peer(host: str, port: u16) -> std.os.Fd needs { std.sys.Net } fails { evotorrent_core.TorrentError } {
+    let addr = std.sys.SocketAddr.parse_ip(host, port) catch {
+        std.Malformed { .. } => fail evotorrent_core.TorrentError.Failed { message: "bad peer address ${host}" },
+    }
+    std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch {
+        std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "connect ${host}:${port}: ${kind.message()}" },
+    }
+}
+
+pub fn is_bt_handshake_header(resp: [u8]) -> bool {
+    if resp.len() < 68u64 || resp[0] != 19u8 { return false }
+    let proto: [u8] = "BitTorrent protocol"
+    for i in 0u64..proto.len() {
+        if resp[1u64 + i] != proto[i] { return false }
+    }
+    true
+}
+
+pub fn validate_handshake_response(resp: [u8], info_hash: [u8]) -> bool {
+    if resp.len() < 68u64 || !is_bt_handshake_header(resp) { return false }
+    if info_hash.len() != 20u64 { return false }
+    for i in 0u64..20u64 {
+        if resp[28u64 + i] != info_hash[i] { return false }
+    }
+    true
+}
+
+pub fn send_interested(fd: std.os.Fd) needs { std.sys.Net } fails { evotorrent_core.TorrentError } {
+    let msg: Vec<u8> = [0u8, 0u8, 0u8, 1u8, 2u8]
+    send_all(fd, msg.view_of())?
+}
+
+priv fn send_bitfield(fd: std.os.Fd, have: [u8]) needs { std.sys.Net } fails { evotorrent_core.TorrentError } {
+    if have.len() == 0u64 { return }
+    let msg: Vec<u8> = Vec.with_capacity(5u64 + have.len())
+    let total = (1u64 + have.len()).to_u32()
+    msg.push((total >> 24u32).to_u8())
+    msg.push(((total >> 16u32) & 255u32).to_u8())
+    msg.push(((total >> 8u32) & 255u32).to_u8())
+    msg.push((total & 255u32).to_u8())
+    msg.push(5u8)
+    for i in 0u64..have.len() { msg.push(have[i]) }
+    send_all(fd, msg.view_of())?
+}
+
+priv fn send_ext_hello(fd: std.os.Fd) needs { std.sys.Net } fails { evotorrent_core.TorrentError } {
+    let payload: [u8] = "d1:md6:ut_pexi1e11:ut_metadatai2eee"
+    let msg: Vec<u8> = Vec.with_capacity(6u64 + payload.len())
+    let total = (2u64 + payload.len()).to_u32()
+    msg.push((total >> 24u32).to_u8())
+    msg.push(((total >> 16u32) & 255u32).to_u8())
+    msg.push(((total >> 8u32) & 255u32).to_u8())
+    msg.push((total & 255u32).to_u8())
+    msg.push(20u8)
+    msg.push(0u8)
+    for i in 0u64..payload.len() { msg.push(payload[i]) }
+    send_all(fd, msg.view_of())?
+}
+
+priv fn fill_have_all(pieces: i64) -> Vec<u8> {
+    let bits = empty_bits(pieces)
+    for i in 0..pieces { bit_set(mut bits, i) }
+    bits
+}
+
+priv fn peer_addr_has(addrs: Vec<str>, spec: str) -> bool {
+    for i in 0u64..addrs.len() {
+        if addrs[i] == spec { return true }
+    }
+    false
+}
+
+priv fn add_compact_peers(mut t: LiveTorrent, added: [u8]) {
+    let i: u64 = 0u64
+    while i + 6u64 <= added.len() && t.peer_addrs.len() < 200u64 {
+        let host = "${added[i]}.${added[i + 1u64]}.${added[i + 2u64]}.${added[i + 3u64]}"
+        let port = ((added[i + 4u64].to_u16()) << 8u16) | added[i + 5u64].to_u16()
+        if port > 0u16 {
+            let spec = "${host}:${port}"
+            if !peer_addr_has(t.peer_addrs, spec) { t.peer_addrs.push(spec) }
+        }
+        i += 6u64
+    }
+}
+
+priv fn allowed_has(allowed: Vec<i64>, index: i64) -> bool {
+    for i in 0u64..allowed.len() {
+        if allowed[i] == index { return true }
+    }
+    false
+}
+
+priv fn inflight_has_req(inflight: Vec<BlockReq>, index: i64, begin: i64) -> bool {
+    for i in 0u64..inflight.len() {
+        if inflight[i].index == index && inflight[i].begin == begin { return true }
+    }
+    false
+}
+
+priv fn inflight_drop_req(mut inflight: Vec<BlockReq>, index: i64, begin: i64) {
+    let i: u64 = 0u64
+    while i < inflight.len() {
+        if inflight[i].index == index && inflight[i].begin == begin {
+            match try std.Vec.swap_remove(mut inflight, i) {
+                .Ok(_) => {},
+                .Err(std.NotFound { .. }) => {},
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn inflight_drop_piece(mut inflight: Vec<BlockReq>, index: i64) {
+    let i: u64 = 0u64
+    while i < inflight.len() {
+        if inflight[i].index == index {
+            match try std.Vec.swap_remove(mut inflight, i) {
+                .Ok(_) => {},
+                .Err(std.NotFound { .. }) => {},
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn push_request_msg(mut batch: Vec<u8>, index: i64, begin: i64, length: i64) {
+    batch.push(0u8)
+    batch.push(0u8)
+    batch.push(0u8)
+    batch.push(13u8)
+    batch.push(6u8)
+    push_i32(mut batch, index)
+    push_i32(mut batch, begin)
+    push_i32(mut batch, length)
+}
+
+priv fn push_i32(mut out: Vec<u8>, n: i64) {
+    let v = n.to_u32()
+    out.push((v >> 24u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push((v & 255u32).to_u8())
+}
+
+priv fn read_i32(data: [u8], at: u64) -> i64 {
+    if at + 3u64 >= data.len() { return -1 }
+    ((data[at].to_i64()) << 24) | ((data[at + 1u64].to_i64()) << 16) | ((data[at + 2u64].to_i64()) << 8) | data[at + 3u64].to_i64()
+}
+
+priv fn piece_list_has(xs: [i64], index: i64) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == index { return true }
+    }
+    false
+}
+
+priv fn pick_piece_for_peer(
+    t: LiveTorrent,
+    peer_have: [u8],
+    have_all: bool,
+    allowed: Vec<i64>,
+    unchoked: bool,
+    busy: [i64],
+    own_pieces: Vec<PieceWork>,
+    allow_busy: bool,
+) -> i64 {
+    let pieces = evotorrent_core.piece_count(t.meta)
+    for i in 0..pieces {
+        if bit_get(t.have.view_of(), i) { continue }
+        if !(have_all || bit_get(peer_have, i)) { continue }
+        if !(unchoked || allowed_has(allowed, i)) { continue }
+        let already_own = for k in 0u64..own_pieces.len() {
+            if own_pieces[k].index == i { break true }
+        } else {
+            false
+        }
+        if already_own { continue }
+        if !allow_busy {
+            if piece_list_has(busy, i) { continue }
+            if t.webseed_in_flight && i >= t.webseed_start && i <= t.webseed_end { continue }
+        }
+        return i
+    }
+    -1
+}
+
+priv fn make_piece_work(t: LiveTorrent, index: i64) -> PieceWork {
+    let psz = evotorrent_core.piece_size(t.meta, index)
+    let blocks = ((psz + BLOCK - 1) / BLOCK).to_u64()
+    PieceWork {
+        index: index,
+        psz: psz,
+        buf: std.Vec.zeroed_u8(psz.to_u64()),
+        block_got: std.Vec.zeroed_u8(blocks),
+        blocks_got: 0u64,
+        total_blocks: blocks,
+    }
+}
+
+pub fn write_torrent_bytes(t: LiveTorrent, offset: i64, bytes: [u8]) needs { std.sys.Fs } fails { evotorrent_core.TorrentError } {
+    let remain = bytes.len()
+    let at = offset
+    let src = 0u64
+    while remain > 0u64 {
+        let (path, file_off, room) = locate_byte(t, at)?
+        let n = if remain < room { remain } else { room }
+        if src == 0u64 && n == bytes.len() {
+            write_at_path(path, file_off, bytes)?
+        } else {
+            let chunk = evotorrent_core.slice_bytes(bytes, src, src + n)
+            write_at_path(path, file_off, chunk.view_of())?
+        }
+        remain -= n
+        src += n
+        at += n.to_i64()
+    }
+}
+
+pub fn read_torrent_bytes(t: LiveTorrent, offset: i64, len: i64) -> Vec<u8> needs { std.sys.Fs } fails { evotorrent_core.TorrentError } {
+    let out: Vec<u8> = Vec.with_capacity(len.to_u64())
+    let remain = len.to_u64()
+    let at = offset
+    while remain > 0u64 {
+        let (path, file_off, room) = locate_byte(t, at)?
+        let n = if remain < room { remain } else { room }
+        let chunk = read_at_path(path, file_off, n)?
+        for i in 0u64..chunk.len() { out.push(chunk[i]) }
+        remain -= n
+        at += n.to_i64()
+    }
+    out
+}
+
+priv fn locate_byte(t: LiveTorrent, offset: i64) -> (str, u64, u64) fails { evotorrent_core.TorrentError } {
+    let left = offset
+    for i in 0u64..t.meta.files.len() {
+        let flen = t.meta.files[i].length
+        if left < flen {
+            let room = (flen - left).to_u64()
+            return (torrent_file_path(t, i), left.to_u64(), room)
+        }
+        left -= flen
+    }
+    fail evotorrent_core.TorrentError.Failed { message: "torrent offset out of range" }
+}
+
+pub fn any_torrent_file_exists(t: LiveTorrent) -> bool needs { std.sys.Fs } {
+    for i in 0u64..t.meta.files.len() {
+        if file_exists(torrent_file_path(t, i)) { return true }
+    }
+    false
+}
+
+pub fn torrent_files_match_have(t: LiveTorrent) -> bool needs { std.sys.Fs } {
+    let pieces = evotorrent_core.piece_count(t.meta)
+    if t.have_count <= 0 {
+        return !any_torrent_file_exists(t)
+    }
+    let plen = t.meta.piece_length
+    if plen <= 0 || pieces <= 0 { return false }
+    let file_start: i64 = 0
+    for i in 0u64..t.meta.files.len() {
+        let flen = t.meta.files[i].length
+        let file_end = file_start + flen
+        if flen > 0 {
+            let p0 = file_start / plen
+            let p1 = (file_end - 1) / plen
+            let hi: i64 = -1
+            let p = p1
+            while p >= p0 {
+                if bit_get(t.have.view_of(), p) {
+                    hi = p
+                    break
+                }
+                p -= 1
+            }
+            if hi >= 0 {
+                let piece_end = (hi + 1) * plen
+                let clamped = if piece_end > t.meta.total_size { t.meta.total_size } else { piece_end }
+                let need_end = if clamped < file_end { clamped } else { file_end }
+                let need_len = (need_end - file_start).to_u64()
+                let path = torrent_file_path(t, i)
+                match try std.sys.Fs.stat(path) {
+                    .Ok(st) => {
+                        if !(st.kind is std.sys.FileKind.File) || st.len < need_len {
+                            return false
+                        }
+                    },
+                    .Err(std.sys.IoError { .. }) => return false,
+                }
+            }
+        }
+        file_start = file_end
+    }
+    true
+}
+
+pub fn verify_piece(t: LiveTorrent, index: i64) -> bool needs { std.sys.Fs } fails { evotorrent_core.TorrentError } {
+    let psz = evotorrent_core.piece_size(t.meta, index)
+    let data = read_torrent_bytes(t, index * t.meta.piece_length, psz)?
+    let got = evotorrent_core.sha1_bytes(data.view_of())
+    let want = evotorrent_core.piece_hash(t.meta, index)
+    evotorrent_core.bytes_eq(got.view_of(), want.view_of())
+}
+
+pub fn recheck_torrent(mut t: LiveTorrent) needs { std.sys.Fs } {
+    let pieces = evotorrent_core.piece_count(t.meta)
+    t.have = empty_bits(pieces)
+    t.have_count = 0
+    for i in 0..pieces {
+        match try verify_piece(t, i) {
+            .Ok(true) => {
+                bit_set(mut t.have, i)
+                t.have_count += 1
+            },
+            .Ok(false) => {},
+            .Err(evotorrent_core.TorrentError.Failed { .. }) => {},
+        }
+    }
+}

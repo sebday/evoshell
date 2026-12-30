@@ -1,0 +1,685 @@
+namespace sync_engine
+
+
+priv fn update_token_strict(mut db: sync_state.DriveDb, pair_id: str, token: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    try {
+        db.update_change_token(pair_id, token)?
+    } catch {
+        e => fail Error.msg("update_drive_change_token failed (${sync_state.db_error_text(e)})"),
+    }
+}
+
+// ---- Live Transfer Progress Tracker ----
+
+priv const PROGRESS_FLUSH_INTERVAL_NS: u64 = 350000000u64 // 350 ms
+
+pub struct ProgressBox {
+    pub status_path: str,
+    pub base_status: std.json.Value,
+    pub pair_id: str,
+    pub provider: str,
+    pub account: str,
+    pub active: Map<str, sync_state.TransferRow>,
+    pub last_flush_ns: u64,
+}
+
+priv fn ProgressBox.snapshot_if_due(
+    mut pb: ProgressBox,
+    now: u64,
+    force: bool,
+) -> Option<(str, std.json.Value, Vec<sync_state.TransferRow>)> {
+    if !force && pb.last_flush_ns != 0u64 && sync_paths.elapsed_ns(now, pb.last_flush_ns) < PROGRESS_FLUSH_INTERVAL_NS {
+        return .None
+    }
+    let keys: Vec<str> = []
+    for k in pb.active.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    let rows: Vec<sync_state.TransferRow> = []
+    for k in keys {
+        match pb.active.get_view(k) {
+            .Some(r) => rows.push(r.to_owned()),
+            .None => {},
+        }
+    }
+    pb.last_flush_ns = now
+    .Some((pb.status_path.clone(), pb.base_status.clone(), rows))
+}
+
+priv fn update_progress(
+    prog: std.sync.Shared<std.sync.Mutex<ProgressBox>>,
+    rel: str,
+    full: str,
+    direction: str,
+    done: i64,
+    total: i64,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let pct: i64 = if total > 0 {
+        let raw = (done * 100) / total
+        if raw < 0 { 0 } else if raw > 100 { 100 } else { raw }
+    } else {
+        0
+    }
+    let verb = if direction == "up" { "uploading" } else { "downloading" }
+    let detail = "${verb} "
+    std.text.push_i64(mut detail, pct)
+    detail.push("%")
+    let now = sync_paths.mono_ns()
+    let snap: Option<(str, std.json.Value, Vec<sync_state.TransferRow>)> = .None
+    std.sync.Shared.with_mutex(prog, { mut pb =>
+        pb.active.insert(rel.clone(), sync_state.TransferRow {
+            name: sync_paths.base_name(rel),
+            path: full.clone(),
+            rel: rel.clone(),
+            pair: pb.pair_id.clone(),
+            provider: pb.provider.clone(),
+            account: pb.account.clone(),
+            action: "syncing",
+            direction: direction.clone(),
+            detail: detail,
+            percent: pct,
+            done: done,
+            total: total,
+        })
+        snap = pb.snapshot_if_due(now, false)
+    })
+    match snap {
+        .Some((sp, base, rows)) => sync_state.save_status_with_transfers(sp, base, rows),
+        .None => {},
+    }
+}
+
+priv fn finish_progress(prog: std.sync.Shared<std.sync.Mutex<ProgressBox>>, rel: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = sync_paths.mono_ns()
+    let snap: Option<(str, std.json.Value, Vec<sync_state.TransferRow>)> = .None
+    std.sync.Shared.with_mutex(prog, { mut pb =>
+        let _ = pb.active.remove(rel)
+        snap = pb.snapshot_if_due(now, false)
+    })
+    match snap {
+        .Some((sp, base, rows)) => sync_state.save_status_with_transfers(sp, base, rows),
+        .None => {},
+    }
+}
+
+priv fn flush_progress_end(prog: std.sync.Shared<std.sync.Mutex<ProgressBox>>) needs { std.sys.Fs, std.sys.Clock } {
+    let now = sync_paths.mono_ns()
+    let snap: Option<(str, std.json.Value, Vec<sync_state.TransferRow>)> = .None
+    std.sync.Shared.with_mutex(prog, { mut pb =>
+        if pb.last_flush_ns != 0u64 {
+            snap = pb.snapshot_if_due(now, true)
+        }
+    })
+    match snap {
+        .Some((sp, base, rows)) => sync_state.save_status_with_transfers(sp, base, rows),
+        .None => {},
+    }
+}
+
+// ---- Parallel Download & Upload Pools ----
+
+priv struct DownloadJob {
+    rf: sync_drive.File,
+    rel: str,
+    full: str,
+}
+
+priv struct DownloadDone {
+    ok: bool,
+    blocked: bool,
+    err: str,
+    rel: str,
+    item: Option<sync_state.DriveItem>,
+}
+
+priv struct UploadJob {
+    rel: str,
+    full: str,
+    parent_id: str,
+    tracked_id: str,
+    mod_ns: i64,
+    size: i64,
+    inode: u64,
+    dev: u64,
+}
+
+priv struct UploadDone {
+    ok: bool,
+    err: str,
+    rel: str,
+    item: Option<sync_state.DriveItem>,
+}
+
+priv fn unique_tmp_path(dir: str, leaf: str) -> str needs { std.sys.Fs } {
+    let (pid, seed) = std.sys.Fs.temp_seed(leaf)
+    let name = ".evosync-tmp-"
+    std.text.push_i64(mut name, pid.to_i64())
+    name.push("-")
+    std.text.push_u64(mut name, seed)
+    if dir.len() > 0u64 {
+        std.path.join(dir, name)
+    } else {
+        name
+    }
+}
+
+priv fn download_raced_local(pre_st_opt: Option<std.sys.Stat>, existing_st_opt: Option<std.sys.Stat>) -> bool {
+    match (pre_st_opt, existing_st_opt) {
+        (.None, .Some(est)) => est.kind is .File,
+        (.Some(pr), .Some(est)) => est.kind is .File && (est.len != pr.len || est.modified.ns != pr.modified.ns || est.inode != pr.inode),
+        (.Some(pr), .None) => pr.kind is .File,
+        (.None, .None) => false,
+    }
+}
+
+priv fn execute_download_one(
+    client: sync_drive.Client,
+    job: DownloadJob,
+    prog: std.sync.Shared<std.sync.Mutex<ProgressBox>>,
+) -> DownloadDone needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let dir = sync_paths.dir_name(job.full)
+    if dir.len() > 0u64 {
+        let mk_err = try {
+            std.sys.Fs.make_dir_all(dir)?
+            ""
+        } catch {
+            e => e.kind.message(),
+        }
+        if mk_err.len() > 0u64 {
+            return DownloadDone { ok: false, blocked: false, err: "mkdir ${dir}: ${mk_err}", rel: job.rel.clone(), item: .None }
+        }
+    }
+    let pre_st_opt = try {
+        Option.Some(std.sys.Fs.lstat(job.full)?)
+    } catch {
+        std.sys.IoError { .. } => Option<std.sys.Stat>.None,
+    }
+    let tmp = unique_tmp_path(dir, job.rf.id)
+    let rel_p = job.rel.clone()
+    let full_p = job.full.clone()
+    let dl_res = try {
+        let (_, md5_hex) = client.download_to_tmp(job.rf.id, tmp.clone(), job.rf.size, { done, total =>
+            update_progress(prog, rel_p.clone(), full_p.clone(), "down", done, total)
+        })?
+        Option.Some(md5_hex)
+    } catch {
+        e => {
+            finish_progress(prog, job.rel)
+            let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+            if sync_config.is_drive_abuse_error(e.message) {
+                return DownloadDone { ok: true, blocked: true, err: "", rel: job.rel.clone(), item: .None }
+            }
+            return DownloadDone { ok: false, blocked: false, err: "download ${job.rel}: ${e.message}", rel: job.rel.clone(), item: .None }
+        },
+    }
+    finish_progress(prog, job.rel)
+    let got_md5 = dl_res ?? ""
+    if job.rf.md5.len() > 0u64 && !sync_paths.eq_ascii_ci(got_md5, job.rf.md5) {
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+        return DownloadDone { ok: false, blocked: false, err: "MD5 mismatch downloading ${job.rel}", rel: job.rel.clone(), item: .None }
+    }
+    // Guard against clobbering a local file created or edited while this download was in flight.
+    let existing_st_opt = try {
+        Option.Some(std.sys.Fs.lstat(job.full)?)
+    } catch {
+        std.sys.IoError { .. } => Option<std.sys.Stat>.None,
+    }
+    let raced_local = download_raced_local(pre_st_opt, existing_st_opt)
+    if raced_local {
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+        return DownloadDone { ok: false, blocked: false, err: "local file changed during download: ${job.rel}", rel: job.rel.clone(), item: .None }
+    }
+    // Preserve existing target file permissions when overwriting; new files keep 0644 (umask-applied).
+    match existing_st_opt {
+        .Some(est) => {
+            if est.kind is .File {
+                let emode = (est.mode & 0x1ffu16).to_u32()
+                if emode != 0u32 {
+                    sync_paths.set_file_mode_nofollow(tmp, emode)
+                }
+            }
+        },
+        .None => {},
+    }
+    if job.rf.mod_ns > 0 {
+        sync_paths.set_file_mtime_ns(tmp, job.rf.mod_ns)
+    }
+    let rename_err = try {
+        std.sys.Fs.rename(tmp, job.full)?
+        ""
+    } catch {
+        e => e.kind.message(),
+    }
+    if rename_err.len() > 0u64 {
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+        return DownloadDone { ok: false, blocked: false, err: "rename failed for ${job.rel}: ${rename_err}", rel: job.rel.clone(), item: .None }
+    }
+    let lsize = job.rf.size
+    let lmod = job.rf.mod_ns
+    let lino: u64 = 0u64
+    let ldev: u64 = 0u64
+    let st_opt = try {
+        Option.Some(std.sys.Fs.lstat(job.full)?)
+    } catch {
+        std.sys.IoError { .. } => Option<std.sys.Stat>.None,
+    }
+    match st_opt {
+        .Some(st) => {
+            lsize = st.len.to_i64()
+            lmod = st.modified.ns
+            lino = st.inode
+            ldev = st.dev
+        },
+        .None => {},
+    }
+    let item = sync_state.DriveItem {
+        id: job.rf.id.clone(),
+        parent_id: job.rf.parent_id(),
+        name: job.rf.name.clone(),
+        rel_path: job.rel.clone(),
+        is_dir: false,
+        mime_type: job.rf.mime_type.clone(),
+        remote_version: job.rf.version,
+        head_rev_id: job.rf.head_rev_id.clone(),
+        remote_md5: if job.rf.md5.len() > 0u64 { job.rf.md5.clone() } else { got_md5 },
+        remote_size: job.rf.size,
+        remote_mod_ns: job.rf.mod_ns,
+        local_size: lsize,
+        local_mod_ns: lmod,
+        local_inode: lino,
+        local_dev: ldev,
+        synced_at: sync_paths.now_unix_sec(),
+    }
+    DownloadDone { ok: true, blocked: false, err: "", rel: job.rel.clone(), item: .Some(item) }
+}
+
+priv fn run_download_pool(
+    mut db: sync_state.DriveDb,
+    client: sync_drive.Client,
+    pair: sync_config.Pair,
+    mut st: sync_state.DriveState,
+    mut stats: Stats,
+    jobs: Vec<DownloadJob>,
+    concurrency: u64,
+    prog: std.sync.Shared<std.sync.Mutex<ProgressBox>>,
+) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if jobs.len() == 0u64 {
+        return
+    }
+    let workers = if concurrency < 1u64 { 1u64 } else if concurrency > jobs.len() { jobs.len() } else { concurrency }
+    let tok_mu = std.sync.Shared.share(client.token_mu)
+    let ref_mu = std.sync.Shared.share(client.refresh_mu)
+    let rate_mu = std.sync.Shared.share(client.rate_mu)
+    let job_ch = std.sync.Channel.new<DownloadJob>(jobs.len() + 1u64)
+    let res_ch = std.sync.Channel.new<DownloadDone>(jobs.len() + 1u64)
+    let first_err = ""
+    let mutations: i64 = 0
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let w: u64 = 0u64
+        while w < workers {
+            let t = fork {
+                let wc = sync_drive.Client.from_parts(
+                    move std.sync.Shared.share(tok_mu),
+                    move std.sync.Shared.share(ref_mu),
+                    move std.sync.Shared.share(rate_mu),
+                )
+                let wp = std.sync.Shared.share(prog)
+                loop {
+                    let job = try {
+                        job_ch.recv()?
+                    } catch {
+                        std.sync.ChannelClosed {} => break,
+                    }
+                    let done = execute_download_one(wc, job, wp)
+                    match res_ch.send(move done) {
+                        .Ok(_) => {},
+                        .Err(_) => break,
+                    }
+                    continue
+                }
+                sync_drive.Client.close(move wc)
+                std.sync.Shared.release_mutex(move wp)
+            }
+            tasks.push(move t)
+            w += 1u64
+        }
+        for j in jobs {
+            let _ = job_ch.send(j.clone())
+        }
+        std.sync.Channel.close(job_ch)
+        let received: u64 = 0u64
+        while received < jobs.len() {
+            let r = try {
+                res_ch.recv()?
+            } catch {
+                std.sync.ChannelClosed {} => break,
+            }
+            received += 1u64
+            if !r.ok {
+                if first_err.len() == 0u64 {
+                    first_err = r.err
+                }
+            } else if r.blocked {
+                if !sync_config.remember_blocked_file(pair.id, r.rel) {
+            if first_err.len() == 0u64 {
+                first_err = "failed to record blocked file ${r.rel}"
+            }
+        }
+            } else {
+                match r.item {
+                    .Some(it) => {
+                        let fid = it.id.clone()
+                        let lsize = it.local_size
+                        let lmod = it.local_mod_ns
+                        st.put(fid, it)
+                        stats.downloaded += 1
+                        stats.events.push(Event { action: "download", rel: r.rel.clone(), file_id: fid.clone() })
+                        stats.touches.push(LocalTouch { rel: r.rel.clone(), size: lsize, mod_ns: lmod, is_delete: false })
+                        st.push_event(sync_state.DriveEventSpec { pair_id: pair.id.clone(), action: "download", rel_path: r.rel.clone(), file_id: fid.clone() })
+                        mutations += 1
+                        if mutations % CHECKPOINT_INTERVAL == 0 {
+                            let ck_ok = try {
+                                db.save_state(mut st)?
+                                true
+                            } catch {
+                                e => {
+                                    if first_err.len() == 0u64 {
+                                        first_err = "checkpoint save_drive_state failed: ${sync_state.db_error_text(e)}"
+                                    }
+                                    false
+                                },
+                            }
+                            let _ = ck_ok
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+        std.sync.Channel.close(res_ch)
+        std.Vec.drain_with(move tasks, { move t =>
+            std.tasks.Task.join_ok(move t)
+        })
+    }
+    std.sync.Channel.release(move job_ch)
+    std.sync.Channel.release(move res_ch)
+    std.sync.Shared.release_mutex(move tok_mu)
+    std.sync.Shared.release_mutex(move ref_mu)
+    std.sync.Shared.release_mutex(move rate_mu)
+    flush_progress_end(prog)
+    if mutations > 0 && first_err.len() > 0u64 {
+        // Persist completed downloads before failing so drive.db stays in sync with local disk (old change_token kept).
+        try {
+            db.save_state(mut st)?
+        } catch {
+            e => fail Error.msg("${first_err}; checkpoint save_drive_state failed (${sync_state.db_error_text(e)})"),
+        }
+    }
+    if first_err.len() > 0u64 {
+        fail Error.msg(first_err)
+    }
+}
+
+priv fn execute_upload_one(
+    client: sync_drive.Client,
+    job: UploadJob,
+    prog: std.sync.Shared<std.sync.Mutex<ProgressBox>>,
+) -> UploadDone needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let is_update = job.tracked_id.len() > 0u64
+    let name = sync_paths.base_name(job.rel)
+    let rel_p = job.rel.clone()
+    let full_p = job.full.clone()
+    let up_res = try {
+        Option.Some(client.upload_resumable(is_update, job.tracked_id, name, job.parent_id, job.mod_ns, job.full, { done, total =>
+            update_progress(prog, rel_p.clone(), full_p.clone(), "up", done, total)
+        })?)
+    } catch {
+        e => {
+            finish_progress(prog, job.rel)
+            return UploadDone { ok: false, err: "upload ${job.rel}: ${e.message}", rel: job.rel.clone(), item: .None }
+        },
+    }
+    finish_progress(prog, job.rel)
+    match up_res {
+        .None => UploadDone { ok: false, err: "upload ${job.rel} returned empty metadata", rel: job.rel.clone(), item: .None },
+        .Some(up) => {
+            let rf = up.file
+            let rec_mod_ns = if up.local_mod_ns > 0 { up.local_mod_ns } else { job.mod_ns }
+            let rec_inode = if up.local_inode != 0u64 { up.local_inode } else { job.inode }
+            let rec_dev = if up.local_dev != 0u64 { up.local_dev } else { job.dev }
+            let item = sync_state.DriveItem {
+                id: rf.id.clone(),
+                parent_id: if rf.parent_id().len() > 0u64 { rf.parent_id() } else { job.parent_id.clone() },
+                name: if rf.name.len() > 0u64 { rf.name.clone() } else { sync_paths.base_name(job.rel) },
+                rel_path: job.rel.clone(),
+                is_dir: false,
+                mime_type: rf.mime_type.clone(),
+                remote_version: rf.version,
+                head_rev_id: rf.head_rev_id.clone(),
+                remote_md5: if rf.md5.len() > 0u64 { rf.md5.clone() } else { up.local_md5.clone() },
+                remote_size: if rf.size > 0 { rf.size } else { up.local_size },
+                remote_mod_ns: if rf.mod_ns > 0 { rf.mod_ns } else { rec_mod_ns },
+                local_size: up.local_size,
+                local_mod_ns: rec_mod_ns,
+                local_inode: rec_inode,
+                local_dev: rec_dev,
+                synced_at: sync_paths.now_unix_sec(),
+            }
+            UploadDone { ok: true, err: "", rel: job.rel.clone(), item: .Some(item) }
+        },
+    }
+}
+
+priv fn run_upload_pool(
+    mut db: sync_state.DriveDb,
+    client: sync_drive.Client,
+    pair: sync_config.Pair,
+    mut st: sync_state.DriveState,
+    mut stats: Stats,
+    jobs: Vec<UploadJob>,
+    concurrency: u64,
+    prog: std.sync.Shared<std.sync.Mutex<ProgressBox>>,
+) needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if jobs.len() == 0u64 {
+        return
+    }
+    let workers = if concurrency < 1u64 { 1u64 } else if concurrency > jobs.len() { jobs.len() } else { concurrency }
+    let tok_mu = std.sync.Shared.share(client.token_mu)
+    let ref_mu = std.sync.Shared.share(client.refresh_mu)
+    let rate_mu = std.sync.Shared.share(client.rate_mu)
+    let job_ch = std.sync.Channel.new<UploadJob>(jobs.len() + 1u64)
+    let res_ch = std.sync.Channel.new<UploadDone>(jobs.len() + 1u64)
+    let first_err = ""
+    let mutations: i64 = 0
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let w: u64 = 0u64
+        while w < workers {
+            let t = fork {
+                let wc = sync_drive.Client.from_parts(
+                    move std.sync.Shared.share(tok_mu),
+                    move std.sync.Shared.share(ref_mu),
+                    move std.sync.Shared.share(rate_mu),
+                )
+                let wp = std.sync.Shared.share(prog)
+                loop {
+                    let job = try {
+                        job_ch.recv()?
+                    } catch {
+                        std.sync.ChannelClosed {} => break,
+                    }
+                    let done = execute_upload_one(wc, job, wp)
+                    match res_ch.send(move done) {
+                        .Ok(_) => {},
+                        .Err(_) => break,
+                    }
+                    continue
+                }
+                sync_drive.Client.close(move wc)
+                std.sync.Shared.release_mutex(move wp)
+            }
+            tasks.push(move t)
+            w += 1u64
+        }
+        for j in jobs {
+            let _ = job_ch.send(j.clone())
+        }
+        std.sync.Channel.close(job_ch)
+        let received: u64 = 0u64
+        while received < jobs.len() {
+            let r = try {
+                res_ch.recv()?
+            } catch {
+                std.sync.ChannelClosed {} => break,
+            }
+            received += 1u64
+            if !r.ok {
+                if first_err.len() == 0u64 {
+                    first_err = r.err
+                }
+            } else {
+                match r.item {
+                    .Some(it) => {
+                        let fid = it.id.clone()
+                        st.put(fid, it)
+                        stats.uploaded += 1
+                        stats.events.push(Event { action: "upload", rel: r.rel.clone(), file_id: fid.clone() })
+                        st.push_event(sync_state.DriveEventSpec { pair_id: pair.id.clone(), action: "upload", rel_path: r.rel.clone(), file_id: fid.clone() })
+                        mutations += 1
+                        if mutations % CHECKPOINT_INTERVAL == 0 {
+                            let ck_ok = try {
+                                db.save_state(mut st)?
+                                true
+                            } catch {
+                                e => {
+                                    if first_err.len() == 0u64 {
+                                        first_err = "checkpoint save_drive_state failed: ${sync_state.db_error_text(e)}"
+                                    }
+                                    false
+                                },
+                            }
+                            let _ = ck_ok
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+        std.sync.Channel.close(res_ch)
+        std.Vec.drain_with(move tasks, { move t =>
+            std.tasks.Task.join_ok(move t)
+        })
+    }
+    std.sync.Channel.release(move job_ch)
+    std.sync.Channel.release(move res_ch)
+    std.sync.Shared.release_mutex(move tok_mu)
+    std.sync.Shared.release_mutex(move ref_mu)
+    std.sync.Shared.release_mutex(move rate_mu)
+    flush_progress_end(prog)
+    if mutations > 0 && first_err.len() > 0u64 {
+        try {
+            db.save_state(mut st)?
+        } catch {
+            e => fail Error.msg("${first_err}; checkpoint save_drive_state failed (${sync_state.db_error_text(e)})"),
+        }
+    }
+    if first_err.len() > 0u64 {
+        fail Error.msg(first_err)
+    }
+}
+
+priv fn handle_conflict(
+    mut db: sync_state.DriveDb,
+    client: sync_drive.Client,
+    pair: sync_config.Pair,
+    mut st: sync_state.DriveState,
+    mut stats: Stats,
+    mut dir_by_rel: std.SecureMap<str, str>,
+    mut local_map: Map<str, LocalEntry>,
+    mut remote_touched_ids: std.SecureMap<str, bool>,
+    mut remote_touched_paths: std.SecureMap<str, bool>,
+    rf: sync_drive.File,
+    rel: str,
+    full: str,
+    opts: Options,
+    prog: std.sync.Shared<std.sync.Mutex<ProgressBox>>,
+) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    stats.conflicts += 1
+    let utc_date = sync_paths.format_utc_date(sync_paths.now_unix_sec())
+    let cfull = conflict_path(full, opts.hostname, utc_date)
+    let crel = sync_config.rel_for_local_path(pair, cfull)
+    stats.events.push(Event { action: "conflict", rel: rel.clone(), file_id: rf.id.clone() })
+    if opts.dry_run {
+        return
+    }
+    st.push_event(sync_state.DriveEventSpec { pair_id: pair.id.clone(), action: "conflict", rel_path: rel.clone(), file_id: rf.id.clone() })
+    try {
+        std.sys.Fs.rename(full, cfull)?
+    } catch {
+        e => fail Error.msg("conflict rename failed for ${rel}: ${e.kind.message()}"),
+    }
+    // Upload preserved local conflict copy
+    let cst_opt = try { Option.Some(std.sys.Fs.lstat(cfull)?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None }
+    match cst_opt {
+        .Some(cst) => {
+            if crel.len() > 0u64 {
+                local_map.insert(crel.clone(), LocalEntry {
+                    rel: crel.clone(),
+                    full: cfull.clone(),
+                    is_dir: false,
+                    size: cst.len.to_i64(),
+                    mod_ns: cst.modified.ns,
+                    inode: cst.inode,
+                    dev: cst.dev,
+                })
+                stats.touches.push(LocalTouch { rel: crel.clone(), size: cst.len.to_i64(), mod_ns: cst.modified.ns, is_delete: false })
+                let p_id = ensure_remote_dir(client, mut st, mut dir_by_rel, parent_of_rel(crel), false)?
+                let before_ev = stats.events.len()
+                let ujob = UploadJob {
+                    rel: crel.clone(),
+                    full: cfull,
+                    parent_id: p_id,
+                    tracked_id: "",
+                    mod_ns: cst.modified.ns,
+                    size: cst.len.to_i64(),
+                    inode: cst.inode,
+                    dev: cst.dev,
+                }
+                run_upload_pool(mut db, client, pair, mut st, mut stats, [ujob], 1u64, prog)?
+                remote_touched_paths.insert(crel.clone(), true)
+                let ei = stats.events.len()
+                while ei > before_ev {
+                    ei -= 1u64
+                    if stats.events[ei].action == "upload" && stats.events[ei].rel == crel {
+                        if stats.events[ei].file_id.len() > 0u64 {
+                            remote_touched_ids.insert(stats.events[ei].file_id.clone(), true)
+                        }
+                        break
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    // Download remote winner to original path
+    let djob = DownloadJob { rf: rf.clone(), rel: rel.clone(), full: full.clone() }
+    run_download_pool(mut db, client, pair, mut st, mut stats, [djob], 1u64, prog)?
+    remote_touched_ids.insert(rf.id.clone(), true)
+    remote_touched_paths.insert(rel.clone(), true)
+    match try { Option.Some(std.sys.Fs.lstat(full)?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None } {
+        .Some(wst) => {
+            local_map.insert(rel.clone(), LocalEntry {
+                rel: rel.clone(),
+                full: full.clone(),
+                is_dir: false,
+                size: wst.len.to_i64(),
+                mod_ns: wst.modified.ns,
+                inode: wst.inode,
+                dev: wst.dev,
+            })
+        },
+        .None => {},
+    }
+}

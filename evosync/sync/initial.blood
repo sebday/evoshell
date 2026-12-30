@@ -1,0 +1,383 @@
+namespace sync_engine
+
+
+priv fn sync_drive_initial(
+    mut db: sync_state.DriveDb,
+    client: sync_drive.Client,
+    cfg: sync_config.Config,
+    pair: sync_config.Pair,
+    mut st: sync_state.DriveState,
+    opts: Options,
+    daemon_alive: bool,
+) -> Stats needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let stats = Stats.empty()
+    let blocked_map = sync_config.load_blocked(pair.id)
+    let root_id = try { client.get_root_id()? } catch { e => fail Error.msg("get_root_id: ${e.message}") }
+    let start_token = try { client.get_start_page_token()? } catch { e => fail Error.msg("get_start_page_token: ${e.message}") }
+    let all_files = try { client.list_all_files()? } catch { e => fail Error.msg("list_all_files: ${e.message}") }
+    st.root_id = root_id.clone()
+    let folders = new_smap<sync_drive.File>()?
+    for f in all_files {
+        if f.is_dir() && !f.trashed && sync_config.valid_drive_entry_name(f.name) {
+            folders.insert(f.id.clone(), f.clone())
+        }
+    }
+    let dir_by_rel = new_smap<str>()?
+    let folder_rel_by_id = new_smap<str>()?
+    folder_rel_by_id.insert(root_id.clone(), "")
+    let remote_dirs = new_smap<sync_drive.File>()?
+    let remote_files = new_smap<sync_drive.File>()?
+
+    // Resolve folders shallowest-first (deterministic by id) so children of a duplicate-named
+    // sibling folder inherit its deduplicated `(dup <id>)` parent path.
+    let folder_entries: Vec<(u64, str)> = []
+    for fid in folders.keys_view() {
+        match resolve_folder_rel(fid, root_id, folders) {
+            .Some(raw_rel) => {
+                let d: u64 = 0u64
+                for bi in 0u64..raw_rel.len() {
+                    if raw_rel.byte(bi) == 47u8 { d += 1u64 }
+                }
+                folder_entries.push((d, fid.clone()))
+            },
+            .None => {},
+        }
+    }
+    folder_entries.sort_by { a, b =>
+        match a.0.cmp(b.0) {
+            .Equal => a.1.cmp(b.1),
+            ord => ord,
+        }
+    }
+    for ent in folder_entries {
+        let fid = ent.1.clone()
+        match folders.get_view_str(fid) {
+            .None => {},
+            .Some(fv) => {
+                let f = fv.to_owned()
+                let pid = f.parent_id()
+                if pid.len() == 0u64 {
+                    continue
+                }
+                let prel = match folder_rel_by_id.get_view_str(pid) {
+                    .Some(r) => r.to_owned(),
+                    .None => continue,
+                }
+                let rel = if prel.len() > 0u64 { "${prel}/${f.name}" } else { f.name.clone() }
+                if sync_config.excluded_path(pair, rel) || sync_config.drive_ignored(rel) {
+                    continue
+                }
+                let final_dir_rel = if remote_dirs.contains_str(rel) { suffix_dup_path(rel, f.id) } else { rel }
+                remote_dirs.insert(final_dir_rel.clone(), f.clone())
+                dir_by_rel.insert(final_dir_rel.clone(), f.id.clone())
+                folder_rel_by_id.insert(f.id.clone(), final_dir_rel)
+            },
+        }
+    }
+    let file_by_id = new_smap<sync_drive.File>()?
+    let file_ids: Vec<str> = []
+    for f in all_files {
+        if f.is_dir() || f.trashed || !sync_config.valid_drive_entry_name(f.name) {
+            continue
+        }
+        if !file_by_id.contains_str(f.id) {
+            file_ids.push(f.id.clone())
+        }
+        file_by_id.insert(f.id.clone(), f.clone())
+    }
+    file_ids.sort()
+    for fid in file_ids {
+        match file_by_id.get_view_str(fid) {
+            .None => {},
+            .Some(fv) => {
+                let f = fv.to_owned()
+                let pid = f.parent_id()
+                if pid.len() == 0u64 {
+                    continue
+                }
+                let prel = match folder_rel_by_id.get_view_str(pid) {
+                    .Some(r) => r.to_owned(),
+                    .None => continue,
+                }
+                let rel = if prel.len() > 0u64 { "${prel}/${f.name}" } else { f.name.clone() }
+                if sync_config.excluded_path(pair, rel) || sync_config.drive_ignored(rel) {
+                    continue
+                }
+                let final_rel = if remote_files.contains_str(rel) || remote_dirs.contains_str(rel) {
+                    suffix_dup_path(rel, f.id)
+                } else {
+                    rel
+                }
+                remote_files.insert(final_rel, f)
+            },
+        }
+    }
+    let local_map = scan_local_tree(pair)?
+    let remote_touched_ids = new_smap<bool>()?
+    let remote_touched_paths = new_smap<bool>()?
+    let base_st = sync_state.collect_status(cfg, sync_state.StatusFlags { syncing: true, daemon_alive: daemon_alive }, [], [])
+    let prog = std.sync.Shared.new_mutex(ProgressBox {
+        status_path: sync_paths.status_file(),
+        base_status: base_st,
+        pair_id: pair.id.clone(),
+        provider: pair.provider.clone(),
+        account: if pair.name.len() > 0u64 { pair.name.clone() } else { pair.id.clone() },
+        active: Map.new(),
+        last_flush_ns: 0u64,
+    })
+    defer std.sync.Shared.release_mutex(move prog)
+
+    // Phase 1: Remote dirs
+    let drels: Vec<str> = []
+    for k in remote_dirs.keys_view() { drels.push(k.clone()) }
+    drels.sort()
+    let now_s = sync_paths.now_unix_sec()
+    for rel in drels {
+        match remote_dirs.get_view_str(rel) {
+            .Some(rf_v) => {
+                let rf = rf_v.to_owned()
+                let full = sync_config.local_path_for_rel(pair, rel)
+                // Handle local-file vs remote-dir mismatch explicitly by conflict-renaming the local file.
+                let is_local_file_clash = match local_map.get_view(rel) {
+                    .Some(loc) => !loc.is_dir,
+                    .None => false,
+                }
+                if is_local_file_clash {
+                    stats.conflicts += 1
+                    stats.events.push(Event { action: "conflict", rel: rel.clone(), file_id: rf.id.clone() })
+                    if !opts.dry_run {
+                        let utc_date = sync_paths.format_utc_date(sync_paths.now_unix_sec())
+                        let cfull = conflict_path(full, opts.hostname, utc_date)
+                        let crel = sync_config.rel_for_local_path(pair, cfull)
+                        try {
+                            std.sys.Fs.rename(full, cfull)?
+                        } catch {
+                            e => fail Error.msg("dir/file conflict rename failed for ${rel}: ${e.kind.message()}"),
+                        }
+                        let _ = local_map.remove(rel.clone())
+                        match try { Option.Some(std.sys.Fs.lstat(cfull)?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None } {
+                            .Some(cst) => {
+                                if crel.len() > 0u64 {
+                                    local_map.insert(crel.clone(), LocalEntry {
+                                        rel: crel.clone(),
+                                        full: cfull,
+                                        is_dir: false,
+                                        size: cst.len.to_i64(),
+                                        mod_ns: cst.modified.ns,
+                                        inode: cst.inode,
+                                        dev: cst.dev,
+                                    })
+                                    stats.touches.push(LocalTouch { rel: crel, size: cst.len.to_i64(), mod_ns: cst.modified.ns, is_delete: false })
+                                }
+                            },
+                            .None => {},
+                        }
+                        st.push_event(sync_state.DriveEventSpec { pair_id: pair.id.clone(), action: "conflict", rel_path: rel.clone(), file_id: rf.id.clone() })
+                    }
+                }
+                if !opts.dry_run {
+                    let existed_dir = try {
+                        std.sys.Fs.lstat(full)?.kind is .Dir
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    try {
+                        std.sys.Fs.make_dir_all(full)?
+                    } catch {
+                        e => fail Error.msg("mkdir ${rel}: ${e.kind.message()}"),
+                    }
+                    if !existed_dir {
+                        let dmod = try { std.sys.Fs.lstat(full)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
+                        stats.touches.push(LocalTouch { rel: rel.clone(), size: 0, mod_ns: dmod, is_delete: false, is_dir: true })
+                    }
+                }
+                st.put(rf.id, sync_state.DriveItem {
+                    id: rf.id.clone(),
+                    parent_id: rf.parent_id(),
+                    name: rf.name.clone(),
+                    rel_path: rel.clone(),
+                    is_dir: true,
+                    mime_type: sync_config.DRIVE_FOLDER_MIME,
+                    remote_version: rf.version,
+                    head_rev_id: rf.head_rev_id.clone(),
+                    remote_md5: "",
+                    remote_size: 0,
+                    remote_mod_ns: rf.mod_ns,
+                    local_size: 0,
+                    local_mod_ns: 0,
+                    local_inode: 0u64,
+                    local_dev: 0u64,
+                    synced_at: now_s,
+                })
+            },
+            .None => {},
+        }
+    }
+
+    // Phase 2: Remote files
+    let handled_local: Map<str, bool> = Map.new()
+    let dl_jobs: Vec<DownloadJob> = []
+    let frels: Vec<str> = []
+    for k in remote_files.keys_view() { frels.push(k.clone()) }
+    frels.sort()
+    for rel in frels {
+        match remote_files.get_view_str(rel) {
+            .None => {},
+            .Some(rf_v) => {
+                let rf = rf_v.to_owned()
+                if sync_config.is_google_doc_mime(rf.mime_type) {
+                    if !opts.dry_run {
+                        if !sync_config.write_google_doc_shortcut(pair, rel, rf.id, rf.mime_type) {
+                            fail Error.msg("failed to write Google Doc shortcut for ${rel}")
+                        }
+                    }
+                    continue
+                }
+                if sync_config.is_shortcut_or_virtual(rf.mime_type) {
+                    continue
+                }
+                let full = sync_config.local_path_for_rel(pair, rel)
+                match local_map.get_view(rel) {
+                    .Some(loc_v) => {
+                        let loc = loc_v.to_owned()
+                        if !loc.is_dir {
+                            handled_local.insert(rel.clone(), true)
+                            let matched = if fast_adopt_matches(loc.size, loc.mod_ns, rf.size, rf.mod_ns) {
+                                true
+                            } else if loc.size == rf.size && rf.md5.len() > 0u64 {
+                                let lmd5: Option<str> = try {
+                                    Option.Some(sync_paths.md5_file_hex(loc.full)?)
+                                } catch {
+                                    std.sys.IoError { .. } => Option.None,
+                                }
+                                match lmd5 {
+                                    .Some(hex) => sync_paths.eq_ascii_ci(hex, rf.md5),
+                                    .None => false,
+                                }
+                            } else {
+                                false
+                            }
+                            if matched {
+                                stats.adopted += 1
+                                st.put(rf.id, sync_state.DriveItem {
+                                    id: rf.id.clone(),
+                                    parent_id: rf.parent_id(),
+                                    name: rf.name.clone(),
+                                    rel_path: rel.clone(),
+                                    is_dir: false,
+                                    mime_type: rf.mime_type.clone(),
+                                    remote_version: rf.version,
+                                    head_rev_id: rf.head_rev_id.clone(),
+                                    remote_md5: rf.md5.clone(),
+                                    remote_size: rf.size,
+                                    remote_mod_ns: rf.mod_ns,
+                                    local_size: loc.size,
+                                    local_mod_ns: loc.mod_ns,
+                                    local_inode: loc.inode,
+                                    local_dev: loc.dev,
+                                    synced_at: now_s,
+                                })
+                            } else {
+                                handle_conflict(
+                                    mut db, client, pair, mut st, mut stats, mut dir_by_rel,
+                                    mut local_map, mut remote_touched_ids, mut remote_touched_paths,
+                                    rf, rel, full, opts, prog,
+                                )?
+                            }
+                        } else {
+                            // Local directory exists at remote file path: preserve local dir and suffix remote file.
+                            let alt_rel = suffix_dup_path(rel, rf.id)
+                            let alt_full = sync_config.local_path_for_rel(pair, alt_rel)
+                            stats.conflicts += 1
+                            stats.events.push(Event { action: "conflict", rel: rel.clone(), file_id: rf.id.clone() })
+                            if !opts.dry_run {
+                                st.push_event(sync_state.DriveEventSpec { pair_id: pair.id.clone(), action: "conflict", rel_path: rel.clone(), file_id: rf.id.clone() })
+                            }
+                            let alt_loc_is_file = match local_map.get_view(alt_rel) {
+                                .Some(aloc) => !aloc.is_dir,
+                                .None => false,
+                            }
+                            if alt_loc_is_file {
+                                handled_local.insert(alt_rel.clone(), true)
+                                handle_conflict(
+                                    mut db, client, pair, mut st, mut stats, mut dir_by_rel,
+                                    mut local_map, mut remote_touched_ids, mut remote_touched_paths,
+                                    rf, alt_rel, alt_full, opts, prog,
+                                )?
+                            } else {
+                                let clean_b = sync_config.clean_blocked_path(alt_rel)
+                                if clean_b.len() == 0u64 || !blocked_map.contains(clean_b) {
+                                    remote_touched_paths.insert(alt_rel.clone(), true)
+                                    if opts.dry_run {
+                                        stats.downloaded += 1
+                                        stats.events.push(Event { action: "download", rel: alt_rel, file_id: rf.id.clone() })
+                                    } else {
+                                        dl_jobs.push(DownloadJob { rf: rf, rel: alt_rel, full: alt_full })
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .None => {
+                        let clean_b = sync_config.clean_blocked_path(rel)
+                        if clean_b.len() > 0u64 && blocked_map.contains(clean_b) {
+                            continue
+                        }
+                        if opts.dry_run {
+                            stats.downloaded += 1
+                            stats.events.push(Event { action: "download", rel: rel.clone(), file_id: rf.id.clone() })
+                        } else {
+                            dl_jobs.push(DownloadJob { rf: rf, rel: rel.clone(), full: full })
+                        }
+                    },
+                }
+            },
+        }
+    }
+    if !opts.dry_run {
+        run_download_pool(mut db, client, pair, mut st, mut stats, dl_jobs, opts.concurrency, prog)?
+    }
+
+    // Phase 3: Local-only dirs and files
+    let lrels: Vec<str> = []
+    for k in local_map.keys_view() { lrels.push(k.clone()) }
+    lrels.sort()
+    let up_jobs: Vec<UploadJob> = []
+    for rel in lrels {
+        match local_map.get_view(rel) {
+            .None => {},
+            .Some(loc_v) => {
+                let loc = loc_v.to_owned()
+                if loc.is_dir {
+                    if !remote_dirs.contains_str(rel) {
+                        let _ = ensure_remote_dir(client, mut st, mut dir_by_rel, rel, opts.dry_run)?
+                    }
+                } else if !handled_local.contains(rel) && !remote_touched_paths.contains_str(rel) {
+                    let parent_id = ensure_remote_dir(client, mut st, mut dir_by_rel, parent_of_rel(rel), opts.dry_run)?
+                    if opts.dry_run {
+                        stats.uploaded += 1
+                        stats.events.push(Event { action: "upload", rel: rel.clone(), file_id: "" })
+                    } else {
+                        up_jobs.push(UploadJob {
+                            rel: rel.clone(),
+                            full: loc.full,
+                            parent_id: parent_id,
+                            tracked_id: "",
+                            mod_ns: loc.mod_ns,
+                            size: loc.size,
+                            inode: loc.inode,
+                            dev: loc.dev,
+                        })
+                    }
+                }
+            },
+        }
+    }
+    if !opts.dry_run {
+        run_upload_pool(mut db, client, pair, mut st, mut stats, up_jobs, opts.concurrency, prog)?
+        st.change_token = start_token
+        save_state_strict(mut db, mut st, "initial sync")?
+        sync_state.mark_bootstrapped(pair.id)
+    }
+    stats
+}

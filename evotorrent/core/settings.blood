@@ -1,0 +1,77 @@
+namespace evotorrent_core
+
+/// NDJSON IPC command parsed from `$XDG_RUNTIME_DIR/evotorrent/ipc.sock`.
+@derive(Eq, Show)
+pub enum IpcCommand {
+    Status
+    Add { target: str, dir: Option<str>, paused: bool }
+    Pause { id: Option<i64> }
+    Resume { id: Option<i64> }
+    QueueTop { id: i64 }
+    QueueUp { id: i64 }
+    QueueDown { id: i64 }
+    Remove { id: i64, delete_data: bool }
+    SetLimit { count: i64 }
+}
+
+priv fn ipc_str(cur: std.json.Cursor, key: str) -> Option<str> {
+    match try cur.opt_str(key) {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+}
+
+priv fn ipc_i64(cur: std.json.Cursor, key: str) -> Option<i64> {
+    match try cur.opt_i64(key) {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+}
+
+priv fn ipc_bool(cur: std.json.Cursor, key: str) -> bool {
+    match try cur.opt_bool(key) {
+        .Ok(.Some(b)) => b,
+        _ => false,
+    }
+}
+
+pub fn parse_ipc_command(line: str) -> IpcCommand fails { TorrentError } {
+    let cur = std.json.Cursor.new(line)
+    let cmd = ipc_str(cur, "cmd") ?? ""
+    if cmd == "status" || cmd == "ping" {
+        return .Status
+    }
+    if cmd == "add" {
+        let target = ipc_str(cur, "target") ?? ""
+        if target.is_empty() { fail TorrentError.Failed { message: "ipc add requires target" } }
+        return .Add { target, dir: ipc_str(cur, "dir"), paused: ipc_bool(cur, "paused") }
+    }
+    if cmd == "pause" {
+        return .Pause { id: ipc_i64(cur, "id") }
+    }
+    if cmd == "resume" {
+        return .Resume { id: ipc_i64(cur, "id") }
+    }
+    if cmd == "top" {
+        let .Some(id) = ipc_i64(cur, "id") else { fail TorrentError.Failed { message: "ipc top requires id" } }
+        return .QueueTop { id }
+    }
+    if cmd == "up" {
+        let .Some(id) = ipc_i64(cur, "id") else { fail TorrentError.Failed { message: "ipc up requires id" } }
+        return .QueueUp { id }
+    }
+    if cmd == "down" {
+        let .Some(id) = ipc_i64(cur, "id") else { fail TorrentError.Failed { message: "ipc down requires id" } }
+        return .QueueDown { id }
+    }
+    if cmd == "rm" {
+        let .Some(id) = ipc_i64(cur, "id") else { fail TorrentError.Failed { message: "ipc rm requires id" } }
+        return .Remove { id, delete_data: ipc_bool(cur, "deleteData") }
+    }
+    if cmd == "limit" {
+        let .Some(count) = ipc_i64(cur, "count") else { fail TorrentError.Failed { message: "ipc limit requires count" } }
+        if count < 1 || count > 16 { fail TorrentError.Failed { message: "count must be 1..16" } }
+        return .SetLimit { count }
+    }
+    fail TorrentError.Failed { message: "unknown ipc cmd: ${cmd}" }
+}

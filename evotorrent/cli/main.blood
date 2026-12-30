@@ -1,0 +1,205 @@
+namespace evotorrent
+
+priv fn torrent_local_path(target: str) -> str {
+    if !target.starts_with("file://") { return target.clone() }
+    let rest_v: view str = target[7u64..target.len()]
+    let rest = rest_v.to_owned()
+    if rest.starts_with("localhost/") {
+        let stripped_v: view str = rest[9u64..rest.len()]
+        rest = stripped_v.to_owned()
+    }
+    let decoded = ""
+    try {
+        std.enc.push_percent_decode(mut decoded, rest)?
+        decoded
+    } catch {
+        std.Malformed { .. } => rest,
+    }
+}
+
+priv fn current_work_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    match try std.sys.Fs.resolve(".") {
+        .Ok(d) => if std.path.is_abs(d) { return d },
+        .Err(std.sys.IoError { .. }) => {},
+    }
+    std.sys.Env.var_non_empty("PWD") ?? ""
+}
+
+priv fn absolutize_path(path: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if path.is_empty() || std.path.is_abs(path) {
+        return path.clone()
+    }
+    let cwd = current_work_dir()
+    if cwd.is_empty() { return path.clone() }
+    std.path.normalize(std.path.join(cwd, path))
+}
+
+priv fn resolve_add_target(target: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if target.starts_with("magnet:") || target.starts_with("MAGNET:") || target.starts_with("http://") || target.starts_with("https://") {
+        return target.clone()
+    }
+    absolutize_path(torrent_local_path(target))
+}
+
+priv fn print_out(s: str) needs { std.sys.Stdio } {
+    match try std.sys.Stdio.write_out("${s}\n") {
+        .Ok(()) => {},
+        .Err(std.sys.IoError { kind, .. }) => std.sys.Stdio.eprintln("evotorrent: stdout: ${kind.message()}"),
+    }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    print_out("evotorrent — standalone Blood BitTorrent queue daemon & CLI")
+    print_out("")
+    print_out("Usage:")
+    print_out("  evotorrent status [--json]              Show active/queued torrents or evoshell JSON")
+    print_out("  evotorrent add <target> [options]       Queue magnet, URL, or .torrent file")
+    print_out("    --films                               Save to ~/Videos/Films")
+    print_out("    --tv                                  Save to ~/Videos/TV")
+    print_out("    --dir PATH                            Save to custom directory")
+    print_out("    --paused                              Add in paused state")
+    print_out("  evotorrent pause [id|all]               Pause one torrent or all")
+    print_out("  evotorrent resume [id|all]              Resume one torrent or all")
+    print_out("  evotorrent top|up|down <id>             Reorder download queue")
+    print_out("  evotorrent rm <id> [--delete-data]      Remove torrent (optionally delete files)")
+    print_out("  evotorrent limit <1..16>                Set concurrent download queue size")
+    print_out("  evotorrent serve                        Run the standalone download engine")
+}
+
+priv fn resolve_preset_dir(preset: evotorrent_core.TargetPreset) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? "."
+    match preset {
+        .Default => .None,
+        .Films => .Some("${home}/Videos/Films"),
+        .Tv => .Some("${home}/Videos/TV"),
+        .Custom { path } => .Some(absolutize_path(path)),
+    }
+}
+
+priv fn ipc_or_local(line: str) -> str
+    needs { std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Unix, std.sys.Clock }
+    fails { evotorrent_core.TorrentError }
+{
+    ensure_serve()?
+    ipc_call(line)?
+}
+
+priv fn ipc_cmd(line: str) -> str
+    needs { std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Unix, std.sys.Clock }
+    fails { evotorrent_core.TorrentError }
+{
+    let raw = ipc_or_local(line)?
+    check_ipc_ok(raw)?
+}
+
+priv fn run_cli(args: Vec<str>) -> u8
+    needs { http.Client, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Unix, std.sys.Stdio, std.tasks.Tasks }
+    fails { evotorrent_core.TorrentError }
+{
+    let action = evotorrent_core.parse_cli(args)?
+    match action {
+        .Help => {
+            print_usage()
+            0u8
+        },
+        .Status { json } => {
+            let raw = ipc_or_local("{\"cmd\":\"status\"}")?
+            if json {
+                print_out(raw)
+            } else {
+                let snap = snapshot_from_status_json(raw)?
+                print_out(evotorrent_core.format_status_text(snap))
+            }
+            0u8
+        },
+        .Add { target, preset, paused } => {
+            let dir = resolve_preset_dir(preset)
+            let local_target = resolve_add_target(target)
+            let obj = std.json.object()
+            obj.push("cmd", std.json.Value.Str { value: "add" })
+            obj.push("target", std.json.Value.Str { value: local_target })
+            match dir {
+                .Some(d) => obj.push("dir", std.json.Value.Str { value: d }),
+                .None => {},
+            }
+            if paused { obj.push("paused", std.json.Value.Bool { value: true }) }
+            let raw = ipc_cmd(std.json.Value.encode(obj.finish()))?
+            print_out(raw)
+            0u8
+        },
+        .Pause { id } => {
+            let line = match id {
+                .Some(n) => "{\"cmd\":\"pause\",\"id\":${n}}",
+                .None => "{\"cmd\":\"pause\"}",
+            }
+            let _ = ipc_cmd(line)?
+            print_out("paused")
+            0u8
+        },
+        .Resume { id } => {
+            let line = match id {
+                .Some(n) => "{\"cmd\":\"resume\",\"id\":${n}}",
+                .None => "{\"cmd\":\"resume\"}",
+            }
+            let _ = ipc_cmd(line)?
+            print_out("resumed")
+            0u8
+        },
+        .QueueTop { id } => {
+            let _ = ipc_cmd("{\"cmd\":\"top\",\"id\":${id}}")?
+            print_out("#${id} moved to top of queue")
+            0u8
+        },
+        .QueueUp { id } => {
+            let _ = ipc_cmd("{\"cmd\":\"up\",\"id\":${id}}")?
+            print_out("#${id} moved up")
+            0u8
+        },
+        .QueueDown { id } => {
+            let _ = ipc_cmd("{\"cmd\":\"down\",\"id\":${id}}")?
+            print_out("#${id} moved down")
+            0u8
+        },
+        .Remove { id, delete_data } => {
+            let del = if delete_data { "true" } else { "false" }
+            let _ = ipc_cmd("{\"cmd\":\"rm\",\"id\":${id},\"deleteData\":${del}}")?
+            print_out("removed #${id}")
+            0u8
+        },
+        .SetLimit { count } => {
+            let _ = ipc_cmd("{\"cmd\":\"limit\",\"count\":${count}}")?
+            print_out("download concurrency set to ${count}")
+            0u8
+        },
+        .InitDaemon { queue_size } => {
+            let _ = ipc_cmd("{\"cmd\":\"limit\",\"count\":${queue_size}}")?
+            print_out("download concurrency set to ${queue_size}")
+            0u8
+        },
+        .Serve => {
+            let engine = evotorrent_engine.Engine.open()?
+            run_serve(mut engine)?
+            0u8
+        },
+    }
+}
+
+pub fn run_args(args: Vec<str>) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio,
+    std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
+    std.tasks.Tasks, std.Log, http.HostLookup,
+} {
+    let rpc_http = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+    provide {
+        http.Client.Reactor(rpc_http),
+    } {
+        std.sys.Process.ignore_sigpipe()
+        run_cli(args) catch {
+            evotorrent_core.TorrentError.Failed { message } => {
+                std.sys.Stdio.eprintln("evotorrent: ${message}")
+                1u8
+            },
+        }
+    }
+}

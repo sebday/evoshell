@@ -1,0 +1,370 @@
+namespace sync_state
+
+priv const INSERT_EVENT_SQL: str = "INSERT INTO events (pair_id, at, action, rel_path, file_id) VALUES (?, ?, ?, ?, ?)"
+priv const PRUNE_EVENTS_SQL: str = "DELETE FROM events WHERE pair_id = ? AND id < (SELECT id FROM events WHERE pair_id = ? ORDER BY id DESC LIMIT 1 OFFSET 5000)"
+
+priv fn insert_events_in_tx(mut tx: bsqlite.Database, events: Vec<DriveEventSpec>, now_s: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if events.len() == 0u64 {
+        return
+    }
+    let stmt = tx.prepare(INSERT_EVENT_SQL)?
+    let loop_err: Option<bsqlite.Error> = .None
+    for ev in events {
+        if ev.pair_id.len() == 0u64 || ev.action.len() == 0u64 || ev.action == "adopt" {
+            continue
+        }
+        let e_opt = try {
+            stmt.reset(mut tx)?
+            stmt.clear_bindings()?
+            stmt.bind(1u32, bsqlite.OwnedVal.text(ev.pair_id))?
+            stmt.bind(2u32, bsqlite.OwnedVal.Int(now_s))?
+            stmt.bind(3u32, bsqlite.OwnedVal.text(ev.action))?
+            stmt.bind(4u32, bsqlite.OwnedVal.text(ev.rel_path))?
+            stmt.bind(5u32, bsqlite.OwnedVal.text(ev.file_id))?
+            let _ = stmt.step(mut tx)?
+            Option<bsqlite.Error>.None
+        } catch {
+            e => Option.Some(e),
+        }
+        match e_opt {
+            .Some(e) => {
+                loop_err = .Some(e)
+                break
+            },
+            .None => {},
+        }
+    }
+    finish_stmt(move stmt, mut tx)
+    match loop_err {
+        .Some(e) => fail e,
+        .None => {},
+    }
+}
+
+pub fn DriveDb.save_state(mut h: DriveDb, mut st: DriveState) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let now_s = sync_paths.now_unix_sec()
+    let pid = st.pair_id.clone()
+    let root_id = st.root_id.clone()
+    let token = st.change_token.clone()
+    let use_delta = st.has_snapshot
+    let pending_evs = st.pending_events.clone()
+    h.db.transaction_immediate({ mut tx =>
+        let _ = tx.exec_params(
+            "INSERT INTO pairs (pair_id, root_id, change_token, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(pair_id) DO UPDATE SET root_id=excluded.root_id, change_token=excluded.change_token, updated_at=excluded.updated_at",
+            [
+                bsqlite.OwnedVal.text(pid.clone()),
+                bsqlite.OwnedVal.text(root_id.clone()),
+                bsqlite.OwnedVal.text(token.clone()),
+                bsqlite.OwnedVal.Int(now_s),
+            ],
+        )?
+        if !use_delta {
+            let _ = tx.exec_params("DELETE FROM items WHERE pair_id = ?", [bsqlite.OwnedVal.text(pid.clone())])?
+            let upsert_stmt = tx.prepare(UPSERT_ITEM_SQL)?
+            let loop_err: Option<bsqlite.Error> = .None
+            for k in st.items.keys_view() {
+                match st.items.get_view(k) {
+                    .Some(it) => {
+                        let e_opt = try {
+                            bind_and_step_upsert(mut upsert_stmt, mut tx, pid.clone(), it.clone())?
+                            Option<bsqlite.Error>.None
+                        } catch {
+                            e => Option.Some(e),
+                        }
+                        match e_opt {
+                            .Some(e) => {
+                                loop_err = .Some(e)
+                                break
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            finish_stmt(move upsert_stmt, mut tx)
+            match loop_err {
+                .Some(e) => fail e,
+                .None => {},
+            }
+        } else {
+            if st.deleted_ids.len() > 0u64 {
+                let del_stmt = tx.prepare("DELETE FROM items WHERE pair_id = ? AND id = ?")?
+                let del_err: Option<bsqlite.Error> = .None
+                for del_k in st.deleted_ids.keys_view() {
+                    let e_opt = try {
+                        del_stmt.reset(mut tx)?
+                        del_stmt.clear_bindings()?
+                        del_stmt.bind(1u32, bsqlite.OwnedVal.text(pid.clone()))?
+                        del_stmt.bind(2u32, bsqlite.OwnedVal.text(del_k.clone()))?
+                        let _ = del_stmt.step(mut tx)?
+                        Option<bsqlite.Error>.None
+                    } catch {
+                        e => Option.Some(e),
+                    }
+                    match e_opt {
+                        .Some(e) => {
+                            del_err = .Some(e)
+                            break
+                        },
+                        .None => {},
+                    }
+                }
+                finish_stmt(move del_stmt, mut tx)
+                match del_err {
+                    .Some(e) => fail e,
+                    .None => {},
+                }
+            }
+            if st.dirty_ids.len() > 0u64 {
+                let upsert_stmt = tx.prepare(UPSERT_ITEM_SQL)?
+                let up_err: Option<bsqlite.Error> = .None
+                for dirty_k in st.dirty_ids.keys_view() {
+                    match st.items.get_view(dirty_k) {
+                        .Some(cur) => {
+                            let e_opt = try {
+                                bind_and_step_upsert(mut upsert_stmt, mut tx, pid.clone(), cur.clone())?
+                                Option<bsqlite.Error>.None
+                            } catch {
+                                e => Option.Some(e),
+                            }
+                            match e_opt {
+                                .Some(e) => {
+                                    up_err = .Some(e)
+                                    break
+                                },
+                                .None => {},
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                finish_stmt(move upsert_stmt, mut tx)
+                match up_err {
+                    .Some(e) => fail e,
+                    .None => {},
+                }
+            }
+        }
+        if pending_evs.len() > 0u64 {
+            insert_events_in_tx(mut tx, pending_evs.clone(), now_s)?
+        }
+    })?
+    st.dirty_ids = Map.new()
+    st.deleted_ids = Map.new()
+    st.pending_events = []
+    st.has_snapshot = true
+}
+
+pub fn save_drive_state(mut st: DriveState) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, std.sys.IoError } {
+    let h = DriveDb.open()?
+    defer DriveDb.close(move h)
+    h.save_state(mut st)?
+}
+
+pub fn DriveDb.reset_state(mut h: DriveDb, pair_id: str) needs { std.sys.Env, std.sys.Fs } fails { bsqlite.Error } {
+    let legacy = sync_paths.legacy_drive_state_file(pair_id)
+    if std.sys.Fs.exists(legacy) ?? false {
+        let _ = try {
+            std.sys.Fs.remove(legacy)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    h.db.transaction_immediate({ mut tx =>
+        let _ = tx.exec_params("DELETE FROM items WHERE pair_id = ?", [bsqlite.OwnedVal.text(pair_id.clone())])?
+        let _ = tx.exec_params("DELETE FROM pairs WHERE pair_id = ?", [bsqlite.OwnedVal.text(pair_id.clone())])?
+    })?
+}
+
+pub fn reset_drive_state(pair_id: str) needs { std.sys.Env, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let h = DriveDb.open()?
+    defer DriveDb.close(move h)
+    h.reset_state(pair_id)?
+}
+
+pub fn DriveDb.record_events_batch(mut h: DriveDb, pair_id: str, events: Vec<DriveEventSpec>, prune: bool) needs { std.sys.Fs, std.sys.Clock } {
+    if events.len() == 0u64 && !prune {
+        return
+    }
+    let _ = try {
+        let now_s = sync_paths.now_unix_sec()
+        let pid = pair_id.clone()
+        h.db.transaction_immediate({ mut tx =>
+            insert_events_in_tx(mut tx, events.clone(), now_s)?
+            if prune && pid.len() > 0u64 {
+                let _ = tx.exec_params(
+                    PRUNE_EVENTS_SQL,
+                    [bsqlite.OwnedVal.text(pid.clone()), bsqlite.OwnedVal.text(pid.clone())],
+                )?
+            }
+        })?
+        true
+    } catch {
+        bsqlite.Error.Io
+        | bsqlite.Error.Truncated
+        | bsqlite.Error.Corrupt
+        | bsqlite.Error.InvalidHeader
+        | bsqlite.Error.Unsupported
+        | bsqlite.Error.Sql { .. }
+        | bsqlite.Error.NotFound
+        | bsqlite.Error.Usage
+        | bsqlite.Error.Ambiguous
+        | bsqlite.Error.IntegerOverflow
+        | bsqlite.Error.ResourceLimit
+        | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe
+        | bsqlite.Error.Busy
+        | bsqlite.Error.Constraint
+        | bsqlite.Error.Mismatch
+        | bsqlite.Error.Transaction => false,
+    }
+}
+
+pub fn DriveDb.prune_events(mut h: DriveDb, pair_id: str) needs { std.sys.Fs } {
+    if pair_id.len() == 0u64 {
+        return
+    }
+    let _ = try {
+        let pid = pair_id.clone()
+        h.db.transaction_immediate({ mut tx =>
+            let _ = tx.exec_params(
+                PRUNE_EVENTS_SQL,
+                [bsqlite.OwnedVal.text(pid.clone()), bsqlite.OwnedVal.text(pid.clone())],
+            )?
+        })?
+        true
+    } catch {
+        bsqlite.Error.Io
+        | bsqlite.Error.Truncated
+        | bsqlite.Error.Corrupt
+        | bsqlite.Error.InvalidHeader
+        | bsqlite.Error.Unsupported
+        | bsqlite.Error.Sql { .. }
+        | bsqlite.Error.NotFound
+        | bsqlite.Error.Usage
+        | bsqlite.Error.Ambiguous
+        | bsqlite.Error.IntegerOverflow
+        | bsqlite.Error.ResourceLimit
+        | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe
+        | bsqlite.Error.Busy
+        | bsqlite.Error.Constraint
+        | bsqlite.Error.Mismatch
+        | bsqlite.Error.Transaction => false,
+    }
+}
+
+pub fn record_drive_event(ev: DriveEventSpec) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if ev.pair_id.len() == 0u64 || ev.action.len() == 0u64 || ev.action == "adopt" {
+        return
+    }
+    let _ = try {
+        let h = DriveDb.open()?
+        defer DriveDb.close(move h)
+        h.record_events_batch(ev.pair_id, [ev.clone()], true)
+        true
+    } catch {
+        bsqlite.Error.Io
+        | bsqlite.Error.Truncated
+        | bsqlite.Error.Corrupt
+        | bsqlite.Error.InvalidHeader
+        | bsqlite.Error.Unsupported
+        | bsqlite.Error.Sql { .. }
+        | bsqlite.Error.NotFound
+        | bsqlite.Error.Usage
+        | bsqlite.Error.Ambiguous
+        | bsqlite.Error.IntegerOverflow
+        | bsqlite.Error.ResourceLimit
+        | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe
+        | bsqlite.Error.Busy
+        | bsqlite.Error.Constraint
+        | bsqlite.Error.Mismatch
+        | bsqlite.Error.Transaction => false,
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn DriveDb.pair_totals(mut h: DriveDb, pair_id: str) -> Option<(i64, i64)> needs { std.sys.Fs } {
+    try {
+        let check = h.db.query_params("SELECT COUNT(*) FROM pairs WHERE pair_id = ?", [bsqlite.OwnedVal.text(pair_id)])?
+        let has_pair = match check.get(0u64) {
+            .Some(r) => val_i64(r, 0u64) > 0,
+            .None => false,
+        }
+        if !has_pair {
+            return .None
+        }
+        let rows = h.db.query_params("SELECT COUNT(*), COALESCE(SUM(local_size), 0) FROM items WHERE pair_id = ? AND is_dir = 0", [bsqlite.OwnedVal.text(pair_id)])?
+        match rows.get(0u64) {
+            .Some(r) => .Some((val_i64(r, 0u64), val_i64(r, 1u64))),
+            .None => .Some((0, 0)),
+        }
+    } catch {
+        bsqlite.Error.Io
+        | bsqlite.Error.Truncated
+        | bsqlite.Error.Corrupt
+        | bsqlite.Error.InvalidHeader
+        | bsqlite.Error.Unsupported
+        | bsqlite.Error.Sql { .. }
+        | bsqlite.Error.NotFound
+        | bsqlite.Error.Usage
+        | bsqlite.Error.Ambiguous
+        | bsqlite.Error.IntegerOverflow
+        | bsqlite.Error.ResourceLimit
+        | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe
+        | bsqlite.Error.Busy
+        | bsqlite.Error.Constraint
+        | bsqlite.Error.Mismatch
+        | bsqlite.Error.Transaction => .None,
+    }
+}
+
+pub fn drive_pair_totals(pair_id: str) -> Option<(i64, i64)> needs { std.sys.Env, std.sys.Fs } {
+    try {
+        let h = DriveDb.open()?
+        defer DriveDb.close(move h)
+        h.pair_totals(pair_id)
+    } catch {
+        bsqlite.Error.Io
+        | bsqlite.Error.Truncated
+        | bsqlite.Error.Corrupt
+        | bsqlite.Error.InvalidHeader
+        | bsqlite.Error.Unsupported
+        | bsqlite.Error.Sql { .. }
+        | bsqlite.Error.NotFound
+        | bsqlite.Error.Usage
+        | bsqlite.Error.Ambiguous
+        | bsqlite.Error.IntegerOverflow
+        | bsqlite.Error.ResourceLimit
+        | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe
+        | bsqlite.Error.Busy
+        | bsqlite.Error.Constraint
+        | bsqlite.Error.Mismatch
+        | bsqlite.Error.Transaction => .None,
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+// ---- Pause, bootstrap, recent, totals, quota, status.json ----
+
+pub fn is_paused() -> bool needs { std.sys.Env, std.sys.Fs } {
+    std.sys.Fs.exists(sync_paths.pause_file()) ?? false
+}
+
+pub fn is_pair_paused(pair_id: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    std.sys.Fs.exists(sync_paths.pair_pause_file(pair_id)) ?? false
+}
+
+pub fn set_paused(paused: bool) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let p = sync_paths.pause_file()
+    if paused {
+        sync_paths.write_text_atomic(p, "1\n")?
+    } else if std.sys.Fs.exists(p) ?? false {
+        std.sys.Fs.remove(p)?
+    }
+}

@@ -1,0 +1,327 @@
+namespace evotorrent_core
+
+@derive(Eq, Show)
+pub enum TorrentError {
+    Failed { message: str }
+}
+
+pub fn TorrentError.text(move e: TorrentError) -> str {
+    match move e {
+        .Failed { message } => message,
+    }
+}
+
+/// Transmission RPC status codes (0..=6) plus transient `Metadata` for magnet fetches.
+@derive(Copy, Eq, Show)
+pub enum TorrentStatus {
+    Stopped
+    CheckWait
+    Checking
+    DownloadWait
+    Downloading
+    SeedWait
+    Seeding
+    Metadata
+}
+
+pub fn TorrentStatus.as_str(s: TorrentStatus) -> str {
+    match s {
+        .Stopped => "stopped",
+        .CheckWait => "check_wait",
+        .Checking => "checking",
+        .DownloadWait => "queued",
+        .Downloading => "downloading",
+        .SeedWait => "seed_wait",
+        .Seeding => "seeding",
+        .Metadata => "metadata",
+    }
+}
+
+pub fn TorrentStatus.is_active_download(s: TorrentStatus) -> bool {
+    match s {
+        .Downloading | .Checking | .CheckWait | .Metadata => true,
+        _ => false,
+    }
+}
+
+pub fn TorrentStatus.is_queued(s: TorrentStatus) -> bool {
+    match s {
+        .DownloadWait => true,
+        _ => false,
+    }
+}
+
+pub fn TorrentStatus.sort_rank(s: TorrentStatus) -> i64 {
+    match s {
+        .Metadata => 0,
+        .Downloading => 1,
+        .Checking => 2,
+        .CheckWait => 3,
+        .DownloadWait => 4,
+        .Seeding => 5,
+        .SeedWait => 6,
+        .Stopped => 7,
+    }
+}
+
+pub struct AddedTorrent {
+    pub id: i64,
+    pub name: str,
+    pub duplicate: bool,
+}
+
+pub struct TorrentItem {
+    pub id: i64,
+    pub name: str,
+    pub status: TorrentStatus,
+    pub percent_done: f64,
+    pub total_size: i64,
+    pub left_until_done: i64,
+    pub rate_download: i64,
+    pub rate_upload: i64,
+    pub eta: i64,
+    pub queue_position: i64,
+    pub peers_connected: i64,
+    pub seeders: i64 = 0,
+    pub leechers: i64 = 0,
+    pub download_dir: str,
+    pub error_string: str,
+}
+
+pub struct SessionInfo {
+    pub version: str,
+    pub download_dir: str,
+    pub download_queue_enabled: bool,
+    pub download_queue_size: i64,
+    pub alt_speed_enabled: bool,
+    pub speed_limit_down_enabled: bool,
+    pub speed_limit_down_kbps: i64,
+}
+
+pub fn SessionInfo.empty() -> SessionInfo {
+    SessionInfo {
+        version: "",
+        download_dir: "",
+        download_queue_enabled: true,
+        download_queue_size: 2,
+        alt_speed_enabled: false,
+        speed_limit_down_enabled: false,
+        speed_limit_down_kbps: 0,
+    }
+}
+
+pub struct StatusSnapshot {
+    pub ok: bool,
+    pub daemon_up: bool,
+    pub error: str,
+    pub session: SessionInfo,
+    pub torrents: Vec<TorrentItem>,
+    pub active_count: i64,
+    pub queued_count: i64,
+    pub seeding_count: i64,
+    pub stopped_count: i64,
+    pub down_bps: i64,
+    pub up_bps: i64,
+}
+
+pub fn StatusSnapshot.offline(error: str) -> StatusSnapshot {
+    StatusSnapshot {
+        ok: false,
+        daemon_up: false,
+        error: error.clone(),
+        session: SessionInfo.empty(),
+        torrents: [],
+        active_count: 0,
+        queued_count: 0,
+        seeding_count: 0,
+        stopped_count: 0,
+        down_bps: 0,
+        up_bps: 0,
+    }
+}
+
+pub fn StatusSnapshot.from_live(session: SessionInfo, move torrents: Vec<TorrentItem>) -> StatusSnapshot {
+    let sorted = torrents
+    sorted.sort_by { a, b =>
+        let ra = a.status.sort_rank()
+        let rb = b.status.sort_rank()
+        if ra < rb { .Less }
+        else if ra > rb { .Greater }
+        else if a.queue_position < b.queue_position { .Less }
+        else if a.queue_position > b.queue_position { .Greater }
+        else if a.id < b.id { .Less }
+        else if a.id > b.id { .Greater }
+        else { .Equal }
+    }
+    let active: i64 = 0
+    let queued: i64 = 0
+    let seeding: i64 = 0
+    let stopped: i64 = 0
+    let down: i64 = 0
+    let up: i64 = 0
+    for t in sorted {
+        down += t.rate_download
+        up += t.rate_upload
+        if t.status.is_active_download() { active += 1 }
+        else if t.status.is_queued() { queued += 1 }
+        else if t.status == .Seeding || t.status == .SeedWait { seeding += 1 }
+        else { stopped += 1 }
+    }
+    StatusSnapshot {
+        ok: true,
+        daemon_up: true,
+        error: "",
+        session: session.clone(),
+        torrents: move sorted,
+        active_count: active,
+        queued_count: queued,
+        seeding_count: seeding,
+        stopped_count: stopped,
+        down_bps: down,
+        up_bps: up,
+    }
+}
+
+@derive(Eq, Show)
+pub enum TargetPreset {
+    Default
+    Films
+    Tv
+    Custom { path: str }
+}
+
+@derive(Eq, Show)
+pub enum CliAction {
+    Help
+    Status { json: bool }
+    Add { target: str, preset: TargetPreset, paused: bool }
+    Pause { id: Option<i64> }
+    Resume { id: Option<i64> }
+    QueueTop { id: i64 }
+    QueueUp { id: i64 }
+    QueueDown { id: i64 }
+    Remove { id: i64, delete_data: bool }
+    SetLimit { count: i64 }
+    InitDaemon { queue_size: i64 }
+    Serve
+}
+
+priv fn parse_id_arg(raw: str) -> i64 fails { TorrentError } {
+    let n = (try std.num.parse_i64(raw)).ok() ?? -1
+    if n <= 0 {
+        fail TorrentError.Failed { message: "invalid torrent id: ${raw}" }
+    }
+    n
+}
+
+pub fn parse_cli(args: Vec<str>) -> CliAction fails { TorrentError } {
+    if args.is_empty() {
+        return .Status { json: false }
+    }
+    let cmd = args[0]
+    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+        return .Help
+    }
+    if cmd == "status" || cmd == "ls" {
+        let json = false
+        for i in 1..args.len() {
+            if args[i] == "--json" || args[i] == "-j" {
+                json = true
+            } else {
+                fail TorrentError.Failed { message: "unknown status flag: ${args[i]}" }
+            }
+        }
+        return .Status { json }
+    }
+    if cmd == "add" {
+        let target = ""
+        let preset = TargetPreset.Default
+        let paused = false
+        let i: u64 = 1
+        while i < args.len() {
+            let a = args[i]
+            if a == "--films" {
+                preset = .Films
+            } else if a == "--tv" {
+                preset = .Tv
+            } else if a == "--paused" || a == "-p" {
+                paused = true
+            } else if a == "--dir" || a == "-d" {
+                if i + 1 >= args.len() { fail TorrentError.Failed { message: "missing path after ${a}" } }
+                i += 1
+                preset = .Custom { path: args[i].clone() }
+            } else if a.starts_with("-") {
+                fail TorrentError.Failed { message: "unknown add flag: ${a}" }
+            } else if target.is_empty() {
+                target = a.clone()
+            } else {
+                fail TorrentError.Failed { message: "unexpected extra argument: ${a}" }
+            }
+            i += 1
+        }
+        if target.is_empty() {
+            fail TorrentError.Failed { message: "usage: evotorrent add <magnet|torrent-file|url> [--films|--tv|--dir PATH] [--paused]" }
+        }
+        return .Add { target, preset, paused }
+    }
+    if cmd == "pause" || cmd == "stop" {
+        if args.len() < 2 || args[1] == "all" {
+            return .Pause { id: .None }
+        }
+        return .Pause { id: .Some(parse_id_arg(args[1])?) }
+    }
+    if cmd == "resume" || cmd == "start" {
+        if args.len() < 2 || args[1] == "all" {
+            return .Resume { id: .None }
+        }
+        return .Resume { id: .Some(parse_id_arg(args[1])?) }
+    }
+    if cmd == "top" {
+        if args.len() < 2 { fail TorrentError.Failed { message: "usage: evotorrent top <id>" } }
+        return .QueueTop { id: parse_id_arg(args[1])? }
+    }
+    if cmd == "up" {
+        if args.len() < 2 { fail TorrentError.Failed { message: "usage: evotorrent up <id>" } }
+        return .QueueUp { id: parse_id_arg(args[1])? }
+    }
+    if cmd == "down" {
+        if args.len() < 2 { fail TorrentError.Failed { message: "usage: evotorrent down <id>" } }
+        return .QueueDown { id: parse_id_arg(args[1])? }
+    }
+    if cmd == "rm" || cmd == "remove" {
+        if args.len() < 2 { fail TorrentError.Failed { message: "usage: evotorrent rm <id> [--delete-data]" } }
+        let id = parse_id_arg(args[1])?
+        let del = false
+        for i in 2..args.len() {
+            if args[i] == "--delete-data" || args[i] == "-D" {
+                del = true
+            } else {
+                fail TorrentError.Failed { message: "unknown rm flag: ${args[i]}" }
+            }
+        }
+        return .Remove { id, delete_data: del }
+    }
+    if cmd == "limit" || cmd == "concurrency" {
+        if args.len() < 2 { fail TorrentError.Failed { message: "usage: evotorrent limit <1..16>" } }
+        let n = (try std.num.parse_i64(args[1])).ok() ?? 0
+        if n < 1 || n > 16 {
+            fail TorrentError.Failed { message: "concurrency limit must be between 1 and 16" }
+        }
+        return .SetLimit { count: n }
+    }
+    if cmd == "init-daemon" {
+        let q: i64 = 2
+        if args.len() >= 2 {
+            let parsed = (try std.num.parse_i64(args[1])).ok() ?? 0
+            if parsed < 1 || parsed > 16 {
+                fail TorrentError.Failed { message: "queue size must be between 1 and 16" }
+            }
+            q = parsed
+        }
+        return .InitDaemon { queue_size: q }
+    }
+    if cmd == "serve" {
+        return .Serve
+    }
+    fail TorrentError.Failed { message: "unknown command: ${cmd} (run `evotorrent --help`)" }
+}

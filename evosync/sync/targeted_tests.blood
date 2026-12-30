@@ -1,0 +1,172 @@
+namespace sync_engine
+
+test "is_local_dirty returns true immediately when size differs without hashing" {
+    provide { std.sys.Host } {
+        let item = sync_state.DriveItem {
+            id: "f1",
+            parent_id: "root1",
+            name: "big.bin",
+            rel_path: "big.bin",
+            is_dir: false,
+            mime_type: "application/octet-stream",
+            remote_version: 1,
+            head_rev_id: "r1",
+            remote_md5: "d41d8cd98f00b204e9800998ecf8427e",
+            remote_size: 100,
+            remote_mod_ns: 1000,
+            local_size: 100,
+            local_mod_ns: 1000,
+            local_inode: 1u64,
+            local_dev: 1u64,
+            synced_at: 100,
+        }
+        // Unchanged size + mtime -> clean without opening file.
+        let clean = LocalEntry { rel: "big.bin", full: "/nonexistent/big.bin", is_dir: false, size: 100, mod_ns: 1000, inode: 1u64, dev: 1u64 }
+        assert !is_local_dirty(clean, item)
+        // Different size -> dirty immediately without opening/hashing file.
+        let grown = LocalEntry { rel: "big.bin", full: "/nonexistent/big.bin", is_dir: false, size: 101, mod_ns: 1000, inode: 1u64, dev: 1u64 }
+        assert is_local_dirty(grown, item)
+    }
+}
+
+test "targeted sync handles single-file local delete via indexed DB and escalates tracked dir delete" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let state_dir = std.path.join(dir.path(), "state")
+        let local_root = std.path.join(dir.path(), "local")
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.make_dir_all(local_root)?
+
+        let md5_del = sync_paths.md5_hex_bytes(std.bytes.of_str("bye"))
+
+        provide {
+            std.sys.Env.Test,
+            std.tasks.PoolTasks,
+            http.Client.Stub(http.ClientStubConfig.empty()),
+        } {
+            std.sys.Env.Test.set("EVOSYNC_STATE", state_dir)
+            let dst = sync_state.DriveState.empty("testpair")
+            dst.root_id = "root1"
+            dst.change_token = "tok1"
+            dst.put("fileBye", sync_state.DriveItem {
+                id: "fileBye", parent_id: "root1", name: "bye.txt", rel_path: "bye.txt",
+                is_dir: false, mime_type: "text/plain", remote_version: 1, head_rev_id: "r1",
+                remote_md5: md5_del.clone(), remote_size: 3, remote_mod_ns: 1000,
+                local_size: 3, local_mod_ns: 1000, local_inode: 55u64, local_dev: 1u64, synced_at: 100,
+            })
+            dst.put("dirGone", sync_state.DriveItem {
+                id: "dirGone", parent_id: "root1", name: "SubDir", rel_path: "SubDir",
+                is_dir: true, mime_type: sync_config.DRIVE_FOLDER_MIME, remote_version: 1, head_rev_id: "d1",
+                remote_md5: "", remote_size: 0, remote_mod_ns: 1000,
+                local_size: 0, local_mod_ns: 0, local_inode: 0u64, local_dev: 0u64, synced_at: 100,
+            })
+            sync_state.save_drive_state(mut dst)?
+
+            let pair = make_test_pair(local_root, Map.new(), [])
+            let cfg = sync_config.default_config()
+            cfg.pairs.push(pair.clone())
+            let client = make_test_drive_client()
+            defer sync_drive.Client.close(move client)
+
+            // 1. Single-file local delete + untracked temp delete handled purely in targeted_only mode!
+            http.ClientStubCtrl.on_get("/drive/v3/changes", 200u16, "{\"changes\":[],\"newStartPageToken\":\"tok2\"}")
+            http.ClientStubCtrl.on_get(
+                "/drive/v3/files/fileBye",
+                200u16,
+                "{\"id\":\"fileBye\",\"name\":\"bye.txt\",\"mimeType\":\"text/plain\",\"parents\":[\"root1\"],\"md5Checksum\":\"${md5_del}\",\"size\":\"3\",\"version\":\"1\",\"headRevisionId\":\"r1\",\"trashed\":false}",
+            )
+            http.ClientStubCtrl.on_patch("/drive/v3/files/fileBye", 200u16, "{\"id\":\"fileBye\",\"trashed\":true}")
+
+            let opts1 = Options.default("testhost")
+            opts1.dirty_rels = ["bye.txt", "ephemeral-untracked.txt"]
+            opts1.targeted_only = true
+            let st1 = sync_drive_pair(client, cfg, pair, opts1, false)?
+            assert !st1.needs_full_scan
+            assert st1.trashed == 1
+            assert sync_state.load_drive_item_by_id("testpair", "fileBye")? is .None
+
+            // 2. Deleted tracked directory escalates cleanly to needs_full_scan in targeted_only mode!
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("/drive/v3/changes", 200u16, "{\"changes\":[],\"newStartPageToken\":\"tok3\"}")
+            let opts2 = Options.default("testhost")
+            opts2.dirty_rels = ["SubDir"]
+            opts2.targeted_only = true
+            let st2 = sync_drive_pair(client, cfg, pair, opts2, false)?
+            assert st2.needs_full_scan
+        }
+    }
+}
+
+test "remote_only targeted path handles remote download and delete without full DB load or tree walk" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let state_dir = std.path.join(dir.path(), "state")
+        let local_root = std.path.join(dir.path(), "local")
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.make_dir_all(local_root)?
+
+        let del_path = std.path.join(local_root, "old.txt")
+        std.sys.Fs.write(del_path, std.bytes.of_str("old body"))?
+        let del_st = std.sys.Fs.lstat(del_path)?
+        let md5_old = sync_paths.md5_hex_bytes(std.bytes.of_str("old body"))
+        let md5_new = sync_paths.md5_hex_bytes(std.bytes.of_str("fresh remote"))
+
+        provide {
+            std.sys.Env.Test,
+            std.tasks.PoolTasks,
+            http.Client.Stub(http.ClientStubConfig.empty()),
+        } {
+            std.sys.Env.Test.set("EVOSYNC_STATE", state_dir)
+            let dst = sync_state.DriveState.empty("testpair")
+            dst.root_id = "root1"
+            dst.change_token = "tok1"
+            dst.put("fOld", sync_state.DriveItem {
+                id: "fOld", parent_id: "root1", name: "old.txt", rel_path: "old.txt",
+                is_dir: false, mime_type: "text/plain", remote_version: 1, head_rev_id: "r1",
+                remote_md5: md5_old, remote_size: 8, remote_mod_ns: del_st.modified.ns,
+                local_size: del_st.len.to_i64(), local_mod_ns: del_st.modified.ns,
+                local_inode: del_st.inode, local_dev: del_st.dev, synced_at: 100,
+            })
+            sync_state.save_drive_state(mut dst)?
+
+            let ch_json = "{\"changes\":[{\"fileId\":\"fOld\",\"removed\":true},{\"fileId\":\"fNew\",\"removed\":false,\"file\":{\"id\":\"fNew\",\"name\":\"new.txt\",\"mimeType\":\"text/plain\",\"parents\":[\"root1\"],\"md5Checksum\":\"${md5_new}\",\"size\":\"12\",\"modifiedTime\":\"2026-12-29T12:00:00Z\",\"version\":\"1\",\"headRevisionId\":\"rn1\",\"trashed\":false}}],\"newStartPageToken\":\"tok2\"}"
+            http.ClientStubCtrl.on_get("/drive/v3/changes", 200u16, ch_json)
+            http.ClientStubCtrl.add_route(http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Target { target: "/drive/v3/files/fNew?alt=media" },
+                200u16,
+                "fresh remote",
+            ))
+
+            let pair = make_test_pair(local_root, Map.new(), [])
+            let cfg = sync_config.default_config()
+            cfg.pairs.push(pair.clone())
+            let client = make_test_drive_client()
+            defer sync_drive.Client.close(move client)
+
+            let opts = Options.default("testhost")
+            opts.remote_only = true
+            opts.targeted_only = true
+            let st = sync_drive_pair(client, cfg, pair, opts, false)?
+            assert !st.needs_full_scan
+            assert st.downloaded == 1
+            assert st.trashed == 1
+            assert !(std.sys.Fs.exists(del_path) ?? false)
+            assert std.sys.Fs.read_text(std.path.join(local_root, "new.txt"))? == "fresh remote"
+            assert sync_state.load_drive_item_by_id("testpair", "fOld")? is .None
+            assert sync_state.load_drive_item_by_id("testpair", "fNew")? is .Some(_)
+
+            // Remote directory creation escalates cleanly in targeted_only mode.
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get(
+                "/drive/v3/changes",
+                200u16,
+                "{\"changes\":[{\"fileId\":\"dirX\",\"removed\":false,\"file\":{\"id\":\"dirX\",\"name\":\"NewFolder\",\"mimeType\":\"application/vnd.google-apps.folder\",\"parents\":[\"root1\"],\"version\":\"1\",\"trashed\":false}}],\"newStartPageToken\":\"tok3\"}",
+            )
+            let st2 = sync_drive_pair(client, cfg, pair, opts, false)?
+            assert st2.needs_full_scan
+        }
+    }
+}

@@ -70,22 +70,15 @@ bash scripts/link-dotfiles
 bash scripts/install
 ```
 
-`scripts/link-dotfiles` atomically symlinks `.bashrc` and shared `.config/` directories (`hypr`, `bash`, `ghostty`, `fastfetch`, `imv`, `lazygit`, `mise`, `nano`, `yazi`, `mimeapps.list`, browser/Electron flags) into `$HOME`, plus the Sparrow launcher and desktop entry. `scripts/install` links `evoshell/` runtime helpers, the 3 unified Blood binaries (`.build/evo` multi-call CLI/TUIs/daemons, `.build/evod` unified bar/overlays/theme-HTTP/evosnap daemon, `.build/evolock` isolated lockscreen), the unified `.build/evo-dbus-bridge` C bridge, `~/.themes`, systemd units (`evoshell`, `evod`, `evosync`), companion standalone repos (`evosync`, `evotorrent`), and seeds missing private machine configs from `pass` when unlocked (`scripts/restore-private-config`). Machine-specific overrides live in gitignored `hosts/<host>/` (applied via `bash scripts/apply-host <host>`) and untracked `~/.config/bash/local`.
+`scripts/link-dotfiles` atomically symlinks `.bashrc` and shared `.config/` directories (`hypr`, `bash`, `ghostty`, `fastfetch`, `imv`, `lazygit`, `mise`, `nano`, `yazi`, `mimeapps.list`, browser/Electron flags) into `$HOME`, plus the Sparrow launcher and desktop entry. `scripts/install` links `evoshell/` runtime helpers, the 3 unified Blood binaries (`.build/evo` multi-call CLI/TUIs/daemons, `.build/evod` unified bar/overlays/theme-HTTP/evosnap daemon, `.build/evolock` isolated lockscreen), the C bridges (`.build/evo-dbus-bridge`, `.build/evoplayer-mpris`), `~/.themes`, systemd units (`evoshell`, `evod`, `evosync`, `evotorrent`), and seeds missing private machine configs from `pass` when unlocked (`scripts/restore-private-config`). Machine-specific overrides live in gitignored `hosts/<host>/` (applied via `bash scripts/apply-host <host>`) and untracked `~/.config/bash/local`.
 
-All native Blood terminal UIs (`evodash`, `evopanel`, `evorun`, `evoplayer` TUI + music daemon, `evotop`, `evosec`, `evotheme`, `evocollect`, `evoctl`) and GPU surfaces (`bar`, `overlays`, `evosnap`, `lock`) live directly in this workspace and share `feeds/`, `evotui/`, `theme/`, `wl_proto/`, `config/`, `ipc/`, `proc/`, and `sys/`. UI design tokens and verification gates are defined in [docs/HIG.md](docs/HIG.md).
-
-### Standalone Companion Daemons (branch `blood`)
-
-| Repo | Path | Role |
-| --- | --- | --- |
-| [`evosync`](https://github.com/sebday/evosync) | `~/Projects/evosync` | Native two-way Google Drive sync daemon (`evosync serve`) & CLI |
-| [`evotorrent`](https://github.com/sebday/evotorrent) | `~/Projects/evotorrent` | Standalone BitTorrent daemon (`evotorrent serve`) & CLI (auto-closes on completion, no seeding) |
+The entire suite — terminal UIs (`evodash`, `evopanel`, `evorun`, `evoplayer` TUI, `evotop`), daemons & CLIs (`evoplayer` music daemon, `evosync` Google Drive sync, `evotorrent` BitTorrent, `evosec` security audit, `evotheme`, `evocollect`, `evoctl`), and GPU surfaces (`bar`, `overlays`, `evosnap`, `lock`) — lives in this single Blood monorepo sharing `feeds/`, `evotui/`, `theme/`, `wl_proto/`, `config/`, `ipc/`, `proc/`, and `sys/`. UI design tokens and verification gates are defined in [docs/HIG.md](docs/HIG.md).
 
 To verify and build the Blood workspace:
 
 ```bash
 unset BLOOD_CC
-scripts/verify-all                                    # check, test, lint, and dead-code across evoshell, evosync, evotorrent
+scripts/verify-all                                    # check, test, lint, and dead-code across the entire monorepo
 
 blood build --release --lto thin evo.main -o .build/evo.tmp && mv -f .build/evo.tmp .build/evo
 blood build --release --lto thin evod.main -o .build/evod.tmp && mv -f .build/evod.tmp .build/evod

@@ -1,0 +1,604 @@
+namespace sync_drive
+
+priv fn build_upload_meta_json(is_update: bool, name: str, parent_id: str, eff_mod_ns: i64) -> str {
+    let meta = std.json.object()
+    if !is_update {
+        meta.push("name", std.json.Value.Str(name.clone()))
+        if parent_id.len() > 0u64 {
+            meta.push("parents", std.json.Value.List(std.buf.one(std.json.Value.Str(parent_id.clone()))))
+        }
+    }
+    if eff_mod_ns > 0 {
+        meta.push("modifiedTime", std.json.Value.Str(sync_paths.format_rfc3339_ns(eff_mod_ns)))
+    }
+    meta.finish().encode()
+}
+
+priv fn read_snapshot_exact(
+    fd: std.os.Fd,
+    pre_st: std.sys.Stat,
+    local_path: str,
+) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let total_u64 = pre_st.len
+    let snap = std.bytes.Bytes.with_capacity(if total_u64 > 0u64 { total_u64 } else { 1u64 })
+    let read_off: u64 = 0u64
+    loop {
+        let want = (total_u64 - read_off) + 1u64
+        let n = try {
+            std.sys.Fs.read_at(fd, read_off, want, mut snap)?
+        } catch {
+            e => fail Error.msg(0, "read_at failed on ${local_path}: ${e.kind.message()}"),
+        }
+        if n == 0u64 {
+            break
+        }
+        read_off += n
+        if read_off > total_u64 {
+            fail Error.msg(0, "local file grew during upload snapshot: ${local_path}")
+        }
+        continue
+    }
+    let snap_st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => fail Error.msg(0, "post-snapshot fstat failed on ${local_path}: ${e.kind.message()}"),
+    }
+    if snap.len() != total_u64 || !stat_matches_pre(pre_st, snap_st) {
+        fail Error.msg(0, "local file changed during upload snapshot: ${local_path}")
+    }
+    snap
+}
+
+priv fn slice_contains_bytes(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 || needle.len() > haystack.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len()
+    let first = needle[0u64]
+    let i: u64 = 0u64
+    while i <= limit {
+        if haystack[i] == first {
+            let j: u64 = 1u64
+            let eq = true
+            while j < needle.len() {
+                if haystack[i + j] != needle[j] {
+                    eq = false
+                    break
+                }
+                j += 1u64
+            }
+            if eq {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn build_multipart_body(boundary: str, meta_str: str, payload: [u8]) -> Vec<u8> {
+    let head = "--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta_str}\r\n--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n"
+    let tail = "\r\n--${boundary}--\r\n"
+    let out = std.bytes.Bytes.with_capacity(head.len() + payload.len() + tail.len())
+    out.push_str(head)
+    if payload.len() > 0u64 {
+        out.push_bytes(payload)
+    }
+    out.push_str(tail)
+    out.into_vec()
+}
+
+/// Single-shot `uploadType=multipart` for files `<= MULTIPART_MAX_BYTES` (5 MiB).
+/// Returns `.None` if the file exceeds `MULTIPART_MAX_BYTES` or collides with the multipart boundary,
+/// signaling the caller to fall back to `upload_resumable_chunked`.
+priv fn try_upload_multipart(
+    c: Client,
+    is_update: bool,
+    file_id: str,
+    name: str,
+    parent_id: str,
+    mod_ns: i64,
+    local_path: str,
+    on_progress: |i64, i64| -> (),
+) -> Option<UploadResult> needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let fd = try {
+        std.sys.Fs.open(local_path, .ReadNonBlockNoFollow)?
+    } catch {
+        e => fail Error.msg(0, "open failed on ${local_path}: ${e.kind.message()}"),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let pre_st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => fail Error.msg(0, "fstat failed on ${local_path}: ${e.kind.message()}"),
+    }
+    if !(pre_st.kind is .File) {
+        fail Error.msg(0, "refusing to upload non-regular file ${local_path}")
+    }
+    let total_u64 = pre_st.len
+    if total_u64 > MULTIPART_MAX_BYTES {
+        return .None
+    }
+    let eff_mod_ns = if pre_st.modified.ns > 0 { pre_st.modified.ns } else { mod_ns }
+    let snap = read_snapshot_exact(fd, pre_st, local_path)?
+    let inline_md5 = sync_paths.md5_hex_bytes(snap.view_of())
+    let meta_str = build_upload_meta_json(is_update, name, parent_id, eff_mod_ns)
+    let boundary = "evosync_mp_${inline_md5}"
+    if meta_str.contains(boundary) || slice_contains_bytes(snap.view_of(), std.bytes.of_str(boundary)) {
+        return .None
+    }
+    let total_i64 = total_u64.to_i64()
+    let url = if is_update {
+        let u = "${DRIVE_UPLOAD_BASE}/files/"
+        u.push(sync_paths.url_encode(file_id))
+        u.push("?uploadType=multipart&fields=")
+        u.push(sync_paths.url_encode(DRIVE_FILE_FIELDS))
+        u
+    } else {
+        let u = "${DRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields="
+        u.push(sync_paths.url_encode(DRIVE_FILE_FIELDS))
+        u
+    }
+    let method = if is_update { http.Method.Patch } else { http.Method.Post }
+    let ctype = "multipart/related; boundary=${boundary}"
+    on_progress(0, total_i64)
+    let failed_tok = ""
+    let refreshed_401 = false
+    let attempt: u64 = 0u64
+    let first_body = Option.Some(build_multipart_body(boundary, meta_str, snap.view_of()))
+    loop {
+        c.pace_request()
+        let tok = c.ensure_access_token(failed_tok)?
+        failed_tok = ""
+        let body_vec = match std.mem.take(mut first_body) {
+            .Some(v) => move v,
+            .None => build_multipart_body(boundary, meta_str, snap.view_of()),
+        }
+        let req = build_req(ReqSpec { method: method, url: url.clone(), token: tok.clone(), ctype: ctype.clone(), extra_k: "", extra_v: "", streaming: true }, move body_vec)?
+        let res = try {
+            Option.Some(http.Client.execute(req)?)
+        } catch {
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => Option<http.ClientResponse>.None,
+        }
+        match res {
+            .None => {
+                if attempt < 4u64 {
+                    retry_backoff_sleep(attempt, .None)
+                    attempt += 1u64
+                    continue
+                }
+                fail Error.msg(0, "multipart upload transport error on ${local_path}")
+            },
+            .Some(resp) => {
+                if resp.status == 401u16 && !refreshed_401 {
+                    failed_tok = tok
+                    refreshed_401 = true
+                    continue
+                }
+                let text = body_str(resp.body)
+                let retryable = resp.status == 429u16 || resp.status >= 500u16 || is_rate_limit_403(resp.status, text)
+                if retryable && attempt < 4u64 {
+                    retry_backoff_sleep(attempt, resp.retry_after_secs())
+                    attempt += 1u64
+                    continue
+                }
+                on_progress(total_i64, total_i64)
+                if resp.status >= 200u16 && resp.status < 300u16 {
+                    let parsed = try {
+                        std.json.Value.parse(text)?
+                    } catch {
+                        std.json.Bad { .. } => fail Error.msg(resp.status.to_i64(), "invalid upload JSON response"),
+                    }
+                    let rf = parse_drive_file(parsed)
+                    if rf.md5.len() > 0u64 && !sync_paths.eq_ascii_ci(inline_md5, rf.md5) {
+                        fail Error.msg(0, "upload MD5 mismatch on ${local_path}: local ${inline_md5} != remote ${rf.md5}")
+                    }
+                    if rf.size > 0 && rf.size != total_i64 {
+                        fail Error.msg(0, "upload size mismatch on ${local_path}: local ${total_i64} != remote ${rf.size}")
+                    }
+                    return .Some(UploadResult {
+                        file: rf,
+                        local_size: total_i64,
+                        local_mod_ns: pre_st.modified.ns,
+                        local_inode: pre_st.inode,
+                        local_dev: pre_st.dev,
+                        local_md5: inline_md5,
+                    })
+                }
+                fail Error.msg(resp.status.to_i64(), "multipart upload ${resp.status}: ${text}")
+            },
+        }
+    }
+}
+
+pub fn Client.upload_resumable_chunked(
+    c: Client,
+    is_update: bool,
+    file_id: str,
+    name: str,
+    parent_id: str,
+    mod_ns: i64,
+    local_path: str,
+    chunk_bytes: u64,
+    on_progress: |i64, i64| -> (),
+) -> UploadResult needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let eff_chunk = if chunk_bytes == 0u64 { UPLOAD_CHUNK_BYTES } else { chunk_bytes }
+    let fd = try {
+        std.sys.Fs.open(local_path, .ReadNonBlockNoFollow)?
+    } catch {
+        e => fail Error.msg(0, "open failed on ${local_path}: ${e.kind.message()}"),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let pre_st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => fail Error.msg(0, "fstat failed on ${local_path}: ${e.kind.message()}"),
+    }
+    if !(pre_st.kind is .File) {
+        fail Error.msg(0, "refusing to upload non-regular file ${local_path}")
+    }
+    let total_u64 = pre_st.len
+    let eff_mod_ns = if pre_st.modified.ns > 0 { pre_st.modified.ns } else { mod_ns }
+    let inline_buf: Option<Vec<u8>> = .None
+    let inline_md5 = ""
+    let use_inline = false
+    if total_u64 <= eff_chunk {
+        let snap = read_snapshot_exact(fd, pre_st, local_path)?
+        inline_md5 = sync_paths.md5_hex_bytes(snap.view_of())
+        inline_buf = .Some(snap.into_vec())
+        use_inline = true
+    }
+    let total_i64 = total_u64.to_i64()
+    let meta_str = build_upload_meta_json(is_update, name, parent_id, eff_mod_ns)
+    let meta_b = std.bytes.Bytes.with_capacity(meta_str.len())
+    meta_b.push_str(meta_str)
+    let meta_bytes = meta_b.into_vec()
+    let init_url = if is_update {
+        let u = "${DRIVE_UPLOAD_BASE}/files/"
+        u.push(sync_paths.url_encode(file_id))
+        u.push("?uploadType=resumable&fields=")
+        u.push(sync_paths.url_encode(DRIVE_FILE_FIELDS))
+        u
+    } else {
+        let u = "${DRIVE_UPLOAD_BASE}/files?uploadType=resumable&fields="
+        u.push(sync_paths.url_encode(DRIVE_FILE_FIELDS))
+        u
+    }
+    let init_method = if is_update { http.Method.Patch } else { http.Method.Post }
+    let len_str = ""
+    std.text.push_i64(mut len_str, total_i64)
+    let session_url = ""
+    let init_failed_tok = ""
+    let init_refreshed_401 = false
+    let attempt: u64 = 0u64
+    loop {
+        c.pace_request()
+        let tok = c.ensure_access_token(init_failed_tok)?
+        init_failed_tok = ""
+        let req = build_req(ReqSpec { method: init_method, url: init_url.clone(), token: tok.clone(), ctype: "application/json; charset=UTF-8", extra_k: "X-Upload-Content-Length", extra_v: len_str.clone(), streaming: false }, meta_bytes.clone())?
+        let res = try {
+            Option.Some(http.Client.execute(req)?)
+        } catch {
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => Option<http.ClientResponse>.None,
+        }
+        match res {
+            .None => {
+                if attempt < 4u64 {
+                    retry_backoff_sleep(attempt, .None)
+                    attempt += 1u64
+                    continue
+                }
+                fail Error.msg(0, "resumable upload init transport error")
+            },
+            .Some(resp) => {
+                if resp.status == 401u16 && !init_refreshed_401 {
+                    init_failed_tok = tok
+                    init_refreshed_401 = true
+                    continue
+                }
+                let text = body_str(resp.body)
+                let retryable = resp.status == 429u16 || resp.status >= 500u16 || is_rate_limit_403(resp.status, text)
+                if retryable && attempt < 4u64 {
+                    retry_backoff_sleep(attempt, resp.retry_after_secs())
+                    attempt += 1u64
+                    continue
+                }
+                if resp.status < 200u16 || resp.status >= 300u16 {
+                    fail Error.msg(resp.status.to_i64(), "resumable init ${resp.status}: ${text}")
+                }
+                session_url = resp.headers.get("location") ?? ""
+                if session_url.len() == 0u64 {
+                    fail Error.msg(0, "resumable init returned no Location header")
+                }
+                break
+            },
+        }
+    }
+    on_progress(0, total_i64)
+    // 0-byte upload: single empty PUT with retry + 401 refresh.
+    if total_u64 == 0u64 {
+        let z_failed_tok = ""
+        let z_refreshed_401 = false
+        let z_attempt: u64 = 0u64
+        loop {
+            c.pace_request()
+            let tok = c.ensure_access_token(z_failed_tok)?
+            z_failed_tok = ""
+            let req = build_req(ReqSpec { method: http.Method.Put, url: session_url.clone(), token: tok.clone(), ctype: "", extra_k: "", extra_v: "", streaming: true }, [])?
+            let res = try {
+                Option.Some(http.Client.execute(req)?)
+            } catch {
+                http.ClientError.Request { .. } | http.ClientError.Response { .. } => Option<http.ClientResponse>.None,
+            }
+            match res {
+                .None => {
+                    if z_attempt < 4u64 {
+                        retry_backoff_sleep(z_attempt, .None)
+                        z_attempt += 1u64
+                        continue
+                    }
+                    fail Error.msg(0, "0-byte upload PUT failed")
+                },
+                .Some(resp) => {
+                    if resp.status == 401u16 && !z_refreshed_401 {
+                        z_failed_tok = tok
+                        z_refreshed_401 = true
+                        continue
+                    }
+                    let text = body_str(resp.body)
+                    let retryable = resp.status == 429u16 || resp.status >= 500u16 || is_rate_limit_403(resp.status, text)
+                    if retryable && z_attempt < 4u64 {
+                        retry_backoff_sleep(z_attempt, resp.retry_after_secs())
+                        z_attempt += 1u64
+                        continue
+                    }
+                    if resp.status < 200u16 || resp.status >= 300u16 {
+                        fail Error.msg(resp.status.to_i64(), "0-byte upload ${resp.status}: ${text}")
+                    }
+                    let parsed = try {
+                        std.json.Value.parse(text)?
+                    } catch {
+                        std.json.Bad { .. } => fail Error.msg(resp.status.to_i64(), "invalid upload JSON response"),
+                    }
+                    let rf = parse_drive_file(parsed)
+                    if rf.md5.len() > 0u64 && !sync_paths.eq_ascii_ci(inline_md5, rf.md5) {
+                        fail Error.msg(0, "upload MD5 mismatch on ${local_path}: local ${inline_md5} != remote ${rf.md5}")
+                    }
+                    return UploadResult {
+                        file: rf,
+                        local_size: 0,
+                        local_mod_ns: pre_st.modified.ns,
+                        local_inode: pre_st.inode,
+                        local_dev: pre_st.dev,
+                        local_md5: inline_md5,
+                    }
+                },
+            }
+        }
+    }
+    // Single-shot upload from the pre-read snapshot for files <= chunk_bytes (zero clone on first attempt, zero TOCTOU).
+    if use_inline {
+        let range = "bytes 0-"
+        std.text.push_i64(mut range, total_i64 - 1)
+        range.push("/")
+        std.text.push_i64(mut range, total_i64)
+        let in_failed_tok = ""
+        let in_refreshed_401 = false
+        let in_attempt: u64 = 0u64
+        loop {
+            c.pace_request()
+            let tok = c.ensure_access_token(in_failed_tok)?
+            in_failed_tok = ""
+            let send_vec = match std.mem.take(mut inline_buf) {
+                .Some(v) => move v,
+                .None => read_snapshot_exact(fd, pre_st, local_path)?.into_vec(),
+            }
+            let req = build_req(ReqSpec { method: http.Method.Put, url: session_url.clone(), token: tok.clone(), ctype: "", extra_k: "Content-Range", extra_v: range.clone(), streaming: true }, move send_vec)?
+            let res = try {
+                Option.Some(http.Client.execute(req)?)
+            } catch {
+                http.ClientError.Request { .. } | http.ClientError.Response { .. } => Option<http.ClientResponse>.None,
+            }
+            match res {
+                .None => {
+                    if in_attempt < 4u64 {
+                        retry_backoff_sleep(in_attempt, .None)
+                        in_attempt += 1u64
+                        continue
+                    }
+                    fail Error.msg(0, "inline upload PUT failed")
+                },
+                .Some(resp) => {
+                    if resp.status == 401u16 && !in_refreshed_401 {
+                        in_failed_tok = tok
+                        in_refreshed_401 = true
+                        continue
+                    }
+                    let text = body_str(resp.body)
+                    let retryable = resp.status == 429u16 || resp.status >= 500u16 || is_rate_limit_403(resp.status, text)
+                    if retryable && in_attempt < 4u64 {
+                        retry_backoff_sleep(in_attempt, resp.retry_after_secs())
+                        in_attempt += 1u64
+                        continue
+                    }
+                    on_progress(total_i64, total_i64)
+                    if resp.status >= 200u16 && resp.status < 300u16 {
+                        let parsed = try {
+                            std.json.Value.parse(text)?
+                        } catch {
+                            std.json.Bad { .. } => fail Error.msg(resp.status.to_i64(), "invalid upload JSON response"),
+                        }
+                        let rf = parse_drive_file(parsed)
+                        if rf.md5.len() > 0u64 && !sync_paths.eq_ascii_ci(inline_md5, rf.md5) {
+                            fail Error.msg(0, "upload MD5 mismatch on ${local_path}: local ${inline_md5} != remote ${rf.md5}")
+                        }
+                        if rf.size > 0 && rf.size != total_i64 {
+                            fail Error.msg(0, "upload size mismatch on ${local_path}: local ${total_i64} != remote ${rf.size}")
+                        }
+                        return UploadResult {
+                            file: rf,
+                            local_size: total_i64,
+                            local_mod_ns: pre_st.modified.ns,
+                            local_inode: pre_st.inode,
+                            local_dev: pre_st.dev,
+                            local_md5: inline_md5,
+                        }
+                    }
+                    fail Error.msg(resp.status.to_i64(), "upload inline ${resp.status}: ${text}")
+                },
+            }
+        }
+    }
+    // Multi-chunk streaming upload from the already-opened fd with zero-clone chunk moves,
+    // 401 refresh, Retry-After + jitter backoff, Content-Range: bytes */total resume probe,
+    // Copy-checkpointed streaming MD5 over committed bytes only, and post-upload fstat verification.
+    let hasher = sync_paths.Md5Hasher.new()
+    let offset: u64 = 0u64
+    loop {
+        let remain = total_u64 - offset
+        let want = if remain > eff_chunk { eff_chunk } else { remain }
+        let range = "bytes "
+        std.text.push_i64(mut range, offset.to_i64())
+        range.push("-")
+        std.text.push_i64(mut range, (offset + want - 1u64).to_i64())
+        range.push("/")
+        std.text.push_i64(mut range, total_i64)
+
+        let ch_failed_tok = ""
+        let ch_refreshed_401 = false
+        let ch_attempt: u64 = 0u64
+        let advance_outer = false
+        loop {
+            let chunk_vec = read_exact_chunk(fd, offset, want, local_path)?
+            let saved_hasher = hasher.clone()
+            hasher.update(chunk_vec)
+            c.pace_request()
+            let tok = c.ensure_access_token(ch_failed_tok)?
+            ch_failed_tok = ""
+            let req = build_req(ReqSpec { method: http.Method.Put, url: session_url.clone(), token: tok.clone(), ctype: "", extra_k: "Content-Range", extra_v: range.clone(), streaming: true }, move chunk_vec)?
+            let res = try {
+                Option.Some(http.Client.execute(req)?)
+            } catch {
+                http.ClientError.Request { .. } | http.ClientError.Response { .. } => Option<http.ClientResponse>.None,
+            }
+            let need_probe = false
+            let ra_opt: Option<u64> = .None
+            match res {
+                .None => {
+                    hasher = saved_hasher
+                    if ch_attempt < 4u64 {
+                        need_probe = true
+                    } else {
+                        fail Error.msg(0, "upload chunk PUT failed at offset ${offset}")
+                    }
+                },
+                .Some(resp) => {
+                    if resp.status == 401u16 && !ch_refreshed_401 {
+                        hasher = saved_hasher
+                        ch_failed_tok = tok
+                        ch_refreshed_401 = true
+                        continue
+                    }
+                    if resp.status == 308u16 {
+                        match resp.headers.get("range") {
+                            .Some(rh) => {
+                                let committed = match parse_range_committed(rh) {
+                                    .Some(c_off) => c_off,
+                                    .None => fail Error.msg(308, "upload 308 malformed Range header: ${rh}"),
+                                }
+                                if committed > offset && committed <= offset + want {
+                                    let accepted = committed - offset
+                                    if accepted < want {
+                                        hasher = saved_hasher
+                                        hash_fd_range(fd, offset, accepted, local_path, mut hasher)?
+                                    }
+                                    offset = committed
+                                    on_progress(offset.to_i64(), total_i64)
+                                    if offset >= total_u64 {
+                                        fail Error.msg(308, "upload returned 308 after final byte")
+                                    }
+                                    advance_outer = true
+                                    break
+                                } else if committed == offset {
+                                    hasher = saved_hasher
+                                    if ch_attempt < 4u64 {
+                                        need_probe = true
+                                    } else {
+                                        fail Error.msg(308, "upload 308 made no progress at offset ${offset}")
+                                    }
+                                } else {
+                                    fail Error.msg(308, "upload 308 Range offset ${committed} out of expected range [${offset}..${offset + want}]")
+                                }
+                            },
+                            .None => {
+                                hasher = saved_hasher
+                                if ch_attempt < 4u64 {
+                                    need_probe = true
+                                } else {
+                                    fail Error.msg(308, "upload 308 missing Range header at offset ${offset}")
+                                }
+                            },
+                        }
+                    } else {
+                        let text = body_str(resp.body)
+                        if resp.status >= 200u16 && resp.status < 300u16 {
+                            offset += want
+                            on_progress(offset.to_i64(), total_i64)
+                            if offset != total_u64 {
+                                fail Error.msg(resp.status.to_i64(), "upload completed prematurely at ${offset}/${total_u64} on ${local_path}")
+                            }
+                            let local_md5 = sync_paths.hex_lower(hasher.finish())
+                            return finalize_chunked_response(text, resp.status.to_i64(), local_path, total_i64, pre_st, fd, local_md5)?
+                        }
+                        hasher = saved_hasher
+                        let retryable = resp.status == 429u16 || resp.status >= 500u16 || is_rate_limit_403(resp.status, text)
+                        if retryable && ch_attempt < 4u64 {
+                            need_probe = true
+                            ra_opt = resp.retry_after_secs()
+                        } else {
+                            fail Error.msg(resp.status.to_i64(), "upload chunk ${resp.status}: ${text}")
+                        }
+                    }
+                },
+            }
+            if need_probe {
+                retry_backoff_sleep(ch_attempt, ra_opt)
+                ch_attempt += 1u64
+                match c.probe_upload_offset(session_url, total_i64)? {
+                    .Complete { body } => {
+                        if offset + want != total_u64 {
+                            fail Error.msg(200, "upload probe completed prematurely at ${offset + want}/${total_u64} on ${local_path}")
+                        }
+                        hash_fd_range(fd, offset, want, local_path, mut hasher)?
+                        offset = total_u64
+                        on_progress(total_i64, total_i64)
+                        let local_md5 = sync_paths.hex_lower(hasher.finish())
+                        return finalize_chunked_response(body, 200, local_path, total_i64, pre_st, fd, local_md5)?
+                    },
+                    .ResumeAt { committed } => {
+                        if committed == offset {
+                            continue
+                        } else if committed > offset && committed <= offset + want {
+                            let accepted = committed - offset
+                            hash_fd_range(fd, offset, accepted, local_path, mut hasher)?
+                            offset = committed
+                            on_progress(offset.to_i64(), total_i64)
+                            if offset >= total_u64 {
+                                fail Error.msg(308, "upload probe reached EOF without 200 on ${local_path}")
+                            }
+                            advance_outer = true
+                            break
+                        } else {
+                            fail Error.msg(0, "upload resume probe offset ${committed} out of expected range [${offset}..${offset + want}]")
+                        }
+                    },
+                }
+            }
+        }
+        if advance_outer {
+            continue
+        }
+        break
+    }
+    fail Error.msg(0, "chunked upload loop exited unexpectedly on ${local_path}")
+}

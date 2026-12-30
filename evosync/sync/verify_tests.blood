@@ -1,0 +1,732 @@
+namespace sync_engine
+
+/// Finite-state model of the two-way sync state machine proving:
+/// - Clean local + remote update never creates spurious conflicts.
+/// - Dirty local + remote update always preserves BOTH copies (never silent data loss).
+/// - Local delete when remote advanced re-downloads instead of trashing.
+/// - Delete cap (> MAX_DEL) aborts with zero trashed files.
+@derive(Eq, Ord, Hash, Copy)
+priv struct SyncModelState {
+    local_ver: u8,          // 0 = missing, 1..=3 = version
+    remote_ver: u8,         // 0 = trashed, 1..=3 = version
+    tracked_ver: u8,        // 0 = untracked, 1..=3 = last synced version
+    conflicts: u8,
+    just_synced: bool,
+    data_lost: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum SyncModelAct {
+    LocalEdit,
+    RemoteEdit,
+    LocalDelete,
+    RemoteDelete,
+    SyncPass,
+}
+
+@derive(Copy)
+priv struct TwoWayModel {}
+
+impl verify.Named<SyncModelAct> for TwoWayModel {
+    fn action_name(_m: Self, a: SyncModelAct) -> str {
+        match a {
+            SyncModelAct.LocalEdit => "local_edit",
+            SyncModelAct.RemoteEdit => "remote_edit",
+            SyncModelAct.LocalDelete => "local_delete",
+            SyncModelAct.RemoteDelete => "remote_delete",
+            SyncModelAct.SyncPass => "sync_pass",
+        }
+    }
+}
+
+impl verify.Model<SyncModelState, SyncModelAct> for TwoWayModel {
+    fn init(_m: Self, mut out: Vec<SyncModelState>) {
+        out.push(SyncModelState {
+            local_ver: 1u8,
+            remote_ver: 1u8,
+            tracked_ver: 1u8,
+            conflicts: 0u8,
+            just_synced: true,
+            data_lost: false,
+        })
+    }
+
+    fn actions(_m: Self, s: SyncModelState, mut out: Vec<SyncModelAct>) {
+        if s.local_ver < 3u8 { out.push(SyncModelAct.LocalEdit) }
+        if s.remote_ver < 3u8 { out.push(SyncModelAct.RemoteEdit) }
+        if s.local_ver > 0u8 { out.push(SyncModelAct.LocalDelete) }
+        if s.remote_ver > 0u8 { out.push(SyncModelAct.RemoteDelete) }
+        out.push(SyncModelAct.SyncPass)
+    }
+
+    fn step(_m: Self, s: SyncModelState, a: SyncModelAct) -> Option<SyncModelState> {
+        match a {
+            SyncModelAct.LocalEdit => {
+                let next = if s.local_ver < 3u8 { s.local_ver + 1u8 } else { 3u8 }
+                .Some(SyncModelState { local_ver: next, just_synced: false, ..s })
+            },
+            SyncModelAct.RemoteEdit => {
+                let next = if s.remote_ver < 3u8 { s.remote_ver + 1u8 } else { 3u8 }
+                .Some(SyncModelState { remote_ver: next, just_synced: false, ..s })
+            },
+            SyncModelAct.LocalDelete => .Some(SyncModelState { local_ver: 0u8, just_synced: false, ..s }),
+            SyncModelAct.RemoteDelete => .Some(SyncModelState { remote_ver: 0u8, just_synced: false, ..s }),
+            SyncModelAct.SyncPass => {
+                let local_dirty = s.local_ver != 0u8 && s.local_ver != s.tracked_ver
+                let remote_changed = s.remote_ver != s.tracked_ver
+                let remote_edit = s.remote_ver != 0u8 && remote_changed
+                let next_local: u8 = s.local_ver
+                let next_remote: u8 = s.remote_ver
+                let next_tracked: u8 = s.tracked_ver
+                let next_conflicts: u8 = s.conflicts
+                let preserved_conflict = false
+                if s.remote_ver == 0u8 {
+                    if local_dirty {
+                        next_remote = s.local_ver
+                        next_tracked = s.local_ver
+                    } else {
+                        next_local = 0u8
+                        next_tracked = 0u8
+                    }
+                } else if s.local_ver == 0u8 {
+                    if remote_changed {
+                        next_local = s.remote_ver
+                        next_tracked = s.remote_ver
+                    } else {
+                        next_remote = 0u8
+                        next_tracked = 0u8
+                    }
+                } else if local_dirty && remote_changed {
+                    next_conflicts = if s.conflicts < 3u8 { s.conflicts + 1u8 } else { 3u8 }
+                    next_local = s.remote_ver
+                    next_tracked = s.remote_ver
+                    preserved_conflict = true
+                } else if remote_changed {
+                    next_local = s.remote_ver
+                    next_tracked = s.remote_ver
+                } else if local_dirty {
+                    next_remote = s.local_ver
+                    next_tracked = s.local_ver
+                }
+                // Non-vacuous data-loss detector:
+                // - A dirty local edit must either survive as the converged version OR be preserved as a conflict copy.
+                // - A dirty remote edit must survive as the converged version.
+                let lost_local_edit = local_dirty && next_local != s.local_ver && next_remote != s.local_ver && !preserved_conflict
+                let lost_remote_edit = remote_edit && next_local != s.remote_ver && next_remote != s.remote_ver
+                let lost = s.data_lost || lost_local_edit || lost_remote_edit
+                .Some(SyncModelState {
+                    local_ver: next_local,
+                    remote_ver: next_remote,
+                    tracked_ver: next_tracked,
+                    conflicts: next_conflicts,
+                    just_synced: true,
+                    data_lost: lost,
+                })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: SyncModelState, mut broken: Vec<verify.FailureId>) {
+        if s.data_lost {
+            broken.push(verify.FailureId.invariant("no_data_loss", verify.FailureKind.Custom("lost")))
+        }
+        if s.just_synced && (s.local_ver != s.remote_ver || s.remote_ver != s.tracked_ver) {
+            broken.push(verify.FailureId.invariant("post_sync_converged", verify.FailureKind.Custom("diverged")))
+        }
+    }
+}
+
+test "model check proves two-way sync preserves data across every edit/delete/conflict race" {
+    let sp = verify.spec<TwoWayModel, SyncModelState, SyncModelAct>(TwoWayModel {})
+    let space = sp.explore(.{ name: "evosync_two_way", max_states: .Some(1024u64), deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() > 20u64
+}
+
+test "property: fast_adopt_matches enforces >= 256KiB and <= 2s mtime tolerance" {
+    verify.property(.{ name: "fast_adopt_bounds", seed: 702u64, trials: 300u64 }) { mut t =>
+        let sz = t.int_span(0, 1000000)
+        let rmod = t.int_span(1000000000000000000, 1800000000000000000)
+        let delta = t.int_span(-5000000000, 5000000000)
+        let lmod = rmod + delta
+        let got = fast_adopt_matches(sz, lmod, sz, rmod)
+        let want = sz >= FAST_ADOPT_MIN_BYTES && abs_i64(delta) <= FAST_ADOPT_TOLERANCE_NS
+        got == want
+    }
+}
+
+test "echo suppression and suffix_dup_path preserve file extensions" {
+    let st = sync_state.DriveState.empty("home")
+    st.items.insert("f1", sync_state.DriveItem {
+        id: "f1",
+        parent_id: "root",
+        name: "clip.mp4",
+        rel_path: "Videos/clip.mp4",
+        is_dir: false,
+        mime_type: "video/mp4",
+        remote_version: 5,
+        head_rev_id: "r5",
+        remote_md5: "deadbeef",
+        remote_size: 4096,
+        remote_mod_ns: 1700000000000000000,
+        local_size: 4096,
+        local_mod_ns: 1700000000000000000,
+        local_inode: 10u64,
+        synced_at: 1700000000,
+    })
+    let echo = sync_drive.Change {
+        file_id: "f1",
+        removed: false,
+        file: .Some(sync_drive.File {
+            id: "f1",
+            name: "clip.mp4",
+            mime_type: "video/mp4",
+            parents: ["root"],
+            md5: "DEADBEEF",
+            size: 4096,
+            mod_ns: 1700000000000000000,
+            version: 5,
+            head_rev_id: "r5",
+            trashed: false,
+        }),
+    }
+    assert is_echo_change(st, echo)
+    assert suffix_dup_path("Docs/report.pdf", "1234567890") == "Docs/report (dup 123456).pdf"
+}
+
+test "deterministic concurrency: transfer worker pool and virtual-time debounce under SimClock" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let req = std.sync.Channel.new<str>(16u64)
+        let res = std.sync.Channel.new<str>(16u64)
+        let paths_in: Vec<str> = [
+            "Videos/clip.mp4",
+            "Docs/.evosync-tmp-123",
+            "Docs/notes.md",
+            ".Trash-1000/old.mp4",
+            "Photos/holiday.jpg",
+        ]
+        scope {
+            let worker = fork {
+                loop {
+                    let rel = try {
+                        req.recv()?
+                    } catch {
+                        std.sync.ChannelClosed {} => break,
+                    }
+                    if !sync_config.drive_ignored(rel) {
+                        let _ = res.send(move rel)
+                    }
+                    continue
+                }
+            }
+            let i: u64 = 0u64
+            while i < paths_in.len() {
+                let _ = req.send(paths_in[i].clone())
+                i += 1u64
+            }
+            std.sync.Channel.close(req)
+            std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.close(res)
+        let kept: Vec<str> = []
+        loop {
+            match res.try_recv() {
+                .Ok(p) => kept.push(p),
+                .Err(_) => break,
+            }
+            continue
+        }
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+        assert kept.len() == 3u64
+        assert kept[0u64] == "Videos/clip.mp4"
+        assert kept[1u64] == "Docs/notes.md"
+        assert kept[2u64] == "Photos/holiday.jpg"
+        // Virtual-time 1500ms debounce sleep finishes instantly under SimClock.
+        std.tasks.sleep(std.time.millis(1500))?
+    }
+}
+
+pub fn make_test_drive_client() -> sync_drive.Client {
+    let tb = sync_drive.TokenBox {
+        remote: "gdrive-test",
+        conf_path: "/nonexistent/rclone.conf",
+        client_id: "cid",
+        client_secret: "csec",
+        token: sync_config.RcloneToken {
+            access_token: "test-access-token",
+            token_type: "Bearer",
+            refresh_token: "test-refresh-token",
+            expiry: "2100-01-01T00:00:00Z",
+        },
+    }
+    sync_drive.Client.from_shared(std.sync.Shared.new_mutex(tb))
+}
+
+pub fn make_test_pair(local_dir: str, fl: Map<str, str>, exclude: Vec<str>) -> sync_config.Pair {
+    sync_config.Pair {
+        id: "testpair",
+        name: "Test",
+        email: "t@example.com",
+        provider: "Google Drive",
+        remote: "gdrive-test",
+        remote_path: "",
+        local: local_dir.clone(),
+        engine: "drive",
+        exclude: exclude.clone(),
+        folder_locals: fl.clone(),
+        needs_resync: false,
+    }
+}
+
+priv fn chmod_mode_str(path: str, mode: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("chmod")
+    std.sys.arg(mut cmd, mode)
+    std.sys.arg(mut cmd, path)
+    let _ = try { std.sys.Process.run_status(cmd)?; true } catch { e => { let _ = e; false } }
+}
+
+test "mount and walk safety: missing folder_locals and unreadable subdirs abort scan_local_tree" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.path.join(dir.path(), "root")
+        std.sys.Fs.make_dir_all(root)?
+        let missing_reloc = std.path.join(dir.path(), "unmounted-videos")
+
+        // 1. Active relocated folder missing -> verify_pair_mounts & scan_local_tree fail.
+        let fl1: Map<str, str> = Map.new()
+        fl1.insert("Videos", missing_reloc.clone())
+        let p_missing = make_test_pair(root, fl1, [])
+        let failed_mount = try {
+            let _ = scan_local_tree(p_missing)?
+            false
+        } catch {
+            e => e.message.contains("Videos"),
+        }
+        assert failed_mount
+
+        // 2. Excluded relocated folder missing -> allowed.
+        let fl2: Map<str, str> = Map.new()
+        fl2.insert("Videos", missing_reloc)
+        let p_excl = make_test_pair(root, fl2, ["Videos"])
+        let ok_map = scan_local_tree(p_excl)?
+        assert ok_map.len() == 0u64
+
+        // 3. Unreadable subdirectory causes walk_dir_rec to propagate Fs.list error instead of silently omitting files.
+        let sub = std.path.join(root, "SecretSub")
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.Fs.write(std.path.join(sub, "keep.txt"), std.bytes.of_str("important"))?
+        chmod_mode_str(sub, "0000")
+        let p_walk = make_test_pair(root, Map.new(), [])
+        let walk_failed = try {
+            let _ = scan_local_tree(p_walk)?
+            false
+        } catch {
+            e => e.message.contains("list"),
+        }
+        chmod_mode_str(sub, "0700") // Restore 0700 for cleanup.
+        assert walk_failed
+    }
+}
+
+test "targeted sync bails out to incremental reconcile on missing dirty_rels for inode move detection" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let state_dir = std.path.join(dir.path(), "state")
+        let local_root = std.path.join(dir.path(), "local")
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.make_dir_all(local_root)?
+
+        let old_path = std.path.join(local_root, "a.txt")
+        let new_path = std.path.join(local_root, "b.txt")
+        let body = "move me safely"
+        let md5 = sync_paths.md5_hex_bytes(std.bytes.of_str(body))
+        std.sys.Fs.write(old_path, std.bytes.of_str(body))?
+        let st_before = std.sys.Fs.lstat(old_path)?
+        // Local rename preserves inode!
+        std.sys.Fs.rename(old_path, new_path)?
+
+        provide {
+            std.sys.Env.Test,
+            std.tasks.PoolTasks,
+            http.Client.Stub(http.ClientStubConfig.empty()),
+        } {
+            std.sys.Env.Test.set("EVOSYNC_STATE", state_dir)
+            let dst = sync_state.DriveState.empty("testpair")
+            dst.root_id = "root1"
+            dst.change_token = "tok1"
+            dst.put("fileA", sync_state.DriveItem {
+                id: "fileA",
+                parent_id: "root1",
+                name: "a.txt",
+                rel_path: "a.txt",
+                is_dir: false,
+                mime_type: "text/plain",
+                remote_version: 1,
+                head_rev_id: "r1",
+                remote_md5: md5.clone(),
+                remote_size: 14,
+                remote_mod_ns: st_before.modified.ns,
+                local_size: 14,
+                local_mod_ns: st_before.modified.ns,
+                local_inode: st_before.inode,
+                local_dev: st_before.dev,
+                synced_at: 1700000000,
+            })
+            sync_state.save_drive_state(mut dst)?
+
+            // 0 remote changes; move_rename_file PATCH returns renamed metadata.
+            http.ClientStubCtrl.on_get("/drive/v3/changes", 200u16, "{\"changes\":[],\"newStartPageToken\":\"tok2\"}")
+            http.ClientStubCtrl.on_patch(
+                "/drive/v3/files/fileA",
+                200u16,
+                "{\"id\":\"fileA\",\"name\":\"b.txt\",\"mimeType\":\"text/plain\",\"parents\":[\"root1\"],\"md5Checksum\":\"${md5}\",\"size\":\"14\",\"modifiedTime\":\"2026-12-24T18:00:00Z\",\"version\":\"2\",\"headRevisionId\":\"r2\",\"trashed\":false}",
+            )
+
+            let pair = make_test_pair(local_root, Map.new(), [])
+            let cfg = sync_config.default_config()
+            cfg.pairs.push(pair.clone())
+            let opts = Options.default("testhost")
+            opts.dirty_rels = ["a.txt", "b.txt"]
+
+            let client = make_test_drive_client()
+            defer sync_drive.Client.close(move client)
+            let stats = sync_drive_pair(client, cfg, pair, opts, false)?
+            // Targeted path bailed out on missing a.txt -> incremental detected inode move (NOT trash!).
+            assert stats.moved == 1
+            assert stats.trashed == 0
+            assert stats.uploaded == 0
+            let reqs = http.ClientStubCtrl.requests()
+            let saw_rename = false
+            for r in reqs {
+                if r.method == http.Method.Patch && r.url.contains("/drive/v3/files/fileA") {
+                    let btxt = match r.body {
+                        http.ClientBody.Bytes { data } => std.text.from_utf8_lossy(data.view_of()),
+                        http.ClientBody.Text { data } => data,
+                        http.ClientBody.Json { data } => data,
+                        http.ClientBody.Empty => "",
+                    }
+                    assert !btxt.contains("\"trashed\":true")
+                    if btxt.contains("\"name\":\"b.txt\"") {
+                        saw_rename = true
+                    }
+                }
+            }
+            assert saw_rename
+        }
+    }
+}
+
+test "targeted sync aborts on non-NotFound lstat error and pre-checks remote conflicts before upload" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let state_dir = std.path.join(dir.path(), "state")
+        let local_root = std.path.join(dir.path(), "local")
+        let locked_dir = std.path.join(local_root, "locked")
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.make_dir_all(locked_dir)?
+
+        let locked_file = std.path.join(locked_dir, "keep.txt")
+        let note_file = std.path.join(local_root, "note.txt")
+        std.sys.Fs.write(locked_file, std.bytes.of_str("locked content"))?
+        std.sys.Fs.write(note_file, std.bytes.of_str("local v2 edit"))?
+        let locked_st = std.sys.Fs.lstat(locked_file)?
+        let note_st = std.sys.Fs.lstat(note_file)?
+        let old_md5 = sync_paths.md5_hex_bytes(std.bytes.of_str("v1 original"))
+        let remote_v2_body = "remote v2 edit"
+        let remote_v2_md5 = sync_paths.md5_hex_bytes(std.bytes.of_str(remote_v2_body))
+        let local_v2_md5 = sync_paths.md5_hex_bytes(std.bytes.of_str("local v2 edit"))
+
+        provide {
+            std.sys.Env.Test,
+            std.tasks.PoolTasks,
+            http.Client.Stub(http.ClientStubConfig.empty()),
+        } {
+            std.sys.Env.Test.set("EVOSYNC_STATE", state_dir)
+            let dst = sync_state.DriveState.empty("testpair")
+            dst.root_id = "root1"
+            dst.change_token = "tok1"
+            dst.put("dirLocked", sync_state.DriveItem {
+                id: "dirLocked",
+                parent_id: "root1",
+                name: "locked",
+                rel_path: "locked",
+                is_dir: true,
+                mime_type: sync_config.DRIVE_FOLDER_MIME,
+                remote_version: 1,
+                head_rev_id: "d1",
+                remote_md5: "",
+                remote_size: 0,
+                remote_mod_ns: 1700000000000000000,
+                local_size: 0,
+                local_mod_ns: 0,
+                local_inode: 0u64,
+                synced_at: 1700000000,
+            })
+            dst.put("fileLocked", sync_state.DriveItem {
+                id: "fileLocked",
+                parent_id: "dirLocked",
+                name: "keep.txt",
+                rel_path: "locked/keep.txt",
+                is_dir: false,
+                mime_type: "text/plain",
+                remote_version: 1,
+                head_rev_id: "r1",
+                remote_md5: old_md5.clone(),
+                remote_size: 14,
+                remote_mod_ns: locked_st.modified.ns,
+                local_size: 14,
+                local_mod_ns: locked_st.modified.ns,
+                local_inode: locked_st.inode,
+                synced_at: 1700000000,
+            })
+            dst.put("fileNote", sync_state.DriveItem {
+                id: "fileNote",
+                parent_id: "root1",
+                name: "note.txt",
+                rel_path: "note.txt",
+                is_dir: false,
+                mime_type: "text/plain",
+                remote_version: 1,
+                head_rev_id: "r1",
+                remote_md5: old_md5,
+                remote_size: 11,
+                remote_mod_ns: note_st.modified.ns - 5000000000,
+                local_size: 11,
+                local_mod_ns: note_st.modified.ns - 5000000000,
+                local_inode: note_st.inode,
+                synced_at: 1700000000,
+            })
+            sync_state.save_drive_state(mut dst)?
+
+            let pair = make_test_pair(local_root, Map.new(), [])
+            let cfg = sync_config.default_config()
+            cfg.pairs.push(pair.clone())
+            let client = make_test_drive_client()
+            defer sync_drive.Client.close(move client)
+
+            // 1. EACCES on lstat in targeted sync must ABORT (not trash).
+            http.ClientStubCtrl.on_get("/drive/v3/changes", 200u16, "{\"changes\":[],\"newStartPageToken\":\"tok1\"}")
+            chmod_mode_str(locked_dir, "0000")
+            let opts1 = Options.default("testhost")
+            opts1.dirty_rels = ["locked/keep.txt"]
+            let eacces_failed = try {
+                let _ = sync_drive_pair(client, cfg, pair, opts1, false)?
+                false
+            } catch {
+                e => e.message.contains("lstat"),
+            }
+            chmod_mode_str(locked_dir, "0700")
+            assert eacces_failed
+            for r in http.ClientStubCtrl.requests() {
+                assert r.method != http.Method.Patch
+            }
+
+            // 2. Targeted upload conflict pre-check: remote advanced to v2 -> bails to incremental handle_conflict (never overwrites fileNote).
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            http.ClientStubCtrl.on_get("/drive/v3/changes", 200u16, "{\"changes\":[],\"newStartPageToken\":\"tok2\"}")
+            let meta_route = http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Target { target: "/drive/v3/files/fileNote?fields=id%2Cname%2CmimeType%2Cparents%2Cmd5Checksum%2Csize%2CmodifiedTime%2Cversion%2CheadRevisionId%2Ctrashed" },
+                200u16,
+                "{\"id\":\"fileNote\",\"name\":\"note.txt\",\"mimeType\":\"text/plain\",\"parents\":[\"root1\"],\"md5Checksum\":\"${remote_v2_md5}\",\"size\":\"14\",\"modifiedTime\":\"2026-12-24T18:00:00Z\",\"version\":\"2\",\"headRevisionId\":\"r2\",\"trashed\":false}",
+            )
+            http.ClientStubCtrl.add_route(meta_route)
+            let dl_route = http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Target { target: "/drive/v3/files/fileNote?alt=media" },
+                200u16,
+                remote_v2_body,
+            )
+            http.ClientStubCtrl.add_route(dl_route)
+            http.ClientStubCtrl.add_route(http.StubRoute.text(
+                http.Method.Post,
+                http.StubMatch.Exact { path: "/upload/drive/v3/files" },
+                200u16,
+                "{\"id\":\"fileConflict\",\"name\":\"note (conflict).txt\",\"mimeType\":\"text/plain\",\"parents\":[\"root1\"],\"md5Checksum\":\"${local_v2_md5}\",\"size\":\"13\",\"modifiedTime\":\"2026-12-24T18:00:00Z\",\"version\":\"1\",\"headRevisionId\":\"rc1\",\"trashed\":false}",
+            ))
+
+            let opts2 = Options.default("testhost")
+            opts2.dirty_rels = ["note.txt"]
+            let stats2 = sync_drive_pair(client, cfg, pair, opts2, false)?
+            assert stats2.conflicts == 1
+            assert std.sys.Fs.read_text(note_file)? == remote_v2_body
+            // Verify NO direct PATCH overwrite was sent to fileNote.
+            for r in http.ClientStubCtrl.requests() {
+                assert !(r.method == http.Method.Patch && r.url.contains("fileNote"))
+            }
+        }
+    }
+}
+
+test "incremental delete never falls through to trash_file when get_file_meta fails" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let state_dir = std.path.join(dir.path(), "state")
+        let local_root = std.path.join(dir.path(), "local")
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.make_dir_all(local_root)?
+
+        provide {
+            std.sys.Env.Test,
+            std.tasks.PoolTasks,
+            http.Client.Stub(http.ClientStubConfig.empty()),
+        } {
+            std.sys.Env.Test.set("EVOSYNC_STATE", state_dir)
+            let dst = sync_state.DriveState.empty("testpair")
+            dst.root_id = "root1"
+            dst.change_token = "tok1"
+            dst.put("fileDel", sync_state.DriveItem {
+                id: "fileDel",
+                parent_id: "root1",
+                name: "gone.txt",
+                rel_path: "gone.txt",
+                is_dir: false,
+                mime_type: "text/plain",
+                remote_version: 3,
+                head_rev_id: "r3",
+                remote_md5: "deadbeef",
+                remote_size: 42,
+                remote_mod_ns: 1700000000000000000,
+                local_size: 42,
+                local_mod_ns: 1700000000000000000,
+                local_inode: 999u64,
+                synced_at: 1700000000,
+            })
+            sync_state.save_drive_state(mut dst)?
+
+            http.ClientStubCtrl.on_get("/drive/v3/changes", 200u16, "{\"changes\":[],\"newStartPageToken\":\"tok2\"}")
+            // get_file_meta fails with 500 Internal Server Error.
+            http.ClientStubCtrl.on_get("/drive/v3/files/fileDel", 500u16, "server error")
+
+            let pair = make_test_pair(local_root, Map.new(), [])
+            let cfg = sync_config.default_config()
+            cfg.pairs.push(pair.clone())
+            let opts = Options.default("testhost")
+
+            let client = make_test_drive_client()
+            defer sync_drive.Client.close(move client)
+            let failed = try {
+                let _ = sync_drive_pair(client, cfg, pair, opts, false)?
+                false
+            } catch {
+                e => e.message.contains("delete pre-check"),
+            }
+            assert failed
+            // Confirm ZERO PATCH / trash requests were ever issued!
+            for r in http.ClientStubCtrl.requests() {
+                assert r.method != http.Method.Patch
+            }
+            // Item must still be tracked in drive.db.
+            let still = sync_state.load_drive_item_by_id("testpair", "fileDel")?
+            assert still is .Some(_)
+        }
+    }
+}
+
+test "abs_i64 handles i64::MIN and non-ASCII text.lower + suffix_dup_path never trap" {
+    assert abs_i64(std.i64.MIN) == std.i64.MAX
+    assert abs_i64(-42) == 42
+    assert abs_i64(42) == 42
+    assert std.text.lower("CAFÉ-ΔRIVE") == "café-δrive"
+    // Multi-byte UTF-8 file_id where byte 6 lands inside a 3-byte codepoint must not trap.
+    let dup = suffix_dup_path("Docs/file.txt", "αβγδεζ")
+    assert dup.starts_with("Docs/file (dup ") && dup.ends_with(").txt")
+}
+
+test "dev+inode move detection blocks cross-device collisions and excludes multi-hardlink inodes" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let state_dir = std.path.join(dir.path(), "state")
+        let local_root = std.path.join(dir.path(), "local")
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.make_dir_all(local_root)?
+
+        // Create a file on local_root and record it in drive.db with the SAME inode but a DIFFERENT local_dev.
+        let new_file = std.path.join(local_root, "unrelated.txt")
+        std.sys.Fs.write(new_file, std.bytes.of_str("new file content"))?
+        let st_new = std.sys.Fs.lstat(new_file)?
+        let md5_old = sync_paths.md5_hex_bytes(std.bytes.of_str("old file"))
+        let md5_new = sync_paths.md5_hex_bytes(std.bytes.of_str("new file content"))
+
+        provide {
+            std.sys.Env.Test,
+            std.tasks.PoolTasks,
+            http.Client.Stub(http.ClientStubConfig.empty()),
+        } {
+            std.sys.Env.Test.set("EVOSYNC_STATE", state_dir)
+            let dst = sync_state.DriveState.empty("testpair")
+            dst.root_id = "root1"
+            dst.change_token = "tok1"
+            dst.put("fileX", sync_state.DriveItem {
+                id: "fileX",
+                parent_id: "root1",
+                name: "old.txt",
+                rel_path: "old.txt",
+                is_dir: false,
+                mime_type: "text/plain",
+                remote_version: 1,
+                head_rev_id: "r1",
+                remote_md5: md5_old.clone(),
+                remote_size: 8,
+                remote_mod_ns: 1700000000000000000,
+                local_size: 8,
+                local_mod_ns: 1700000000000000000,
+                local_inode: st_new.inode,
+                local_dev: st_new.dev + 9999u64, // DIFFERENT device!
+                synced_at: 1700000000,
+            })
+            sync_state.save_drive_state(mut dst)?
+
+            http.ClientStubCtrl.on_get("/drive/v3/changes", 200u16, "{\"changes\":[],\"newStartPageToken\":\"tok2\"}")
+            // Because dev differs, old.txt is treated as deleted (NOT moved to unrelated.txt).
+            http.ClientStubCtrl.on_get(
+                "/drive/v3/files/fileX",
+                200u16,
+                "{\"id\":\"fileX\",\"name\":\"old.txt\",\"mimeType\":\"text/plain\",\"parents\":[\"root1\"],\"md5Checksum\":\"${md5_old}\",\"size\":\"8\",\"modifiedTime\":\"2026-12-24T18:00:00Z\",\"version\":\"1\",\"headRevisionId\":\"r1\",\"trashed\":false}",
+            )
+            http.ClientStubCtrl.on_patch("/drive/v3/files/fileX", 200u16, "{\"id\":\"fileX\",\"trashed\":true}")
+            http.ClientStubCtrl.add_route(http.StubRoute.text(
+                http.Method.Post,
+                http.StubMatch.Exact { path: "/upload/drive/v3/files" },
+                200u16,
+                "{\"id\":\"fileNew\",\"name\":\"unrelated.txt\",\"mimeType\":\"text/plain\",\"parents\":[\"root1\"],\"md5Checksum\":\"${md5_new}\",\"size\":\"16\",\"modifiedTime\":\"2026-12-24T18:00:00Z\",\"version\":\"1\",\"headRevisionId\":\"rn1\",\"trashed\":false}",
+            ))
+
+            let pair = make_test_pair(local_root, Map.new(), [])
+            let cfg = sync_config.default_config()
+            cfg.pairs.push(pair.clone())
+            let client = make_test_drive_client()
+            defer sync_drive.Client.close(move client)
+            let stats = sync_drive_pair(client, cfg, pair, Options.default("testhost"), false)?
+            assert stats.moved == 0
+            assert stats.trashed == 1
+            assert stats.uploaded == 1
+        }
+    }
+}
+
+test "download_raced_local rejects local create, edit, and delete during in-flight download" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let f1 = std.path.join(dir.path(), "a.txt")
+        let f2 = std.path.join(dir.path(), "b.txt")
+        std.sys.Fs.write(f1, std.bytes.of_str("hello"))?
+        std.sys.Fs.write(f2, std.bytes.of_str("hello world"))?
+        let st1 = std.sys.Fs.lstat(f1)?
+        let st2 = std.sys.Fs.lstat(f2)?
+
+        assert !download_raced_local(.None, .None)
+        assert !download_raced_local(.Some(st1), .Some(st1))
+        assert download_raced_local(.None, .Some(st1))
+        assert download_raced_local(.Some(st1), .Some(st2))
+        assert download_raced_local(.Some(st1), .None)
+    }
+}

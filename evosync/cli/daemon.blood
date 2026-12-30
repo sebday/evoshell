@@ -1,0 +1,722 @@
+namespace sync_cli
+
+
+priv fn run_daemon_inner() -> u8 needs {
+    http.Client,
+    std.Log,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    try {
+        sync_paths.ensure_private_dir(sync_paths.state_dir())?
+    } catch {
+        e => {
+            print_err("failed to create state dir: ${e.kind.message()}")
+            return 1u8
+        },
+    }
+    let pid_text = "${std.sys.Process.pid()}\n"
+    try {
+        sync_paths.write_text_atomic(sync_paths.pid_file(), pid_text)?
+    } catch {
+        e => {
+            print_err("failed to write pid file: ${e.kind.message()}")
+            return 1u8
+        },
+    }
+
+    let sig = try {
+        std.sys.Signals.open([.Term, .Int])?
+    } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove(sync_paths.pid_file())?; true } catch { std.sys.IoError { .. } => false }
+            print_err("failed to register signal watcher: ${e}")
+            return 1u8
+        },
+    }
+
+    let db = try {
+        sync_state.DriveDb.open()?
+    } catch {
+        bsqlite.Error.Io
+        | bsqlite.Error.Truncated
+        | bsqlite.Error.Corrupt
+        | bsqlite.Error.InvalidHeader
+        | bsqlite.Error.Unsupported
+        | bsqlite.Error.Sql { .. }
+        | bsqlite.Error.NotFound
+        | bsqlite.Error.Usage
+        | bsqlite.Error.Ambiguous
+        | bsqlite.Error.IntegerOverflow
+        | bsqlite.Error.ResourceLimit
+        | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe
+        | bsqlite.Error.Busy
+        | bsqlite.Error.Constraint
+        | bsqlite.Error.Mismatch
+        | bsqlite.Error.Transaction => {
+            let _ = try { std.sys.Signals.close(move sig)?; true } catch { close_err => { let _ = close_err; false } }
+            let _ = try { std.sys.Fs.remove(sync_paths.pid_file())?; true } catch { std.sys.IoError { .. } => false }
+            print_err("failed to open persistent drive.db: sqlite error")
+            return 1u8
+        },
+        std.sys.IoError { path, kind } => {
+            let _ = try { std.sys.Signals.close(move sig)?; true } catch { close_err => { let _ = close_err; false } }
+            let _ = try { std.sys.Fs.remove(sync_paths.pid_file())?; true } catch { std.sys.IoError { .. } => false }
+            print_err("failed to open persistent drive.db: ${path}: ${kind.message()}")
+            return 1u8
+        },
+    }
+
+    let w_opt: Option<sync_watcher.DriveWatcher> = try {
+        Option.Some(sync_watcher.DriveWatcher.open()?)
+    } catch {
+        std.sys.IoError { .. } => {
+            log_err("inotify watcher unavailable (falling back to polling)")
+            Option<sync_watcher.DriveWatcher>.None
+        },
+    }
+
+    std.Log.info("evosync blood daemon started", [std.log.Field.Uint("pid", std.sys.Process.pid().to_u64())])
+    let init_cfg = try {
+        sync_config.ensure_config()?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            match move w_opt {
+                .Some(w) => sync_watcher.DriveWatcher.close(move w),
+                .None => {},
+            }
+            let _ = try { std.sys.Signals.close(move sig)?; true } catch { close_err => { let _ = close_err; false } }
+            sync_state.DriveDb.close(move db)
+            let _ = try { std.sys.Fs.remove(sync_paths.pid_file())?; true } catch { std.sys.IoError { .. } => false }
+            print_err("failed to load config: ${path}: ${kind.message()}")
+            return 1u8
+        },
+        std.Malformed { .. } => {
+            match move w_opt {
+                .Some(w) => sync_watcher.DriveWatcher.close(move w),
+                .None => {},
+            }
+            let _ = try { std.sys.Signals.close(move sig)?; true } catch { close_err => { let _ = close_err; false } }
+            sync_state.DriveDb.close(move db)
+            let _ = try { std.sys.Fs.remove(sync_paths.pid_file())?; true } catch { std.sys.IoError { .. } => false }
+            print_err("failed to load config: malformed")
+            return 1u8
+        },
+        std.json.Bad { at, expected, .. } => {
+            match move w_opt {
+                .Some(w) => sync_watcher.DriveWatcher.close(move w),
+                .None => {},
+            }
+            let _ = try { std.sys.Signals.close(move sig)?; true } catch { close_err => { let _ = close_err; false } }
+            sync_state.DriveDb.close(move db)
+            let _ = try { std.sys.Fs.remove(sync_paths.pid_file())?; true } catch { std.sys.IoError { .. } => false }
+            print_err("failed to load config: invalid JSON at byte ${at}, expected ${expected}")
+            return 1u8
+        },
+    }
+    sync_state.save_status(sync_state.collect_status(init_cfg, sync_state.StatusFlags { syncing: false, daemon_alive: true }, [], []))
+
+    let cached_cfg = init_cfg
+    let cached_cfg_mod_ns: i64 = 0
+    let cached_cfg_size: u64 = 0u64
+    match try { Option.Some(std.sys.Fs.stat(sync_paths.config_file())?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None } {
+        .Some(cst) => {
+            cached_cfg_mod_ns = cst.modified.ns
+            cached_cfg_size = cst.len
+        },
+        .None => {},
+    }
+    let cfg_loaded_ok = true
+    let rclone_cache = sync_config.RcloneConfCache.empty()
+
+    let totals_initialized = false
+    let last_status_sig = ""
+    let last_full_scan: Map<str, u64> = Map.new()
+    let pair_err_count: Map<str, u64> = Map.new()
+    let pair_backoff_until: Map<str, u64> = Map.new()
+    let pair_last_err: Map<str, str> = Map.new()
+    let client_cache: Vec<CachedClient> = []
+    let host = sync_paths.hostname()
+    let stop_requested = false
+    let was_global_paused = false
+    let pending_dirty: Map<str, sync_watcher.DirtyBatch> = Map.new()
+
+    loop {
+        if stop_requested || sig_triggered(sig) {
+            break
+        }
+        let cfg_stat_opt = try {
+            Option.Some(std.sys.Fs.stat(sync_paths.config_file())?)
+        } catch {
+            std.sys.IoError { .. } => Option<std.sys.Stat>.None,
+        }
+        let need_reload_cfg = !cfg_loaded_ok || match cfg_stat_opt {
+            .Some(cst) => cst.modified.ns != cached_cfg_mod_ns || cst.len != cached_cfg_size,
+            .None => true,
+        }
+        let cfg_opt: Option<sync_config.Config> = if !need_reload_cfg {
+            Option.Some(cached_cfg.clone())
+        } else {
+            try {
+                let fresh_cfg = sync_config.ensure_config()?
+                cached_cfg = fresh_cfg.clone()
+                cfg_loaded_ok = true
+                match try { Option.Some(std.sys.Fs.stat(sync_paths.config_file())?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None } {
+                    .Some(cst2) => {
+                        cached_cfg_mod_ns = cst2.modified.ns
+                        cached_cfg_size = cst2.len
+                    },
+                    .None => {},
+                }
+                Option.Some(fresh_cfg)
+            } catch {
+                std.sys.IoError { path, kind } => {
+                    cfg_loaded_ok = false
+                    log_err("failed to load config: ${path}: ${kind.message()}")
+                    Option<sync_config.Config>.None
+                },
+                std.Malformed { .. } => {
+                    cfg_loaded_ok = false
+                    log_err("failed to load config: malformed")
+                    Option<sync_config.Config>.None
+                },
+                std.json.Bad { at, expected, .. } => {
+                    cfg_loaded_ok = false
+                    log_err("failed to load config: invalid JSON at byte ${at}, expected ${expected}")
+                    Option<sync_config.Config>.None
+                },
+            }
+        }
+        let cfg = match cfg_opt {
+            .Some(c) => c,
+            .None => {
+                sync_state.save_status(empty_status_json("failed to load config"))
+                last_status_sig = ""
+                let (cont, w2) = wait_or_wake(5000, sig, move w_opt, true)
+                w_opt = move w2
+                if cont { continue } else { break }
+            },
+        }
+
+        // Evict stale or removed pair clients on config/credential changes (cached by rclone.conf stat).
+        prune_client_cache(mut client_cache, mut rclone_cache, cfg)
+
+        // Sync inotify watches with latest config pairs.
+        match move w_opt {
+            .Some(w) => {
+                let mut_w = move w
+                mut_w.sync_pairs(cfg.pairs)
+                w_opt = .Some(move mut_w)
+            },
+            .None => { w_opt = .None },
+        }
+
+        if sync_state.is_paused() {
+            if !was_global_paused {
+                sync_state.save_status(sync_state.collect_status(cfg, sync_state.StatusFlags { syncing: false, daemon_alive: true }, [], []))
+                last_status_sig = ""
+                was_global_paused = true
+            }
+            let (cont, w2) = wait_or_wake(2000, sig, move w_opt, false)
+            w_opt = move w2
+            if cont { continue } else { break }
+        }
+        was_global_paused = false
+
+        let quota_updated = refresh_quotas_if_stale_cached(mut client_cache, mut rclone_cache, cfg)
+
+        let now_loop = sync_paths.mono_ns()
+        let fresh_dirty: Map<str, bool> = Map.new()
+        let (dirty_pairs, has_watcher) = match move w_opt {
+            .Some(w) => {
+                let mut_w = move w
+                let d = mut_w.take_ready_dirty(now_loop)
+                for pid in d.keys_view() {
+                    fresh_dirty.insert(pid.clone(), true)
+                    match d.get_view(pid) {
+                        .Some(batch) => {
+                            let incoming = batch.to_owned()
+                            match pending_dirty.get_view(pid) {
+                                .Some(prev) => {
+                                    pending_dirty.insert(pid.clone(), merge_dirty_batch(prev.to_owned(), incoming))
+                                },
+                                .None => {
+                                    pending_dirty.insert(pid.clone(), merge_dirty_batch(sync_watcher.DirtyBatch { full: false, rels: [] }, incoming))
+                                },
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                w_opt = .Some(move mut_w)
+                (pending_dirty, true)
+            },
+            .None => {
+                w_opt = .None
+                (Map.new<str, sync_watcher.DirtyBatch>(), false)
+            },
+        }
+
+        let errors: Vec<str> = []
+        let any_changed = false
+        let did_full_scan_status = false
+        let pair_pause_sig = ""
+
+        for pair in cfg.pairs {
+            if sig_triggered(sig) {
+                stop_requested = true
+                break
+            }
+            if sync_state.is_paused() {
+                break
+            }
+            if !rclone_cache.remote_ready(pair) {
+                let lbl = if pair.email.len() > 0u64 { pair.email.clone() } else { pair.id.clone() }
+                errors.push("${lbl}: Google Drive is not signed in")
+                continue
+            }
+            if sync_state.is_pair_paused(pair.id) {
+                pair_pause_sig.push(pair.id)
+                pair_pause_sig.push(",")
+                continue
+            }
+            if !is_dir_exists(pair.local) {
+                errors.push("${pair.local} is not mounted")
+                continue
+            }
+
+            let now_m = sync_paths.mono_ns()
+            // Per-pair exponential backoff on repeated sync errors: enforce even if `pending_dirty`
+            // still retains a previously failed batch; only bypass for newly arrived watcher events.
+            let err_count = match pair_err_count.get_view(pair.id) {
+                .Some(c) => c,
+                .None => 0u64,
+            }
+            let bo_until = match pair_backoff_until.get_view(pair.id) {
+                .Some(u) => u,
+                .None => 0u64,
+            }
+            if should_apply_pair_backoff(err_count, fresh_dirty.contains(pair.id), bo_until, now_m) {
+                match pair_last_err.get_view(pair.id) {
+                    .Some(prev_e) => errors.push(prev_e.to_owned()),
+                    .None => {},
+                }
+                continue
+            }
+
+            let dirty_rels: Vec<str> = []
+            let remote_only = false
+            let is_full_scan = pair.needs_resync
+            if !is_full_scan {
+                if has_watcher {
+                    let last_fs = match last_full_scan.get_view(pair.id) {
+                        .Some(ts) => ts,
+                        .None => 0u64,
+                    }
+                    let due_full = last_fs == 0u64 || sync_paths.elapsed_ns(now_m, last_fs) >= DRIVE_FULL_SCAN_NS
+                    match dirty_pairs.get_view(pair.id) {
+                        .Some(batch) => {
+                            if due_full || batch.full || batch.rels.len() == 0u64 {
+                                is_full_scan = true
+                            } else {
+                                let ri: u64 = 0u64
+                                while ri < batch.rels.len() {
+                                    dirty_rels.push(batch.rels[ri].clone())
+                                    ri += 1u64
+                                }
+                            }
+                        },
+                        .None => {
+                            if due_full {
+                                is_full_scan = true
+                            } else {
+                                remote_only = true
+                            }
+                        },
+                    }
+                } else {
+                    is_full_scan = true
+                }
+            }
+
+            let sync_res: Option<sync_engine.Stats> = Option.None
+            if !is_full_scan {
+                let c_opt = try {
+                    Option.Some(get_cached_client(mut client_cache, mut rclone_cache, cfg, pair)?)
+                } catch {
+                    e => {
+                        let emsg = "${pair.id}: ${e.message}"
+                        errors.push(emsg.clone())
+                        pair_last_err.insert(pair.id.clone(), emsg)
+                        let prev_c = match pair_err_count.get_view(pair.id) { .Some(c) => c, .None => 0u64 }
+                        let next_c = prev_c + 1u64
+                        pair_err_count.insert(pair.id.clone(), next_c)
+                        pair_backoff_until.insert(pair.id.clone(), sync_paths.mono_ns() + pair_error_backoff_ns(next_c))
+                        std.Log.error("drive client open failed", [std.log.Field.Str("pair", pair.id), std.log.Field.Str("err", e.message)])
+                        Option<sync_drive.Client>.None
+                    },
+                }
+                match c_opt {
+                    .Some(client) => {
+                        let opts = sync_engine.Options {
+                            dry_run: false,
+                            remote_only: remote_only,
+                            concurrency: sync_engine.DEFAULT_CONCURRENCY,
+                            max_deletes: sync_engine.DEFAULT_MAX_DELETES,
+                            hostname: host.clone(),
+                            dirty_rels: dirty_rels,
+                            targeted_only: true,
+                        }
+                        let r = try {
+                            Option.Some(sync_engine.sync_drive_pair_with_db(mut db, client, cfg, pair, opts, true)?)
+                        } catch {
+                            e => {
+                                let emsg = "${pair.id}: ${e.message}"
+                                errors.push(emsg.clone())
+                                pair_last_err.insert(pair.id.clone(), emsg)
+                                let prev_c = match pair_err_count.get_view(pair.id) { .Some(c) => c, .None => 0u64 }
+                                let next_c = prev_c + 1u64
+                                pair_err_count.insert(pair.id.clone(), next_c)
+                                pair_backoff_until.insert(pair.id.clone(), sync_paths.mono_ns() + pair_error_backoff_ns(next_c))
+                                std.Log.error("drive sync failed", [std.log.Field.Str("pair", pair.id), std.log.Field.Str("err", e.message)])
+                                Option<sync_engine.Stats>.None
+                            },
+                        }
+                        sync_drive.Client.close(move client)
+                        match r {
+                            .Some(st) => {
+                                if st.needs_full_scan {
+                                    // Delegate complex remote/local reconcile to short-lived subprocess
+                                    // so the long-lived daemon never loads 45k rows into its heap.
+                                    is_full_scan = true
+                                } else {
+                                    sync_res = .Some(st)
+                                }
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            if is_full_scan {
+                sync_state.save_status(sync_state.collect_status(cfg, sync_state.StatusFlags { syncing: true, daemon_alive: true }, [], errors))
+                did_full_scan_status = true
+                db.checkpoint()
+                sync_res = match run_full_scan_subprocess(pair.id) {
+                    .Ok(st) => Option.Some(st),
+                    .Err(emsg_raw) => {
+                        let emsg = "${pair.id}: ${emsg_raw}"
+                        errors.push(emsg.clone())
+                        pair_last_err.insert(pair.id.clone(), emsg)
+                        let prev_c = match pair_err_count.get_view(pair.id) { .Some(c) => c, .None => 0u64 }
+                        let next_c = prev_c + 1u64
+                        pair_err_count.insert(pair.id.clone(), next_c)
+                        pair_backoff_until.insert(pair.id.clone(), sync_paths.mono_ns() + pair_error_backoff_ns(next_c))
+                        std.Log.error("drive full scan failed", [std.log.Field.Str("pair", pair.id), std.log.Field.Str("err", emsg_raw)])
+                        Option<sync_engine.Stats>.None
+                    },
+                }
+            }
+
+            match sync_res {
+                .Some(st) => {
+                    let _ = dirty_pairs.remove(pair.id)
+                    let _ = pair_err_count.remove(pair.id.clone())
+                    let _ = pair_backoff_until.remove(pair.id.clone())
+                    let _ = pair_last_err.remove(pair.id.clone())
+                    if is_full_scan {
+                        last_full_scan.insert(pair.id.clone(), sync_paths.mono_ns())
+                    }
+                    // Register path/mtime-aware self-write suppressions (never drops concurrent user edits).
+                    if st.touches.len() > 0u64 {
+                        match move w_opt {
+                            .Some(w) => {
+                                let mut_w = move w
+                                for touch in st.touches {
+                                    if touch.is_delete {
+                                        mut_w.record_self_delete(pair.id, touch.rel, sync_watcher.DEFAULT_SELF_WRITE_TTL_MS)
+                                    } else if touch.is_dir {
+                                        mut_w.record_self_dir(pair.id, touch.rel, touch.mod_ns, sync_watcher.DEFAULT_SELF_WRITE_TTL_MS)
+                                    } else {
+                                        mut_w.record_self_write(pair.id, touch.rel, touch.size, touch.mod_ns, sync_watcher.DEFAULT_SELF_WRITE_TTL_MS)
+                                    }
+                                }
+                                w_opt = .Some(move mut_w)
+                            },
+                            .None => { w_opt = .None },
+                        }
+                    }
+                    for ev in st.events {
+                        if ev.action != "adopt" {
+                            std.Log.info("drive event", [
+                                std.log.Field.Str("pair", pair.id),
+                                std.log.Field.Str("action", ev.action),
+                                std.log.Field.Str("rel", ev.rel),
+                            ])
+                        }
+                    }
+                    let total_ops = st.adopted + st.downloaded + st.uploaded + st.moved + st.trashed + st.conflicts
+                    if total_ops > 0 {
+                        any_changed = true
+                        std.Log.info("drive sync done", [
+                            std.log.Field.Str("pair", pair.id),
+                            std.log.Field.Int("adopted", st.adopted),
+                            std.log.Field.Int("down", st.downloaded),
+                            std.log.Field.Int("up", st.uploaded),
+                            std.log.Field.Int("moved", st.moved),
+                            std.log.Field.Int("trashed", st.trashed),
+                            std.log.Field.Int("conflicts", st.conflicts),
+                        ])
+                    }
+                },
+                .None => {},
+            }
+        }
+
+        if stop_requested || sig_triggered(sig) {
+            break
+        }
+        pending_dirty = dirty_pairs
+
+        if any_changed || !totals_initialized {
+            update_totals_with_db(mut db, cfg)
+            db.checkpoint()
+            totals_initialized = true
+        }
+
+        let err_sig = ""
+        for e in errors {
+            err_sig.push(e)
+            err_sig.push("\n")
+        }
+        let status_sig = "${cached_cfg_mod_ns}|${cached_cfg_size}|${pair_pause_sig}|${err_sig}"
+        if any_changed || quota_updated || did_full_scan_status || status_sig != last_status_sig {
+            sync_state.save_status(sync_state.collect_status(cfg, sync_state.StatusFlags { syncing: false, daemon_alive: true }, [], errors))
+            last_status_sig = status_sig
+        }
+
+        let poll_ms = if cfg.interval_sec > 0 { cfg.interval_sec * 1000 } else { DRIVE_REMOTE_POLL_MS }
+        let (cont, w2) = wait_or_wake(poll_ms, sig, move w_opt, true)
+        w_opt = move w2
+        if !cont {
+            break
+        }
+    }
+
+    log_info("evosync blood daemon stopping cleanly")
+    std.Vec.drain_with(move client_cache, { move cc =>
+        close_cached_client(move cc)
+    })
+    match move w_opt {
+        .Some(w) => sync_watcher.DriveWatcher.close(move w),
+        .None => {},
+    }
+    sync_state.DriveDb.close(move db)
+    let _ = try { std.sys.Signals.close(move sig)?; true } catch { e => { let _ = e; false } }
+    let final_cfg = try { sync_config.ensure_config()? } catch {
+        std.sys.IoError { path, kind } => { log_err("failed to reload config on shutdown: ${path}: ${kind.message()}"); sync_config.default_config() },
+        std.Malformed { .. } => { log_err("failed to reload config on shutdown: malformed"); sync_config.default_config() },
+        std.json.Bad { at, expected, .. } => { log_err("failed to reload config on shutdown: invalid JSON at byte ${at}, expected ${expected}"); sync_config.default_config() },
+    }
+    sync_state.save_status(sync_state.collect_status(final_cfg, sync_state.StatusFlags { syncing: false, daemon_alive: false }, [], []))
+    let _ = try { std.sys.Fs.remove(sync_paths.pid_file())?; true } catch { std.sys.IoError { .. } => false }
+    0u8
+}
+
+priv fn cmd_daemon() -> u8 needs {
+    http.Client,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let lk = match acquire_sync_lock("starting evosync daemon (already running)") {
+        .Some(l) => move l,
+        .None => return 1u8,
+    }
+    defer sync_paths.FileLock.release(move lk)
+    let log_cfg = log.File.Config {
+        path: sync_paths.log_file(),
+        min_level: .Info,
+        mode: 384u32,
+        max_bytes: 2097152u64,
+        keep: 2u8,
+        create_parent_dir: true,
+    }
+    try {
+        provide { std.Log.Null, log.File(move log_cfg) } {
+            run_daemon_inner()
+        }
+    } catch {
+        e => {
+            let _ = e
+            provide { std.Log.Null } {
+                run_daemon_inner()
+            }
+        },
+    }
+}
+
+priv fn dispatch(args: Vec<str>) -> u8 needs {
+    http.Client,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    if args.len() < 1u64 {
+        print_err("usage: evosync status|serve|start|stop|pause|resume|add|remove|connect|set-client|set-engine|folders|set-folder|set-root|dry-run|bootstrap|sync|open")
+        return 1u8
+    }
+    try {
+        sync_paths.ensure_private_dir_strict(sync_paths.config_dir())?
+        sync_paths.ensure_private_dir_strict(sync_paths.state_dir())?
+    } catch {
+        e => {
+            print_err("failed to prepare private dirs: ${e.kind.message()}")
+            return 1u8
+        },
+    }
+    let cmd = args[0u64]
+    if cmd == "status" {
+        return cmd_status()
+    }
+    if cmd == "serve" || cmd == "daemon" {
+        return cmd_daemon()
+    }
+    if cmd == "start" {
+        return cmd_start()
+    }
+    if cmd == "stop" {
+        return cmd_stop()
+    }
+    if cmd == "pause" {
+        let p = if args.len() > 1u64 { args[1u64] } else { "" }
+        return cmd_pause(p)
+    }
+    if cmd == "resume" {
+        let p = if args.len() > 1u64 { args[1u64] } else { "" }
+        return cmd_resume(p)
+    }
+    if cmd == "add" {
+        if args.len() < 2u64 {
+            print_err("usage: evosync add <name> [local-folder]")
+            return 1u8
+        }
+        let loc = if args.len() > 2u64 { args[2u64] } else { "" }
+        return cmd_add(args[1u64], loc)
+    }
+    if cmd == "remove" {
+        if args.len() < 2u64 {
+            print_err("usage: evosync remove <pair>")
+            return 1u8
+        }
+        return cmd_remove(args[1u64])
+    }
+    if cmd == "connect" {
+        if args.len() < 2u64 {
+            print_err("usage: evosync connect <pair>")
+            return 1u8
+        }
+        return cmd_connect(args[1u64])
+    }
+    if cmd == "set-client" {
+        if args.len() < 2u64 {
+            print_err("usage: evosync set-client <client_id> [client_secret|-]")
+            return 1u8
+        }
+        let sec = if args.len() >= 3u64 { args[2u64] } else { "-" }
+        return cmd_set_client(args[1u64], sec)
+    }
+    if cmd == "set-engine" {
+        if args.len() < 3u64 {
+            print_err("usage: evosync set-engine <pair> drive")
+            return 1u8
+        }
+        return cmd_set_engine(args[1u64], args[2u64])
+    }
+    if cmd == "folders" {
+        let p = if args.len() > 1u64 { args[1u64] } else { "" }
+        return cmd_folders(p)
+    }
+    if cmd == "set-folder" {
+        if args.len() < 4u64 {
+            print_err("usage: evosync set-folder <pair> <folder> include|exclude|path [dir]")
+            return 1u8
+        }
+        let dest = if args.len() > 4u64 { args[4u64] } else { "" }
+        return cmd_set_folder(SetFolderArgs { pair_id: args[1u64].clone(), folder_raw: args[2u64].clone(), mode_raw: args[3u64].clone(), dest_raw: dest.clone() })
+    }
+    if cmd == "set-root" {
+        if args.len() < 3u64 {
+            print_err("usage: evosync set-root <pair> <dir>")
+            return 1u8
+        }
+        return cmd_set_root(args[1u64], args[2u64])
+    }
+    if cmd == "dry-run" {
+        let p = if args.len() > 1u64 { args[1u64] } else { "" }
+        return cmd_dry_run(p)
+    }
+    if cmd == "bootstrap" {
+        let p = if args.len() > 1u64 { args[1u64] } else { "" }
+        return cmd_bootstrap(p)
+    }
+    if cmd == "sync" {
+        let p = if args.len() > 1u64 { args[1u64] } else { "" }
+        return cmd_sync(p)
+    }
+    if cmd == "scan-pair" {
+        let p = if args.len() > 1u64 { args[1u64] } else { "" }
+        let locked = args.len() > 2u64 && args[2u64] == "--daemon-locked"
+        return cmd_scan_pair(p, locked)
+    }
+    if cmd == "open" {
+        let p = if args.len() > 1u64 { args[1u64] } else { "" }
+        return cmd_open(p)
+    }
+    print_err("unknown command: ${cmd}")
+    1u8
+}
+
+pub fn run_args(args: Vec<str>) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio,
+    std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
+    std.os.Libc, std.tasks.Tasks, std.Log, http.HostLookup,
+} {
+    try {
+        provide {
+            http.HostLookup.Cached(300000000000u64),
+            http.Client.Live,
+        } {
+            std.sys.Process.ignore_sigpipe()
+            dispatch(args)
+        }
+    } catch {
+        std.sys.IoError { .. } => {
+            provide { http.Client.Live } {
+                std.sys.Process.ignore_sigpipe()
+                dispatch(args)
+            }
+        },
+    }
+}

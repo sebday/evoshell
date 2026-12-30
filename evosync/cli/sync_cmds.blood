@@ -1,0 +1,679 @@
+namespace sync_cli
+
+priv fn select_pairs(cfg: sync_config.Config, pair_id: str) -> Option<Vec<sync_config.Pair>> {
+    if pair_id.len() == 0u64 {
+        return .Some(cfg.pairs.clone())
+    }
+    match sync_config.pair_by_id(cfg, pair_id) {
+        .Some(p) => .Some([p]),
+        .None => .None,
+    }
+}
+
+priv fn run_drive_cli(cfg: sync_config.Config, pair: sync_config.Pair, dry_run: bool) -> bool needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let client = try {
+        sync_drive.Client.open(pair, cfg)?
+    } catch {
+        e => {
+            print_err("${pair.id}: ${e.message}")
+            return false
+        },
+    }
+    defer sync_drive.Client.close(move client)
+    let opts = sync_engine.Options {
+        dry_run: dry_run,
+        remote_only: false,
+        concurrency: sync_engine.DEFAULT_CONCURRENCY,
+        max_deletes: sync_engine.DEFAULT_MAX_DELETES,
+        hostname: sync_paths.hostname(),
+        dirty_rels: [],
+    }
+    let stats = try {
+        sync_engine.sync_drive_pair(client, cfg, pair, opts, false)?
+    } catch {
+        e => {
+            print_err("${pair.id}: ${e.message}")
+            return false
+        },
+    }
+    for ev in stats.events {
+        if ev.action != "adopt" {
+            print_out("  ${ev.action}: ${ev.rel}")
+        }
+    }
+    let mode_lbl = if dry_run { "dry-run" } else { "synced" }
+    print_out("${pair.id} (${mode_lbl}): adopted=${stats.adopted} downloaded=${stats.downloaded} uploaded=${stats.uploaded} moved=${stats.moved} trashed=${stats.trashed} conflicts=${stats.conflicts}")
+    true
+}
+
+pub fn cmd_dry_run(pair_id: str) -> u8 needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let lk = match acquire_sync_lock("a dry-run") {
+        .Some(l) => move l,
+        .None => return 1u8,
+    }
+    defer sync_paths.FileLock.release(move lk)
+    let cfg = try {
+        sync_config.ensure_config()?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            print_err("failed to load config: ${path}: ${kind.message()}")
+            return 1u8
+        },
+        std.Malformed { .. } => {
+            print_err("failed to load config: malformed")
+            return 1u8
+        },
+        std.json.Bad { at, expected, .. } => {
+            print_err("failed to load config: invalid JSON at byte ${at}, expected ${expected}")
+            return 1u8
+        },
+    }
+    let pairs = match select_pairs(cfg, pair_id) {
+        .Some(ps) => ps,
+        .None => {
+            print_err("unknown pair: ${pair_id}")
+            return 1u8
+        },
+    }
+    let code: u8 = 0u8
+    for pair in pairs {
+        if !sync_config.remote_ready(pair) {
+            print_err("${pair.id}: not signed in")
+            code = 1u8
+            continue
+        }
+        print_out("== dry-run ${pair.id} ==")
+        if !run_drive_cli(cfg, pair, true) {
+            return 1u8
+        }
+    }
+    code
+}
+
+pub fn cmd_bootstrap(pair_id: str) -> u8 needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let lk = match acquire_sync_lock("bootstrap") {
+        .Some(l) => move l,
+        .None => return 1u8,
+    }
+    defer sync_paths.FileLock.release(move lk)
+    let cfg = try {
+        sync_config.ensure_config()?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            print_err("failed to load config: ${path}: ${kind.message()}")
+            return 1u8
+        },
+        std.Malformed { .. } => {
+            print_err("failed to load config: malformed")
+            return 1u8
+        },
+        std.json.Bad { at, expected, .. } => {
+            print_err("failed to load config: invalid JSON at byte ${at}, expected ${expected}")
+            return 1u8
+        },
+    }
+    let pairs = match select_pairs(cfg, pair_id) {
+        .Some(ps) => ps,
+        .None => {
+            print_err("unknown pair: ${pair_id}")
+            return 1u8
+        },
+    }
+    for pair in pairs {
+        if !sync_config.remote_ready(pair) {
+            print_err("${pair.id}: not signed in")
+            return 1u8
+        }
+        print_out("== bootstrap ${pair.id} ==")
+        try {
+            sync_state.reset_drive_state(pair.id)?
+        } catch {
+            bsqlite.Error.Io
+            | bsqlite.Error.Truncated
+            | bsqlite.Error.Corrupt
+            | bsqlite.Error.InvalidHeader
+            | bsqlite.Error.Unsupported
+            | bsqlite.Error.Sql { .. }
+            | bsqlite.Error.NotFound
+            | bsqlite.Error.Usage
+            | bsqlite.Error.Ambiguous
+            | bsqlite.Error.IntegerOverflow
+            | bsqlite.Error.ResourceLimit
+            | bsqlite.Error.Full
+            | bsqlite.Error.BrokenPipe
+            | bsqlite.Error.Busy
+            | bsqlite.Error.Constraint
+            | bsqlite.Error.Mismatch
+            | bsqlite.Error.Transaction => {
+                print_err("${pair.id}: failed to reset drive state: sqlite error")
+                return 1u8
+            },
+            std.sys.IoError { path, kind } => {
+                print_err("${pair.id}: failed to reset drive state: ${path}: ${kind.message()}")
+                return 1u8
+            },
+        }
+        if !run_drive_cli(cfg, pair, false) {
+            return 1u8
+        }
+        sync_state.mark_bootstrapped(pair.id)
+    }
+    update_totals(cfg)
+    sync_state.checkpoint_drive_db()
+    sync_state.save_status(sync_state.collect_status(cfg, sync_state.StatusFlags { syncing: false, daemon_alive: sync_paths.daemon_running() }, [], []))
+    print_out("bootstrapped")
+    0u8
+}
+
+pub fn cmd_sync(pair_id: str) -> u8 needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let lk = match acquire_sync_lock("a manual sync") {
+        .Some(l) => move l,
+        .None => return 1u8,
+    }
+    defer sync_paths.FileLock.release(move lk)
+    let cfg = try {
+        sync_config.ensure_config()?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            print_err("failed to load config: ${path}: ${kind.message()}")
+            return 1u8
+        },
+        std.Malformed { .. } => {
+            print_err("failed to load config: malformed")
+            return 1u8
+        },
+        std.json.Bad { at, expected, .. } => {
+            print_err("failed to load config: invalid JSON at byte ${at}, expected ${expected}")
+            return 1u8
+        },
+    }
+    let pairs = match select_pairs(cfg, pair_id) {
+        .Some(ps) => ps,
+        .None => {
+            print_err("unknown pair: ${pair_id}")
+            return 1u8
+        },
+    }
+    let code: u8 = 0u8
+    for pair in pairs {
+        if !sync_config.remote_ready(pair) {
+            print_err("${pair.id}: not signed in")
+            code = 1u8
+            continue
+        }
+        if !run_drive_cli(cfg, pair, false) {
+            return 1u8
+        }
+    }
+    update_totals(cfg)
+    sync_state.checkpoint_drive_db()
+    sync_state.save_status(sync_state.collect_status(cfg, sync_state.StatusFlags { syncing: false, daemon_alive: sync_paths.daemon_running() }, [], []))
+    code
+}
+
+priv fn encode_scan_result_ok(st: sync_engine.Stats) -> str {
+    let root = std.json.object()
+    root.push("ok", std.json.Value.Bool(true))
+    root.push("adopted", std.json.Value.from_i64(st.adopted))
+    root.push("downloaded", std.json.Value.from_i64(st.downloaded))
+    root.push("uploaded", std.json.Value.from_i64(st.uploaded))
+    root.push("moved", std.json.Value.from_i64(st.moved))
+    root.push("trashed", std.json.Value.from_i64(st.trashed))
+    root.push("conflicts", std.json.Value.from_i64(st.conflicts))
+    let evs = std.buf.new<std.json.Value>()
+    for ev in st.events {
+        if ev.action == "adopt" { continue }
+        let o = std.json.object()
+        o.push("action", std.json.Value.Str(ev.action.clone()))
+        o.push("rel", std.json.Value.Str(ev.rel.clone()))
+        o.push("file_id", std.json.Value.Str(ev.file_id.clone()))
+        std.buf.push(mut evs, o.finish())
+    }
+    root.push("events", std.json.Value.List(move evs))
+    let ts = std.buf.new<std.json.Value>()
+    for t in st.touches {
+        let o = std.json.object()
+        o.push("rel", std.json.Value.Str(t.rel.clone()))
+        o.push("size", std.json.Value.from_i64(t.size))
+        o.push("mod_ns", std.json.Value.from_i64(t.mod_ns))
+        o.push("is_delete", std.json.Value.Bool(t.is_delete))
+        o.push("is_dir", std.json.Value.Bool(t.is_dir))
+        std.buf.push(mut ts, o.finish())
+    }
+    root.push("touches", std.json.Value.List(move ts))
+    root.finish().encode()
+}
+
+priv fn encode_scan_result_err(msg: str) -> str {
+    let root = std.json.object()
+    root.push("ok", std.json.Value.Bool(false))
+    root.push("error", std.json.Value.Str(msg.clone()))
+    root.finish().encode()
+}
+
+/// Internal subcommand invoked by `evosync daemon` for periodic full reconciliation scans,
+/// isolating the temporary 45k-item `DriveState` heap in a short-lived process so the long-lived
+/// daemon stays at ~10 MB PSS. Caller already holds `evosync.lock`.
+pub fn cmd_scan_pair(pair_id: str, daemon_holds_lock: bool) -> u8 needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    if pair_id.len() == 0u64 {
+        print_out(encode_scan_result_err("missing pair id"))
+        return 1u8
+    }
+    let cfg = try {
+        sync_config.ensure_config()?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            print_out(encode_scan_result_err("config ${path}: ${kind.message()}"))
+            return 1u8
+        },
+        std.Malformed { .. } => {
+            print_out(encode_scan_result_err("config malformed"))
+            return 1u8
+        },
+        std.json.Bad { .. } => {
+            print_out(encode_scan_result_err("config invalid JSON"))
+            return 1u8
+        },
+    }
+    let pair = match sync_config.pair_by_id(cfg, pair_id) {
+        .Some(p) => p,
+        .None => {
+            print_out(encode_scan_result_err("unknown pair: ${pair_id}"))
+            return 1u8
+        },
+    }
+    let client = try {
+        sync_drive.Client.open(pair, cfg)?
+    } catch {
+        e => {
+            print_out(encode_scan_result_err(e.message))
+            return 1u8
+        },
+    }
+    defer sync_drive.Client.close(move client)
+    let opts = sync_engine.Options {
+        dry_run: false,
+        remote_only: false,
+        concurrency: sync_engine.DEFAULT_CONCURRENCY,
+        max_deletes: sync_engine.DEFAULT_MAX_DELETES,
+        hostname: sync_paths.hostname(),
+        dirty_rels: [],
+    }
+    let stats = if daemon_holds_lock {
+        try {
+            sync_engine.sync_drive_pair(client, cfg, pair, opts, true)?
+        } catch {
+            e => {
+                print_out(encode_scan_result_err(e.message))
+                return 1u8
+            },
+        }
+    } else {
+        let lk = match acquire_sync_lock("scanning a pair") {
+            .Some(l) => l,
+            .None => {
+                print_out(encode_scan_result_err("another evosync sync is running"))
+                return 1u8
+            },
+        }
+        defer sync_paths.FileLock.release(move lk)
+        try {
+            sync_engine.sync_drive_pair(client, cfg, pair, opts, false)?
+        } catch {
+            e => {
+                print_out(encode_scan_result_err(e.message))
+                return 1u8
+            },
+        }
+    }
+    print_out(encode_scan_result_ok(stats))
+    0u8
+}
+
+pub fn normalize_self_exe(raw: str) -> str {
+    let suffix = " (deleted)"
+    if raw.ends_with(suffix) {
+        let end = std.text.floor_char_boundary(raw, raw.len() - suffix.len())
+        raw[0..end].clone()
+    } else {
+        raw.clone()
+    }
+}
+
+pub fn resolve_self_exe() -> str needs { std.sys.Fs, std.sys.Process } {
+    let raw = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { .. } => return "evosync",
+    }
+    let clean = normalize_self_exe(raw)
+    if clean.len() > 0u64 && (std.sys.Fs.exists(clean) ?? false) {
+        clean
+    } else {
+        "evosync"
+    }
+}
+
+pub fn run_full_scan_subprocess(pair_id: str) -> Result<sync_engine.Stats, str> needs { std.sys.Fs, std.sys.Process } {
+    let exe = resolve_self_exe()
+    let sargs: Vec<str> = if exe.ends_with("/evo") || exe == "evo" {
+        ["sync", "scan-pair", pair_id.clone(), "--daemon-locked"]
+    } else {
+        ["scan-pair", pair_id.clone(), "--daemon-locked"]
+    }
+    let cmd = new_cmd(exe, sargs)
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    cmd.timeout_ns = 1800000000000u64
+    let res = try {
+        std.sys.run_bytes(cmd, 4194304u64)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("spawn scan-pair: ${kind.message()}"),
+    }
+    if res.timed_out {
+        return .Err("scan-pair timed out")
+    }
+    let out_str = std.text.from_utf8_lossy(res.stdout.view_of()).trim()
+    let parsed = try {
+        std.json.Value.parse(out_str)?
+    } catch {
+        std.json.Bad { .. } => {
+            let err_s = std.text.from_utf8_lossy(res.stderr.view_of()).trim()
+            return .Err(if err_s.len() > 0u64 { err_s } else { "scan-pair returned invalid output" })
+        },
+    }
+    let ok = match parsed.get_view("ok") { .Some(v) => v.as_bool() ?? false, .None => false }
+    if !ok {
+        let emsg = match parsed.get_view("error") { .Some(v) => v.as_str() ?? "scan-pair failed", .None => "scan-pair failed" }
+        return .Err(emsg)
+    }
+    let st = sync_engine.Stats.empty()
+    st.adopted = match parsed.get_view("adopted") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+    st.downloaded = match parsed.get_view("downloaded") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+    st.uploaded = match parsed.get_view("uploaded") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+    st.moved = match parsed.get_view("moved") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+    st.trashed = match parsed.get_view("trashed") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+    st.conflicts = match parsed.get_view("conflicts") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+    match parsed.get_view("events") {
+        .Some(ev_arr) => {
+            for i in 0u64..ev_arr.len() {
+                match ev_arr.at_view(i) {
+                    .Some(ev) => {
+                        let action = match ev.get_view("action") { .Some(v) => v.as_str() ?? "", .None => "" }
+                        let rel = match ev.get_view("rel") { .Some(v) => v.as_str() ?? "", .None => "" }
+                        let fid = match ev.get_view("file_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+                        if action.len() > 0u64 {
+                            st.events.push(sync_engine.Event { action: action, rel: rel, file_id: fid })
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    match parsed.get_view("touches") {
+        .Some(t_arr) => {
+            for i in 0u64..t_arr.len() {
+                match t_arr.at_view(i) {
+                    .Some(tv) => {
+                        let rel = match tv.get_view("rel") { .Some(v) => v.as_str() ?? "", .None => "" }
+                        let sz = match tv.get_view("size") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+                        let mod_ns = match tv.get_view("mod_ns") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+                        let is_del = match tv.get_view("is_delete") { .Some(v) => v.as_bool() ?? false, .None => false }
+                        let is_dir = match tv.get_view("is_dir") { .Some(v) => v.as_bool() ?? false, .None => false }
+                        if rel.len() > 0u64 {
+                            st.touches.push(sync_engine.LocalTouch { rel: rel, size: sz, mod_ns: mod_ns, is_delete: is_del, is_dir: is_dir })
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    .Ok(st)
+}
+
+pub fn cmd_open(pair_id: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let cfg = try {
+        sync_config.ensure_config()?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            print_err("failed to load config: ${path}: ${kind.message()}")
+            return 1u8
+        },
+        std.Malformed { .. } => {
+            print_err("failed to load config: malformed")
+            return 1u8
+        },
+        std.json.Bad { at, expected, .. } => {
+            print_err("failed to load config: invalid JSON at byte ${at}, expected ${expected}")
+            return 1u8
+        },
+    }
+    let target_opt: Option<sync_config.Pair> = if pair_id.len() > 0u64 {
+        sync_config.pair_by_id(cfg, pair_id)
+    } else if cfg.pairs.len() > 0u64 {
+        Option.Some(cfg.pairs[0u64].clone())
+    } else {
+        Option.None
+    }
+    let pair = match target_opt {
+        .Some(p) => p,
+        .None => {
+            if pair_id.len() > 0u64 {
+                print_err("unknown pair: ${pair_id}")
+            } else {
+                print_err("no pair configured")
+            }
+            return 1u8
+        },
+    }
+    if pair.local.len() == 0u64 {
+        print_err("no local folder")
+        return 1u8
+    }
+    let has_thunar = match std.sys.which("thunar", .AllowScripts) {
+        .Some(_) => true,
+        .None => false,
+    }
+    let cmd = if has_thunar {
+        let has_dbus = match std.sys.which("dbus-run-session", .AllowScripts) {
+            .Some(_) => true,
+            .None => false,
+        }
+        if has_dbus {
+            new_cmd("dbus-run-session", ["--", "thunar", "--window", "--class=floating-window", "--name=floating-window", pair.local.clone()])
+        } else {
+            new_cmd("thunar", ["--window", "--class=floating-window", "--name=floating-window", pair.local.clone()])
+        }
+    } else {
+        new_cmd("xdg-open", [pair.local.clone()])
+    }
+    if !spawn_detached(cmd, move std.sys.Stream.Null, move std.sys.Stream.Null) {
+        print_err("failed to open ${pair.local}")
+        return 1u8
+    }
+    0u8
+}
+
+// ---- Daemon Loop ----
+
+pub fn sig_triggered(sig: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    try {
+        match std.sys.Signals.try_recv(sig)? {
+            .Some(_) => true,
+            .None => false,
+        }
+    } catch {
+        e => {
+            let _ = e
+            false
+        },
+    }
+}
+
+pub fn wait_or_wake(
+    wait_ms: i64,
+    sig: std.sys.SignalWatcher,
+    move w_opt: Option<sync_watcher.DriveWatcher>,
+    wake_on_dirty: bool,
+) -> (bool, Option<sync_watcher.DriveWatcher>) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.tasks.Tasks } {
+    let start = sync_paths.mono_ns()
+    let target_ns = if wait_ms > 0 { wait_ms.to_u64() * 1000000u64 } else { 0u64 }
+    loop {
+        if sig_triggered(sig) {
+            return (false, move w_opt)
+        }
+        let elapsed = sync_paths.elapsed_ns(sync_paths.mono_ns(), start)
+        if elapsed >= target_ns {
+            return (true, move w_opt)
+        }
+        let rem_ms = (target_ns - elapsed) / 1000000u64
+        match move w_opt {
+            .Some(w) => {
+                let mut_w = move w
+                let max_step: u64 = if mut_w.has_pending_dirty() { 250u64 } else { 1000u64 }
+                let step_ms: u64 = if rem_ms > max_step { max_step } else if rem_ms < 10u64 { 10u64 } else { rem_ms }
+                let ready = mut_w.poll(step_ms)
+                w_opt = .Some(move mut_w)
+                if ready && wake_on_dirty {
+                    return (true, move w_opt)
+                }
+            },
+            .None => {
+                w_opt = .None
+                let step_ms: u64 = if rem_ms > 1000u64 { 1000u64 } else if rem_ms < 10u64 { 10u64 } else { rem_ms }
+                sleep_ms(step_ms.to_i64())
+            },
+        }
+    }
+}
+
+priv linear struct CachedClient {
+    pair_id: str,
+    cache_key: str,
+    client: sync_drive.Client,
+}
+
+pub fn close_cached_client(move cc: CachedClient) {
+    let CachedClient { pair_id: _, cache_key: _, client } = move cc
+    sync_drive.Client.close(move client)
+}
+
+pub fn client_cache_key(
+    mut rclone_cache: sync_config.RcloneConfCache,
+    settings: sync_config.Config,
+    pair: sync_config.Pair,
+) -> str needs { std.sys.Env, std.sys.Fs } {
+    let sec_cid = ""
+    let sec_csec = ""
+    let rtok = ""
+    match rclone_cache.read_section(sync_paths.rclone_config_file(), pair.remote) {
+        .Some(sec) => {
+            sec_cid = sec.client_id
+            sec_csec = sec.client_secret
+            match sync_config.parse_rclone_token(sec.token_json) {
+                .Some(tok) => {
+                    rtok = if tok.refresh_token.len() > 0u64 { tok.refresh_token } else { sec.token_json }
+                },
+                .None => { rtok = sec.token_json },
+            }
+        },
+        .None => {},
+    }
+    "${pair.remote}|${settings.client_id}|${settings.client_secret}|${sec_cid}|${sec_csec}|${rtok}"
+}
+
+pub fn prune_client_cache(
+    mut cache: Vec<CachedClient>,
+    mut rclone_cache: sync_config.RcloneConfCache,
+    settings: sync_config.Config,
+) needs { std.sys.Env, std.sys.Fs } {
+    let old = std.mem.take(mut cache)
+    std.Vec.drain_with(move old, { move cc =>
+        match sync_config.pair_by_id(settings, cc.pair_id) {
+            .Some(p) => {
+                let want_key = client_cache_key(mut rclone_cache, settings, p)
+                if cc.cache_key == want_key {
+                    cache.push(move cc)
+                } else {
+                    close_cached_client(move cc)
+                }
+            },
+            .None => close_cached_client(move cc),
+        }
+    })
+}
+
+pub fn get_cached_client(
+    mut cache: Vec<CachedClient>,
+    mut rclone_cache: sync_config.RcloneConfCache,
+    settings: sync_config.Config,
+    pair: sync_config.Pair,
+) -> sync_drive.Client needs { std.sys.Env, std.sys.Fs } fails { sync_drive.Error } {
+    let key = client_cache_key(mut rclone_cache, settings, pair)
+    let i: u64 = 0u64
+    while i < cache.len() {
+        if cache[i].pair_id == pair.id && cache[i].cache_key == key {
+            return sync_drive.Client.share(cache[i].client)
+        }
+        i += 1u64
+    }
+    // Evict any stale entry for the same pair_id with outdated credentials/remote.
+    let old = std.mem.take(mut cache)
+    std.Vec.drain_with(move old, { move cc =>
+        if cc.pair_id == pair.id {
+            close_cached_client(move cc)
+        } else {
+            cache.push(move cc)
+        }
+    })
+    let fresh = sync_drive.Client.open(pair, settings)?
+    let handle = sync_drive.Client.share(fresh)
+    cache.push(CachedClient {
+        pair_id: pair.id.clone(),
+        cache_key: key,
+        client: move fresh,
+    })
+    handle
+}
+
+pub fn merge_dirty_batch(prev: sync_watcher.DirtyBatch, incoming: sync_watcher.DirtyBatch) -> sync_watcher.DirtyBatch {
+    if prev.full || incoming.full {
+        return sync_watcher.DirtyBatch { full: true, rels: [] }
+    }
+    let seen: Map<str, bool> = Map.new()
+    let out: Vec<str> = []
+    for rel in prev.rels {
+        if !seen.contains(rel) {
+            seen.insert(rel.clone(), true)
+            out.push(rel.clone())
+        }
+    }
+    for rel in incoming.rels {
+        if !seen.contains(rel) {
+            seen.insert(rel.clone(), true)
+            out.push(rel.clone())
+        }
+    }
+    if out.len() > sync_watcher.MAX_TARGETED_RELS {
+        return sync_watcher.DirtyBatch { full: true, rels: [] }
+    }
+    out.sort()
+    sync_watcher.DirtyBatch { full: false, rels: out }
+}
+
+pub fn should_apply_pair_backoff(err_count: u64, has_fresh_dirty: bool, bo_until: u64, now_m: u64) -> bool {
+    if err_count == 0u64 || has_fresh_dirty {
+        return false
+    }
+    bo_until > 0u64 && now_m < bo_until
+}
+
+pub fn pair_error_backoff_ns(err_count: u64) -> u64 {
+    let shift = if err_count <= 1u64 { 0u64 } else if err_count > 6u64 { 5u64 } else { err_count - 1u64 }
+    let d = PAIR_BACKOFF_BASE_NS << shift
+    if d > PAIR_BACKOFF_MAX_NS { PAIR_BACKOFF_MAX_NS } else { d }
+}

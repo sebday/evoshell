@@ -1,0 +1,321 @@
+namespace sync_cli
+
+pub fn cmd_remove(pair_id: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let lk = match acquire_sync_lock("removing a pair") {
+        .Some(l) => move l,
+        .None => return 1u8,
+    }
+    defer sync_paths.FileLock.release(move lk)
+    let cfg_lk = try {
+        sync_paths.FileLock.acquire_blocking("${sync_paths.config_file()}.lock")?
+    } catch {
+        e => {
+            print_err("failed to lock config: ${e.kind.message()}")
+            return 1u8
+        },
+    }
+    defer sync_paths.FileLock.release(move cfg_lk)
+    let cfg = try {
+        sync_config.ensure_config()?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            print_err("failed to load config: ${path}: ${kind.message()}")
+            return 1u8
+        },
+        std.Malformed { .. } => {
+            print_err("failed to load config: malformed")
+            return 1u8
+        },
+        std.json.Bad { at, expected, .. } => {
+            print_err("failed to load config: invalid JSON at byte ${at}, expected ${expected}")
+            return 1u8
+        },
+    }
+    let idx = sync_config.pair_index(cfg, pair_id)
+    if idx < 0 {
+        print_err("unknown pair: ${pair_id}")
+        return 1u8
+    }
+    let next_pairs: Vec<sync_config.Pair> = []
+    for p in cfg.pairs {
+        if p.id != pair_id {
+            next_pairs.push(p.clone())
+        }
+    }
+    cfg.pairs = next_pairs
+    try {
+        sync_state.reset_drive_state(pair_id)?
+    } catch {
+        bsqlite.Error.Io
+        | bsqlite.Error.Truncated
+        | bsqlite.Error.Corrupt
+        | bsqlite.Error.InvalidHeader
+        | bsqlite.Error.Unsupported
+        | bsqlite.Error.Sql { .. }
+        | bsqlite.Error.NotFound
+        | bsqlite.Error.Usage
+        | bsqlite.Error.Ambiguous
+        | bsqlite.Error.IntegerOverflow
+        | bsqlite.Error.ResourceLimit
+        | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe
+        | bsqlite.Error.Busy
+        | bsqlite.Error.Constraint
+        | bsqlite.Error.Mismatch
+        | bsqlite.Error.Transaction => {
+            print_err("failed to reset drive state for ${pair_id}: sqlite error")
+            return 1u8
+        },
+        std.sys.IoError { path, kind } => {
+            print_err("failed to reset drive state for ${pair_id}: ${path}: ${kind.message()}")
+            return 1u8
+        },
+    }
+    try {
+        sync_state.clear_pair_pause(pair_id)?
+    } catch {
+        e => {
+            print_err("failed to clear pause for ${pair_id}: ${e.kind.message()}")
+            return 1u8
+        },
+    }
+    let sv_ok = try { sync_config.save_config(cfg)?; true } catch {
+        e => {
+            print_err("failed to save config: ${e.kind.message()}")
+            return 1u8
+        },
+    }
+    if !sv_ok {
+        print_err("failed to save config")
+        return 1u8
+    }
+    sync_state.save_status(sync_state.collect_status(cfg, sync_state.StatusFlags { syncing: false, daemon_alive: sync_paths.daemon_running() }, [], []))
+    print_out("removed")
+    0u8
+}
+
+pub fn cmd_connect(pair_id: str) -> u8 needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let daemon_live = sync_paths.daemon_running()
+    let lk_opt: Option<sync_paths.FileLock> = if daemon_live {
+        .None
+    } else {
+        match acquire_sync_lock("connecting a pair") {
+            .Some(l) => .Some(move l),
+            .None => return 1u8,
+        }
+    }
+    defer {
+        match move lk_opt {
+            .Some(l) => sync_paths.FileLock.release(move l),
+            .None => {},
+        }
+    }
+    let cfg = try {
+        sync_config.ensure_config()?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            print_err("failed to load config: ${path}: ${kind.message()}")
+            return 1u8
+        },
+        std.Malformed { .. } => {
+            print_err("failed to load config: malformed")
+            return 1u8
+        },
+        std.json.Bad { at, expected, .. } => {
+            print_err("failed to load config: invalid JSON at byte ${at}, expected ${expected}")
+            return 1u8
+        },
+    }
+    let idx = sync_config.pair_index(cfg, pair_id)
+    if idx < 0 {
+        print_err("unknown pair: ${pair_id}")
+        return 1u8
+    }
+    let pair = cfg.pairs[idx.to_u64()].clone()
+    let auto_paused = if daemon_live && !sync_state.is_pair_paused(pair.id) {
+        try {
+            sync_state.set_pair_paused(pair.id, true)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    } else {
+        false
+    }
+    defer {
+        if auto_paused {
+            let _ = try { sync_state.set_pair_paused(pair.id, false)?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+    let rclone = sync_paths.which_rclone()
+    if rclone.len() == 0u64 {
+        print_err("rclone not found (needed for browser OAuth sign-in)")
+        return 1u8
+    }
+    try {
+        sync_paths.ensure_private_dir_strict(sync_paths.config_dir())?
+    } catch {
+        e => {
+            print_err("failed to prepare config dir: ${e.kind.message()}")
+            return 1u8
+        },
+    }
+    let rconf = sync_paths.rclone_config_file()
+    let wrote_sec = try {
+        sync_config.write_rclone_drive_section(rconf, sync_config.RcloneDriveCreds { remote_name: pair.remote.clone(), client_id: cfg.client_id.clone(), client_secret: cfg.client_secret.clone() })?
+        true
+    } catch {
+        e => {
+            print_err("failed to write rclone config: ${e.kind.message()}")
+            false
+        },
+    }
+    if !wrote_sec {
+        print_err("failed to write rclone config")
+        return 1u8
+    }
+    sync_paths.chmod_0600(rconf)
+    let label = if pair.name.len() > 0u64 { pair.name.clone() } else { pair.id.clone() }
+    print_out("Sign in to Google Drive for ${label}...")
+    let args = sync_config.rclone_connect_args(rconf, pair.remote)
+    let cmd = new_cmd(rclone, args)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let rc = try {
+        match std.sys.Process.run_status(cmd)?.status {
+            .Code(c) => c,
+            _ => 1,
+        }
+    } catch {
+        e => {
+            let _ = e
+            1
+        },
+    }
+    sync_paths.chmod_0600(rconf)
+    if rc != 0 {
+        print_err("rclone sign-in failed (exit ${rc})")
+        return 1u8
+    }
+    // Read Google account email via native Drive v3 about API!
+    let c_opt = try {
+        Option.Some(sync_drive.Client.open(pair, cfg)?)
+    } catch {
+        sync_drive.Error { .. } => Option<sync_drive.Client>.None,
+    }
+    match c_opt {
+        .Some(client) => {
+            let ab_opt = try { Option.Some(client.get_about()?) } catch { sync_drive.Error { .. } => Option<sync_drive.AboutInfo>.None }
+            sync_drive.Client.close(move client)
+            match ab_opt {
+                .Some(ab) => {
+                    if ab.email.len() > 0u64 {
+                        cfg.pairs[idx.to_u64()].email = ab.email
+                        try {
+                            sync_config.save_config(cfg)?
+                        } catch {
+                            e => print_err("connected, but failed to save account email: ${e.kind.message()}"),
+                        }
+                    }
+                },
+                .None => {
+                    print_err("connected, but the Google account email could not be read")
+                },
+            }
+        },
+        .None => {
+            print_err("connected, but the Google account email could not be read")
+        },
+    }
+    sync_state.save_status(sync_state.collect_status(cfg, sync_state.StatusFlags { syncing: false, daemon_alive: sync_paths.daemon_running() }, [], []))
+    print_out("connected")
+    0u8
+}
+
+pub fn cmd_set_client(client_id: str, client_secret_arg: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let secret = if client_secret_arg == "-" || client_secret_arg.len() == 0u64 {
+        let env_sec = (std.sys.Env.var("EVOSYNC_CLIENT_SECRET") ?? "").trim()
+        if env_sec.len() > 0u64 {
+            env_sec
+        } else {
+            let raw_in = std.bytes.Bytes.with_capacity(256u64)
+            let _ = try {
+                std.sys.Stdio.read_in_max(mut raw_in, 4096u64)?
+            } catch {
+                std.sys.IoError { .. } => 0u64,
+            }
+            let txt = std.text.from_utf8_lossy(raw_in.view_of())
+            txt.trim()
+        }
+    } else {
+        client_secret_arg.clone()
+    }
+    let cfg = try {
+        sync_config.ensure_config()?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            print_err("failed to load config: ${path}: ${kind.message()}")
+            return 1u8
+        },
+        std.Malformed { .. } => {
+            print_err("failed to load config: malformed")
+            return 1u8
+        },
+        std.json.Bad { at, expected, .. } => {
+            print_err("failed to load config: invalid JSON at byte ${at}, expected ${expected}")
+            return 1u8
+        },
+    }
+    cfg.client_id = client_id.clone()
+    cfg.client_secret = secret
+    let ok = try { sync_config.save_config(cfg)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok {
+        print_err("failed to save config")
+        return 1u8
+    }
+    print_out("saved Google client credentials")
+    0u8
+}
+
+pub fn cmd_set_engine(pair_id: str, raw_engine: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let eng = std.text.lower(raw_engine.trim())
+    if eng != "drive" {
+        print_err("engine must be drive (legacy bisync has been removed)")
+        return 1u8
+    }
+    let lk = match acquire_sync_lock("changing engine") {
+        .Some(l) => move l,
+        .None => return 1u8,
+    }
+    defer sync_paths.FileLock.release(move lk)
+    let cfg = try {
+        sync_config.ensure_config()?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            print_err("failed to load config: ${path}: ${kind.message()}")
+            return 1u8
+        },
+        std.Malformed { .. } => {
+            print_err("failed to load config: malformed")
+            return 1u8
+        },
+        std.json.Bad { at, expected, .. } => {
+            print_err("failed to load config: invalid JSON at byte ${at}, expected ${expected}")
+            return 1u8
+        },
+    }
+    let idx = sync_config.pair_index(cfg, pair_id)
+    if idx < 0 {
+        print_err("unknown pair: ${pair_id}")
+        return 1u8
+    }
+    cfg.pairs[idx.to_u64()].engine = eng.clone()
+    let ok = try { sync_config.save_config(cfg)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok {
+        print_err("failed to save config")
+        return 1u8
+    }
+    sync_state.save_status(sync_state.collect_status(cfg, sync_state.StatusFlags { syncing: false, daemon_alive: sync_paths.daemon_running() }, [], []))
+    print_out("${pair_id}: engine set to ${eng}")
+    0u8
+}

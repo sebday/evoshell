@@ -1,0 +1,271 @@
+namespace evotorrent_core
+
+test "snapshot json sorts active before queued and computes aggregate rates" {
+    let items: Vec<TorrentItem> = [
+        TorrentItem {
+            id: 3, name: "Queued Show", status: .DownloadWait, percent_done: 0.0, total_size: 2147483648, left_until_done: 2147483648, rate_download: 0, rate_upload: 0, eta: -1, queue_position: 2, peers_connected: 0, download_dir: "/home/seb/Videos/TV", error_string: "",
+        },
+        TorrentItem {
+            id: 1, name: "Active Film", status: .Downloading, percent_done: 0.5, total_size: 4294967296, left_until_done: 2147483648, rate_download: 10485760, rate_upload: 524288, eta: 205, queue_position: 0, peers_connected: 18, download_dir: "/home/seb/Videos/Films", error_string: "",
+        },
+        TorrentItem {
+            id: 2, name: "Active Two", status: .Downloading, percent_done: 0.25, total_size: 1073741824, left_until_done: 805306368, rate_download: 5242880, rate_upload: 0, eta: 153, queue_position: 1, peers_connected: 9, download_dir: "/home/seb/Downloads", error_string: "",
+        },
+    ]
+    let sess = SessionInfo {
+        version: "evotorrent",
+        download_dir: "/home/seb/Downloads",
+        download_queue_enabled: true,
+        download_queue_size: 2,
+        alt_speed_enabled: false,
+        speed_limit_down_enabled: false,
+        speed_limit_down_kbps: 0,
+    }
+    let snap = StatusSnapshot.from_live(sess, move items)
+    assert snap.active_count == 2
+    assert snap.queued_count == 1
+    assert snap.down_bps == 15_728_640
+    assert snap.torrents[0].id == 1
+    assert snap.torrents[1].id == 2
+    assert snap.torrents[2].id == 3
+
+    let js = snapshot_to_json(snap)
+    assert js.contains("\"activeCount\":2")
+    assert js.contains("\"queuedCount\":1")
+    assert js.contains("\"downloadQueueSize\":2")
+    assert js.contains("\"downRate\":\"15.0 MB/s\"")
+}
+
+test "parse_cli and parse_ipc_command" {
+    let a = parse_cli(["add", "magnet:?xt=urn:btih:abc", "--films"])?
+    assert a == .Add { target: "magnet:?xt=urn:btih:abc", preset: .Films, paused: false }
+    let lim = parse_cli(["limit", "2"])?
+    assert lim == .SetLimit { count: 2 }
+
+    let ipc = parse_ipc_command("{\"cmd\":\"rm\",\"id\":4,\"deleteData\":true}")?
+    assert ipc == .Remove { id: 4, delete_data: true }
+}
+
+test "format_status_text truncates UTF-8 names on a character boundary" {
+    let item = TorrentItem {
+        id: 1,
+        name: "日本語タイトルがとても長いので途中で切られるはずですABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        status: .Downloading,
+        percent_done: 0.5,
+        total_size: 1024,
+        left_until_done: 512,
+        rate_download: 1024,
+        rate_upload: 0,
+        eta: 10,
+        queue_position: 0,
+        peers_connected: 1,
+        seeders: 14,
+        leechers: 3,
+        download_dir: "/tmp",
+        error_string: "",
+    }
+    let snap = StatusSnapshot.from_live(SessionInfo.empty(), [item])
+    let json = snapshot_to_json(snap)
+    assert json.contains("\"seeders\":14")
+    assert json.contains("\"leechers\":3")
+    let text = format_status_text(snap)
+    assert text.contains("…")
+    assert !text.contains("\u{FFFD}")
+}
+
+test "sanitize_rel_path strips traversal and control bytes" {
+    assert sanitize_rel_path(["..", "..", "etc", "passwd"]) == "etc/passwd"
+    assert sanitize_rel_path(["/abs/path", ".\\sub\\..\\ok.mkv"]) == "abs/path/sub/ok.mkv"
+    assert sanitize_rel_path(["..", "."]) == ""
+    assert sanitize_rel_path(["..", "日本語/映画.mkv"]) == "日本語/映画.mkv"
+}
+
+test "parse_magnet decodes plus signs in display name" {
+    let hex = "0123456789abcdef0123456789abcdef01234567"
+    let m = parse_magnet("magnet:?xt=urn:btih:${hex}&dn=Ubuntu+24.04%2BLTS&tr=http%3A%2F%2Ft.example%2Fa+b")?
+    assert hex_of(m.info_hash.view_of()) == hex
+    assert m.name == "Ubuntu 24.04+LTS"
+    assert m.trackers.len() == 1u64
+    assert m.trackers[0] == "http://t.example/a+b"
+}
+
+test "property: bencode_parse never panics on arbitrary bytes" {
+    verify.property(.{ name: "bencode_fuzz", seed: 101u64, trials: 200u64 }) { mut t =>
+        let len = t.uint_span(0u64, 64u64)
+        let data: Vec<u8> = Vec.with_capacity(len)
+        for _ in 0u64..len {
+            data.push(t.uint_span(0u64, 255u64).to_u8())
+        }
+        let _ = try {
+            let _ = bencode_parse(data.view_of())?
+            true
+        } catch {
+            TorrentError.Failed { .. } => false,
+        }
+        true
+    }
+}
+
+test "property: sanitize_rel_path never emits traversal, leading slash, or backslash" {
+    let pool: Vec<str> = [
+        "..",
+        ".",
+        "/etc/passwd",
+        "..\\..\\evil",
+        "dir/sub/file.mkv",
+        "a\\b\\c",
+        "   ",
+        "movie.2025.mkv",
+    ]
+    verify.property(.{ name: "sanitize_rel_path_safe", seed: 202u64, trials: 200u64 }) { mut t =>
+        let count = t.uint_span(0u64, 6u64)
+        let parts: Vec<str> = Vec.with_capacity(count)
+        for _ in 0u64..count {
+            let pick = t.uint_span(0u64, pool.len() - 1u64)
+            parts.push(pool[pick].clone())
+        }
+        let out = sanitize_rel_path(parts)
+        if out.starts_with("/") || out.ends_with("/") || out.contains("\\") || out.contains("//") {
+            return false
+        }
+        for seg in out.split("/") {
+            if seg == ".." || seg == "." { return false }
+        }
+        true
+    }
+}
+
+test "property: parse_magnet hex info_hash round-trips cleanly" {
+    verify.property(.{ name: "magnet_hex_roundtrip", seed: 303u64, trials: 120u64 }) { mut t =>
+        let hash: Vec<u8> = Vec.with_capacity(20u64)
+        for _ in 0u64..20u64 {
+            hash.push(t.uint_span(0u64, 255u64).to_u8())
+        }
+        let hex = hex_of(hash.view_of())
+        let uri = "magnet:?xt=urn:btih:${hex}&dn=Test+Title+${t.uint_span(1u64, 999u64)}"
+        try {
+            let m = parse_magnet(uri)?
+            m.info_hash == hash && m.name.starts_with("Test Title ")
+        } catch {
+            TorrentError.Failed { .. } => false,
+        }
+    }
+}
+
+test "property: piece_size sums exactly to total_size" {
+    verify.property(.{ name: "piece_size_sum", seed: 404u64, trials: 200u64 }) { mut t =>
+        let total = t.uint_span(1u64, 2_000_000u64).to_i64()
+        let plen = t.uint_span(16_384u64, 262_144u64).to_i64()
+        let meta = Metainfo {
+            name: "test",
+            info_hash: [],
+            piece_length: plen,
+            pieces: [],
+            files: [],
+            total_size: total,
+            announce: "",
+            announce_list: [],
+            webseeds: [],
+        }
+        let n = piece_count(meta)
+        if n <= 0 { return false }
+        let sum: i64 = 0
+        for i in 0..n {
+            let sz = piece_size(meta, i)
+            if sz <= 0 || sz > plen { return false }
+            sum += sz
+        }
+        sum == total && piece_size(meta, -1) == 0 && piece_size(meta, n) == 0
+    }
+}
+
+test "property: StatusSnapshot.from_live counts sum to total and keeps active before queued" {
+    verify.property(.{ name: "snapshot_invariants", seed: 505u64, trials: 150u64 }) { mut t =>
+        let count = t.uint_span(0u64, 12u64)
+        let items: Vec<TorrentItem> = Vec.with_capacity(count)
+        for i in 0u64..count {
+            let code = t.uint_span(0u64, 6u64)
+            let st: TorrentStatus = match code {
+                0u64 => .Stopped,
+                1u64 => .CheckWait,
+                2u64 => .Checking,
+                3u64 => .DownloadWait,
+                4u64 => .Downloading,
+                5u64 => .SeedWait,
+                _ => .Seeding,
+            }
+            let id = i.to_i64() + 1
+            items.push(TorrentItem {
+                id: id,
+                name: "t${id}",
+                status: st,
+                percent_done: 0.0,
+                total_size: 1000,
+                left_until_done: 1000,
+                rate_download: 0,
+                rate_upload: 0,
+                eta: -1,
+                queue_position: t.uint_span(0u64, 20u64).to_i64(),
+                peers_connected: 0,
+                download_dir: "/tmp",
+                error_string: "",
+            })
+        }
+        let total = count.to_i64()
+        let snap = StatusSnapshot.from_live(SessionInfo.empty(), move items)
+        if snap.active_count + snap.queued_count + snap.seeding_count + snap.stopped_count != total {
+            return false
+        }
+        if snap.torrents.len().to_i64() != total { return false }
+        for i in 1u64..snap.torrents.len() {
+            if snap.torrents[i - 1u64].status.sort_rank() > snap.torrents[i].status.sort_rank() {
+                return false
+            }
+        }
+        true
+    }
+}
+
+test "bencode_parse guards integer and string length overflows" {
+    let ok_max = bencode_parse("i9223372036854775807e")?
+    assert ok_max.is_int()
+    assert ok_max.int_val == 9_223_372_036_854_775_807
+
+    let ok_min = bencode_parse("i-9223372036854775808e")?
+    assert ok_min.is_int()
+    assert ok_min.int_val == -9_223_372_036_854_775_807 - 1
+
+    let cases: Vec<str> = [
+        "i9223372036854775808e",
+        "i-9223372036854775809e",
+        "i99999999999999999999999999e",
+        "18446744073709551615:a",
+        "99999999999999999999999:a",
+        "5:abc",
+    ]
+    for i in 0u64..cases.len() {
+        let failed = match try bencode_parse(std.bytes.of_str(cases[i])) {
+            .Ok(_) => false,
+            .Err(TorrentError.Failed { .. }) => true,
+        }
+        assert failed
+    }
+}
+
+test "property: parse_ipc_command never panics on arbitrary strings" {
+    let tokens: Vec<str> = ["{", "}", "\"cmd\"", ":", ",", "add", "rm", "status", "limit", "123", "true", "null", "[]", " "]
+    verify.property(.{ name: "ipc_parse_fuzz", seed: 606u64, trials: 150u64 }) { mut t =>
+        let count = t.uint_span(0u64, 10u64)
+        let line = ""
+        for _ in 0u64..count {
+            line.push(tokens[t.uint_span(0u64, tokens.len() - 1u64)])
+        }
+        let _ = try {
+            let _ = parse_ipc_command(line)?
+            true
+        } catch {
+            TorrentError.Failed { .. } => false,
+        }
+        true
+    }
+}

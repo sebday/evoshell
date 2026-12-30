@@ -1,0 +1,126 @@
+namespace evotorrent_core
+
+priv fn sjstr(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn sjbool(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+priv fn sji64(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+priv fn sjf64(n: f64) -> std.json.Value {
+    std.json.Value.from_f64(n)
+}
+
+priv fn sjlist(move items: Vec<std.json.Value>) -> std.json.Value {
+    std.json.Value.List { items: items.items }
+}
+
+pub fn format_bytes(bytes: i64) -> str {
+    let b = if bytes < 0 { 0 } else { bytes }
+    if b >= 1_073_741_824 {
+        let tenths = (b * 10) / 1_073_741_824
+        return "${tenths / 10}.${tenths % 10} GB"
+    }
+    if b >= 1_048_576 {
+        let tenths = (b * 10) / 1_048_576
+        return "${tenths / 10}.${tenths % 10} MB"
+    }
+    if b >= 1024 {
+        return "${b / 1024} KB"
+    }
+    "${b} B"
+}
+
+pub fn format_rate(bps: i64) -> str {
+    "${format_bytes(bps)}/s"
+}
+
+pub fn format_eta(eta_sec: i64) -> str {
+    if eta_sec < 0 { return "—" }
+    if eta_sec < 60 { return "${eta_sec}s" }
+    let mins = eta_sec / 60
+    let secs = eta_sec % 60
+    if mins < 60 { return "${mins}m ${secs}s" }
+    let hrs = mins / 60
+    let rem_m = mins % 60
+    "${hrs}h ${rem_m}m"
+}
+
+/// Compact JSON snapshot consumed by `evoshell` (`evobar` pill + `evopanel` Network/Downloads view).
+pub fn snapshot_to_json(snap: StatusSnapshot) -> str {
+    let root = std.json.object()
+    root.push("ok", sjbool(snap.ok))
+    root.push("daemonUp", sjbool(snap.daemon_up))
+    if !snap.error.is_empty() {
+        root.push("error", sjstr(snap.error))
+    }
+    root.push("activeCount", sji64(snap.active_count))
+    root.push("queuedCount", sji64(snap.queued_count))
+    root.push("seedingCount", sji64(snap.seeding_count))
+    root.push("stoppedCount", sji64(snap.stopped_count))
+    root.push("totalCount", sji64(snap.torrents.len().to_i64()))
+    root.push("downBps", sji64(snap.down_bps))
+    root.push("upBps", sji64(snap.up_bps))
+    root.push("downRate", sjstr(format_rate(snap.down_bps)))
+    root.push("upRate", sjstr(format_rate(snap.up_bps)))
+    root.push("downloadQueueSize", sji64(snap.session.download_queue_size))
+    root.push("downloadQueueEnabled", sjbool(snap.session.download_queue_enabled))
+    root.push("defaultDir", sjstr(snap.session.download_dir))
+    root.push("version", sjstr(snap.session.version))
+
+    let items: Vec<std.json.Value> = Vec.with_capacity(snap.torrents.len())
+    for t in snap.torrents {
+        let downloaded = if t.total_size >= t.left_until_done { t.total_size - t.left_until_done } else { 0 }
+        let o = std.json.object()
+        o.push("id", sji64(t.id))
+        o.push("name", sjstr(t.name))
+        o.push("status", sjstr(t.status.as_str()))
+        o.push("progress", sjf64(t.percent_done))
+        o.push("sizeBytes", sji64(t.total_size))
+        o.push("downloadedBytes", sji64(downloaded))
+        o.push("downBps", sji64(t.rate_download))
+        o.push("upBps", sji64(t.rate_upload))
+        o.push("etaSec", sji64(t.eta))
+        o.push("eta", sjstr(format_eta(t.eta)))
+        o.push("queuePos", sji64(t.queue_position))
+        o.push("peers", sji64(t.peers_connected))
+        o.push("seeders", sji64(t.seeders))
+        o.push("leechers", sji64(t.leechers))
+        o.push("downloadDir", sjstr(t.download_dir))
+        if !t.error_string.is_empty() {
+            o.push("error", sjstr(t.error_string))
+        }
+        items.push(o.finish())
+    }
+    root.push("torrents", sjlist(move items))
+    std.json.Value.encode(root.finish())
+}
+
+pub fn format_status_text(snap: StatusSnapshot) -> str {
+    if !snap.daemon_up {
+        return "evotorrent: daemon offline (${snap.error})"
+    }
+    let lines: Vec<str> = []
+    lines.push("evotorrent: ${snap.active_count} active · ${snap.queued_count} queued · ↓ ${format_rate(snap.down_bps)} · ↑ ${format_rate(snap.up_bps)} (max ${snap.session.download_queue_size})")
+    if snap.torrents.is_empty() {
+        lines.push("  (no torrents)")
+        return std.text.join(lines, "\n")
+    }
+    for t in snap.torrents {
+        let pct = (t.percent_done * 100.0 + 0.5).to_i64()
+        let name_s = if t.name.len() > 48 {
+            let cut = std.text.floor_char_boundary(t.name, 47)
+            "${t.name[0..cut]}…"
+        } else {
+            t.name
+        }
+        let rate_s = if t.rate_download > 0 { "↓ ${format_rate(t.rate_download)}" } else if t.rate_upload > 0 { "↑ ${format_rate(t.rate_upload)}" } else { "idle" }
+        lines.push("  #${t.id} [${t.status.as_str()}] ${pct}%  ${format_bytes(t.total_size)}  ${rate_s}  ETA ${format_eta(t.eta)}  ${name_s}")
+    }
+    std.text.join(lines, "\n")
+}

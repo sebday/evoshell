@@ -1,0 +1,640 @@
+namespace evotorrent_engine
+
+priv const MAX_INBOX_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const REQ_STALL_MS: i64 = 15_000
+priv const CONNECT_TIMEOUT_MS: i64 = 4_000
+priv const NO_PIECE_GRACE_MS: i64 = 10_000
+priv const MAX_REQ_STALLS: i64 = 2
+
+pub const PEER_STATE_DEAD: u8 = 0u8
+pub const PEER_STATE_CONNECTING: u8 = 1u8
+pub const PEER_STATE_HANDSHAKING: u8 = 2u8
+pub const PEER_STATE_INCOMING_HS: u8 = 3u8
+pub const PEER_STATE_ACTIVE: u8 = 4u8
+
+pub struct Swarm {
+    pub raw: i32,
+    pub token: u64,
+    pub state: u8,
+    pub dead: bool,
+    pub peer_spec: str,
+    pub torrent: u64,
+    pub inbox: std.bytes.Bytes,
+    pub inbox_off: u64,
+    pub unchoked: bool,
+    pub have_all: bool,
+    pub peer_have: Vec<u8>,
+    pub allowed: Vec<i64>,
+    pub ut_pex: i64,
+    pub pieces: Vec<PieceWork>,
+    pub inflight: Vec<BlockReq>,
+    pub last_ms: i64,
+    pub started_ms: i64,
+    pub last_req_ms: i64,
+    pub req_stalls: i64,
+}
+
+pub fn Swarm.empty() -> Swarm {
+    Swarm {
+        raw: -1,
+        token: 0u64,
+        state: PEER_STATE_DEAD,
+        dead: false,
+        peer_spec: "",
+        torrent: 0u64,
+        inbox: std.bytes.Bytes.new(),
+        inbox_off: 0u64,
+        unchoked: false,
+        have_all: false,
+        peer_have: [],
+        allowed: [],
+        ut_pex: -1,
+        pieces: [],
+        inflight: [],
+        last_ms: 0,
+        started_ms: 0,
+        last_req_ms: 0,
+        req_stalls: 0,
+    }
+}
+
+pub fn swarm_mark_dead(mut s: Swarm) {
+    s.dead = true
+    s.state = PEER_STATE_DEAD
+    s.unchoked = false
+    s.pieces = []
+    s.inflight = []
+    s.last_req_ms = 0
+}
+
+pub fn swarm_close(mut s: Swarm) needs { std.sys.Net } {
+    if s.raw >= 0 {
+        let fd = std.os.from_raw(s.raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+    s.raw = -1
+    s.state = PEER_STATE_DEAD
+    s.dead = true
+    s.inbox.clear()
+    s.inbox_off = 0u64
+    s.unchoked = false
+    s.have_all = false
+    s.peer_have = []
+    s.allowed = []
+    s.ut_pex = -1
+    s.pieces = []
+    s.inflight = []
+    s.last_req_ms = 0
+    s.req_stalls = 0
+}
+
+priv fn compact_inbox(mut s: Swarm) {
+    if s.inbox_off == 0u64 { return }
+    let total = s.inbox.len()
+    if s.inbox_off >= total {
+        s.inbox.clear()
+        s.inbox_off = 0u64
+        return
+    }
+    if s.inbox_off < 65536u64 || s.inbox_off * 2u64 < total { return }
+    let rem = total - s.inbox_off
+    let cap = if rem < 65536u64 { 65536u64 } else { rem + 65536u64 }
+    let rest = std.bytes.Bytes.with_capacity(cap)
+    rest.push_bytes(s.inbox.view_range(s.inbox_off, total))
+    s.inbox = move rest
+    s.inbox_off = 0u64
+}
+
+priv fn swarm_read(mut s: Swarm) -> bool needs { std.sys.Clock, std.sys.Net } {
+    if s.raw < 0 || s.dead { return false }
+    compact_inbox(mut s)
+    let fd = std.os.from_raw(s.raw)
+    let alive = true
+    let reads: u64 = 0u64
+    while reads < 16u64 {
+        if s.inbox.len() - s.inbox_off >= MAX_INBOX_BYTES { break }
+        let step = match try std.sys.Net.recv_upto(fd, mut s.inbox, 65536u64) {
+            .Ok(n) => n.to_i64(),
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is std.sys.IoKind.WouldBlock { -1 } else { -2 }
+            },
+        }
+        if step == -1 { break }
+        if step <= 0 {
+            alive = false
+            break
+        }
+        s.last_ms = now_ms()
+        reads += 1u64
+    }
+    s.raw = std.os.into_raw(move fd)
+    alive
+}
+
+priv fn inbox_msg_len(s: Swarm) -> i64 {
+    let off = s.inbox_off
+    if s.inbox.len() - off < 4u64 { return -2 }
+    ((s.inbox.byte(off).to_i64()) << 24)
+        | ((s.inbox.byte(off + 1u64).to_i64()) << 16)
+        | ((s.inbox.byte(off + 2u64).to_i64()) << 8)
+        | s.inbox.byte(off + 3u64).to_i64()
+}
+
+priv fn find_piece_slot(pieces: Vec<PieceWork>, index: i64) -> i64 {
+    for i in 0u64..pieces.len() {
+        if pieces[i].index == index { return i.to_i64() }
+    }
+    -1
+}
+
+priv fn prune_completed_piece_slots(mut s: Swarm, t: LiveTorrent) {
+    let i: u64 = 0u64
+    while i < s.pieces.len() {
+        if bit_get(t.have.view_of(), s.pieces[i].index) {
+            let idx = s.pieces[i].index
+            inflight_drop_piece(mut s.inflight, idx)
+            match try std.Vec.swap_remove(mut s.pieces, i) {
+                .Ok(_) => {},
+                .Err(std.NotFound { .. }) => {},
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn check_request_stall(mut s: Swarm, now: i64) -> bool {
+    if s.inflight.len() == 0u64 || s.last_req_ms <= 0 { return false }
+    if now - s.last_req_ms <= REQ_STALL_MS { return false }
+    s.inflight = []
+    s.last_req_ms = 0
+    s.req_stalls += 1
+    s.req_stalls >= MAX_REQ_STALLS
+}
+
+priv fn start_piece_at(mut s: Swarm, t: LiveTorrent, index: i64) {
+    if find_piece_slot(s.pieces, index) >= 0 { return }
+    s.pieces.push(make_piece_work(t, index))
+}
+
+priv fn ensure_pieces_for_pipeline(mut s: Swarm, t: LiveTorrent, busy: [i64]) {
+    prune_completed_piece_slots(mut s, t)
+    while s.pieces.len() < MAX_PEER_PIECES {
+        let next = pick_piece_for_peer(t, s.peer_have.view_of(), s.have_all, s.allowed, s.unchoked, busy, s.pieces, false)
+        if next >= 0 {
+            start_piece_at(mut s, t, next)
+            continue
+        }
+        if s.pieces.len() == 0u64 {
+            let endgame = pick_piece_for_peer(t, s.peer_have.view_of(), s.have_all, s.allowed, s.unchoked, busy, s.pieces, true)
+            if endgame >= 0 {
+                start_piece_at(mut s, t, endgame)
+            }
+        }
+        break
+    }
+}
+
+priv fn swarm_request(mut s: Swarm, t: LiveTorrent, busy: [i64]) needs { std.sys.Clock, std.sys.Net } {
+    if s.raw < 0 || s.dead || s.state != PEER_STATE_ACTIVE { return }
+    if s.inflight.len() >= MAX_INFLIGHT_BLOCKS { return }
+    ensure_pieces_for_pipeline(mut s, t, busy)
+    if s.pieces.len() == 0u64 { return }
+    let batch: Vec<u8> = Vec.with_capacity(17u64 * 16u64)
+    let prev_len = s.inflight.len()
+    let pi: u64 = 0u64
+    while pi < s.pieces.len() && s.inflight.len() < MAX_INFLIGHT_BLOCKS {
+        let idx = s.pieces[pi].index
+        if !s.unchoked && !allowed_has(s.allowed, idx) {
+            pi += 1u64
+            continue
+        }
+        let psz = s.pieces[pi].psz
+        let begin: i64 = 0
+        while begin < psz && s.inflight.len() < MAX_INFLIGHT_BLOCKS {
+            let slot = (begin / BLOCK).to_u64()
+            let have_block = slot < s.pieces[pi].block_got.len() && s.pieces[pi].block_got[slot] != 0u8
+            if !have_block && !inflight_has_req(s.inflight, idx, begin) {
+                let len = if psz - begin > BLOCK { BLOCK } else { psz - begin }
+                push_request_msg(mut batch, idx, begin, len)
+                s.inflight.push(BlockReq { index: idx, begin: begin })
+            }
+            begin += BLOCK
+        }
+        pi += 1u64
+    }
+    if batch.len() == 0u64 { return }
+    let fd = std.os.from_raw(s.raw)
+    match try send_all(fd, batch.view_of()) {
+        .Ok(()) => {
+            if s.inflight.len() > prev_len && s.last_req_ms == 0 {
+                s.last_req_ms = now_ms()
+            }
+        },
+        .Err(evotorrent_core.TorrentError.Failed { .. }) => {
+            swarm_mark_dead(mut s)
+        },
+    }
+    s.raw = std.os.into_raw(move fd)
+}
+
+priv fn apply_piece_block(
+    mut pieces: Vec<PieceWork>,
+    mut inflight: Vec<BlockReq>,
+    mut t: LiveTorrent,
+    index: i64,
+    begin: i64,
+    src: [u8],
+    src_off: u64,
+    block_len: i64,
+) -> (i64, bool) needs { std.sys.Fs } {
+    if index < 0 || begin < 0 || begin % BLOCK != 0 || block_len <= 0 { return (0, false) }
+    if bit_get(t.have.view_of(), index) {
+        inflight_drop_piece(mut inflight, index)
+        return (0, false)
+    }
+    let pi_i64 = find_piece_slot(pieces, index)
+    if pi_i64 < 0 { return (0, false) }
+    let pi = pi_i64.to_u64()
+    let psz = pieces[pi].psz
+    if begin >= psz { return (0, false) }
+    let expected_len = if psz - begin > BLOCK { BLOCK } else { psz - begin }
+    if block_len != expected_len { return (0, false) }
+    if src_off + block_len.to_u64() > src.len() { return (0, false) }
+    inflight_drop_req(mut inflight, index, begin)
+    let slot = (begin / BLOCK).to_u64()
+    if slot >= pieces[pi].block_got.len() { return (0, false) }
+    let fresh_block = pieces[pi].block_got[slot] == 0u8
+    std.Vec.copy_from_slice(mut pieces[pi].buf, begin.to_u64(), src, src_off, block_len.to_u64())
+    if fresh_block {
+        pieces[pi].block_got[slot] = 1u8
+        pieces[pi].blocks_got += 1u64
+    }
+    let got_now = if fresh_block { block_len } else { 0 }
+    t.downloaded += got_now
+    if pieces[pi].blocks_got < pieces[pi].total_blocks {
+        return (got_now, false)
+    }
+    let digest = evotorrent_core.sha1_bytes(pieces[pi].buf.view_of())
+    let want = evotorrent_core.piece_hash(t.meta, index)
+    if !evotorrent_core.bytes_eq(digest.view_of(), want.view_of()) {
+        t.error = "piece ${index} failed hash check"
+        inflight_drop_piece(mut inflight, index)
+        match try std.Vec.swap_remove(mut pieces, pi) {
+            .Ok(_) => {},
+            .Err(std.NotFound { .. }) => {},
+        }
+        return (0, false)
+    }
+    match try write_torrent_bytes(t, index * t.meta.piece_length, pieces[pi].buf.view_of()) {
+        .Ok(()) => {
+            let _ = mark_piece_have(mut t, index)
+            inflight_drop_piece(mut inflight, index)
+            match try std.Vec.swap_remove(mut pieces, pi) {
+                .Ok(_) => {},
+                .Err(std.NotFound { .. }) => {},
+            }
+            (got_now, true)
+        },
+        .Err(e) => {
+            t.error = e.text()
+            inflight_drop_piece(mut inflight, index)
+            match try std.Vec.swap_remove(mut pieces, pi) {
+                .Ok(_) => {},
+                .Err(std.NotFound { .. }) => {},
+            }
+            (0, false)
+        },
+    }
+}
+
+priv fn swarm_piece(mut s: Swarm, mut t: LiveTorrent, body: [u8]) -> (i64, bool) needs { std.sys.Fs } {
+    if body.len() <= 9u64 { return (0, false) }
+    let index = read_i32(body, 1u64)
+    let begin = read_i32(body, 5u64)
+    let block_len = (body.len() - 9u64).to_i64()
+    apply_piece_block(mut s.pieces, mut s.inflight, mut t, index, begin, body, 9u64, block_len)
+}
+
+priv fn swarm_handle(mut s: Swarm, mut t: LiveTorrent, body: [u8]) -> (i64, bool) needs { std.sys.Fs } {
+    if body.len() == 0u64 { return (0, false) }
+    let pieces = evotorrent_core.piece_count(t.meta)
+    let id = body[0]
+    if id == 0u8 {
+        s.unchoked = false
+        s.inflight = []
+        s.last_req_ms = 0
+    }
+    if id == 1u8 { s.unchoked = true }
+    if id == 14u8 {
+        s.have_all = true
+        s.peer_have = fill_have_all(pieces)
+    }
+    if id == 15u8 {
+        s.have_all = false
+        s.peer_have = empty_bits(pieces)
+    }
+    if id == 5u8 && body.len() > 1u64 {
+        s.peer_have = evotorrent_core.slice_bytes(body, 1u64, body.len())
+    }
+    if id == 4u8 && body.len() >= 5u64 {
+        let idx = read_i32(body, 1u64)
+        if idx >= 0 && idx < pieces {
+            bit_set(mut s.peer_have, idx)
+        }
+    }
+    if id == 17u8 && body.len() >= 5u64 {
+        let idx = read_i32(body, 1u64)
+        if idx >= 0 && idx < pieces {
+            if !allowed_has(s.allowed, idx) { s.allowed.push(idx) }
+        }
+    }
+    if id == 16u8 && body.len() >= 13u64 {
+        inflight_drop_req(mut s.inflight, read_i32(body, 1u64), read_i32(body, 5u64))
+        if s.inflight.len() == 0u64 { s.last_req_ms = 0 }
+    }
+    if id == 20u8 && body.len() >= 2u64 {
+        let ext_id = body[1]
+        let payload = evotorrent_core.slice_bytes(body, 2u64, body.len())
+        match try evotorrent_core.bencode_parse(payload.view_of()) {
+            .Ok(node) => {
+                if ext_id == 0u8 {
+                    match node.dict_get("m") {
+                        .Some(m) => {
+                            match m.dict_get("ut_pex") {
+                                .Some(n) => if n.is_int() && n.int_val > 0 && n.int_val <= 255 { s.ut_pex = n.int_val },
+                                .None => {},
+                            }
+                        },
+                        .None => {},
+                    }
+                } else if ext_id == OUR_UT_PEX_ID {
+                    match node.dict_get("added") {
+                        .Some(added) => if added.is_str() { add_compact_peers(mut t, added.bytes.view_of()) },
+                        .None => {},
+                    }
+                }
+            },
+            .Err(evotorrent_core.TorrentError.Failed { .. }) => {},
+        }
+    }
+    if id == 7u8 { swarm_piece(mut s, mut t, body) } else { (0, false) }
+}
+
+priv fn swarm_send_post_handshake(fd: std.os.Fd, have: [u8]) -> bool needs { std.sys.Net } {
+    match try send_ext_hello(fd) {
+        .Ok(()) => {},
+        .Err(evotorrent_core.TorrentError.Failed { .. }) => return false,
+    }
+    match try send_bitfield(fd, have) {
+        .Ok(()) => {},
+        .Err(evotorrent_core.TorrentError.Failed { .. }) => return false,
+    }
+    match try send_interested(fd) {
+        .Ok(()) => true,
+        .Err(evotorrent_core.TorrentError.Failed { .. }) => false,
+    }
+}
+
+pub fn swarm_start_connect(
+    mut s: Swarm,
+    t: LiveTorrent,
+    host: str,
+    port: u16,
+    peer_id: [u8],
+    torrent: u64,
+    token: u64,
+    spec: str,
+) -> bool needs { std.sys.Clock, std.sys.Net } {
+    let addr = match try std.sys.SocketAddr.parse_ip(host, port) {
+        .Ok(a) => a,
+        .Err(std.Malformed { .. }) => return false,
+    }
+    let started = match try std.sys.Net.connect_start(addr) {
+        .Ok(st) => st,
+        .Err(std.sys.IoError { .. }) => return false,
+    }
+    let now = now_ms()
+    match move started {
+        .Connected { fd } => {
+            match try std.sys.Net.set_nonblocking(fd, true) {
+                .Ok(()) => {},
+                .Err(std.sys.IoError { .. }) => {
+                    std.sys.Net.close_quiet(move fd)
+                    return false
+                },
+            }
+            match try send_all(fd, handshake_bytes(t.meta.info_hash.view_of(), peer_id).view_of()) {
+                .Ok(()) => {},
+                .Err(evotorrent_core.TorrentError.Failed { .. }) => {
+                    std.sys.Net.close_quiet(move fd)
+                    return false
+                },
+            }
+            s.raw = std.os.into_raw(move fd)
+            s.state = PEER_STATE_HANDSHAKING
+        },
+        .InProgress { fd } => {
+            s.raw = std.os.into_raw(move fd)
+            s.state = PEER_STATE_CONNECTING
+        },
+    }
+    s.token = token
+    s.dead = false
+    s.peer_spec = spec.clone()
+    s.torrent = torrent
+    s.inbox = std.bytes.Bytes.with_capacity(65536)
+    s.inbox_off = 0u64
+    s.peer_have = empty_bits(evotorrent_core.piece_count(t.meta))
+    s.last_ms = now
+    s.started_ms = now
+    s.last_req_ms = 0
+    s.req_stalls = 0
+    true
+}
+
+pub fn swarm_start_incoming(mut s: Swarm, move conn: std.os.Fd, token: u64) -> bool needs { std.sys.Clock, std.sys.Net } {
+    match try std.sys.Net.set_nonblocking(conn, true) {
+        .Ok(()) => {},
+        .Err(std.sys.IoError { .. }) => {
+            std.sys.Net.close_quiet(move conn)
+            return false
+        },
+    }
+    let now = now_ms()
+    s.raw = std.os.into_raw(move conn)
+    s.token = token
+    s.state = PEER_STATE_INCOMING_HS
+    s.dead = false
+    s.peer_spec = ""
+    s.torrent = 0u64
+    s.inbox = std.bytes.Bytes.with_capacity(65536)
+    s.inbox_off = 0u64
+    s.last_ms = now
+    s.started_ms = now
+    true
+}
+
+pub fn swarm_finish_connect(mut s: Swarm, t: LiveTorrent, peer_id: [u8]) -> bool needs { std.sys.Clock, std.sys.Net } {
+    if s.raw < 0 || s.dead || s.state != PEER_STATE_CONNECTING { return false }
+    let fd = std.os.from_raw(s.raw)
+    let ok = match try std.sys.Net.connect_finish(fd) {
+        .Ok(()) => true,
+        .Err(std.sys.IoError { .. }) => false,
+    }
+    if !ok {
+        s.raw = std.os.into_raw(move fd)
+        swarm_mark_dead(mut s)
+        return false
+    }
+    match try std.sys.Net.set_nonblocking(fd, true) {
+        .Ok(()) => {},
+        .Err(std.sys.IoError { .. }) => {
+            s.raw = std.os.into_raw(move fd)
+            swarm_mark_dead(mut s)
+            return false
+        },
+    }
+    match try send_all(fd, handshake_bytes(t.meta.info_hash.view_of(), peer_id).view_of()) {
+        .Ok(()) => {
+            s.state = PEER_STATE_HANDSHAKING
+            s.last_ms = now_ms()
+        },
+        .Err(evotorrent_core.TorrentError.Failed { .. }) => {
+            swarm_mark_dead(mut s)
+        },
+    }
+    s.raw = std.os.into_raw(move fd)
+    !s.dead
+}
+
+pub fn swarm_complete_incoming(mut s: Swarm, t: LiveTorrent, peer_id: [u8], torrent: u64) -> bool needs { std.sys.Clock, std.sys.Net } {
+    if s.raw < 0 || s.dead || s.state != PEER_STATE_INCOMING_HS { return false }
+    let fd = std.os.from_raw(s.raw)
+    let ok = match try send_all(fd, handshake_bytes(t.meta.info_hash.view_of(), peer_id).view_of()) {
+        .Ok(()) => swarm_send_post_handshake(fd, t.have.view_of()),
+        .Err(evotorrent_core.TorrentError.Failed { .. }) => false,
+    }
+    s.raw = std.os.into_raw(move fd)
+    if !ok {
+        swarm_mark_dead(mut s)
+        return false
+    }
+    s.torrent = torrent
+    s.peer_have = empty_bits(evotorrent_core.piece_count(t.meta))
+    s.inbox_off += 68u64
+    compact_inbox(mut s)
+    s.state = PEER_STATE_ACTIVE
+    s.last_ms = now_ms()
+    s.started_ms = s.last_ms
+    true
+}
+
+priv fn swarm_step_handshake(mut s: Swarm, mut t: LiveTorrent) -> bool needs { std.sys.Clock, std.sys.Net } {
+    if s.inbox.len() - s.inbox_off < 68u64 { return true }
+    let hs_view = s.inbox.view_range(s.inbox_off, s.inbox_off + 68u64)
+    if !validate_handshake_response(hs_view, t.meta.info_hash.view_of()) {
+        swarm_mark_dead(mut s)
+        return false
+    }
+    let fd = std.os.from_raw(s.raw)
+    let ok = swarm_send_post_handshake(fd, t.have.view_of())
+    s.raw = std.os.into_raw(move fd)
+    if !ok {
+        swarm_mark_dead(mut s)
+        return false
+    }
+    s.inbox_off += 68u64
+    compact_inbox(mut s)
+    s.state = PEER_STATE_ACTIVE
+    s.started_ms = now_ms()
+    t.error = ""
+    true
+}
+
+pub fn swarm_service(mut s: Swarm, mut t: LiveTorrent, busy: [i64]) -> (i64, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    if s.raw < 0 || s.dead { return (0, false) }
+    if s.state == PEER_STATE_CONNECTING {
+        if now_ms() - s.started_ms > CONNECT_TIMEOUT_MS {
+            swarm_mark_dead(mut s)
+        }
+        return (0, false)
+    }
+    if !swarm_read(mut s) {
+        swarm_mark_dead(mut s)
+        return (0, false)
+    }
+    if s.state == PEER_STATE_HANDSHAKING {
+        if !swarm_step_handshake(mut s, mut t) { return (0, false) }
+        if s.state != PEER_STATE_ACTIVE {
+            if now_ms() - s.started_ms > CONNECT_TIMEOUT_MS { swarm_mark_dead(mut s) }
+            return (0, false)
+        }
+    }
+    if s.state != PEER_STATE_ACTIVE { return (0, false) }
+    if now_ms() - s.last_ms > 90_000 {
+        swarm_mark_dead(mut s)
+        return (0, false)
+    }
+    let got: i64 = 0
+    let saved_piece = false
+    loop {
+        let msg_len = inbox_msg_len(s)
+        if msg_len == -2 { break }
+        if msg_len < 0 || msg_len > 1_048_576 {
+            swarm_mark_dead(mut s)
+            return (got, saved_piece)
+        }
+        let need = 4u64 + msg_len.to_u64()
+        if s.inbox.len() - s.inbox_off < need { break }
+        let start = s.inbox_off + 4u64
+        let end = s.inbox_off + need
+        s.inbox_off = end
+        if msg_len == 0 { continue }
+        let msg_id = s.inbox.byte(start)
+        let g: i64 = 0
+        let saved = false
+        if msg_id == 7u8 && msg_len > 9 {
+            let view = s.inbox.view_of()
+            let index = read_i32(view, start + 1u64)
+            let begin = read_i32(view, start + 5u64)
+            let block_len = msg_len - 9
+            let (pg, ps) = apply_piece_block(mut s.pieces, mut s.inflight, mut t, index, begin, view, start + 9u64, block_len)
+            g = pg
+            saved = ps
+        } else {
+            let body = evotorrent_core.bytes_to_vec(s.inbox.view_range(start, end))
+            let (hg, hs) = swarm_handle(mut s, mut t, body.view_of())
+            g = hg
+            saved = hs
+        }
+        got += g
+        if saved { saved_piece = true }
+        if g > 0 {
+            s.req_stalls = 0
+            s.last_req_ms = if s.inflight.len() > 0u64 { now_ms() } else { 0 }
+        }
+        if s.dead { break }
+    }
+    compact_inbox(mut s)
+    if !s.dead {
+        let now = now_ms()
+        if check_request_stall(mut s, now) {
+            swarm_mark_dead(mut s)
+            return (got, saved_piece)
+        }
+        swarm_request(mut s, t, busy)
+        if got > 0 {
+            t.error = ""
+            t.last_peer_data_ms = now
+        }
+        if !s.unchoked && got == 0 && now - s.started_ms > 30_000 {
+            swarm_mark_dead(mut s)
+        } else if s.unchoked && s.pieces.len() == 0u64 && got == 0 && now - s.started_ms > NO_PIECE_GRACE_MS {
+            if pick_piece_for_peer(t, s.peer_have.view_of(), s.have_all, s.allowed, s.unchoked, busy, s.pieces, true) < 0 {
+                swarm_mark_dead(mut s)
+            }
+        }
+    }
+    (got, saved_piece)
+}

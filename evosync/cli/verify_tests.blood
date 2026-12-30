@@ -1,0 +1,113 @@
+namespace sync_cli
+
+test "clean_abs_path resolves .. segments and rejects root" {
+    provide { std.sys.Host } {
+        assert clean_abs_path("/tmp/ok/../../home/user/GoogleDrive") == .Some("/home/user/GoogleDrive")
+        assert clean_abs_path("/a/b/../..") is .None
+        assert clean_abs_path("relative/path") is .None
+    }
+}
+
+test "client_cache_key invalidates on refresh_token change and stays stable on access_token refresh" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cfg_dir = std.path.join(dir.path(), "cfg")
+        std.sys.Fs.make_dir_all(cfg_dir)?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("EVOSYNC_CONFIG", cfg_dir)
+            let pair = sync_config.Pair {
+                id: "home",
+                name: "Home",
+                email: "a@b.com",
+                provider: "Google Drive",
+                remote: "gdrive-home",
+                remote_path: "",
+                local: "/mnt/drive",
+                engine: "drive",
+                exclude: [],
+                folder_locals: Map.new(),
+                needs_resync: false,
+            }
+            let cfg = sync_config.default_config()
+            cfg.client_id = "cid"
+            cfg.client_secret = "csec"
+            cfg.pairs.push(pair.clone())
+
+            let rconf = sync_paths.rclone_config_file()
+            let rc = sync_config.RcloneConfCache.empty()
+            sync_paths.write_text_atomic(rconf, "[gdrive-home]\ntype = drive\ntoken = {\"access_token\":\"acc1\",\"refresh_token\":\"ref1\",\"expiry\":\"2030-01-01T00:00:00Z\"}\n")?
+            let k1 = client_cache_key(mut rc, cfg, pair)
+
+            // Access-token-only refresh keeps same cache key.
+            sync_paths.write_text_atomic(rconf, "[gdrive-home]\ntype = drive\ntoken = {\"access_token\":\"acc2\",\"refresh_token\":\"ref1\",\"expiry\":\"2030-01-02T00:00:00Z\"}\n")?
+            let k2 = client_cache_key(mut rc, cfg, pair)
+            assert k1 == k2
+
+            // New refresh_token (from `evosync connect`) invalidates cache key!
+            sync_paths.write_text_atomic(rconf, "[gdrive-home]\ntype = drive\ntoken = {\"access_token\":\"acc3\",\"refresh_token\":\"ref2\",\"expiry\":\"2030-01-03T00:00:00Z\"}\n")?
+            let k3 = client_cache_key(mut rc, cfg, pair)
+            assert k3 != k1
+        }
+    }
+}
+
+test "pair backoff enforcement and dirty batch deduplication/escalation" {
+    // Error count > 0 enforces backoff when no fresh event arrived (even with pending dirty).
+    assert should_apply_pair_backoff(1u64, false, 1000u64, 500u64)
+    // Freshly arrived event bypasses backoff once.
+    assert !should_apply_pair_backoff(1u64, true, 1000u64, 500u64)
+    // Expired backoff does not block.
+    assert !should_apply_pair_backoff(1u64, false, 1000u64, 1000u64)
+    // Zero errors never backs off.
+    assert !should_apply_pair_backoff(0u64, false, 1000u64, 500u64)
+
+    // Deduplication preserves unique rels.
+    let b1 = sync_watcher.DirtyBatch { full: false, rels: ["a.txt", "b.txt"] }
+    let b2 = sync_watcher.DirtyBatch { full: false, rels: ["b.txt", "c.txt"] }
+    let m1 = merge_dirty_batch(b1, b2)
+    assert !m1.full
+    assert m1.rels.len() == 3u64
+    assert m1.rels[0u64] == "a.txt" && m1.rels[1u64] == "b.txt" && m1.rels[2u64] == "c.txt"
+
+    // Exceeding MAX_TARGETED_RELS escalates to full = true.
+    let many: Vec<str> = []
+    let i: u64 = 0u64
+    while i <= sync_watcher.MAX_TARGETED_RELS {
+        let name = "file-"
+        std.text.push_u64(mut name, i)
+        many.push(name)
+        i += 1u64
+    }
+    let m2 = merge_dirty_batch(m1, sync_watcher.DirtyBatch { full: false, rels: many })
+    assert m2.full && m2.rels.len() == 0u64
+}
+
+test "normalize_self_exe strips Linux (deleted) suffix and RcloneConfCache caches by stat" {
+    assert normalize_self_exe("/home/seb/.local/bin/evosync (deleted)") == "/home/seb/.local/bin/evosync"
+    assert normalize_self_exe("/home/seb/.local/bin/evosync") == "/home/seb/.local/bin/evosync"
+
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let conf = std.path.join(dir.path(), "rclone.conf")
+        sync_paths.write_text_atomic(conf, "[gdrive-home]\ntype = drive\ntoken = {\"access_token\":\"t1\",\"refresh_token\":\"r1\"}\n")?
+        let rc = sync_config.RcloneConfCache.empty()
+        match rc.read_section(conf, "gdrive-home") {
+            .Some(s) => assert s.token_json.contains("t1"),
+            .None => assert false,
+        }
+        // Cache hit on unchanged file returns same section.
+        match rc.read_section(conf, "gdrive-home") {
+            .Some(s) => assert s.token_json.contains("t1"),
+            .None => assert false,
+        }
+        // Modifying file invalidates stat cache (different size).
+        sync_paths.write_text_atomic(conf, "[gdrive-home]\ntype = drive\ntoken = {\"access_token\":\"t2-updated\",\"refresh_token\":\"r2\"}\n")?
+        match rc.read_section(conf, "gdrive-home") {
+            .Some(s) => assert s.token_json.contains("t2-updated"),
+            .None => assert false,
+        }
+    }
+}

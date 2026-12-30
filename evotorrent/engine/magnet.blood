@@ -1,0 +1,217 @@
+namespace evotorrent_engine
+
+priv const OUR_UT_METADATA_ID: u8 = 1u8
+
+priv fn torrent_redirect_cfg() -> http.RedirectConfig {
+    http.RedirectConfig {
+        max_redirects: 5u32,
+        strip_sensitive_cross_origin: true,
+        allow_https_downgrade: false,
+    }
+}
+
+pub fn fetch_remote_target_metainfo(target: str, peer_id: [u8]) -> Vec<u8>
+    needs { http.Client, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { evotorrent_core.TorrentError }
+{
+    if target.starts_with("magnet:") || target.starts_with("MAGNET:") {
+        let mag = evotorrent_core.parse_magnet(target)?
+        return fetch_magnet_metadata(mag, peer_id)?
+    }
+    if target.starts_with("http://") || target.starts_with("https://") {
+        let req = http.ClientRequest.get(target)
+            .with_max_response_bytes(16u64 * 1024u64 * 1024u64)
+            .with_timeout(http.ClientTimeout {
+                connect_ms: 5_000,
+                headers_ms: 8_000,
+                total_ms: 20_000,
+                idle_ms: 8_000,
+            })
+        let resp = http.execute_with_redirects(req, torrent_redirect_cfg()) catch {
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => fail evotorrent_core.TorrentError.Failed { message: "fetch torrent failed" },
+        }
+        if !resp.is_ok() { fail evotorrent_core.TorrentError.Failed { message: "fetch torrent HTTP ${resp.status}" } }
+        return evotorrent_core.bytes_to_vec(resp.bytes())
+    }
+    fail evotorrent_core.TorrentError.Failed { message: "unsupported remote torrent target" }
+}
+
+priv fn parse_metadata_piece(ext_id: u8, payload: [u8], num_pieces: i64) -> Option<(i64, Vec<u8>)> {
+    if ext_id != OUR_UT_METADATA_ID || num_pieces <= 0 { return .None }
+    let (hdr, used) = match try evotorrent_core.bencode_parse_prefix(payload) {
+        .Ok(v) => v,
+        .Err(evotorrent_core.TorrentError.Failed { .. }) => return .None,
+    }
+    let msg_type = match hdr.dict_get("msg_type") {
+        .Some(n) => if n.is_int() { n.int_val } else { -1 },
+        .None => -1,
+    }
+    let p_idx = match hdr.dict_get("piece") {
+        .Some(n) => if n.is_int() { n.int_val } else { -1 },
+        .None => -1,
+    }
+    if msg_type == 1 && p_idx >= 0 && p_idx < num_pieces && used < payload.len() {
+        return .Some((p_idx, evotorrent_core.slice_bytes(payload, used, payload.len())))
+    }
+    .None
+}
+
+priv fn fetch_magnet_metadata(mag: evotorrent_core.MagnetLink, peer_id: [u8]) -> Vec<u8>
+    needs { http.Client, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { evotorrent_core.TorrentError }
+{
+    let job = TrackerJob {
+        torrent_id: 0,
+        info_hash: mag.info_hash.clone(),
+        peer_id: evotorrent_core.bytes_to_vec(peer_id),
+        announce_list: mag.trackers.clone(),
+        tracker_cursor: 0,
+        uploaded: 0,
+        downloaded: 0,
+        left: 16_384,
+        event: "started",
+        max_trackers: 8u64,
+        max_ms: 12_000,
+    }
+    let done = run_tracker_job(job)
+    let peers = done.reply.peers
+    for i in 0u64..peers.len() {
+        if peers[i].port == 0u16 { continue }
+        match try fetch_metadata_from_peer(peers[i].host, peers[i].port, mag.info_hash.view_of(), peer_id, mag.trackers) {
+            .Ok(raw) => return raw.clone(),
+            .Err(evotorrent_core.TorrentError.Failed { .. }) => {},
+        }
+    }
+    fail evotorrent_core.TorrentError.Failed { message: "could not fetch magnet metadata" }
+}
+
+priv fn fetch_metadata_from_peer(host: str, port: u16, info_hash: [u8], peer_id: [u8], trackers: Vec<str>) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll }
+    fails { evotorrent_core.TorrentError }
+{
+    let fd = connect_peer(host, port)?
+    defer std.sys.Net.close_quiet(move fd)
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "metadata poll: ${kind.message()}" },
+    }
+    defer {
+        match try std.sys.Poll.close(mut poller) {
+            .Ok(()) => {},
+            .Err(std.sys.IoError { .. }) => {},
+        }
+    }
+    std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(fd), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) catch {
+        std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "metadata poll reg: ${kind.message()}" },
+    }
+    let hs = handshake_bytes(info_hash, peer_id)
+    hs[25] = 16u8
+    send_all(fd, hs.view_of())?
+    let resp = recv_exact_on(fd, mut poller, 68u64)?
+    if !validate_handshake_response(resp.view_of(), info_hash) {
+        fail evotorrent_core.TorrentError.Failed { message: "metadata handshake failed" }
+    }
+    let hello: [u8] = "d1:md11:ut_metadatai1eee"
+    send_ext(fd, 0u8, hello)?
+    let ut: i64 = 0
+    let meta_size: i64 = 0
+    let num_pieces: i64 = 0
+    let parts: Vec<Vec<u8>> = []
+    let got_count: i64 = 0
+    let reads: i64 = 0
+    let max_reads: i64 = 40
+    while reads < max_reads {
+        reads += 1
+        let len_bytes = recv_exact_on(fd, mut poller, 4u64)?
+        let msg_len = ((len_bytes[0].to_i64()) << 24) | ((len_bytes[1].to_i64()) << 16) | ((len_bytes[2].to_i64()) << 8) | len_bytes[3].to_i64()
+        if msg_len <= 0 { continue }
+        if msg_len > 1_048_576 { fail evotorrent_core.TorrentError.Failed { message: "metadata message too large" } }
+        let body = recv_exact_on(fd, mut poller, msg_len.to_u64())?
+        if body[0] != 20u8 || body.len() < 2u64 { continue }
+        let ext_id = body[1]
+        let payload = std.Vec.view_range(body, 2u64, body.len())
+        if ext_id == 0u8 {
+            let node = evotorrent_core.bencode_parse(payload)?
+            match node.dict_get("metadata_size") {
+                .Some(n) => if n.is_int() { meta_size = n.int_val },
+                .None => {},
+            }
+            match node.dict_get("m") {
+                .Some(m) => {
+                    match m.dict_get("ut_metadata") {
+                        .Some(n) => if n.is_int() && n.int_val > 0 && n.int_val <= 255 { ut = n.int_val },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+            if ut > 0 && meta_size > 0 && meta_size <= 4_194_304 && num_pieces == 0 {
+                num_pieces = (meta_size + 16_383) / 16_384
+                max_reads = num_pieces * 3 + 32
+                for _ in 0..num_pieces { parts.push([]) }
+                for p in 0..num_pieces {
+                    let req = "d8:msg_typei0e5:piecei${p}ee"
+                    send_ext(fd, ut.to_u8(), std.bytes.of_str(req))?
+                }
+            }
+        } else if parse_metadata_piece(ext_id, payload, num_pieces) is .Some((p_idx, chunk_bytes)) {
+            if parts[p_idx.to_u64()].len() == 0u64 {
+                parts[p_idx.to_u64()] = chunk_bytes
+                got_count += 1
+            }
+            if got_count == num_pieces {
+                let info: Vec<u8> = Vec.with_capacity(meta_size.to_u64())
+                for k in 0u64..parts.len() {
+                    let chunk = parts[k]
+                    for b in 0u64..chunk.len() { info.push(chunk[b]) }
+                }
+                let digest = evotorrent_core.sha1_bytes(info.view_of())
+                if !evotorrent_core.bytes_eq(digest.view_of(), info_hash) {
+                    fail evotorrent_core.TorrentError.Failed { message: "magnet metadata hash mismatch" }
+                }
+                return wrap_info_torrent(info.view_of(), trackers)
+            }
+        }
+    }
+    fail evotorrent_core.TorrentError.Failed { message: "magnet metadata timed out" }
+}
+
+priv fn send_ext(fd: std.os.Fd, ext_id: u8, payload: [u8]) needs { std.sys.Net } fails { evotorrent_core.TorrentError } {
+    let msg: Vec<u8> = Vec.with_capacity(6u64 + payload.len())
+    let total = (2u64 + payload.len()).to_u32()
+    msg.push((total >> 24u32).to_u8())
+    msg.push(((total >> 16u32) & 255u32).to_u8())
+    msg.push(((total >> 8u32) & 255u32).to_u8())
+    msg.push((total & 255u32).to_u8())
+    msg.push(20u8)
+    msg.push(ext_id)
+    for i in 0u64..payload.len() { msg.push(payload[i]) }
+    send_all(fd, msg.view_of())?
+}
+
+priv fn push_bencode_str(mut out: Vec<u8>, s: str) {
+    let hdr = std.bytes.of_str("${s.len()}:")
+    for i in 0u64..hdr.len() { out.push(hdr[i]) }
+    let raw = std.bytes.of_str(s)
+    for i in 0u64..raw.len() { out.push(raw[i]) }
+}
+
+priv fn wrap_info_torrent(info: [u8], trackers: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(info.len() + 256u64)
+    out.push(100u8)
+    if trackers.len() > 0u64 {
+        push_bencode_str(mut out, "announce")
+        push_bencode_str(mut out, trackers[0])
+        push_bencode_str(mut out, "announce-list")
+        out.push(108u8)
+        for i in 0u64..trackers.len() {
+            out.push(108u8)
+            push_bencode_str(mut out, trackers[i])
+            out.push(101u8)
+        }
+        out.push(101u8)
+    }
+    push_bencode_str(mut out, "info")
+    for i in 0u64..info.len() { out.push(info[i]) }
+    out.push(101u8)
+    out
+}

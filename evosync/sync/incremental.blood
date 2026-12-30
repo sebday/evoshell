@@ -1,0 +1,361 @@
+namespace sync_engine
+
+priv fn lstat_one_rel(pair: sync_config.Pair, rel: str, mut out: Map<str, LocalEntry>) needs { std.sys.Fs } fails { Error } {
+    if rel.len() == 0u64 || out.contains(rel) {
+        return
+    }
+    let full = sync_config.local_path_for_rel(pair, rel)
+    let st_opt = try {
+        Option.Some(std.sys.Fs.lstat(full)?)
+    } catch {
+        err => {
+            if err.kind is .NotFound {
+                Option<std.sys.Stat>.None
+            } else {
+                fail Error.msg("lstat ${full}: ${err.kind.message()}")
+            }
+        },
+    }
+    match st_opt {
+        .Some(st) => {
+            if st.kind is .Dir {
+                out.insert(rel.clone(), LocalEntry {
+                    rel: rel.clone(),
+                    full: full,
+                    is_dir: true,
+                    size: 0,
+                    mod_ns: st.modified.ns,
+                    inode: st.inode,
+                    dev: st.dev,
+                })
+            } else if st.kind is .File {
+                out.insert(rel.clone(), LocalEntry {
+                    rel: rel.clone(),
+                    full: full,
+                    is_dir: false,
+                    size: st.len.to_i64(),
+                    mod_ns: st.modified.ns,
+                    inode: st.inode,
+                    dev: st.dev,
+                })
+            }
+        },
+        .None => {},
+    }
+}
+
+/// For `remote_only` incremental syncs, avoids walking the entire 45k-file local tree by
+/// `lstat`-ing ONLY the local paths referenced by the remote change batch.
+priv fn lstat_paths_for_changes(
+    pair: sync_config.Pair,
+    st: sync_state.DriveState,
+    latest: std.SecureMap<str, sync_drive.Change>,
+    folders: std.SecureMap<str, sync_drive.File>,
+    folder_rel_by_id: std.SecureMap<str, str>,
+    cids: Vec<str>,
+) -> Map<str, LocalEntry> needs { std.sys.Fs } fails { Error } {
+    let out: Map<str, LocalEntry> = Map.new()
+    for cid in cids {
+        match st.items.get_view(cid) {
+            .Some(ex_v) => {
+                if ex_v.rel_path.len() > 0u64 {
+                    lstat_one_rel(pair, ex_v.rel_path.clone(), mut out)?
+                }
+            },
+            .None => {},
+        }
+        match latest.get_view_str(cid) {
+            .Some(ch_v) => match ch_v.file {
+                .Some(rf) => {
+                    if !rf.trashed && !rf.is_dir() && sync_config.valid_drive_entry_name(rf.name) {
+                        let pid = rf.parent_id()
+                        match resolve_folder_rel_with_map(pid, st.root_id, folders, folder_rel_by_id) {
+                            .Some(prel) => {
+                                let base_rel = if prel.len() > 0u64 { "${prel}/${rf.name}" } else { rf.name.clone() }
+                                lstat_one_rel(pair, base_rel, mut out)?
+                            },
+                            .None => {},
+                        }
+                    }
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+priv fn count_remote_local_deletes(
+    pair: sync_config.Pair,
+    st: sync_state.DriveState,
+    latest: std.SecureMap<str, sync_drive.Change>,
+    folders: std.SecureMap<str, sync_drive.File>,
+    folder_rel_by_id: std.SecureMap<str, str>,
+    local_map: Map<str, LocalEntry>,
+    cids: Vec<str>,
+) -> i64 needs { std.sys.Fs } {
+    let count: i64 = 0
+    for cid in cids {
+        let .Some(ch_v) = latest.get_view_str(cid) else { continue }
+        let .Some(ex_v) = st.items.get_view(cid) else { continue }
+        if ex_v.is_dir {
+            continue
+        }
+        let .Some(loc_v) = local_map.get_view(ex_v.rel_path) else { continue }
+        if loc_v.is_dir {
+            continue
+        }
+        if loc_v.size != ex_v.local_size || loc_v.mod_ns != ex_v.local_mod_ns {
+            if is_local_dirty(loc_v.to_owned(), ex_v.to_owned()) {
+                continue
+            }
+        }
+        let ch = ch_v.to_owned()
+        let is_gone = ch.removed || match ch.file { .Some(rf) => rf.trashed, .None => true }
+        if is_gone {
+            count += 1
+            continue
+        }
+        if ch.file is .Some(rf) {
+            if rf.is_dir() || !sync_config.valid_drive_entry_name(rf.name) {
+                continue
+            }
+            let prel_opt = resolve_folder_rel_with_map(rf.parent_id(), st.root_id, folders, folder_rel_by_id)
+            let .Some(prel) = prel_opt else {
+                count += 1
+                continue
+            }
+            let base_rel = if prel.len() > 0u64 { "${prel}/${rf.name}" } else { rf.name.clone() }
+            if sync_config.excluded_path(pair, base_rel) || sync_config.drive_ignored(base_rel) {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+priv fn sync_drive_incremental(
+    mut db: sync_state.DriveDb,
+    client: sync_drive.Client,
+    cfg: sync_config.Config,
+    pair: sync_config.Pair,
+    mut st: sync_state.DriveState,
+    opts: Options,
+    daemon_alive: bool,
+    move prefetched: Option<(Vec<sync_drive.Change>, str)>,
+) -> Stats needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let stats = Stats.empty()
+    let (changes, new_token) = match move prefetched {
+        .Some((chs, tok)) => (chs, tok),
+        .None => try {
+            client.list_changes(st.change_token)?
+        } catch {
+            e => {
+                if (e.status == 410 || (e.status == 400 && std.text.lower(e.message).contains("token"))) && !opts.dry_run {
+                    try {
+                        db.reset_state(pair.id)?
+                    } catch {
+                        reset_err => fail Error.msg("reset drive state for ${pair.id}: ${sync_state.db_error_text(reset_err)}"),
+                    }
+                    fail Error.msg("list_changes: change token expired; state reset for retry")
+                }
+                fail Error.msg("list_changes: ${e.message}")
+            },
+        },
+    }
+    // Zero-disk-I/O fast path for remote-only idle polls.
+    if opts.remote_only {
+        let all_echo = for ch in changes {
+            if !is_echo_change(st, ch) {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_echo {
+            if !opts.dry_run && new_token != st.change_token {
+                st.change_token = new_token
+                save_state_strict(mut db, mut st, "remote-only echo token advance")?
+            }
+            return stats
+        }
+    }
+    let blocked_map = sync_config.load_blocked(pair.id)
+    let base_st = sync_state.collect_status(cfg, sync_state.StatusFlags { syncing: true, daemon_alive: daemon_alive }, [], [])
+    let prog = std.sync.Shared.new_mutex(ProgressBox {
+        status_path: sync_paths.status_file(),
+        base_status: base_st,
+        pair_id: pair.id.clone(),
+        provider: pair.provider.clone(),
+        account: if pair.name.len() > 0u64 { pair.name.clone() } else { pair.id.clone() },
+        active: Map.new(),
+        last_flush_ns: 0u64,
+    })
+    defer std.sync.Shared.release_mutex(move prog)
+
+    // Collapse changes by fileId (last wins) & seed folder map + rel_owner map.
+    let latest = new_smap<sync_drive.Change>()?
+    for ch in changes {
+        latest.insert(ch.file_id.clone(), ch.clone())
+    }
+    let folders = new_smap<sync_drive.File>()?
+    let dir_by_rel = new_smap<str>()?
+    let folder_rel_by_id = new_smap<str>()?
+    folder_rel_by_id.insert(st.root_id.clone(), "")
+    let rel_owner = new_smap<str>()?
+    for id in st.items.keys_view() {
+        match st.items.get_view(id) {
+            .Some(it) => {
+                if it.rel_path.len() > 0u64 {
+                    rel_owner.insert(it.rel_path.clone(), id.clone())
+                }
+                if it.is_dir {
+                    let ps: Vec<str> = if it.parent_id.len() > 0u64 { [it.parent_id.clone()] } else { [] }
+                    folders.insert(id.clone(), sync_drive.File {
+                        id: it.id.clone(),
+                        name: it.name.clone(),
+                        mime_type: sync_config.DRIVE_FOLDER_MIME,
+                        parents: ps,
+                        md5: "",
+                        size: 0,
+                        mod_ns: it.remote_mod_ns,
+                        version: it.remote_version,
+                        head_rev_id: it.head_rev_id.clone(),
+                        trashed: false,
+                    })
+                    dir_by_rel.insert(it.rel_path.clone(), id.clone())
+                    folder_rel_by_id.insert(id.clone(), it.rel_path.clone())
+                }
+            },
+            .None => {},
+        }
+    }
+    for cid in latest.keys_view() {
+        match latest.get_view_str(cid) {
+            .Some(ch) => {
+                let gone = ch.removed || match ch.file { .Some(rf) => rf.trashed, .None => true }
+                if gone {
+                    let _ = folders.remove(cid.clone())
+                } else {
+                    match ch.file {
+                        .Some(rf) => {
+                            if rf.is_dir() && sync_config.valid_drive_entry_name(rf.name) {
+                                folders.insert(rf.id.clone(), rf.clone())
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+
+    let remote_touched_ids = new_smap<bool>()?
+    let remote_touched_paths = new_smap<bool>()?
+    let pending_rm_dirs: Vec<(str, str)> = []
+    let cids: Vec<str> = []
+    for k in latest.keys_view() { cids.push(k.clone()) }
+    cids.sort()
+
+    let local_map = if opts.remote_only {
+        lstat_paths_for_changes(pair, st, latest, folders, folder_rel_by_id, cids)?
+    } else {
+        scan_local_tree(pair)?
+    }
+
+    // Filter Step 1 directory changes to directories only, ordered `gone` dirs first (depth 0),
+    // then live dirs shallowest-first by target path depth so parent folder creates/renames
+    // always run before child folder moves.
+    let dir_entries: Vec<(u64, str)> = []
+    for cid in cids {
+        match latest.get_view_str(cid) {
+            .Some(ch_v) => {
+                let is_dir_ch = match ch_v.file {
+                    .Some(rf) => rf.is_dir(),
+                    .None => match st.items.get_view(cid) {
+                        .Some(ex) => ex.is_dir,
+                        .None => false,
+                    },
+                }
+                if !is_dir_ch {
+                    continue
+                }
+                let depth: u64 = 999999u64
+                let gone = ch_v.removed || match ch_v.file { .Some(rf) => rf.trashed, .None => true }
+                if gone {
+                    depth = 0u64
+                } else {
+                    match ch_v.file {
+                        .Some(rf) => match resolve_folder_rel(rf.id, st.root_id, folders) {
+                            .Some(r) => {
+                                let d: u64 = 1u64
+                                for bi in 0u64..r.len() {
+                                    if r.byte(bi) == 47u8 { d += 1u64 }
+                                }
+                                depth = d
+                            },
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                }
+                dir_entries.push((depth, cid.clone()))
+            },
+            .None => {},
+        }
+    }
+    dir_entries.sort_by { a, b =>
+        match a.0.cmp(b.0) {
+            .Equal => a.1.cmp(b.1),
+            ord => ord,
+        }
+    }
+    let dir_cids: Vec<str> = Vec.with_capacity(dir_entries.len())
+    for ent in dir_entries {
+        dir_cids.push(ent.1.clone())
+    }
+
+    let remote_del_count = count_remote_local_deletes(
+        pair, st, latest, folders, folder_rel_by_id, local_map, cids,
+    )
+    if remote_del_count > opts.max_deletes {
+        fail Error.msg("refusing to delete ${remote_del_count} local files from remote changes (cap ${opts.max_deletes}); check Drive trash or raise max_deletes")
+    }
+
+    let (dir_changed, step1_mutated) = apply_incremental_dir_changes(
+        pair, mut st, opts, latest, folders, mut dir_by_rel, mut folder_rel_by_id, mut rel_owner,
+        mut remote_touched_ids, mut remote_touched_paths, mut pending_rm_dirs, mut stats, dir_cids,
+    )?
+    if step1_mutated && !opts.dry_run {
+        // Persist Step 1 local mutations without advancing change_token yet.
+        save_state_strict(mut db, mut st, "step1 checkpoint")?
+    }
+    if dir_changed {
+        local_map = if opts.remote_only {
+            lstat_paths_for_changes(pair, st, latest, folders, folder_rel_by_id, cids)?
+        } else {
+            scan_local_tree(pair)?
+        }
+    }
+
+    apply_incremental_file_changes(
+        mut db, client, pair, mut st, opts, latest, folders, mut dir_by_rel, folder_rel_by_id, mut rel_owner,
+        mut remote_touched_ids, mut remote_touched_paths, mut pending_rm_dirs, mut stats,
+        mut local_map, blocked_map, prog, cids,
+    )?
+    if opts.remote_only {
+        if !opts.dry_run {
+            st.change_token = new_token
+            save_state_strict(mut db, mut st, "remote-only sync")?
+        }
+        return stats
+    }
+
+    apply_incremental_local_changes(
+        mut db, client, pair, mut st, opts, mut stats, mut local_map,
+        mut remote_touched_ids, mut remote_touched_paths, blocked_map, prog, mut dir_by_rel, move new_token,
+    )?
+    stats
+}

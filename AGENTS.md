@@ -21,7 +21,7 @@ EvoShell is a personal desktop shell, not a general-purpose product. It is built
 - **Unified GPU daemon (`evod` -> `.build/evod`)**: `evod/` combines `bar/` (split into `layout_seb.blood` & `layout_elena.blood`), `overlays/` (OSD, notifications, wallpaper, live multi-monitor wipe, push state bus), `evotheme` HTTP server, and `evosnap/` (via `evosnap` symlink or `evod snap`)
 - **Isolated lockscreen (`evolock` -> `.build/evolock`)**: `lock/`
 - **Unified C bridge (`evo-dbus-bridge` -> `.build/evo-dbus-bridge`)**: `bridges/` (single process running notify, polkit, tray, clip, and idle bridges)
-- **Unified CLI & TUIs (`evo` -> `.build/evo`)**: `evo/` multi-call binary (zero wgpu/Vulkan deps) routing `evoctl/`, `evodash/`, `evopanel/`, `evorun/`, `evoplayer/` (TUI), `player/` (music daemon/CLI/MPRIS), `evotop/`, `evotheme/`, `evocollect/`, and `evosec/` via both `evo <subcmd>` and `argv[0]` symlinks
+- **Unified CLI, TUIs & daemons (`evo` -> `.build/evo`)**: `evo/` multi-call binary (zero wgpu/Vulkan deps) routing `evoctl/`, `evodash/`, `evopanel/`, `evorun/`, `evoplayer/` (TUI), `player/` (music daemon/CLI/MPRIS), `evotop/`, `evotheme/`, `evocollect/`, `evosec/`, `evosync/` (Google Drive sync), and `evotorrent/` (BitTorrent) via both `evo <subcmd>` and `argv[0]` symlinks
 - **Assets & dotfiles**: `evoshell/` (themes, units, helper scripts), `.config/` (Hyprland, Ghostty, Yazi, mimeapps), `.install/`, `scripts/`
 
 Paths (`EVOSHELL_{ROOT,LIB,BIN,CONFIG,STATE,CACHE}`) resolve in [evoshell/bin/evo-paths-lib](evoshell/bin/evo-paths-lib) and [config/lib.blood](config/lib.blood). Per-host overrides live in `~/.config/evoshell/host.json` (parsed in [config/host.blood](config/host.blood)). Secrets resolve natively via `pass` in `evocollect/util.blood` (and [evoshell/bin/evo-secrets-lib](evoshell/bin/evo-secrets-lib) for shell helpers).
@@ -34,7 +34,7 @@ blood check --all-errors
 blood test
 blood lint --no-color          # `--fix` applies safe mechanical fixes
 blood lint --dead --no-color
-scripts/verify-all             # Run all four gates across all 3 Blood repos (evoshell, evosync, evotorrent)
+scripts/verify-all             # Run all four gates across the unified evoshell monorepo
 
 # Atomic release builds (3 Blood binaries + 1 C bridge):
 blood build --release --lto thin evo.main -o .build/evo.tmp && mv -f .build/evo.tmp .build/evo
@@ -47,7 +47,7 @@ blood build --release --lto thin lock.main -o .build/evolock.tmp && mv -f .build
 | `bar/`, `overlays/`, `evod/`, `evosnap/`, `theme/`, `wl_proto/` | Rebuild `evod.main`, `systemctl --user restart evod.service` |
 | `bridges/` | Rebuild `.build/evo-dbus-bridge`, `systemctl --user restart evod.service` |
 | `lock/` | Rebuild `lock.main` -> `.build/evolock` |
-| `evo/`, `evoctl/`, `evocollect/`, `evotheme/`, `evosec/`, `player/`, `evotop/`, `evodash/`, `evopanel/`, `evorun/`, `evoplayer/`, `evotui/`, `feeds/`, `config/` | Rebuild `evo.main` -> `.build/evo` (restart `evod.service` if `evotheme`/`config`/`feeds` changed) |
+| `evo/`, `evoctl/`, `evocollect/`, `evotheme/`, `evosec/`, `evosync/`, `evotorrent/`, `player/`, `evotop/`, `evodash/`, `evopanel/`, `evorun/`, `evoplayer/`, `evotui/`, `feeds/`, `config/` | Rebuild `evo.main` -> `.build/evo` (restart affected daemon if changed) |
 | `host.json`, `theme.json` | Live (watched) |
 | `.config/hypr/` | `hyprctl reload` |
 
@@ -66,7 +66,7 @@ evo system restart
 - **Screenshots (zero `grim`)**: GPU windows via `evo ipc shell screenshot /tmp/shot.png [bar|osd|notify]`; full monitor via `evosnap -f -s -o /tmp/screen.png` (`-m <monitor>`).
 - **Native notify & clip**: Always use `evo notify send` and `evo clip` (never `notify-send`, `wl-copy`, `wl-paste --watch`, or `cliphist`).
 - **Systemd symlinked units**: Never run `systemctl --user reenable` on symlinked units (it deletes the symlink). Remove stale `wants/` links manually, then `daemon-reload` + `enable`. Graphical units belong in `WantedBy=graphical-session.target`.
-- **Git & GitHub**: All 6 Blood repos use branch `blood` (not `main`). Never push without user confirmation. For `gh`, pass `GH_TOKEN="$(pass show evoshell/github/gh-token | head -n 1)"` (never print it) and use SSH remotes (`git@github.com:sebday/...`).
+- **Git & GitHub**: Single `evoshell` monorepo on branch `blood` (not `main`). Never push without user confirmation. For `gh`, pass `GH_TOKEN="$(pass show evoshell/github/gh-token | head -n 1)"` (never print it) and use SSH remotes (`git@github.com:sebday/...`).
 - **Laptop deploy**: `scripts/evolaptop` builds locally and deploys binaries/bridges over SSH.
 - **Secrets & monitors**: Never commit `pass` secrets; per-machine monitors live in `~/.config/hypr-local/monitors.lua`.
 
@@ -83,10 +83,3 @@ pkexec --disable-internal-agent "${cmd[@]}"
 ```bash
 evoshell/bin/evo-remote-sudo laptop "Reason shown in prompt" -- bash /tmp/script.sh
 ```
-
-## Companion Repos (all branch `blood`)
-
-| Repo | Path | Role |
-| --- | --- | --- |
-| `evosync` | `~/Projects/evosync` | Native two-way Google Drive sync daemon & CLI (`evosync.service`) |
-| `evotorrent` | `~/Projects/evotorrent` | Standalone BitTorrent daemon & CLI (`evotorrent.service`, auto-closes on completion, no seeding) |

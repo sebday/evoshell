@@ -1,0 +1,215 @@
+namespace evotorrent_engine
+
+pub fn Engine.find_hash(e: Engine, info_hash: [u8]) -> Option<i64> {
+    for t in e.session.torrents {
+        if evotorrent_core.bytes_eq(t.meta.info_hash.view_of(), info_hash) {
+            return .Some(t.id)
+        }
+    }
+    .None
+}
+
+pub fn Engine.add_metainfo(mut e: Engine, raw: [u8], dir: Option<str>, paused: bool) -> evotorrent_core.AddedTorrent
+    needs { std.sys.Env, std.sys.Fs }
+    fails { evotorrent_core.TorrentError }
+{
+    let meta = evotorrent_core.parse_metainfo(raw)?
+    if e.find_hash(meta.info_hash.view_of()) is .Some(id) {
+        return evotorrent_core.AddedTorrent { id: id, name: meta.name.clone(), duplicate: true }
+    }
+    let download_dir = match dir {
+        .Some(d) => if d.len() > 0u64 { d.clone() } else { e.session.download_dir.clone() },
+        .None => e.session.download_dir.clone(),
+    }
+    ensure_dir(download_dir)?
+    let pieces = evotorrent_core.piece_count(meta)
+    let id = e.session.next_id
+    let live = LiveTorrent {
+        id: id,
+        meta: meta,
+        download_dir: download_dir,
+        paused: paused,
+        queue_pos: e.session.torrents.len().to_i64(),
+        have: empty_bits(pieces),
+        have_count: 0,
+        uploaded: 0,
+        downloaded: 0,
+        down_bps: 0,
+        up_bps: 0,
+        peers: 0,
+        error: "",
+        last_announce_ms: 0,
+        peer_addrs: [],
+        peer_cursor: 0,
+        last_peer: "",
+    }
+    if any_torrent_file_exists(live) {
+        recheck_torrent(mut live)
+        if is_complete(live) {
+            return evotorrent_core.AddedTorrent { id: 0, name: live.meta.name.clone(), duplicate: false }
+        }
+    }
+    write_file(torrent_store_path(live.meta.info_hash.view_of()), raw)?
+    e.session.next_id += 1
+    e.session.torrents.push(live)
+    recompute_queue(mut e)
+    save_session_now(mut e)?
+    evotorrent_core.AddedTorrent { id: id, name: live_name(e, id), duplicate: false }
+}
+
+priv fn live_name(e: Engine, id: i64) -> str {
+    for t in e.session.torrents {
+        if t.id == id { return t.meta.name.clone() }
+    }
+    ""
+}
+
+pub fn Engine.peer_id_bytes(e: Engine) -> Vec<u8> {
+    e.session.peer_id.clone()
+}
+
+pub fn Engine.has_info_hash(e: Engine, hash: [u8]) -> Option<i64> {
+    e.find_hash(hash)
+}
+
+pub fn Engine.add_target(mut e: Engine, target: str, dir: Option<str>, paused: bool) -> evotorrent_core.AddedTorrent
+    needs { http.Client, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { evotorrent_core.TorrentError }
+{
+    if target.starts_with("magnet:") || target.starts_with("MAGNET:") {
+        let mag = evotorrent_core.parse_magnet(target)?
+        if e.find_hash(mag.info_hash.view_of()) is .Some(id) {
+            return evotorrent_core.AddedTorrent { id: id, name: mag.name.clone(), duplicate: true }
+        }
+        let raw = fetch_magnet_metadata(mag, e.session.peer_id.view_of())?
+        return e.add_metainfo(raw.view_of(), dir, paused)?
+    }
+    if target.starts_with("http://") || target.starts_with("https://") {
+        let raw = fetch_remote_target_metainfo(target, e.session.peer_id.view_of())?
+        return e.add_metainfo(raw.view_of(), dir, paused)?
+    }
+    e.add_metainfo(read_file(target).view_of(), dir, paused)?
+}
+
+pub fn Engine.pause(mut e: Engine, id: Option<i64>) needs { std.sys.Env, std.sys.Fs } fails { evotorrent_core.TorrentError } {
+    set_paused(mut e, id, true)?
+}
+
+pub fn Engine.resume(mut e: Engine, id: Option<i64>) needs { std.sys.Env, std.sys.Fs } fails { evotorrent_core.TorrentError } {
+    set_paused(mut e, id, false)?
+}
+
+priv fn set_paused(mut e: Engine, id: Option<i64>, paused: bool) needs { std.sys.Env, std.sys.Fs } fails { evotorrent_core.TorrentError } {
+    let matched = false
+    for i in 0u64..e.session.torrents.len() {
+        if id is .None || e.session.torrents[i].id == (id ?? 0) {
+            matched = true
+            e.session.torrents[i].paused = paused
+            if paused {
+                e.session.torrents[i].down_bps = 0
+                e.session.torrents[i].up_bps = 0
+                e.session.torrents[i].window_bytes = 0
+                e.session.torrents[i].peers = 0
+                mark_swarms_dead_for(mut e, e.session.torrents[i].id.to_u64())
+            }
+        }
+    }
+    if id is .Some(target_id) {
+        if !matched {
+            fail evotorrent_core.TorrentError.Failed { message: "torrent #${target_id} not found" }
+        }
+    }
+    recompute_queue(mut e)
+    save_session_now(mut e)?
+}
+
+pub fn Engine.remove(mut e: Engine, id: i64, delete_data: bool) needs { std.sys.Env, std.sys.Fs } fails { evotorrent_core.TorrentError } {
+    let found = false
+    mark_swarms_dead_for(mut e, id.to_u64())
+    let keep: Vec<LiveTorrent> = []
+    for t in e.session.torrents {
+        if t.id == id {
+            found = true
+            let store = torrent_store_path(t.meta.info_hash.view_of())
+            match try std.sys.Fs.remove(store) {
+                .Ok(()) => {},
+                .Err(std.sys.IoError { .. }) => {},
+            }
+            if delete_data {
+                for i in 0u64..t.meta.files.len() {
+                    let path = torrent_file_path(t, i)
+                    match try std.sys.Fs.remove(path) {
+                        .Ok(()) => {},
+                        .Err(std.sys.IoError { .. }) => {},
+                    }
+                }
+            }
+        } else {
+            keep.push(t.clone())
+        }
+    }
+    if !found {
+        fail evotorrent_core.TorrentError.Failed { message: "torrent #${id} not found" }
+    }
+    e.session.torrents = keep
+    recompute_queue(mut e)
+    save_session_now(mut e)?
+}
+
+pub fn Engine.set_queue_size(mut e: Engine, count: i64) needs { std.sys.Env, std.sys.Fs } fails { evotorrent_core.TorrentError } {
+    if count < 1 || count > 16 { fail evotorrent_core.TorrentError.Failed { message: "concurrency limit must be between 1 and 16" } }
+    e.session.queue_size = count
+    recompute_queue(mut e)
+    save_session_now(mut e)?
+}
+
+pub fn Engine.queue_move(mut e: Engine, id: i64, mode: str) needs { std.sys.Env, std.sys.Fs } fails { evotorrent_core.TorrentError } {
+    let idx: i64 = -1
+    for i in 0u64..e.session.torrents.len() {
+        if e.session.torrents[i].id == id { idx = i.to_i64() }
+    }
+    if idx < 0 { fail evotorrent_core.TorrentError.Failed { message: "torrent #${id} not found" } }
+    let item = e.session.torrents[idx.to_u64()].clone()
+    let next: Vec<LiveTorrent> = []
+    for i in 0u64..e.session.torrents.len() {
+        if i.to_i64() != idx { next.push(e.session.torrents[i].clone()) }
+    }
+    if mode == "top" {
+        let rebuilt: Vec<LiveTorrent> = [item]
+        for t in next { rebuilt.push(t.clone()) }
+        e.session.torrents = rebuilt
+    } else if mode == "up" {
+        if idx == 0 { return }
+        let rebuilt: Vec<LiveTorrent> = []
+        for i in 0u64..next.len() {
+            if i.to_i64() == idx - 1 { rebuilt.push(item.clone()) }
+            rebuilt.push(next[i].clone())
+        }
+        e.session.torrents = rebuilt
+    } else if mode == "down" {
+        let rebuilt: Vec<LiveTorrent> = []
+        for i in 0u64..next.len() {
+            rebuilt.push(next[i].clone())
+            if i.to_i64() == idx { rebuilt.push(item.clone()) }
+        }
+        if rebuilt.len() == next.len() { rebuilt.push(item.clone()) }
+        e.session.torrents = rebuilt
+    } else {
+        e.session.torrents = next
+        e.session.torrents.push(item)
+    }
+    recompute_queue(mut e)
+    save_session_now(mut e)?
+}
+
+priv fn recompute_queue(mut e: Engine) {
+    let pos: i64 = 0
+    for i in 0u64..e.session.torrents.len() {
+        if e.session.torrents[i].paused || is_complete(e.session.torrents[i]) {
+            e.session.torrents[i].queue_pos = pos
+        } else {
+            e.session.torrents[i].queue_pos = pos
+            pos += 1
+        }
+    }
+}

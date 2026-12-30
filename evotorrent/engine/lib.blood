@@ -1,0 +1,655 @@
+namespace evotorrent_engine
+
+pub const MAX_PEERS_PER_TORRENT: u64 = 16u64
+priv const SESSION_FLUSH_MS: i64 = 5_000
+priv const RATE_WINDOW_MS: i64 = 500
+priv const WEBSEED_ERROR_BACKOFF_MS: i64 = 5_000
+
+@derive(Copy)
+pub struct PeerPollReady {
+    pub token: u64,
+    pub writable: bool,
+    pub closed: bool,
+}
+
+pub struct PendingAdd {
+    pub id: i64,
+    pub name: str,
+    pub download_dir: str,
+}
+
+pub struct Engine {
+    pub session: Session,
+    pub listen_raw: i32,
+    pub swarms: Vec<Swarm>,
+    pub last_tick_ms: i64,
+    pub next_peer_token: u64 = 100u64,
+    pub session_dirty: bool = false,
+    pub last_session_save_ms: i64 = 0,
+    pub pending_stopped: Vec<TrackerJob> = [],
+    pub pending_adds: Vec<PendingAdd> = [],
+    pub next_pending_id: i64 = 1_000_000,
+}
+
+pub fn Engine.open() -> Engine needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random } fails { evotorrent_core.TorrentError } {
+    let session = load_session()?
+    let engine = Engine { session: session, listen_raw: open_peer_listener(), swarms: [], last_tick_ms: 0 }
+    let verified_changed = false
+    for i in 0u64..engine.session.torrents.len() {
+        if torrent_files_match_have(engine.session.torrents[i]) {
+            continue
+        }
+        let prev_have = engine.session.torrents[i].have.clone()
+        recheck_torrent(mut engine.session.torrents[i])
+        if !evotorrent_core.bytes_eq(prev_have.view_of(), engine.session.torrents[i].have.view_of()) {
+            verified_changed = true
+        }
+    }
+    prune_completed(mut engine)
+    if verified_changed {
+        save_session(engine.session)?
+    }
+    engine
+}
+
+priv fn save_session_now(mut e: Engine) needs { std.sys.Env, std.sys.Fs } fails { evotorrent_core.TorrentError } {
+    save_session(e.session)?
+    e.session_dirty = false
+}
+
+pub fn Engine.flush_session(mut e: Engine, force: bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if !e.session_dirty { return }
+    let now = now_ms()
+    if !force && e.last_session_save_ms > 0 && now - e.last_session_save_ms < SESSION_FLUSH_MS {
+        return
+    }
+    match try save_session(e.session) {
+        .Ok(()) => {
+            e.session_dirty = false
+            e.last_session_save_ms = now
+        },
+        .Err(evotorrent_core.TorrentError.Failed { .. }) => {},
+    }
+}
+
+priv fn prune_completed(mut e: Engine) needs { std.sys.Env, std.sys.Fs } {
+    let keep: Vec<LiveTorrent> = []
+    let closed_any = false
+    for t in e.session.torrents {
+        if is_complete(t) {
+            mark_swarms_dead_for(mut e, t.id.to_u64())
+            if t.last_announce_ms > 0 {
+                e.pending_stopped.push(TrackerJob.new(t, e.session.peer_id.view_of(), "stopped", 2u64, 2_000))
+            }
+            let store = torrent_store_path(t.meta.info_hash.view_of())
+            match try std.sys.Fs.remove(store) {
+                .Ok(()) => {},
+                .Err(std.sys.IoError { .. }) => {},
+            }
+            closed_any = true
+        } else {
+            keep.push(t.clone())
+        }
+    }
+    if closed_any {
+        e.session.torrents = keep
+        recompute_queue(mut e)
+        match try save_session_now(mut e) {
+            .Ok(()) => {},
+            .Err(evotorrent_core.TorrentError.Failed { .. }) => {},
+        }
+    }
+}
+
+pub fn Engine.close(mut e: Engine) needs { std.sys.Net } {
+    for i in 0u64..e.swarms.len() {
+        swarm_close(mut e.swarms[i])
+    }
+    e.swarms = []
+    if e.listen_raw >= 0 {
+        let fd = std.os.from_raw(e.listen_raw)
+        std.sys.Net.close_quiet(move fd)
+        e.listen_raw = -1
+    }
+}
+
+priv fn mark_swarms_dead_for(mut e: Engine, torrent_id: u64) {
+    for i in 0u64..e.swarms.len() {
+        if e.swarms[i].torrent == torrent_id && !e.swarms[i].dead {
+            swarm_mark_dead(mut e.swarms[i])
+        }
+    }
+}
+
+pub fn Engine.reap_dead_swarms_with_poll(mut e: Engine, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let i: u64 = 0u64
+    while i < e.swarms.len() {
+        if e.swarms[i].dead || e.swarms[i].raw < 0 {
+            if e.swarms[i].raw >= 0 {
+                match try std.sys.Poll.deregister(mut poller, e.swarms[i].raw) {
+                    .Ok(()) => {},
+                    .Err(std.sys.IoError { .. }) => {},
+                }
+            }
+            swarm_close(mut e.swarms[i])
+            match try std.Vec.swap_remove(mut e.swarms, i) {
+                .Ok(_) => {},
+                .Err(std.NotFound { .. }) => {},
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn swarm_count_for(e: Engine, torrent_id: u64) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..e.swarms.len() {
+        if !e.swarms[i].dead && e.swarms[i].raw >= 0 && e.swarms[i].torrent == torrent_id {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn active_peer_count_for(e: Engine, torrent_id: u64) -> i64 {
+    let n: i64 = 0
+    for i in 0u64..e.swarms.len() {
+        if !e.swarms[i].dead && e.swarms[i].raw >= 0 && e.swarms[i].torrent == torrent_id && e.swarms[i].state == PEER_STATE_ACTIVE {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn has_peer_spec_for(e: Engine, torrent_id: u64, spec: str) -> bool {
+    for i in 0u64..e.swarms.len() {
+        if !e.swarms[i].dead && e.swarms[i].torrent == torrent_id && e.swarms[i].peer_spec == spec {
+            return true
+        }
+    }
+    false
+}
+
+priv fn busy_pieces_for(e: Engine, torrent_id: u64, skip_idx: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 0u64..e.swarms.len() {
+        if i.to_i64() == skip_idx { continue }
+        if e.swarms[i].dead || e.swarms[i].torrent != torrent_id { continue }
+        for k in 0u64..e.swarms[i].pieces.len() {
+            out.push(e.swarms[i].pieces[k].index)
+        }
+    }
+    out
+}
+
+priv fn torrent_idx_by_id(e: Engine, tid: u64) -> i64 {
+    for i in 0u64..e.session.torrents.len() {
+        if e.session.torrents[i].id.to_u64() == tid { return i.to_i64() }
+    }
+    -1
+}
+
+priv fn open_peer_listener() -> i32 needs { std.sys.Env, std.sys.Net } {
+    // Outbound-only by default: evotorrent never seeds and hosts run default-deny firewalls,
+    // so only bind inbound 0.0.0.0:51413 when explicitly opted in via EVOTORRENT_LISTEN_INBOUND=1.
+    let opt_in = std.sys.Env.var("EVOTORRENT_LISTEN_INBOUND") ?? ""
+    if opt_in != "1" && opt_in != "true" {
+        return -1
+    }
+    let addr = std.sys.SocketAddr.unspecified(51413u16)
+    let fd = match try std.sys.Net.listen(addr, std.sys.ListenOptions {}) {
+        .Ok(fd) => fd,
+        .Err(std.sys.IoError { .. }) => return -1,
+    }
+    match try std.sys.Net.set_nonblocking(fd, true) {
+        .Ok(()) => {},
+        .Err(std.sys.IoError { .. }) => {
+            std.sys.Net.close_quiet(move fd)
+            return -1
+        },
+    }
+    std.os.into_raw(move fd)
+}
+
+pub fn Engine.begin_pending_add(mut e: Engine, name: str, dir: Option<str>) -> i64 {
+    let pid = e.next_pending_id
+    e.next_pending_id += 1
+    let dl_dir = match dir {
+        .Some(d) => if d.len() > 0u64 { d.clone() } else { e.session.download_dir.clone() },
+        .None => e.session.download_dir.clone(),
+    }
+    let clean = if name.trim_view().len() > 0u64 { name.trim().clone() } else { "Magnet link" }
+    e.pending_adds.push(PendingAdd { id: pid, name: clean, download_dir: dl_dir })
+    pid
+}
+
+pub fn Engine.finish_pending_add(mut e: Engine, pending_id: i64) {
+    let keep: Vec<PendingAdd> = []
+    for p in e.pending_adds {
+        if p.id != pending_id {
+            keep.push(p.clone())
+        }
+    }
+    e.pending_adds = keep
+}
+
+pub fn Engine.snapshot(e: Engine) -> evotorrent_core.StatusSnapshot {
+    let items: Vec<evotorrent_core.TorrentItem> = []
+    for p in e.pending_adds {
+        items.push(evotorrent_core.TorrentItem {
+            id: p.id,
+            name: p.name.clone(),
+            status: evotorrent_core.TorrentStatus.Metadata,
+            percent_done: 0.0,
+            total_size: 0,
+            left_until_done: 0,
+            rate_download: 0,
+            rate_upload: 0,
+            eta: -1,
+            queue_position: 0,
+            peers_connected: 0,
+            seeders: 0,
+            leechers: 0,
+            download_dir: p.download_dir.clone(),
+            error_string: "",
+        })
+    }
+    for t in e.session.torrents {
+        items.push(torrent_item(t, e.session.queue_size))
+    }
+    let sess = evotorrent_core.SessionInfo {
+        version: "evotorrent",
+        download_dir: e.session.download_dir.clone(),
+        download_queue_enabled: true,
+        download_queue_size: e.session.queue_size,
+        alt_speed_enabled: false,
+        speed_limit_down_enabled: false,
+        speed_limit_down_kbps: 0,
+    }
+    evotorrent_core.StatusSnapshot.from_live(sess, move items)
+}
+
+priv fn torrent_item(t: LiveTorrent, queue_size: i64) -> evotorrent_core.TorrentItem {
+    let left = left_bytes(t)
+    let pct = if t.meta.total_size <= 0 { 0.0 } else { have_bytes(t).to_f64() / t.meta.total_size.to_f64() }
+    let status = if t.paused || is_complete(t) {
+        evotorrent_core.TorrentStatus.Stopped
+    } else if t.queue_pos >= queue_size {
+        evotorrent_core.TorrentStatus.DownloadWait
+    } else {
+        evotorrent_core.TorrentStatus.Downloading
+    }
+    let eta = if t.down_bps > 0 && left > 0 { left / t.down_bps } else { -1 }
+    evotorrent_core.TorrentItem {
+        id: t.id,
+        name: t.meta.name.clone(),
+        status: status,
+        percent_done: pct,
+        total_size: t.meta.total_size,
+        left_until_done: left,
+        rate_download: if t.paused { 0 } else { t.down_bps },
+        rate_upload: if t.paused { 0 } else { t.up_bps },
+        eta: if t.paused { -1 } else { eta },
+        queue_position: t.queue_pos,
+        peers_connected: t.peers,
+        seeders: t.seeders,
+        leechers: t.leechers,
+        download_dir: t.download_dir.clone(),
+        error_string: t.error.clone(),
+    }
+}
+
+pub fn Engine.needs_incoming_peers(e: Engine) -> bool {
+    let active: i64 = 0
+    for i in 0u64..e.session.torrents.len() {
+        if e.session.torrents[i].paused || is_complete(e.session.torrents[i]) { continue }
+        if active >= e.session.queue_size { break }
+        active += 1
+        if swarm_count_for(e, e.session.torrents[i].id.to_u64()) < MAX_PEERS_PER_TORRENT {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Engine.has_active_work(e: Engine) -> bool {
+    if e.session_dirty || e.pending_stopped.len() > 0u64 || e.swarms.len() > 0u64 { return true }
+    for t in e.session.torrents {
+        if !t.paused && !is_complete(t) { return true }
+        if t.announce_in_flight || t.webseed_in_flight { return true }
+    }
+    false
+}
+
+priv fn connect_spec_async(mut e: Engine, torrent: u64, spec: str) -> bool needs { std.sys.Clock, std.sys.Net } {
+    let tid = e.session.torrents[torrent].id.to_u64()
+    if has_peer_spec_for(e, tid, spec) { return false }
+    let colon_opt: Option<u64> = try { .Some(spec.find(":")?) } catch { std.NotFound { .. } => .None }
+    match colon_opt {
+        .Some(colon) => {
+            let host_v: view str = spec[0u64..colon]
+            let port_v: view str = spec[colon + 1u64..spec.len()]
+            let port = (try std.num.parse_i64(port_v.to_owned())).ok() ?? 0
+            if port > 0 && port <= 65535 {
+                let tok = e.next_peer_token
+                e.next_peer_token += 1u64
+                let sw = Swarm.empty()
+                if swarm_start_connect(mut sw, e.session.torrents[torrent], host_v.to_owned(), port.to_u16(), e.session.peer_id.view_of(), tid, tok, spec) {
+                    e.session.torrents[torrent].last_peer = spec.clone()
+                    e.swarms.push(move sw)
+                    return true
+                }
+            }
+        },
+        .None => {},
+    }
+    false
+}
+
+priv fn connect_more_peers(mut e: Engine, ti: u64, max_new: u64) needs { std.sys.Clock, std.sys.Net } {
+    let tid = e.session.torrents[ti].id.to_u64()
+    let cur = swarm_count_for(e, tid)
+    if cur >= MAX_PEERS_PER_TORRENT { return }
+    let opened: u64 = 0u64
+    let prev_last = e.session.torrents[ti].last_peer.clone()
+    if prev_last.len() > 0u64 && !has_peer_spec_for(e, tid, prev_last) {
+        if connect_spec_async(mut e, ti, prev_last) {
+            opened += 1u64
+            cur += 1u64
+        } else {
+            e.session.torrents[ti].last_peer = ""
+        }
+    }
+    let npeers = e.session.torrents[ti].peer_addrs.len()
+    if npeers == 0u64 { return }
+    let tried: u64 = 0u64
+    let max_tries = if npeers < max_new * 2u64 { npeers } else { max_new * 2u64 }
+    while tried < max_tries && opened < max_new && cur < MAX_PEERS_PER_TORRENT {
+        let idx = (e.session.torrents[ti].peer_cursor.to_u64() + tried) % npeers
+        let spec = e.session.torrents[ti].peer_addrs[idx].clone()
+        tried += 1u64
+        if has_peer_spec_for(e, tid, spec) { continue }
+        if connect_spec_async(mut e, ti, spec) {
+            opened += 1u64
+            cur += 1u64
+        }
+    }
+    e.session.torrents[ti].peer_cursor = ((e.session.torrents[ti].peer_cursor.to_u64() + tried) % npeers).to_i64()
+}
+
+pub fn Engine.accept_incoming_nonblocking(mut e: Engine) needs { std.sys.Clock, std.sys.Net } {
+    if e.listen_raw < 0 || !e.needs_incoming_peers() { return }
+    let accepted: u64 = 0u64
+    while accepted < 4u64 && e.swarms.len() < 128u64 {
+        let listener = std.os.from_raw(e.listen_raw)
+        let res = try std.sys.Net.accept_nonblocking(listener)
+        e.listen_raw = std.os.into_raw(move listener)
+        match move res {
+            .Ok(conn) => {
+                let tok = e.next_peer_token
+                e.next_peer_token += 1u64
+                let sw = Swarm.empty()
+                if swarm_start_incoming(mut sw, move conn, tok) {
+                    e.swarms.push(move sw)
+                }
+                accepted += 1u64
+            },
+            .Err(std.sys.IoError { .. }) => break,
+        }
+    }
+}
+
+priv fn service_incoming_hs(mut e: Engine, si: u64) needs { std.sys.Clock, std.sys.Net } {
+    if !swarm_read(mut e.swarms[si]) {
+        swarm_mark_dead(mut e.swarms[si])
+        return
+    }
+    if e.swarms[si].inbox.len() - e.swarms[si].inbox_off < 68u64 {
+        if now_ms() - e.swarms[si].started_ms > 4_000 {
+            swarm_mark_dead(mut e.swarms[si])
+        }
+        return
+    }
+    let hs = e.swarms[si].inbox.view_range(e.swarms[si].inbox_off, e.swarms[si].inbox_off + 68u64)
+    if !is_bt_handshake_header(hs) {
+        swarm_mark_dead(mut e.swarms[si])
+        return
+    }
+    let info_hash = evotorrent_core.slice_bytes(hs, 28u64, 48u64)
+    let matched_ti: i64 = -1
+    let active: i64 = 0
+    for i in 0u64..e.session.torrents.len() {
+        if e.session.torrents[i].paused || is_complete(e.session.torrents[i]) { continue }
+        if active >= e.session.queue_size { break }
+        active += 1
+        if evotorrent_core.bytes_eq(e.session.torrents[i].meta.info_hash.view_of(), info_hash.view_of()) {
+            if swarm_count_for(e, e.session.torrents[i].id.to_u64()) < MAX_PEERS_PER_TORRENT {
+                matched_ti = i.to_i64()
+            }
+            break
+        }
+    }
+    if matched_ti < 0 {
+        swarm_mark_dead(mut e.swarms[si])
+        return
+    }
+    let tid = e.session.torrents[matched_ti.to_u64()].id.to_u64()
+    let _ = swarm_complete_incoming(mut e.swarms[si], e.session.torrents[matched_ti.to_u64()], e.session.peer_id.view_of(), tid)
+}
+
+priv fn service_swarm_at(mut e: Engine, si: u64, is_writable: bool) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    if e.swarms[si].dead || e.swarms[si].raw < 0 { return false }
+    if e.swarms[si].state == PEER_STATE_INCOMING_HS {
+        service_incoming_hs(mut e, si)
+        if e.swarms[si].state != PEER_STATE_ACTIVE { return false }
+    }
+    let tid = e.swarms[si].torrent
+    let ti_i64 = torrent_idx_by_id(e, tid)
+    if ti_i64 < 0 {
+        swarm_mark_dead(mut e.swarms[si])
+        return false
+    }
+    let ti = ti_i64.to_u64()
+    if e.session.torrents[ti].paused || is_complete(e.session.torrents[ti]) {
+        swarm_mark_dead(mut e.swarms[si])
+        return false
+    }
+    if e.swarms[si].state == PEER_STATE_CONNECTING {
+        if is_writable {
+            let _ = swarm_finish_connect(mut e.swarms[si], e.session.torrents[ti], e.session.peer_id.view_of())
+        } else if now_ms() - e.swarms[si].started_ms > 4_000 {
+            swarm_mark_dead(mut e.swarms[si])
+        }
+        return false
+    }
+    let busy = busy_pieces_for(e, tid, si.to_i64())
+    let (got, saved_piece) = swarm_service(mut e.swarms[si], mut e.session.torrents[ti], busy.view_of())
+    if got > 0 {
+        e.session.torrents[ti].window_bytes += got
+    }
+    if saved_piece {
+        e.session_dirty = true
+    }
+    got > 0 || saved_piece
+}
+
+pub fn Engine.service_ready_peer(mut e: Engine, ready: PeerPollReady) -> bool
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net }
+{
+    let idx: i64 = -1
+    for i in 0u64..e.swarms.len() {
+        if e.swarms[i].token == ready.token {
+            idx = i.to_i64()
+            break
+        }
+    }
+    if idx < 0 { return false }
+    let si = idx.to_u64()
+    if ready.closed && e.swarms[si].state == PEER_STATE_CONNECTING {
+        swarm_mark_dead(mut e.swarms[si])
+        return false
+    }
+    let changed = service_swarm_at(mut e, si, ready.writable)
+    if changed {
+        prune_completed(mut e)
+    }
+    changed
+}
+
+pub fn Engine.apply_tracker_done(mut e: Engine, done: TrackerDone) needs { std.sys.Clock, std.sys.Net } {
+    let ti_i64 = torrent_idx_by_id(e, done.torrent_id.to_u64())
+    if ti_i64 < 0 { return }
+    let i = ti_i64.to_u64()
+    e.session.torrents[i].announce_in_flight = false
+    if done.event == "stopped" { return }
+    let now = now_ms()
+    e.session.torrents[i].tracker_cursor = done.next_cursor
+    let peers = done.reply.peers
+    let tracker_err = peers.len() == 1u64 && peers[0].host != "" && peers[0].port == 0u16
+    if !tracker_err {
+        for p in peers {
+            if p.port == 0u16 || e.session.torrents[i].peer_addrs.len() >= 200u64 { continue }
+            let spec = "${p.host}:${p.port}"
+            if !peer_addr_has(e.session.torrents[i].peer_addrs, spec) {
+                e.session.torrents[i].peer_addrs.push(spec)
+            }
+        }
+    }
+    e.session.torrents[i].last_announce_ms = now
+    if done.reply.seeders > 0 || done.reply.leechers > 0 {
+        e.session.torrents[i].seeders = done.reply.seeders
+        e.session.torrents[i].leechers = done.reply.leechers
+    }
+    if tracker_err && e.session.torrents[i].peer_addrs.len() == 0u64 {
+        e.session.torrents[i].error = peers[0].host.clone()
+        e.session.torrents[i].seeders = 0
+        e.session.torrents[i].leechers = 0
+    } else if e.session.torrents[i].peer_addrs.len() == 0u64 && e.session.torrents[i].meta.webseeds.len() == 0u64 {
+        e.session.torrents[i].error = "no tracker peers"
+    } else if !tracker_err {
+        e.session.torrents[i].error = ""
+    }
+    if !e.session.torrents[i].paused && !is_complete(e.session.torrents[i]) && e.session.torrents[i].queue_pos < e.session.queue_size {
+        connect_more_peers(mut e, i, 6u64)
+    }
+}
+
+pub fn Engine.apply_webseed_done(mut e: Engine, done: WebseedDone) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let ti_i64 = torrent_idx_by_id(e, done.torrent_id.to_u64())
+    if ti_i64 < 0 { return }
+    let i = ti_i64.to_u64()
+    e.session.torrents[i].webseed_in_flight = false
+    e.session.torrents[i].webseed_start = -1
+    e.session.torrents[i].webseed_end = -1
+    let saved = false
+    for k in 0u64..done.verified_pieces.len() {
+        if mark_piece_have(mut e.session.torrents[i], done.verified_pieces[k]) {
+            saved = true
+        }
+    }
+    if done.bytes_downloaded > 0 {
+        e.session.torrents[i].downloaded += done.bytes_downloaded
+        e.session.torrents[i].window_bytes += done.bytes_downloaded
+        e.session.torrents[i].webseed_backoff_ms = 0
+    }
+    if done.error.len() > 0u64 {
+        e.session.torrents[i].error = done.error.clone()
+        if done.bytes_downloaded == 0 {
+            e.session.torrents[i].webseed_backoff_ms = now_ms() + WEBSEED_ERROR_BACKOFF_MS
+        }
+    } else if done.bytes_downloaded > 0 {
+        e.session.torrents[i].error = ""
+    }
+    if saved {
+        e.session_dirty = true
+        prune_completed(mut e)
+    }
+}
+
+pub fn Engine.tick_housekeeping(mut e: Engine) -> (Vec<TrackerJob>, Vec<WebseedJob>)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net }
+{
+    let now = now_ms()
+    e.last_tick_ms = now
+    e.accept_incoming_nonblocking()
+    for si in 0u64..e.swarms.len() {
+        let _ = service_swarm_at(mut e, si, false)
+    }
+    let tracker_jobs: Vec<TrackerJob> = []
+    let webseed_jobs: Vec<WebseedJob> = []
+    let active: i64 = 0
+    for i in 0u64..e.session.torrents.len() {
+        let tid = e.session.torrents[i].id.to_u64()
+        if e.session.torrents[i].paused || is_complete(e.session.torrents[i]) {
+            e.session.torrents[i].down_bps = 0
+            e.session.torrents[i].up_bps = 0
+            e.session.torrents[i].window_bytes = 0
+            e.session.torrents[i].peers = 0
+            mark_swarms_dead_for(mut e, tid)
+            continue
+        }
+        if active >= e.session.queue_size {
+            e.session.torrents[i].down_bps = 0
+            e.session.torrents[i].up_bps = 0
+            e.session.torrents[i].window_bytes = 0
+            e.session.torrents[i].peers = 0
+            mark_swarms_dead_for(mut e, tid)
+            continue
+        }
+        active += 1
+        let rate_dt = if e.session.torrents[i].rate_ms > 0 { now - e.session.torrents[i].rate_ms } else { RATE_WINDOW_MS }
+        if e.session.torrents[i].rate_ms == 0 || rate_dt >= RATE_WINDOW_MS {
+            let inst = if rate_dt > 0 { e.session.torrents[i].window_bytes * 1000 / rate_dt } else { 0 }
+            let prev = e.session.torrents[i].down_bps
+            e.session.torrents[i].down_bps = if prev == 0 || inst == 0 {
+                if inst == 0 && rate_dt >= 1_500 { 0 } else if prev == 0 { inst } else { prev / 2 }
+            } else {
+                (prev * 2 + inst * 3) / 5
+            }
+            e.session.torrents[i].window_bytes = 0
+            e.session.torrents[i].rate_ms = now
+        }
+        let connected = active_peer_count_for(e, tid)
+        e.session.torrents[i].peers = connected
+
+        let announce_interval = if e.session.torrents[i].peer_addrs.len() > 0u64 {
+            180_000
+        } else if e.session.torrents[i].meta.announce_list.len() > 4u64 {
+            10_000
+        } else {
+            30_000
+        }
+        if !e.session.torrents[i].announce_in_flight && e.session.torrents[i].meta.announce_list.len() > 0u64 {
+            if e.session.torrents[i].last_announce_ms == 0 || now - e.session.torrents[i].last_announce_ms > announce_interval {
+                e.session.torrents[i].announce_in_flight = true
+                let event = announce_event_for(e.session.torrents[i].last_announce_ms)
+                tracker_jobs.push(TrackerJob.new(e.session.torrents[i], e.session.peer_id.view_of(), event, 4u64, 6_000))
+            }
+        }
+        connect_more_peers(mut e, i, 6u64)
+
+        let peer_idle = connected == 0 || (e.session.torrents[i].last_peer_data_ms == 0 || now - e.session.torrents[i].last_peer_data_ms > 2_000)
+        if !e.session.torrents[i].webseed_in_flight && e.session.torrents[i].meta.webseeds.len() > 0u64 && peer_idle && now >= e.session.torrents[i].webseed_backoff_ms {
+            let busy = busy_pieces_for(e, tid, -1)
+            match build_webseed_job(e.session.torrents[i], busy.view_of()) {
+                .Some(job) => {
+                    e.session.torrents[i].webseed_in_flight = true
+                    e.session.torrents[i].webseed_start = job.start_piece
+                    e.session.torrents[i].webseed_end = job.end_piece
+                    webseed_jobs.push(job)
+                },
+                .None => {},
+            }
+        }
+    }
+    prune_completed(mut e)
+    while e.pending_stopped.len() > 0u64 {
+        match try std.Vec.swap_remove(mut e.pending_stopped, 0u64) {
+            .Ok(job) => tracker_jobs.push(job),
+            .Err(std.NotFound { .. }) => break,
+        }
+    }
+    e.flush_session(false)
+    (tracker_jobs, webseed_jobs)
+}

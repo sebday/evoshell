@@ -1,0 +1,600 @@
+namespace sync_cli
+
+
+priv fn list_root_folders(cfg: sync_config.Config, pair: sync_config.Pair) -> Vec<std.json.Value> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { sync_engine.Error } {
+    let has_local: Map<str, bool> = Map.new()
+    let has_remote: Map<str, bool> = Map.new()
+    let all_names: Map<str, bool> = Map.new()
+
+    // Local root folders
+    let entries_opt = try {
+        Option.Some(std.sys.Fs.list(pair.local)?)
+    } catch {
+        std.sys.IoError { .. } => Option<Vec<std.sys.DirEntry>>.None,
+    }
+    match entries_opt {
+        .Some(entries) => {
+            for ent in entries {
+                if ent.name.len() == 0u64 || ent.name.starts_with(".") {
+                    continue
+                }
+                let full = std.path.join(pair.local, ent.name)
+                if is_dir_exists(full) {
+                    has_local.insert(ent.name.clone(), true)
+                    all_names.insert(ent.name.clone(), true)
+                }
+            }
+        },
+        .None => {},
+    }
+    // Relocated folders
+    for fk in pair.folder_locals.keys_view() {
+        if sync_config.is_relocated_folder(pair, fk) {
+            let dest = sync_config.folder_local(pair, fk)
+            if is_dir_exists(dest) {
+                has_local.insert(fk.clone(), true)
+                all_names.insert(fk.clone(), true)
+            }
+        }
+    }
+    // Excluded folders are always shown so the user can toggle them back on instantly.
+    for ex in pair.exclude {
+        let clean = ex.trim()
+        if clean.len() > 0u64 && !clean.starts_with(".") {
+            has_remote.insert(clean.clone(), true)
+            all_names.insert(clean.clone(), true)
+        }
+    }
+    // Remote root folders: instant indexed SQLite lookup when bootstrapped; live Drive v3 fallback otherwise.
+    if sync_config.remote_ready(pair) {
+        let cached_opt = try {
+            sync_state.list_drive_root_folders(pair.id)?
+        } catch {
+            bsqlite.Error.Io
+            | bsqlite.Error.Truncated
+            | bsqlite.Error.Corrupt
+            | bsqlite.Error.InvalidHeader
+            | bsqlite.Error.Unsupported
+            | bsqlite.Error.Sql { .. }
+            | bsqlite.Error.NotFound
+            | bsqlite.Error.Usage
+            | bsqlite.Error.Ambiguous
+            | bsqlite.Error.IntegerOverflow
+            | bsqlite.Error.ResourceLimit
+            | bsqlite.Error.Full
+            | bsqlite.Error.BrokenPipe
+            | bsqlite.Error.Busy
+            | bsqlite.Error.Constraint
+            | bsqlite.Error.Mismatch
+            | bsqlite.Error.Transaction => Option<Vec<str>>.None,
+            std.sys.IoError { .. } => Option<Vec<str>>.None,
+        }
+        match cached_opt {
+            .Some(rnames) => {
+                for rn in rnames {
+                    let clean = rn.trim()
+                    if clean.len() == 0u64 || clean.starts_with(".") {
+                        continue
+                    }
+                    has_remote.insert(clean.clone(), true)
+                    all_names.insert(clean.clone(), true)
+                }
+            },
+            .None => {
+                let client = try {
+                    sync_drive.Client.open(pair, cfg)?
+                } catch {
+                    e => fail sync_engine.Error.msg(e.message),
+                }
+                defer sync_drive.Client.close(move client)
+                let root_id = try {
+                    client.get_root_id()?
+                } catch {
+                    e => fail sync_engine.Error.msg("get_root_id: ${e.message}"),
+                }
+                let rnames = try {
+                    client.list_root_folders(root_id)?
+                } catch {
+                    e => fail sync_engine.Error.msg("list_root_folders: ${e.message}"),
+                }
+                for rn in rnames {
+                    let clean = rn.trim()
+                    if clean.len() == 0u64 || clean.starts_with(".") {
+                        continue
+                    }
+                    has_remote.insert(clean.clone(), true)
+                    all_names.insert(clean.clone(), true)
+                }
+            },
+        }
+    }
+    let sorted: Vec<str> = []
+    for k in all_names.keys_view() {
+        sorted.push(k.clone())
+    }
+    sorted.sort()
+    let out: Vec<std.json.Value> = []
+    for name in sorted {
+        let fo = std.json.object()
+        fo.push("included", std.json.Value.Bool(!sync_config.is_excluded_folder(pair, name)))
+        fo.push("local", std.json.Value.Bool(has_local.contains(name)))
+        fo.push("moved", std.json.Value.Bool(sync_config.is_relocated_folder(pair, name)))
+        fo.push("name", std.json.Value.Str(name.clone()))
+        fo.push("path", std.json.Value.Str(sync_config.folder_local(pair, name)))
+        fo.push("remote", std.json.Value.Bool(has_remote.contains(name)))
+        out.push(fo.finish())
+    }
+    out
+}
+
+pub fn cmd_folders(pair_id: str) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if pair_id.len() == 0u64 {
+        print_err("usage: evosync folders <pair>")
+        return 1u8
+    }
+    let cfg = try {
+        sync_config.ensure_config()?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            print_err("failed to load config: ${path}: ${kind.message()}")
+            return 1u8
+        },
+        std.Malformed { .. } => {
+            print_err("failed to load config: malformed")
+            return 1u8
+        },
+        std.json.Bad { at, expected, .. } => {
+            print_err("failed to load config: invalid JSON at byte ${at}, expected ${expected}")
+            return 1u8
+        },
+    }
+    let pair = match sync_config.pair_by_id(cfg, pair_id) {
+        .Some(p) => p,
+        .None => {
+            print_err("unknown pair: ${pair_id}")
+            return 1u8
+        },
+    }
+    let folders = try {
+        list_root_folders(cfg, pair)?
+    } catch {
+        e => {
+            print_err(e.message)
+            return 1u8
+        },
+    }
+    let folders_buf = std.buf.new<std.json.Value>()
+    for f in folders {
+        std.buf.push(mut folders_buf, f.clone())
+    }
+    let root = std.json.object()
+    root.push("ok", std.json.Value.Bool(true))
+    root.push("pair", std.json.Value.Str(pair.id.clone()))
+    root.push("local", std.json.Value.Str(pair.local.clone()))
+    root.push("folders", std.json.Value.List(move folders_buf))
+    print_out(root.finish().encode())
+    0u8
+}
+
+pub fn clean_abs_path(raw: str) -> Option<str> needs { std.sys.Env } {
+    let expanded = sync_paths.expand_home(raw.trim())
+    if expanded.len() == 0u64 || !expanded.starts_with("/") {
+        return .None
+    }
+    let rel = sync_paths.clean_rel(expanded)
+    if rel.len() == 0u64 {
+        return .None
+    }
+    .Some("/${rel}")
+}
+
+priv fn reset_drive_state_if_unlocked(pair_id: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    let lk_opt = try {
+        sync_paths.FileLock.try_acquire(sync_paths.lock_file())?
+    } catch {
+        e => return .Err("failed to open sync lock: ${e.kind.message()}"),
+    }
+    match move lk_opt {
+        .Some(lk) => {
+            defer sync_paths.FileLock.release(move lk)
+            try {
+                sync_state.reset_drive_state(pair_id)?
+                .Ok(())
+            } catch {
+                bsqlite.Error.Io
+                | bsqlite.Error.Truncated
+                | bsqlite.Error.Corrupt
+                | bsqlite.Error.InvalidHeader
+                | bsqlite.Error.Unsupported
+                | bsqlite.Error.Sql { .. }
+                | bsqlite.Error.NotFound
+                | bsqlite.Error.Usage
+                | bsqlite.Error.Ambiguous
+                | bsqlite.Error.IntegerOverflow
+                | bsqlite.Error.ResourceLimit
+                | bsqlite.Error.Full
+                | bsqlite.Error.BrokenPipe
+                | bsqlite.Error.Busy
+                | bsqlite.Error.Constraint
+                | bsqlite.Error.Mismatch
+                | bsqlite.Error.Transaction => .Err("failed to reset drive state for ${pair_id}: sqlite error"),
+                std.sys.IoError { path, kind } => .Err("failed to reset drive state for ${pair_id}: ${path}: ${kind.message()}"),
+            }
+        },
+        .None => .Ok(()),
+    }
+}
+
+pub struct SetFolderArgs {
+    pub pair_id: str,
+    pub folder_raw: str,
+    pub mode_raw: str,
+    pub dest_raw: str,
+}
+
+pub fn cmd_set_folder(req: SetFolderArgs) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let pair_id = req.pair_id
+    let folder_raw = req.folder_raw
+    let mode_raw = req.mode_raw
+    let dest_raw = req.dest_raw
+    let folder = folder_raw.trim()
+    if !sync_config.valid_folder_name(folder) {
+        print_err("invalid folder")
+        return 1u8
+    }
+    let cfg = try {
+        sync_config.ensure_config()?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            print_err("failed to load config: ${path}: ${kind.message()}")
+            return 1u8
+        },
+        std.Malformed { .. } => {
+            print_err("failed to load config: malformed")
+            return 1u8
+        },
+        std.json.Bad { at, expected, .. } => {
+            print_err("failed to load config: invalid JSON at byte ${at}, expected ${expected}")
+            return 1u8
+        },
+    }
+    let idx = sync_config.pair_index(cfg, pair_id)
+    if idx < 0 {
+        print_err("unknown pair: ${pair_id}")
+        return 1u8
+    }
+    let mode = std.text.lower(mode_raw.trim())
+    if mode == "include" || mode == "included" || mode == "on" || mode == "exclude" || mode == "excluded" || mode == "off" {
+        let cfg_lk = try {
+            sync_paths.FileLock.acquire_blocking("${sync_paths.config_file()}.lock")?
+        } catch {
+            e => {
+                print_err("failed to lock config: ${e.kind.message()}")
+                return 1u8
+            },
+        }
+        let cfg_re = try {
+            sync_config.ensure_config()?
+        } catch {
+            std.sys.IoError { path, kind } => {
+                sync_paths.FileLock.release(move cfg_lk)
+                print_err("failed to load config: ${path}: ${kind.message()}")
+                return 1u8
+            },
+            std.Malformed { .. } => {
+                sync_paths.FileLock.release(move cfg_lk)
+                print_err("failed to load config: malformed")
+                return 1u8
+            },
+            std.json.Bad { at, expected, .. } => {
+                sync_paths.FileLock.release(move cfg_lk)
+                print_err("failed to load config: invalid JSON at byte ${at}, expected ${expected}")
+                return 1u8
+            },
+        }
+        let idx2 = sync_config.pair_index(cfg_re, pair_id)
+        if idx2 < 0 {
+            sync_paths.FileLock.release(move cfg_lk)
+            print_err("unknown pair: ${pair_id}")
+            return 1u8
+        }
+        let included = mode == "include" || mode == "included" || mode == "on"
+        let pair = cfg_re.pairs[idx2.to_u64()].clone()
+        let next_ex: Vec<str> = []
+        for ex in pair.exclude {
+            if ex != folder {
+                next_ex.push(ex.clone())
+            }
+        }
+        if !included {
+            next_ex.push(folder.clone())
+        }
+        let cleaned = sync_config.clean_exclude(next_ex)
+        if cleaned != pair.exclude {
+            cfg_re.pairs[idx2.to_u64()].exclude = cleaned
+            cfg_re.pairs[idx2.to_u64()].needs_resync = true
+            if sync_config.effective_engine(pair) == "drive" && included {
+                match reset_drive_state_if_unlocked(pair.id) {
+                    .Ok(_) => {},
+                    .Err(emsg) => {
+                        sync_paths.FileLock.release(move cfg_lk)
+                        print_err(emsg)
+                        return 1u8
+                    },
+                }
+            }
+            let ok = try { sync_config.save_config(cfg_re)?; true } catch { std.sys.IoError { .. } => false }
+            if !ok {
+                sync_paths.FileLock.release(move cfg_lk)
+                print_err("failed to save config")
+                return 1u8
+            }
+            if sync_config.pair_filter_names(cfg_re.pairs[idx2.to_u64()]).len() > 0u64 {
+                try {
+                    sync_config.write_pair_filters(cfg_re.pairs[idx2.to_u64()])?
+                } catch {
+                    e => {
+                        sync_paths.FileLock.release(move cfg_lk)
+                        print_err("failed to write pair filters: ${e.kind.message()}")
+                        return 1u8
+                    },
+                }
+            }
+        }
+        sync_paths.FileLock.release(move cfg_lk)
+        return cmd_folders(pair_id)
+    }
+    if mode == "path" || mode == "move" || mode == "location" {
+        let cfg_lk = try {
+            sync_paths.FileLock.acquire_blocking("${sync_paths.config_file()}.lock")?
+        } catch {
+            e => {
+                print_err("failed to lock config: ${e.kind.message()}")
+                return 1u8
+            },
+        }
+        let cfg_re = try {
+            sync_config.ensure_config()?
+        } catch {
+            std.sys.IoError { path, kind } => {
+                sync_paths.FileLock.release(move cfg_lk)
+                print_err("failed to load config: ${path}: ${kind.message()}")
+                return 1u8
+            },
+            std.Malformed { .. } => {
+                sync_paths.FileLock.release(move cfg_lk)
+                print_err("failed to load config: malformed")
+                return 1u8
+            },
+            std.json.Bad { at, expected, .. } => {
+                sync_paths.FileLock.release(move cfg_lk)
+                print_err("failed to load config: invalid JSON at byte ${at}, expected ${expected}")
+                return 1u8
+            },
+        }
+        let idx2 = sync_config.pair_index(cfg_re, pair_id)
+        if idx2 < 0 {
+            sync_paths.FileLock.release(move cfg_lk)
+            print_err("unknown pair: ${pair_id}")
+            return 1u8
+        }
+        let pair = cfg_re.pairs[idx2.to_u64()].clone()
+        let dtrim = dest_raw.trim()
+        if dtrim.len() == 0u64 {
+            sync_paths.FileLock.release(move cfg_lk)
+            print_err("usage: evosync set-folder <pair> <folder> path <dir|default>")
+            return 1u8
+        }
+        let default_dest = sync_config.default_folder_local(pair, folder)
+        let dest = if sync_paths.eq_ascii_ci(dtrim, "default") {
+            default_dest.clone()
+        } else {
+            match clean_abs_path(dtrim) {
+                .Some(c) => c,
+                .None => {
+                    sync_paths.FileLock.release(move cfg_lk)
+                    print_err("folder path must be absolute")
+                    return 1u8
+                },
+            }
+        }
+        if dest != sync_config.folder_local(pair, folder) {
+            if dest != default_dest {
+                if sync_config.paths_overlap(pair.local, dest) {
+                    sync_paths.FileLock.release(move cfg_lk)
+                    print_err("${folder} must stay outside ${pair.local}")
+                    return 1u8
+                }
+                for other in cfg_re.pairs {
+                    if sync_config.paths_overlap(other.local, dest) {
+                        sync_paths.FileLock.release(move cfg_lk)
+                        print_err("${dest} overlaps ${other.local}")
+                        return 1u8
+                    }
+                }
+                for fk in pair.folder_locals.keys_view() {
+                    if fk == folder {
+                        continue
+                    }
+                    match pair.folder_locals.get_view(fk) {
+                        .Some(fl) => {
+                            if sync_config.paths_overlap(fl.to_owned(), dest) {
+                                sync_paths.FileLock.release(move cfg_lk)
+                                print_err("${dest} overlaps ${fl}")
+                                return 1u8
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                if !is_dir_exists(dest) {
+                    let parent = sync_paths.dir_name(dest)
+                    if !is_dir_exists(parent) {
+                        sync_paths.FileLock.release(move cfg_lk)
+                        print_err("${parent} is not available")
+                        return 1u8
+                    }
+                    let mk = try { std.sys.Fs.make_dir_all(dest)?; true } catch { std.sys.IoError { .. } => false }
+                    if !mk {
+                        sync_paths.FileLock.release(move cfg_lk)
+                        print_err("could not create ${dest}")
+                        return 1u8
+                    }
+                }
+            }
+            if dest == default_dest {
+                let _ = cfg_re.pairs[idx2.to_u64()].folder_locals.remove(folder)
+            } else {
+                cfg_re.pairs[idx2.to_u64()].folder_locals.insert(folder.clone(), dest)
+            }
+            cfg_re.pairs[idx2.to_u64()].needs_resync = true
+            if sync_config.effective_engine(pair) == "drive" {
+                match reset_drive_state_if_unlocked(pair.id) {
+                    .Ok(_) => {},
+                    .Err(emsg) => {
+                        sync_paths.FileLock.release(move cfg_lk)
+                        print_err(emsg)
+                        return 1u8
+                    },
+                }
+            }
+            let ok = try { sync_config.save_config(cfg_re)?; true } catch { std.sys.IoError { .. } => false }
+            if !ok {
+                sync_paths.FileLock.release(move cfg_lk)
+                print_err("failed to save config")
+                return 1u8
+            }
+            if sync_config.pair_filter_names(cfg_re.pairs[idx2.to_u64()]).len() > 0u64 {
+                try {
+                    sync_config.write_pair_filters(cfg_re.pairs[idx2.to_u64()])?
+                } catch {
+                    e => {
+                        sync_paths.FileLock.release(move cfg_lk)
+                        print_err("failed to write pair filters: ${e.kind.message()}")
+                        return 1u8
+                    },
+                }
+            }
+        }
+        sync_paths.FileLock.release(move cfg_lk)
+        return cmd_folders(pair_id)
+    }
+    print_err("usage: evosync set-folder <pair> <folder> include|exclude|path [dir]")
+    1u8
+}
+
+pub fn cmd_set_root(pair_id: str, dest_raw: str) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let dest = match clean_abs_path(dest_raw) {
+        .Some(c) => c,
+        .None => {
+            print_err("folder path must be absolute")
+            return 1u8
+        },
+    }
+    let cfg_lk = try {
+        sync_paths.FileLock.acquire_blocking("${sync_paths.config_file()}.lock")?
+    } catch {
+        e => {
+            print_err("failed to lock config: ${e.kind.message()}")
+            return 1u8
+        },
+    }
+    let cfg = try {
+        sync_config.ensure_config()?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            sync_paths.FileLock.release(move cfg_lk)
+            print_err("failed to load config: ${path}: ${kind.message()}")
+            return 1u8
+        },
+        std.Malformed { .. } => {
+            sync_paths.FileLock.release(move cfg_lk)
+            print_err("failed to load config: malformed")
+            return 1u8
+        },
+        std.json.Bad { at, expected, .. } => {
+            sync_paths.FileLock.release(move cfg_lk)
+            print_err("failed to load config: invalid JSON at byte ${at}, expected ${expected}")
+            return 1u8
+        },
+    }
+    let idx = sync_config.pair_index(cfg, pair_id)
+    if idx < 0 {
+        sync_paths.FileLock.release(move cfg_lk)
+        print_err("unknown pair: ${pair_id}")
+        return 1u8
+    }
+    let pair = cfg.pairs[idx.to_u64()].clone()
+    if dest != pair.local {
+        for other in cfg.pairs {
+            if other.id == pair.id {
+                continue
+            }
+            if sync_config.paths_overlap(other.local, dest) {
+                sync_paths.FileLock.release(move cfg_lk)
+                print_err("${dest} overlaps ${other.local}")
+                return 1u8
+            }
+            for fk in other.folder_locals.keys_view() {
+                match other.folder_locals.get_view(fk) {
+                    .Some(fl) => {
+                        if sync_config.paths_overlap(fl.to_owned(), dest) {
+                            sync_paths.FileLock.release(move cfg_lk)
+                            print_err("${dest} overlaps ${fl}")
+                            return 1u8
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+        for fk in pair.folder_locals.keys_view() {
+            match pair.folder_locals.get_view(fk) {
+                .Some(fl) => {
+                    if sync_config.paths_overlap(fl.to_owned(), dest) {
+                        sync_paths.FileLock.release(move cfg_lk)
+                        print_err("${dest} overlaps ${fl}")
+                        return 1u8
+                    }
+                },
+                .None => {},
+            }
+        }
+        if !is_dir_exists(dest) {
+            let parent = sync_paths.dir_name(dest)
+            if !is_dir_exists(parent) {
+                sync_paths.FileLock.release(move cfg_lk)
+                print_err("${parent} is not available")
+                return 1u8
+            }
+            let mk = try { std.sys.Fs.make_dir_all(dest)?; true } catch { std.sys.IoError { .. } => false }
+            if !mk {
+                sync_paths.FileLock.release(move cfg_lk)
+                print_err("could not create ${dest}")
+                return 1u8
+            }
+        }
+        cfg.pairs[idx.to_u64()].local = dest
+        cfg.pairs[idx.to_u64()].needs_resync = true
+        if sync_config.effective_engine(pair) == "drive" {
+            match reset_drive_state_if_unlocked(pair.id) {
+                .Ok(_) => {},
+                .Err(emsg) => {
+                    sync_paths.FileLock.release(move cfg_lk)
+                    print_err(emsg)
+                    return 1u8
+                },
+            }
+        }
+        let ok = try { sync_config.save_config(cfg)?; true } catch { std.sys.IoError { .. } => false }
+        if !ok {
+            sync_paths.FileLock.release(move cfg_lk)
+            print_err("failed to save config")
+            return 1u8
+        }
+        sync_state.save_status(sync_state.collect_status(cfg, sync_state.StatusFlags { syncing: false, daemon_alive: sync_paths.daemon_running() }, [], []))
+    }
+    sync_paths.FileLock.release(move cfg_lk)
+    cmd_folders(pair_id)
+}
+

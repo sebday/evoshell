@@ -1,0 +1,422 @@
+namespace sync_drive
+
+
+pub struct MoveRenameSpec {
+    pub file_id: str,
+    pub new_name: str,
+    pub add_parent: str,
+    pub remove_parent: str,
+}
+
+pub fn Client.move_rename_file(c: Client, spec: MoveRenameSpec) -> File needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let file_id = spec.file_id
+    let new_name = spec.new_name
+    let add_parent = spec.add_parent
+    let remove_parent = spec.remove_parent
+    let url = "${DRIVE_API_BASE}/files/"
+    url.push(sync_paths.url_encode(file_id))
+    url.push("?fields=")
+    url.push(sync_paths.url_encode(DRIVE_FILE_FIELDS))
+    if add_parent.len() > 0u64 {
+        url.push("&addParents=")
+        url.push(sync_paths.url_encode(add_parent))
+    }
+    if remove_parent.len() > 0u64 {
+        url.push("&removeParents=")
+        url.push(sync_paths.url_encode(remove_parent))
+    }
+    let o = std.json.object()
+    if new_name.len() > 0u64 {
+        o.push("name", std.json.Value.Str(new_name.clone()))
+    }
+    let v = c.do_json(http.Method.Patch, url, o.finish().encode())?
+    parse_drive_file(v)
+}
+
+pub fn Client.trash_file(c: Client, file_id: str) needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let url = "${DRIVE_API_BASE}/files/"
+    url.push(sync_paths.url_encode(file_id))
+    url.push("?fields=id,trashed")
+    let o = std.json.object()
+    o.push("trashed", std.json.Value.Bool(true))
+    let _ = c.do_json(http.Method.Patch, url, o.finish().encode())?
+}
+
+/// Streams a Drive file directly to `tmp_path` in 128 KiB chunks while computing MD5 on the fly.
+/// Never buffers the full file in RAM. Returns `(bytes_written, md5_hex)`.
+pub fn Client.download_to_tmp(
+    c: Client,
+    file_id: str,
+    tmp_path: str,
+    expected_size: i64,
+    on_progress: |i64, i64| -> (),
+) -> (i64, str) needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let url = "${DRIVE_API_BASE}/files/"
+    url.push(sync_paths.url_encode(file_id))
+    url.push("?alt=media")
+    let failed_tok = ""
+    let refreshed_401 = false
+    let attempt: u64 = 0u64
+    loop {
+        c.pace_request()
+        let tok = c.ensure_access_token(failed_tok)?
+        failed_tok = ""
+        let req = build_req(ReqSpec { method: http.Method.Get, url: url.clone(), token: tok.clone(), ctype: "", extra_k: "", extra_v: "", streaming: true }, [])?
+        let opened_opt = try {
+            Option.Some(http.Client.open(req)?)
+        } catch {
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => Option<http.OpenedResponse>.None,
+        }
+        match opened_opt {
+            .None => {
+                if attempt < 4u64 {
+                    retry_backoff_sleep(attempt, .None)
+                    attempt += 1u64
+                    continue
+                }
+                fail Error.msg(0, "drive download open failed for ${file_id}")
+            },
+            .Some(opened) => {
+                let ra_opt = opened.retry_after_secs()
+                let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+                let total = match headers.get("content-length") {
+                    .Some(cl) => try { std.num.parse_i64(cl.trim())? } catch {
+                        std.Malformed { .. } => expected_size,
+                        std.Overflow { .. } => expected_size,
+                    },
+                    .None => expected_size,
+                }
+                if status == 401u16 && !refreshed_401 {
+                    http.Client.close_body_quiet(move body)
+                    failed_tok = tok
+                    refreshed_401 = true
+                    continue
+                }
+                if (status == 429u16 || status >= 500u16) && attempt < 4u64 {
+                    http.Client.close_body_quiet(move body)
+                    retry_backoff_sleep(attempt, ra_opt)
+                    attempt += 1u64
+                    continue
+                }
+                if status < 200u16 || status >= 300u16 {
+                    let err_buf: Vec<u8> = []
+                    loop {
+                        let chunk_opt = try {
+                            Option.Some(http.Client.read_body(mut body, 65536u64)?)
+                        } catch {
+                            http.ClientError.Request { .. } | http.ClientError.Response { .. } => Option<http.ClientBodyChunk>.None,
+                        }
+                        match chunk_opt {
+                            .None => break,
+                            .Some(ch) => {
+                                let ci: u64 = 0u64
+                                while ci < ch.data.len() && err_buf.len() < 4096u64 {
+                                    err_buf.push(ch.data[ci])
+                                    ci += 1u64
+                                }
+                                if ch.done || err_buf.len() >= 4096u64 {
+                                    break
+                                }
+                                continue
+                            },
+                        }
+                    }
+                    http.Client.close_body_quiet(move body)
+                    let err_txt = body_str(err_buf)
+                    if is_rate_limit_403(status, err_txt) && attempt < 4u64 {
+                        retry_backoff_sleep(attempt, ra_opt)
+                        attempt += 1u64
+                        continue
+                    }
+                    fail Error.msg(status.to_i64(), "drive API ${status}: ${err_txt}")
+                }
+                // Create temp file with O_CREAT|O_EXCL (never follows symlinks) and 0644 mode (respecting umask).
+                let fd_opt = try {
+                    Option.Some(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp_path), .CreateNew, 420u32)?)
+                } catch {
+                    std.sys.IoError { .. } => Option<std.os.Fd>.None,
+                }
+                match fd_opt {
+                    .None => {
+                        http.Client.close_body_quiet(move body)
+                        fail Error.msg(0, "cannot create unique temp file ${tmp_path}")
+                    },
+                    .Some(fd) => {
+                        let hasher = sync_paths.Md5Hasher.new()
+                        let done: i64 = 0
+                        let last_report = sync_paths.mono_ns()
+                        let io_err = ""
+                        on_progress(0, total)
+                        loop {
+                            let chunk_opt = try {
+                                Option.Some(http.Client.read_body(mut body, DOWNLOAD_BUF_BYTES)?)
+                            } catch {
+                                http.ClientError.Request { .. } | http.ClientError.Response { .. } => Option<http.ClientBodyChunk>.None,
+                            }
+                            match chunk_opt {
+                                .None => {
+                                    io_err = "download stream read error"
+                                    break
+                                },
+                                .Some(ch) => {
+                                    if ch.data.len() > 0u64 {
+                                        let wrote = try {
+                                            std.sys.Fs.write_all(fd, ch.data)?
+                                            true
+                                        } catch {
+                                            std.sys.IoError { .. } => false,
+                                        }
+                                        if !wrote {
+                                            io_err = "disk write error on ${tmp_path}"
+                                            break
+                                        }
+                                        hasher.update(ch.data)
+                                        done += ch.data.len().to_i64()
+                                        let now = sync_paths.mono_ns()
+                                        if sync_paths.elapsed_ns(now, last_report) >= 250000000u64 {
+                                            on_progress(done, total)
+                                            last_report = now
+                                        }
+                                    }
+                                    if ch.done {
+                                        break
+                                    }
+                                    continue
+                                },
+                            }
+                        }
+                        if io_err.len() == 0u64 {
+                            let synced = try {
+                                std.sys.Fs.sync(fd, .Ordered)?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false,
+                            }
+                            if !synced {
+                                io_err = "fsync failed on ${tmp_path}"
+                            }
+                        }
+                        std.sys.Fs.close_quiet(move fd)
+                        http.Client.close_body_quiet(move body)
+                        if io_err.len() == 0u64 && expected_size > 0 && done != expected_size {
+                            io_err = "download size mismatch on ${tmp_path}: got ${done} expected ${expected_size}"
+                        }
+                        if io_err.len() > 0u64 {
+                            let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
+                            fail Error.msg(0, io_err)
+                        }
+                        on_progress(done, if total > 0 { total } else { done })
+                        let md5_hex = sync_paths.hex_lower(hasher.finish())
+                        return (done, md5_hex)
+                    },
+                }
+            },
+        }
+    }
+}
+
+priv enum ProbeOutcome {
+    ResumeAt { committed: u64 },
+    Complete { body: str },
+}
+
+pub fn parse_range_committed(hdr: str) -> Option<u64> {
+    let s = hdr.trim()
+    if s.len() == 0u64 {
+        return .None
+    }
+    let eq = try { s.find("=")? } catch { std.NotFound => 0u64 }
+    let tail_at = if eq > 0u64 { std.text.floor_char_boundary(s, eq + 1u64) } else { 0u64 }
+    let tail = if eq > 0u64 { s[tail_at..s.len()].trim() } else { s }
+    let dash = try { tail.find("-")? } catch { std.NotFound => return .None }
+    let end_at = std.text.floor_char_boundary(tail, dash + 1u64)
+    let end_s = tail[end_at..tail.len()].trim()
+    if end_s.len() == 0u64 {
+        return .None
+    }
+    let end_val = try {
+        std.num.parse_u64(end_s)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if end_val == std.u64.MAX {
+        return .None
+    }
+    .Some(end_val + 1u64)
+}
+
+pub fn Client.probe_upload_offset(
+    c: Client,
+    session_url: str,
+    total_i64: i64,
+) -> ProbeOutcome needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let range = "bytes */"
+    std.text.push_i64(mut range, total_i64)
+    let failed_tok = ""
+    let refreshed_401 = false
+    let attempt: u64 = 0u64
+    loop {
+        c.pace_request()
+        let tok = c.ensure_access_token(failed_tok)?
+        failed_tok = ""
+        let req = build_req(ReqSpec { method: http.Method.Put, url: session_url.clone(), token: tok.clone(), ctype: "", extra_k: "Content-Range", extra_v: range.clone(), streaming: false }, [])?
+        let res = try {
+            Option.Some(http.Client.execute(req)?)
+        } catch {
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => Option<http.ClientResponse>.None,
+        }
+        match res {
+            .None => {
+                if attempt < 3u64 {
+                    retry_backoff_sleep(attempt, .None)
+                    attempt += 1u64
+                    continue
+                }
+                fail Error.msg(0, "upload resume probe transport error")
+            },
+            .Some(resp) => {
+                if resp.status == 401u16 && !refreshed_401 {
+                    failed_tok = tok
+                    refreshed_401 = true
+                    continue
+                }
+                if resp.status == 308u16 {
+                    let committed = match resp.headers.get("range") {
+                        .Some(rh) => parse_range_committed(rh) ?? 0u64,
+                        .None => 0u64,
+                    }
+                    return ProbeOutcome.ResumeAt { committed: committed }
+                }
+                let text = body_str(resp.body)
+                if resp.status >= 200u16 && resp.status < 300u16 {
+                    return ProbeOutcome.Complete { body: text }
+                }
+                let retryable = resp.status == 429u16 || resp.status >= 500u16 || is_rate_limit_403(resp.status, text)
+                if retryable && attempt < 3u64 {
+                    retry_backoff_sleep(attempt, resp.retry_after_secs())
+                    attempt += 1u64
+                    continue
+                }
+                fail Error.msg(resp.status.to_i64(), "upload resume probe ${resp.status}: ${text}")
+            },
+        }
+    }
+}
+
+priv fn read_exact_chunk(
+    fd: std.os.Fd,
+    start_off: u64,
+    want: u64,
+    local_path: str,
+) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(want)
+    let got: u64 = 0u64
+    while got < want {
+        let need = want - got
+        let step = if need > 262144u64 { 262144u64 } else { need }
+        let n = try {
+            std.sys.Fs.read_at(fd, start_off + got, step, mut out)?
+        } catch {
+            e => fail Error.msg(0, "read_at failed on ${local_path}: ${e.kind.message()}"),
+        }
+        if n == 0u64 {
+            fail Error.msg(0, "unexpected EOF (file shrank during upload) on ${local_path}")
+        }
+        got += n
+    }
+    out.into_vec()
+}
+
+priv fn hash_fd_range(
+    fd: std.os.Fd,
+    start_off: u64,
+    want: u64,
+    local_path: str,
+    mut hasher: sync_paths.Md5Hasher,
+) needs { std.sys.Fs } fails { Error } {
+    let rbuf = std.bytes.Bytes.with_capacity(if want > 131072u64 { 131072u64 } else if want > 0u64 { want } else { 1u64 })
+    let got: u64 = 0u64
+    while got < want {
+        rbuf.clear()
+        let need = want - got
+        let step = if need > 131072u64 { 131072u64 } else { need }
+        let n = try {
+            std.sys.Fs.read_at(fd, start_off + got, step, mut rbuf)?
+        } catch {
+            e => fail Error.msg(0, "read_at failed on ${local_path}: ${e.kind.message()}"),
+        }
+        if n == 0u64 {
+            fail Error.msg(0, "unexpected EOF (file shrank during upload) on ${local_path}")
+        }
+        hasher.update(rbuf.view_of())
+        got += n
+    }
+}
+
+priv fn finalize_chunked_response(
+    text: str,
+    status: i64,
+    local_path: str,
+    total_i64: i64,
+    pre_st: std.sys.Stat,
+    fd: std.os.Fd,
+    local_md5: str,
+) -> UploadResult needs { std.sys.Fs } fails { Error } {
+    let parsed = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail Error.msg(status, "invalid upload JSON response"),
+    }
+    let rf = parse_drive_file(parsed)
+    if rf.md5.len() > 0u64 && !sync_paths.eq_ascii_ci(local_md5, rf.md5) {
+        fail Error.msg(0, "upload MD5 mismatch on ${local_path}: local ${local_md5} != remote ${rf.md5}")
+    }
+    if rf.size > 0 && rf.size != total_i64 {
+        fail Error.msg(0, "upload size mismatch on ${local_path}: local ${total_i64} != remote ${rf.size}")
+    }
+    let post_st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => fail Error.msg(0, "post-upload fstat failed on ${local_path}: ${e.kind.message()}"),
+    }
+    if !stat_matches_pre(pre_st, post_st) {
+        fail Error.msg(0, "local file changed during chunked upload: ${local_path}")
+    }
+    UploadResult {
+        file: rf,
+        local_size: total_i64,
+        local_mod_ns: pre_st.modified.ns,
+        local_inode: pre_st.inode,
+        local_dev: pre_st.dev,
+        local_md5: local_md5.clone(),
+    }
+}
+
+priv fn stat_matches_pre(pre_st: std.sys.Stat, post_st: std.sys.Stat) -> bool {
+    post_st.len == pre_st.len
+        && post_st.modified.ns == pre_st.modified.ns
+        && post_st.inode == pre_st.inode
+        && post_st.dev == pre_st.dev
+}
+
+/// Smart upload for both new files (`is_update = false`) and updates (`is_update = true`).
+/// Uses single-shot `uploadType=multipart` for files `<= 5 MiB` (cutting RTTs and rate-limit
+/// tokens in half) and streaming resumable chunked upload for larger files.
+/// Opens the local file once with `O_NOFOLLOW`, fstats the open fd, verifies `rf.md5` and
+/// post-snapshot/post-upload `fstat`, and returns the verified fd stat alongside remote `File` metadata.
+pub fn Client.upload_resumable(
+    c: Client,
+    is_update: bool,
+    file_id: str,
+    name: str,
+    parent_id: str,
+    mod_ns: i64,
+    local_path: str,
+    on_progress: |i64, i64| -> (),
+) -> UploadResult needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    match try_upload_multipart(c, is_update, file_id, name, parent_id, mod_ns, local_path, on_progress)? {
+        .Some(res) => res,
+        .None => c.upload_resumable_chunked(is_update, file_id, name, parent_id, mod_ns, local_path, UPLOAD_CHUNK_BYTES, on_progress)?,
+    }
+}

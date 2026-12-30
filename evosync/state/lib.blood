@@ -1,0 +1,625 @@
+namespace sync_state
+
+priv const SCHEMA_VERSION: i64 = 3
+
+priv const BASE_SCHEMA_SQL: str = "CREATE TABLE IF NOT EXISTS pairs (pair_id TEXT PRIMARY KEY, root_id TEXT NOT NULL DEFAULT '', change_token TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS items (pair_id TEXT NOT NULL, id TEXT NOT NULL, parent_id TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', rel_path TEXT NOT NULL DEFAULT '', is_dir INTEGER NOT NULL DEFAULT 0, mime_type TEXT NOT NULL DEFAULT '', remote_version INTEGER NOT NULL DEFAULT 0, head_rev_id TEXT NOT NULL DEFAULT '', remote_md5 TEXT NOT NULL DEFAULT '', remote_size INTEGER NOT NULL DEFAULT 0, remote_mod_ns INTEGER NOT NULL DEFAULT 0, local_size INTEGER NOT NULL DEFAULT 0, local_mod_ns INTEGER NOT NULL DEFAULT 0, local_inode INTEGER NOT NULL DEFAULT 0, local_dev INTEGER NOT NULL DEFAULT 0, synced_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (pair_id, id)); CREATE INDEX IF NOT EXISTS idx_items_rel ON items(pair_id, rel_path); CREATE INDEX IF NOT EXISTS idx_items_inode ON items(pair_id, local_inode) WHERE local_inode != 0; CREATE INDEX IF NOT EXISTS idx_items_parent ON items(pair_id, parent_id); CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, pair_id TEXT NOT NULL, at INTEGER NOT NULL, action TEXT NOT NULL, rel_path TEXT NOT NULL, file_id TEXT NOT NULL DEFAULT ''); CREATE INDEX IF NOT EXISTS idx_events_pair_at ON events(pair_id, at DESC); CREATE INDEX IF NOT EXISTS idx_events_pair_id ON events(pair_id, id DESC);"
+
+pub const UPSERT_ITEM_SQL: str = "INSERT INTO items (pair_id, id, parent_id, name, rel_path, is_dir, mime_type, remote_version, head_rev_id, remote_md5, remote_size, remote_mod_ns, local_size, local_mod_ns, local_inode, local_dev, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(pair_id, id) DO UPDATE SET parent_id=excluded.parent_id, name=excluded.name, rel_path=excluded.rel_path, is_dir=excluded.is_dir, mime_type=excluded.mime_type, remote_version=excluded.remote_version, head_rev_id=excluded.head_rev_id, remote_md5=excluded.remote_md5, remote_size=excluded.remote_size, remote_mod_ns=excluded.remote_mod_ns, local_size=excluded.local_size, local_mod_ns=excluded.local_mod_ns, local_inode=excluded.local_inode, local_dev=excluded.local_dev, synced_at=excluded.synced_at"
+
+priv const ITEM_SELECT_COLS: str = "id, parent_id, name, rel_path, is_dir, mime_type, remote_version, head_rev_id, remote_md5, remote_size, remote_mod_ns, local_size, local_mod_ns, local_inode, local_dev, synced_at"
+
+/// Lossless two's-complement bit-preserving conversion from `u64` to SQLite signed 64-bit `INTEGER`.
+pub fn u64_to_sql_i64(v: u64) -> i64 {
+    if v <= 9223372036854775807u64 {
+        v.to_i64()
+    } else {
+        let low = (v - 9223372036854775808u64).to_i64()
+        std.i64.MIN + low
+    }
+}
+
+/// Lossless two's-complement bit-preserving conversion from SQLite signed 64-bit `INTEGER` to `u64`.
+pub fn sql_i64_to_u64(v: i64) -> u64 {
+    if v >= 0 {
+        v.to_u64()
+    } else {
+        9223372036854775808u64 + (v - std.i64.MIN).to_u64()
+    }
+}
+
+@derive(Eq)
+pub struct DriveItem {
+    pub id: str,
+    pub parent_id: str,
+    pub name: str,
+    pub rel_path: str,
+    pub is_dir: bool,
+    pub mime_type: str,
+    pub remote_version: i64,
+    pub head_rev_id: str,
+    pub remote_md5: str,
+    pub remote_size: i64,
+    pub remote_mod_ns: i64,
+    pub local_size: i64,
+    pub local_mod_ns: i64,
+    pub local_inode: u64,
+    pub local_dev: u64 = 0u64,
+    pub synced_at: i64,
+}
+
+pub struct DriveEventSpec {
+    pub pair_id: str,
+    pub action: str,
+    pub rel_path: str,
+    pub file_id: str,
+}
+
+pub struct DriveState {
+    pub pair_id: str,
+    pub root_id: str,
+    pub change_token: str,
+    pub items: Map<str, DriveItem>,
+    pub has_snapshot: bool,
+    pub dirty_ids: Map<str, bool>,
+    pub deleted_ids: Map<str, bool>,
+    pub pending_events: Vec<DriveEventSpec>,
+}
+
+@derive(std.Json)
+pub struct RecentItem {
+    pub name: str,
+    pub provider: str,
+    pub at: i64,
+}
+
+@derive(std.Json, Copy)
+pub struct Totals {
+    pub files: i64,
+    pub bytes: i64,
+    pub at: i64,
+}
+
+@derive(std.Json, Copy)
+pub struct QuotaEntry {
+    pub used: i64,
+    pub total: i64,
+    pub free: i64,
+    pub at: i64,
+}
+
+@derive(std.Json)
+pub struct TransferRow {
+    pub name: str,
+    pub path: str,
+    pub rel: str,
+    pub pair: str,
+    pub provider: str,
+    pub account: str,
+    pub action: str,
+    pub direction: str,
+    pub detail: str,
+    pub percent: i64,
+    pub done: i64,
+    pub total: i64,
+}
+
+pub fn DriveState.empty(pair_id: str) -> DriveState {
+    DriveState {
+        pair_id: pair_id.clone(),
+        root_id: "",
+        change_token: "",
+        items: Map.new(),
+        has_snapshot: false,
+        dirty_ids: Map.new(),
+        deleted_ids: Map.new(),
+        pending_events: [],
+    }
+}
+
+pub fn DriveState.push_event(mut st: DriveState, ev: DriveEventSpec) {
+    if ev.pair_id.len() == 0u64 || ev.action.len() == 0u64 || ev.action == "adopt" {
+        return
+    }
+    st.pending_events.push(ev.clone())
+}
+
+pub fn DriveState.put(mut st: DriveState, id: str, item: DriveItem) {
+    let _ = st.deleted_ids.remove(id)
+    st.dirty_ids.insert(id.clone(), true)
+    st.items.insert(id.clone(), item.clone())
+}
+
+pub fn DriveState.remove_item(mut st: DriveState, id: str) {
+    let _ = st.dirty_ids.remove(id)
+    if st.items.contains(id) {
+        let _ = st.items.remove(id)
+        if st.has_snapshot {
+            st.deleted_ids.insert(id.clone(), true)
+        }
+    }
+}
+
+priv fn val_text(row: view bsqlite.OutRow, col: u64) -> str {
+    if col >= row.vals.len() {
+        return ""
+    }
+    match row.vals[col] {
+        bsqlite.OwnedVal.Text(bytes) => {
+            std.text.from_utf8_lossy(bytes.view_of())
+        },
+        bsqlite.OwnedVal.Int(value) => {
+            let out = ""
+            std.text.push_i64(mut out, value)
+            out
+        },
+        _ => "",
+    }
+}
+
+pub fn val_i64(row: view bsqlite.OutRow, col: u64) -> i64 {
+    if col >= row.vals.len() {
+        return 0
+    }
+    match row.vals[col] {
+        bsqlite.OwnedVal.Int(value) => value,
+        bsqlite.OwnedVal.Real(value) => value.to_i64(),
+        bsqlite.OwnedVal.Text(bytes) => {
+            let s =             try {
+                std.text.from_utf8(bytes)?
+            } catch {
+                std.Malformed { .. } => return 0,
+            }
+            try {
+                std.num.parse_i64(s)?
+            } catch {
+                std.Malformed { .. } => 0,
+                std.Overflow { .. } => 0,
+            }
+        },
+        _ => 0,
+    }
+}
+
+priv fn has_items_column(mut db: bsqlite.Database, col_name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("PRAGMA table_info(items);")?
+    let i: u64 = 0u64
+    while i < rows.len() {
+        match rows.get(i) {
+            .Some(r) => {
+                if val_text(r, 1u64) == col_name {
+                    return true
+                }
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn migrate_drive_db(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ver_rows = db.query("PRAGMA user_version;")?
+    let ver: i64 = match ver_rows.get(0u64) {
+        .Some(r) => val_i64(r, 0u64),
+        .None => 0,
+    }
+    if ver >= SCHEMA_VERSION {
+        return
+    }
+    let _ = db.exec(BASE_SCHEMA_SQL)?
+    if !has_items_column(mut db, "local_dev")? {
+        let _ = db.exec("ALTER TABLE items ADD COLUMN local_dev INTEGER NOT NULL DEFAULT 0;")?
+    }
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_items_dev_inode ON items(pair_id, local_dev, local_inode) WHERE local_inode != 0;")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_events_pair_id ON events(pair_id, id DESC);")?
+    let _ = db.exec("PRAGMA user_version = 3;")?
+}
+
+priv fn open_drive_db() -> bsqlite.Database needs { std.sys.Env, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    sync_paths.ensure_private_dir(sync_paths.state_dir())?
+    let db_path = sync_paths.drive_db_file()
+    let db = bsqlite.Database.open_rw(db_path)?
+    errdefer bsqlite.Database.close(move db)
+    sync_paths.set_mode_0600(db_path)
+    db.set_busy_timeout(std.time.millis(5000))
+    let _ = db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 1000; PRAGMA cache_size = -1024;")?
+    migrate_drive_db(mut db)?
+    db
+}
+
+/// Persistent SQLite connection handle for `drive.db`, avoiding repeated WAL/DDL initialization per query.
+pub linear struct DriveDb {
+    pub db: bsqlite.Database,
+}
+
+pub fn db_error_text(e: bsqlite.Error) -> str {
+    bsqlite.error_text(e)
+}
+
+pub fn DriveDb.open() -> DriveDb needs { std.sys.Env, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let db = open_drive_db()?
+    DriveDb { db: move db }
+}
+
+pub fn DriveDb.close(move h: DriveDb) needs { std.sys.Fs } {
+    let DriveDb { db } = move h
+    bsqlite.Database.close(move db)
+}
+
+pub fn DriveDb.checkpoint(mut h: DriveDb) needs { std.sys.Fs } {
+    let _ = try {
+        let _ = h.db.exec("PRAGMA wal_checkpoint(TRUNCATE);")?
+        true
+    } catch {
+        bsqlite.Error.Io
+        | bsqlite.Error.Truncated
+        | bsqlite.Error.Corrupt
+        | bsqlite.Error.InvalidHeader
+        | bsqlite.Error.Unsupported
+        | bsqlite.Error.Sql { .. }
+        | bsqlite.Error.NotFound
+        | bsqlite.Error.Usage
+        | bsqlite.Error.Ambiguous
+        | bsqlite.Error.IntegerOverflow
+        | bsqlite.Error.ResourceLimit
+        | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe
+        | bsqlite.Error.Busy
+        | bsqlite.Error.Constraint
+        | bsqlite.Error.Mismatch
+        | bsqlite.Error.Transaction => false,
+    }
+}
+
+pub fn checkpoint_drive_db() needs { std.sys.Env, std.sys.Fs } {
+    let _ = try {
+        let h = DriveDb.open()?
+        defer DriveDb.close(move h)
+        h.checkpoint()
+        true
+    } catch {
+        bsqlite.Error.Io
+        | bsqlite.Error.Truncated
+        | bsqlite.Error.Corrupt
+        | bsqlite.Error.InvalidHeader
+        | bsqlite.Error.Unsupported
+        | bsqlite.Error.Sql { .. }
+        | bsqlite.Error.NotFound
+        | bsqlite.Error.Usage
+        | bsqlite.Error.Ambiguous
+        | bsqlite.Error.IntegerOverflow
+        | bsqlite.Error.ResourceLimit
+        | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe
+        | bsqlite.Error.Busy
+        | bsqlite.Error.Constraint
+        | bsqlite.Error.Mismatch
+        | bsqlite.Error.Transaction => false,
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn bind_and_step_upsert(mut stmt: bsqlite.Statement, mut tx: bsqlite.Database, pair_id: str, it: DriveItem) needs { std.sys.Fs } fails { bsqlite.Error } {
+    stmt.reset(mut tx)?
+    stmt.clear_bindings()?
+    stmt.bind(1u32, bsqlite.OwnedVal.text(pair_id))?
+    stmt.bind(2u32, bsqlite.OwnedVal.text(it.id))?
+    stmt.bind(3u32, bsqlite.OwnedVal.text(it.parent_id))?
+    stmt.bind(4u32, bsqlite.OwnedVal.text(it.name))?
+    stmt.bind(5u32, bsqlite.OwnedVal.text(it.rel_path))?
+    stmt.bind(6u32, bsqlite.OwnedVal.Int(if it.is_dir { 1 } else { 0 }))?
+    stmt.bind(7u32, bsqlite.OwnedVal.text(it.mime_type))?
+    stmt.bind(8u32, bsqlite.OwnedVal.Int(it.remote_version))?
+    stmt.bind(9u32, bsqlite.OwnedVal.text(it.head_rev_id))?
+    stmt.bind(10u32, bsqlite.OwnedVal.text(it.remote_md5))?
+    stmt.bind(11u32, bsqlite.OwnedVal.Int(it.remote_size))?
+    stmt.bind(12u32, bsqlite.OwnedVal.Int(it.remote_mod_ns))?
+    stmt.bind(13u32, bsqlite.OwnedVal.Int(it.local_size))?
+    stmt.bind(14u32, bsqlite.OwnedVal.Int(it.local_mod_ns))?
+    stmt.bind(15u32, bsqlite.OwnedVal.Int(u64_to_sql_i64(it.local_inode)))?
+    stmt.bind(16u32, bsqlite.OwnedVal.Int(u64_to_sql_i64(it.local_dev)))?
+    stmt.bind(17u32, bsqlite.OwnedVal.Int(it.synced_at))?
+    let _ = stmt.step(mut tx)?
+}
+
+pub fn finish_stmt(move stmt: bsqlite.Statement, mut tx: bsqlite.Database) needs { std.sys.Fs } {
+    match bsqlite.Statement.finish(move stmt, mut tx) {
+        .Closed => {},
+        .Failed(_) => {},
+        .WrongOwner(st2) => {
+            bsqlite.internal.release_statement(move st2)
+        },
+    }
+}
+
+priv fn upsert_item_sql(mut db: bsqlite.Database, pair_id: str, it: DriveItem) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(pair_id),
+        bsqlite.OwnedVal.text(it.id),
+        bsqlite.OwnedVal.text(it.parent_id),
+        bsqlite.OwnedVal.text(it.name),
+        bsqlite.OwnedVal.text(it.rel_path),
+        bsqlite.OwnedVal.Int(if it.is_dir { 1 } else { 0 }),
+        bsqlite.OwnedVal.text(it.mime_type),
+        bsqlite.OwnedVal.Int(it.remote_version),
+        bsqlite.OwnedVal.text(it.head_rev_id),
+        bsqlite.OwnedVal.text(it.remote_md5),
+        bsqlite.OwnedVal.Int(it.remote_size),
+        bsqlite.OwnedVal.Int(it.remote_mod_ns),
+        bsqlite.OwnedVal.Int(it.local_size),
+        bsqlite.OwnedVal.Int(it.local_mod_ns),
+        bsqlite.OwnedVal.Int(u64_to_sql_i64(it.local_inode)),
+        bsqlite.OwnedVal.Int(u64_to_sql_i64(it.local_dev)),
+        bsqlite.OwnedVal.Int(it.synced_at),
+    ]
+    let _ = db.exec_params(UPSERT_ITEM_SQL, params)?
+}
+
+pub fn DriveDb.load_pair_meta(mut h: DriveDb, pair_id: str) -> Option<(str, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let prow = h.db.query_params("SELECT root_id, change_token FROM pairs WHERE pair_id = ?", [bsqlite.OwnedVal.text(pair_id)])?
+    if prow.len() == 0u64 {
+        return .None
+    }
+    match prow.get(0u64) {
+        .Some(r) => .Some((val_text(r, 0u64), val_text(r, 1u64))),
+        .None => .None,
+    }
+}
+
+pub fn DriveDb.update_change_token(mut h: DriveDb, pair_id: str, new_token: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = h.db.exec_params(
+        "UPDATE pairs SET change_token = ?, updated_at = ? WHERE pair_id = ?",
+        [bsqlite.OwnedVal.text(new_token), bsqlite.OwnedVal.Int(sync_paths.now_unix_sec()), bsqlite.OwnedVal.text(pair_id)],
+    )?
+}
+
+priv fn parse_item_row(r: view bsqlite.OutRow) -> DriveItem {
+    let raw_ino = val_i64(r, 13u64)
+    let raw_dev = val_i64(r, 14u64)
+    DriveItem {
+        id: val_text(r, 0u64),
+        parent_id: val_text(r, 1u64),
+        name: val_text(r, 2u64),
+        rel_path: val_text(r, 3u64),
+        is_dir: val_i64(r, 4u64) != 0,
+        mime_type: val_text(r, 5u64),
+        remote_version: val_i64(r, 6u64),
+        head_rev_id: val_text(r, 7u64),
+        remote_md5: val_text(r, 8u64),
+        remote_size: val_i64(r, 9u64),
+        remote_mod_ns: val_i64(r, 10u64),
+        local_size: val_i64(r, 11u64),
+        local_mod_ns: val_i64(r, 12u64),
+        local_inode: sql_i64_to_u64(raw_ino),
+        local_dev: sql_i64_to_u64(raw_dev),
+        synced_at: val_i64(r, 15u64),
+    }
+}
+
+pub fn DriveDb.load_item_by_id(mut h: DriveDb, pair_id: str, id: str) -> Option<DriveItem> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = h.db.query_params(
+        "SELECT ${ITEM_SELECT_COLS} FROM items WHERE pair_id = ? AND id = ? LIMIT 1",
+        [bsqlite.OwnedVal.text(pair_id), bsqlite.OwnedVal.text(id)],
+    )?
+    if rows.len() == 0u64 {
+        return .None
+    }
+    match rows.get(0u64) {
+        .Some(r) => .Some(parse_item_row(r)),
+        .None => .None,
+    }
+}
+
+pub fn load_drive_item_by_id(pair_id: str, id: str) -> Option<DriveItem> needs { std.sys.Env, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let h = DriveDb.open()?
+    defer DriveDb.close(move h)
+    h.load_item_by_id(pair_id, id)?
+}
+
+pub fn DriveDb.load_item_by_rel(mut h: DriveDb, pair_id: str, rel_path: str) -> Option<DriveItem> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = h.db.query_params(
+        "SELECT ${ITEM_SELECT_COLS} FROM items WHERE pair_id = ? AND rel_path = ? LIMIT 1",
+        [bsqlite.OwnedVal.text(pair_id), bsqlite.OwnedVal.text(rel_path)],
+    )?
+    if rows.len() == 0u64 {
+        return .None
+    }
+    match rows.get(0u64) {
+        .Some(r) => .Some(parse_item_row(r)),
+        .None => .None,
+    }
+}
+
+pub fn load_drive_item_by_rel(pair_id: str, rel_path: str) -> Option<DriveItem> needs { std.sys.Env, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let h = DriveDb.open()?
+    defer DriveDb.close(move h)
+    h.load_item_by_rel(pair_id, rel_path)?
+}
+
+pub fn DriveDb.list_root_folders(mut h: DriveDb, pair_id: str) -> Option<Vec<str>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let prow = h.db.query_params("SELECT root_id FROM pairs WHERE pair_id = ?", [bsqlite.OwnedVal.text(pair_id)])?
+    if prow.len() == 0u64 {
+        return .None
+    }
+    let root_id = match prow.get(0u64) {
+        .Some(r) => val_text(r, 0u64),
+        .None => "",
+    }
+    if root_id.len() == 0u64 {
+        return .None
+    }
+    let rows = h.db.query_params(
+        "SELECT name FROM items WHERE pair_id = ? AND parent_id = ? AND is_dir = 1",
+        [bsqlite.OwnedVal.text(pair_id), bsqlite.OwnedVal.text(root_id)],
+    )?
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < rows.len() {
+        match rows.get(i) {
+            .Some(r) => {
+                let n = val_text(r, 0u64)
+                if n.len() > 0u64 {
+                    out.push(n)
+                }
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    .Some(out)
+}
+
+/// Returns top-level Drive folder names directly from `drive.db` (`idx_items_parent`),
+/// or `.None` if this pair has not been initialized in SQLite yet.
+pub fn list_drive_root_folders(pair_id: str) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let h = DriveDb.open()?
+    defer DriveDb.close(move h)
+    h.list_root_folders(pair_id)?
+}
+
+pub fn DriveDb.load_dir_id_by_rel(mut h: DriveDb, pair_id: str, rel_path: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = h.db.query_params(
+        "SELECT id FROM items WHERE pair_id = ? AND rel_path = ? AND is_dir = 1 LIMIT 1",
+        [bsqlite.OwnedVal.text(pair_id), bsqlite.OwnedVal.text(rel_path)],
+    )?
+    if rows.len() == 0u64 {
+        return .None
+    }
+    match rows.get(0u64) {
+        .Some(r) => .Some(val_text(r, 0u64)),
+        .None => .None,
+    }
+}
+
+pub fn load_drive_dir_id_by_rel(pair_id: str, rel_path: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let h = DriveDb.open()?
+    defer DriveDb.close(move h)
+    h.load_dir_id_by_rel(pair_id, rel_path)?
+}
+
+pub fn DriveDb.upsert_item_single(mut h: DriveDb, pair_id: str, it: DriveItem) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let pid = pair_id.clone()
+    h.db.transaction_immediate({ mut tx =>
+        upsert_item_sql(mut tx, pid.clone(), it.clone())?
+    })?
+}
+
+pub fn DriveDb.delete_item_single(mut h: DriveDb, pair_id: str, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let pid = pair_id.clone()
+    let fid = id.clone()
+    h.db.transaction_immediate({ mut tx =>
+        let _ = tx.exec_params(
+            "DELETE FROM items WHERE pair_id = ? AND id = ?",
+            [bsqlite.OwnedVal.text(pid.clone()), bsqlite.OwnedVal.text(fid.clone())],
+        )?
+    })?
+}
+
+priv fn owned_val_text(v: view bsqlite.OwnedVal) -> str {
+    match v {
+        bsqlite.OwnedVal.Text(bytes) => std.text.from_utf8_lossy(bytes.view_of()),
+        bsqlite.OwnedVal.Int(value) => {
+            let out = ""
+            std.text.push_i64(mut out, value)
+            out
+        },
+        _ => "",
+    }
+}
+
+priv fn owned_val_i64(v: view bsqlite.OwnedVal) -> i64 {
+    match v {
+        bsqlite.OwnedVal.Int(value) => value,
+        bsqlite.OwnedVal.Real(value) => value.to_i64(),
+        bsqlite.OwnedVal.Text(bytes) => {
+            let s = try {
+                std.text.from_utf8(bytes)?
+            } catch {
+                std.Malformed { .. } => return 0,
+            }
+            try {
+                std.num.parse_i64(s)?
+            } catch {
+                std.Malformed { .. } => 0,
+                std.Overflow { .. } => 0,
+            }
+        },
+        _ => 0,
+    }
+}
+
+priv fn stmt_text(stmt: bsqlite.Statement, col: u32) -> str fails { bsqlite.Error } {
+    owned_val_text(stmt.column(col)?)
+}
+
+priv fn stmt_i64(stmt: bsqlite.Statement, col: u32) -> i64 fails { bsqlite.Error } {
+    owned_val_i64(stmt.column(col)?)
+}
+
+priv fn parse_item_stmt(stmt: bsqlite.Statement) -> DriveItem fails { bsqlite.Error } {
+    let raw_ino = stmt_i64(stmt, 13u32)?
+    let raw_dev = stmt_i64(stmt, 14u32)?
+    DriveItem {
+        id: stmt_text(stmt, 0u32)?,
+        parent_id: stmt_text(stmt, 1u32)?,
+        name: stmt_text(stmt, 2u32)?,
+        rel_path: stmt_text(stmt, 3u32)?,
+        is_dir: stmt_i64(stmt, 4u32)? != 0,
+        mime_type: stmt_text(stmt, 5u32)?,
+        remote_version: stmt_i64(stmt, 6u32)?,
+        head_rev_id: stmt_text(stmt, 7u32)?,
+        remote_md5: stmt_text(stmt, 8u32)?,
+        remote_size: stmt_i64(stmt, 9u32)?,
+        remote_mod_ns: stmt_i64(stmt, 10u32)?,
+        local_size: stmt_i64(stmt, 11u32)?,
+        local_mod_ns: stmt_i64(stmt, 12u32)?,
+        local_inode: sql_i64_to_u64(raw_ino),
+        local_dev: sql_i64_to_u64(raw_dev),
+        synced_at: stmt_i64(stmt, 15u32)?,
+    }
+}
+
+pub fn DriveDb.load_state(mut h: DriveDb, pair_id: str) -> DriveState needs { std.sys.Fs } fails { bsqlite.Error } {
+    let st = DriveState.empty(pair_id)
+    let prow = h.db.query_params("SELECT root_id, change_token FROM pairs WHERE pair_id = ?", [bsqlite.OwnedVal.text(pair_id)])?
+    if prow.len() == 0u64 {
+        return st
+    }
+    match prow.get(0u64) {
+        .Some(r) => {
+            st.root_id = val_text(r, 0u64)
+            st.change_token = val_text(r, 1u64)
+        },
+        .None => {},
+    }
+    let stmt = h.db.prepare("SELECT ${ITEM_SELECT_COLS} FROM items WHERE pair_id = ?")?
+    let loop_err: Option<bsqlite.Error> = try {
+        stmt.bind(1u32, bsqlite.OwnedVal.text(pair_id))?
+        loop {
+            match stmt.step(mut h.db)? {
+                bsqlite.StepResult.Row => {
+                    let it = parse_item_stmt(stmt)?
+                    st.items.insert(it.id.clone(), it)
+                },
+                bsqlite.StepResult.Done => break,
+            }
+        }
+        Option<bsqlite.Error>.None
+    } catch {
+        e => Option.Some(e),
+    }
+    finish_stmt(move stmt, mut h.db)
+    match loop_err {
+        .Some(e) => fail e,
+        .None => {},
+    }
+    st.has_snapshot = true
+    st
+}
+
+pub fn load_drive_state(pair_id: str) -> DriveState needs { std.sys.Env, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let h = DriveDb.open()?
+    defer DriveDb.close(move h)
+    h.load_state(pair_id)?
+}
+

@@ -1,0 +1,163 @@
+namespace evotorrent_engine
+
+priv fn push_u32(mut out: Vec<u8>, n: u32) {
+    out.push((n >> 24u32).to_u8())
+    out.push(((n >> 16u32) & 255u32).to_u8())
+    out.push(((n >> 8u32) & 255u32).to_u8())
+    out.push((n & 255u32).to_u8())
+}
+
+priv fn push_u64(mut out: Vec<u8>, n: u64) {
+    push_u32(mut out, (n >> 32u64).to_u32())
+    push_u32(mut out, (n & 0xffffffffu64).to_u32())
+}
+
+priv fn read_u32(data: [u8], at: u64) -> u32 {
+    ((data[at].to_u32()) << 24u32) | ((data[at + 1u64].to_u32()) << 16u32) | ((data[at + 2u64].to_u32()) << 8u32) | data[at + 3u64].to_u32()
+}
+
+priv fn read_u64(data: [u8], at: u64) -> u64 {
+    ((read_u32(data, at).to_u64()) << 32u64) | read_u32(data, at + 4u64).to_u64()
+}
+
+priv fn udp_recv_on(fd: std.os.Fd, mut poller: std.sys.Poller, timeout_ns: u64) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll }
+    fails { evotorrent_core.TorrentError }
+{
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+    let n = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns)) catch {
+        std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "udp poll wait: ${kind.message()}" },
+    }
+    if n <= 0 { fail evotorrent_core.TorrentError.Failed { message: "udp tracker timed out" } }
+    let buf = std.bytes.Bytes.with_capacity(2048)
+    match try std.sys.Net.recv_from(fd, mut buf, 2048u64) {
+        .Ok(_) => {},
+        .Err(std.sys.IoError { kind, .. }) => fail evotorrent_core.TorrentError.Failed { message: "udp recv: ${kind.message()}" },
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn parse_udp_url(url: str) -> (str, u16) fails { evotorrent_core.TorrentError } {
+    if !url.starts_with("udp://") { fail evotorrent_core.TorrentError.Failed { message: "not a udp tracker" } }
+    let rest_v: view str = url[6u64..url.len()]
+    let rest = rest_v.to_owned()
+    let slash_opt: Option<u64> = try { .Some(rest.find("/")?) } catch { std.NotFound { .. } => .None }
+    let hostport = match slash_opt {
+        .Some(slash) => {
+            let v: view str = rest[0u64..slash]
+            v.to_owned()
+        },
+        .None => rest,
+    }
+    let colon_opt: Option<u64> = try { .Some(hostport.find(":")?) } catch { std.NotFound { .. } => .None }
+    let .Some(colon) = colon_opt else { fail evotorrent_core.TorrentError.Failed { message: "udp tracker missing port" } }
+    let host_v: view str = hostport[0u64..colon]
+    let port_v: view str = hostport[colon + 1u64..hostport.len()]
+    let port = (try std.num.parse_i64(port_v.to_owned())).ok() ?? 0
+    if port <= 0 || port > 65535 { fail evotorrent_core.TorrentError.Failed { message: "udp tracker port invalid" } }
+    (host_v.to_owned(), port.to_u16())
+}
+
+priv fn pick_ipv4_addr(ips: Vec<str>, port: u16) -> Option<std.sys.SocketAddr> {
+    for i in 0u64..ips.len() {
+        match try std.sys.Ipv4Addr.parse(ips[i]) {
+            .Ok(v4) => return .Some(std.sys.SocketAddr.v4(v4, port)),
+            .Err(std.Malformed { .. }) => {},
+        }
+    }
+    .None
+}
+
+pub fn announce_udp_fields(
+    url: str,
+    info_hash: [u8],
+    peer_id: [u8],
+    uploaded: i64,
+    downloaded: i64,
+    left: i64,
+    event: str,
+) -> TrackerReply
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { evotorrent_core.TorrentError }
+{
+    let (host, port) = parse_udp_url(url)?
+    let ips = std.sys.Dns.resolve(host) catch {
+        std.sys.DnsError.InvalidHost { .. } | std.sys.DnsError.NotFound { .. } | std.sys.DnsError.TemporaryFailure { .. } | std.sys.DnsError.ServerFailure { .. } | std.sys.DnsError.OutOfMemory { .. } | std.sys.DnsError.Platform { .. } => fail evotorrent_core.TorrentError.Failed { message: "udp tracker dns failed for ${host}" },
+    }
+    if ips.len() == 0u64 { fail evotorrent_core.TorrentError.Failed { message: "udp tracker dns empty" } }
+    let .Some(addr) = pick_ipv4_addr(ips, port) else {
+        fail evotorrent_core.TorrentError.Failed { message: "udp tracker has no ipv4 address for ${host}" }
+    }
+    let fd = std.sys.dial_udp(addr) catch {
+        std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "udp dial: ${kind.message()}" },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "udp poll: ${kind.message()}" },
+    }
+    defer {
+        match try std.sys.Poll.close(mut poller) {
+            .Ok(()) => {},
+            .Err(std.sys.IoError { .. }) => {},
+        }
+    }
+    std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(fd), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) catch {
+        std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "udp poll register: ${kind.message()}" },
+    }
+    let tx = std.sys.Random.bytes(4u64) catch {
+        std.os.Errno { .. } => fail evotorrent_core.TorrentError.Failed { message: "udp transaction entropy failed" },
+    }
+    let tid = read_u32(tx.view_of(), 0u64)
+    let conn: Vec<u8> = Vec.with_capacity(16u64)
+    push_u64(mut conn, 0x41727101980u64)
+    push_u32(mut conn, 0u32)
+    push_u32(mut conn, tid)
+    std.sys.Net.send(fd, conn.view_of()) catch {
+        std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "udp connect send: ${kind.message()}" },
+    }
+    let cres = udp_recv_on(fd, mut poller, 2_000_000_000u64)?
+    if cres.len() < 16u64 || read_u32(cres.view_of(), 0u64) != 0u32 || read_u32(cres.view_of(), 4u64) != tid {
+        fail evotorrent_core.TorrentError.Failed { message: "udp tracker connect failed" }
+    }
+    let cid = read_u64(cres.view_of(), 8u64)
+    let tx2b = std.sys.Random.bytes(4u64) catch {
+        std.os.Errno { .. } => fail evotorrent_core.TorrentError.Failed { message: "udp transaction entropy failed" },
+    }
+    let tid2 = read_u32(tx2b.view_of(), 0u64)
+    let req: Vec<u8> = Vec.with_capacity(98u64)
+    push_u64(mut req, cid)
+    push_u32(mut req, 1u32)
+    push_u32(mut req, tid2)
+    for i in 0u64..info_hash.len() { req.push(info_hash[i]) }
+    for i in 0u64..peer_id.len() { req.push(peer_id[i]) }
+    push_u64(mut req, downloaded.to_u64())
+    push_u64(mut req, left.to_u64())
+    push_u64(mut req, uploaded.to_u64())
+    let ev: u32 = if event == "completed" { 1u32 } else if event == "started" { 2u32 } else if event == "stopped" { 3u32 } else { 0u32 }
+    push_u32(mut req, ev)
+    push_u32(mut req, 0u32)
+    push_u32(mut req, 0u32)
+    push_u32(mut req, 50u32)
+    req.push(200u8)
+    req.push(213u8)
+    std.sys.Net.send(fd, req.view_of()) catch {
+        std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "udp announce send: ${kind.message()}" },
+    }
+    let ares = udp_recv_on(fd, mut poller, 2_000_000_000u64)?
+    if ares.len() < 20u64 || read_u32(ares.view_of(), 0u64) != 1u32 || read_u32(ares.view_of(), 4u64) != tid2 {
+        fail evotorrent_core.TorrentError.Failed { message: "udp tracker announce failed" }
+    }
+    let leechers = read_u32(ares.view_of(), 12u64).to_i64()
+    let seeders = read_u32(ares.view_of(), 16u64).to_i64()
+    let out: Vec<PeerAddr> = []
+    let i: u64 = 20u64
+    while i + 6u64 <= ares.len() {
+        let host = "${ares[i]}.${ares[i + 1u64]}.${ares[i + 2u64]}.${ares[i + 3u64]}"
+        let p = ((ares[i + 4u64].to_u16()) << 8u16) | ares[i + 5u64].to_u16()
+        if p > 0u16 {
+            out.push(PeerAddr { host: host, port: p })
+        }
+        i += 6u64
+    }
+    TrackerReply { peers: out, seeders: seeders, leechers: leechers }
+}

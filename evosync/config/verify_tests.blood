@@ -1,0 +1,185 @@
+namespace sync_config
+
+test "rclone.conf token update preserves sibling sections and keys" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let conf = std.path.join(dir.path(), "rclone.conf")
+        let initial = "[gdrive-home]\ntype = drive\nclient_id = id1\ntoken = {\"access_token\":\"old\"}\n\n[gdrive-work]\ntype = drive\ntoken = {\"access_token\":\"keep\"}\n"
+        sync_paths.write_text_atomic(conf, initial)?
+        write_rclone_token(conf, "gdrive-home", "{\"access_token\":\"new\"}")?
+        match read_rclone_section(conf, "gdrive-home") {
+            .Some(s) => {
+                assert s.client_id == "id1"
+                assert s.token_json == "{\"access_token\":\"new\"}"
+            },
+            .None => assert false,
+        }
+        match read_rclone_section(conf, "gdrive-work") {
+            .Some(s) => assert s.token_json == "{\"access_token\":\"keep\"}",
+            .None => assert false,
+        }
+    }
+}
+
+test "drive_ignored, relocated folder mapping, and abuse error matching" {
+    assert drive_ignored(".Trash-1000/foo.txt")
+    assert drive_ignored("Docs/.evosync-tmp-abc")
+    assert drive_ignored("Notes/sheet.gsheet")
+    assert drive_ignored("a/RCLONE_TEST")
+    assert !drive_ignored("Videos/clip.mp4")
+
+    let fl: Map<str, str> = Map.new()
+    fl.insert("Videos", "/mnt/external/Videos")
+    let p = Pair {
+        id: "home",
+        name: "Home",
+        email: "a@b.com",
+        provider: "Google Drive",
+        remote: "gdrive-home",
+        remote_path: "",
+        local: "/mnt/internal",
+        engine: "drive",
+        exclude: ["Archive"],
+        folder_locals: fl,
+        needs_resync: false,
+    }
+    assert excluded_path(p, "Archive/old.zip")
+    assert !excluded_path(p, "Videos/clip.mp4")
+    assert local_path_for_rel(p, "Videos/sub/clip.mp4") == "/mnt/external/Videos/sub/clip.mp4"
+    assert rel_for_local_path(p, "/mnt/external/Videos/sub/clip.mp4") == "Videos/sub/clip.mp4"
+    assert local_path_for_rel(p, "Docs/a.txt") == "/mnt/internal/Docs/a.txt"
+    assert rel_for_local_path(p, "/mnt/internal/Docs/a.txt") == "Docs/a.txt"
+    assert is_drive_abuse_error("drive API 403: cannotDownloadAbusiveFile")
+    assert is_drive_abuse_error("File identified as malware or spam")
+    assert !is_drive_abuse_error("drive API 404: not found")
+}
+
+test "write_rclone_drive_section stores client_secret in 0600 rclone.conf and rclone_connect_args never exposes secrets on argv" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let conf = std.path.join(dir.path(), "rclone.conf")
+        let initial = "[gdrive-work]\ntype = drive\ntoken = {\"access_token\":\"keep\"}\n\n[gdrive-home]\ntype = drive\ntoken = {\"access_token\":\"existing-tok\"}\n"
+        sync_paths.write_text_atomic(conf, initial)?
+
+        write_rclone_drive_section(conf, RcloneDriveCreds { remote_name: "gdrive-home", client_id: "my-cid\nignored", client_secret: "super-secret-xyz\r\n" })?
+        let st = std.sys.Fs.stat(conf)?
+        assert (st.mode & 0x1ffu16) == 0x180u16 // 0600
+
+        match read_rclone_section(conf, "gdrive-home") {
+            .Some(s) => {
+                assert s.client_id == "my-cidignored"
+                assert s.client_secret == "super-secret-xyz"
+                assert s.token_json == "{\"access_token\":\"existing-tok\"}"
+            },
+            .None => assert false,
+        }
+        match read_rclone_section(conf, "gdrive-work") {
+            .Some(s) => assert s.token_json == "{\"access_token\":\"keep\"}",
+            .None => assert false,
+        }
+
+        // Reject invalid INI section names.
+        let bad_remote = try {
+            write_rclone_drive_section(conf, RcloneDriveCreds { remote_name: "bad[sec]", client_id: "cid", client_secret: "sec" })?
+            false
+        } catch {
+            e => e.kind is .Invalid,
+        }
+        assert bad_remote
+
+        // rclone_connect_args must never pass client_secret or client_id on argv.
+        let args = rclone_connect_args(conf, "gdrive-home")
+        for a in args {
+            assert !a.contains("client_secret")
+            assert !a.contains("super-secret-xyz")
+        }
+        assert args.len() == 7u64
+        assert args[2u64] == "config" && args[3u64] == "update" && args[4u64] == "gdrive-home"
+    }
+}
+
+test "property: slug_id always emits non-empty lowercase alphanumeric-dash slugs" {
+    verify.property(.{ name: "slug_id_canonical", seed: 721u64, trials: 200u64 }) { mut t =>
+        let raw = t.ascii(48u64)
+        let slug = slug_id(raw)
+        if slug.len() == 0u64 || slug.starts_with("-") || slug.ends_with("-") || slug.contains("--") {
+            return false
+        }
+        let ok = true
+        let i: u64 = 0u64
+        while i < slug.len() {
+            let b = slug.byte(i)
+            let valid = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8
+            if !valid {
+                ok = false
+            }
+            i += 1u64
+        }
+        ok && slug_id(slug) == slug
+    }
+}
+
+test "property: local_path_for_rel and rel_for_local_path round-trip for root and relocated folders" {
+    verify.property(.{ name: "pair_path_roundtrip", seed: 722u64, trials: 150u64 }) { mut t =>
+        let fl: Map<str, str> = Map.new()
+        fl.insert("Videos", "/mnt/external/Videos")
+        let p = Pair {
+            id: "home",
+            name: "Home",
+            email: "a@b.com",
+            provider: "Google Drive",
+            remote: "gdrive-home",
+            remote_path: "",
+            local: "/mnt/internal",
+            engine: "drive",
+            exclude: [],
+            folder_locals: fl,
+            needs_resync: false,
+        }
+        let top = if t.uint_span(0u64, 1u64) == 0u64 { "Videos" } else { "Docs" }
+        let leaf_raw = slug_id(t.ascii(20u64))
+        let rel = "${top}/${leaf_raw}.bin"
+        let abs = local_path_for_rel(p, rel)
+        let back = rel_for_local_path(p, abs)
+        back == rel
+    }
+}
+
+test "property: encode_rclone_token and parse_rclone_token round-trip" {
+    verify.property(.{ name: "rclone_token_roundtrip", seed: 723u64, trials: 150u64 }) { mut t =>
+        let tok = RcloneToken {
+            access_token: slug_id(t.ascii(24u64)),
+            token_type: "Bearer",
+            refresh_token: slug_id(t.ascii(24u64)),
+            expiry: "2026-12-28T00:00:00Z",
+        }
+        let encoded = encode_rclone_token(tok)
+        match parse_rclone_token(encoded) {
+            .Some(got) =>
+                got.access_token == tok.access_token
+                    && got.token_type == tok.token_type
+                    && got.refresh_token == tok.refresh_token
+                    && got.expiry == tok.expiry,
+            .None => false,
+        }
+    }
+}
+
+test "valid_drive_entry_name rejects backslashes/edge spaces and paths_overlap resolves .." {
+    assert valid_drive_entry_name("report.pdf")
+    assert valid_drive_entry_name("my file name.txt")
+    assert !valid_drive_entry_name("bad/slash.txt")
+    assert !valid_drive_entry_name("bad\\backslash.txt")
+    assert !valid_drive_entry_name(" leading.txt")
+    assert !valid_drive_entry_name("trailing.txt ")
+    assert !valid_drive_entry_name("..")
+    assert !valid_drive_entry_name(".")
+    assert drive_ignored("Docs/bad\\name.txt")
+    assert drive_ignored("Docs/ trailing ")
+    assert !drive_ignored("Docs/my report.txt")
+    assert paths_overlap("/home/user/GoogleDrive", "/tmp/ok/../../home/user/GoogleDrive")
+    assert paths_overlap("/home/user/GoogleDrive", "/tmp/ok/../../home/user/GoogleDrive/Sub")
+    assert !paths_overlap("/home/user/GoogleDrive", "/tmp/ok/../../home/user/Other")
+}

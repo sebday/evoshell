@@ -1,0 +1,440 @@
+namespace sync_engine
+
+priv const MAX_TARGETED_REMOTE_CHANGES: u64 = 64u64
+
+priv struct RemoteDelPlan {
+    ex: sync_state.DriveItem,
+    local_full: str,
+    has_local: bool,
+}
+
+priv struct DocShortcutPlan {
+    rel: str,
+    file_id: str,
+    mime_type: str,
+}
+
+/// Fast-path targeted handler for small `remote_only` change batches (`1..=64` changes).
+/// Uses ONLY indexed `DriveDb` lookups (`load_item_by_id`, `load_item_by_rel`) and `lstat`
+/// on the touched local paths — never loads the 45k-row `items` table and never walks the
+/// local filesystem tree.
+/// Returns `.None` whenever any change needs full incremental reconciliation (e.g. directory
+/// changes, remote moves/renames, duplicate-name collisions, conflicts, unknown parent dirs,
+/// or dirty local edits colliding with a remote delete).
+priv fn try_sync_drive_remote_targeted(
+    mut db: sync_state.DriveDb,
+    client: sync_drive.Client,
+    cfg: sync_config.Config,
+    pair: sync_config.Pair,
+    root_id: str,
+    changes: Vec<sync_drive.Change>,
+    new_token: str,
+    opts: Options,
+    daemon_alive: bool,
+) -> Option<Stats> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    if changes.len() == 0u64 || changes.len() > MAX_TARGETED_REMOTE_CHANGES {
+        return .None
+    }
+    let latest = new_smap<sync_drive.Change>()?
+    for ch in changes {
+        latest.insert(ch.file_id.clone(), ch.clone())
+    }
+    let cids: Vec<str> = []
+    for k in latest.keys_view() {
+        cids.push(k.clone())
+    }
+    cids.sort()
+
+    // Phase 1: Validate all changes purely read-only before mutating disk or drive.db.
+    let del_plans: Vec<RemoteDelPlan> = []
+    let dl_jobs: Vec<DownloadJob> = []
+    let adopt_items: Vec<sync_state.DriveItem> = []
+    let meta_items: Vec<sync_state.DriveItem> = []
+    let doc_plans: Vec<DocShortcutPlan> = []
+    let seen_rels: Map<str, str> = Map.new()
+    let remote_del_count: i64 = 0
+    let now_s = sync_paths.now_unix_sec()
+
+    for cid in cids {
+        let .Some(ch_v) = latest.get_view_str(cid) else { continue }
+        let ch = ch_v.to_owned()
+        let ex_opt = try {
+            db.load_item_by_id(pair.id, cid)?
+        } catch {
+            bsqlite.Error.Io
+            | bsqlite.Error.Truncated
+            | bsqlite.Error.Corrupt
+            | bsqlite.Error.InvalidHeader
+            | bsqlite.Error.Unsupported
+            | bsqlite.Error.Sql { .. }
+            | bsqlite.Error.NotFound
+            | bsqlite.Error.Usage
+            | bsqlite.Error.Ambiguous
+            | bsqlite.Error.IntegerOverflow
+            | bsqlite.Error.ResourceLimit
+            | bsqlite.Error.Full
+            | bsqlite.Error.BrokenPipe
+            | bsqlite.Error.Busy
+            | bsqlite.Error.Constraint
+            | bsqlite.Error.Mismatch
+            | bsqlite.Error.Transaction => return .None,
+        }
+        let is_dir_ch = match ch.file {
+            .Some(rf) => rf.is_dir(),
+            .None => false,
+        } || match ex_opt {
+            .Some(ex) => ex.is_dir,
+            .None => false,
+        }
+        if is_dir_ch {
+            return .None
+        }
+        let gone = ch.removed || match ch.file { .Some(rf) => rf.trashed, .None => true }
+        if gone {
+            match ex_opt {
+                .None => continue,
+                .Some(ex) => {
+                    let full = sync_config.local_path_for_rel(pair, ex.rel_path)
+                    let st_opt = try {
+                        Option.Some(std.sys.Fs.lstat(full)?)
+                    } catch {
+                        e => {
+                            if e.kind is .NotFound {
+                                Option<std.sys.Stat>.None
+                            } else {
+                                return .None
+                            }
+                        },
+                    }
+                    match st_opt {
+                        .None => {
+                            del_plans.push(RemoteDelPlan { ex: ex, local_full: full, has_local: false })
+                        },
+                        .Some(lst) => {
+                            if !(lst.kind is .File) {
+                                return .None
+                            }
+                            let loc = LocalEntry {
+                                rel: ex.rel_path.clone(),
+                                full: full.clone(),
+                                is_dir: false,
+                                size: lst.len.to_i64(),
+                                mod_ns: lst.modified.ns,
+                                inode: lst.inode,
+                                dev: lst.dev,
+                            }
+                            if is_local_dirty(loc, ex) {
+                                // Preserve dirty local edit via full reconcile re-upload.
+                                return .None
+                            }
+                            remote_del_count += 1
+                            del_plans.push(RemoteDelPlan { ex: ex, local_full: full, has_local: true })
+                        },
+                    }
+                },
+            }
+            continue
+        }
+        let .Some(rf) = ch.file else { continue }
+        if !sync_config.valid_drive_entry_name(rf.name) {
+            continue
+        }
+        let pid = rf.parent_id()
+        let prel = if pid == root_id {
+            ""
+        } else if pid.len() == 0u64 {
+            return .None
+        } else {
+            let p_opt = try {
+                db.load_item_by_id(pair.id, pid)?
+            } catch {
+                bsqlite.Error.Io
+                | bsqlite.Error.Truncated
+                | bsqlite.Error.Corrupt
+                | bsqlite.Error.InvalidHeader
+                | bsqlite.Error.Unsupported
+                | bsqlite.Error.Sql { .. }
+                | bsqlite.Error.NotFound
+                | bsqlite.Error.Usage
+                | bsqlite.Error.Ambiguous
+                | bsqlite.Error.IntegerOverflow
+                | bsqlite.Error.ResourceLimit
+                | bsqlite.Error.Full
+                | bsqlite.Error.BrokenPipe
+                | bsqlite.Error.Busy
+                | bsqlite.Error.Constraint
+                | bsqlite.Error.Mismatch
+                | bsqlite.Error.Transaction => return .None,
+            }
+            match p_opt {
+                .Some(pdir) => if pdir.is_dir { pdir.rel_path } else { return .None },
+                .None => return .None,
+            }
+        }
+        let base_rel = if prel.len() > 0u64 { "${prel}/${rf.name}" } else { rf.name.clone() }
+        if sync_config.excluded_path(pair, base_rel) || sync_config.drive_ignored(base_rel) {
+            if ex_opt is .Some(_) {
+                return .None
+            }
+            continue
+        }
+        if sync_config.is_google_doc_mime(rf.mime_type) {
+            doc_plans.push(DocShortcutPlan { rel: base_rel, file_id: rf.id.clone(), mime_type: rf.mime_type.clone() })
+            continue
+        }
+        if sync_config.is_shortcut_or_virtual(rf.mime_type) {
+            continue
+        }
+        match ex_opt {
+            .Some(ex) => {
+                if ex.rel_path != base_rel {
+                    // Remote rename/move -> delegate to full reconcile.
+                    return .None
+                }
+            },
+            .None => {},
+        }
+        if seen_rels.contains(base_rel) {
+            return .None
+        }
+        let owner_opt = try {
+            db.load_item_by_rel(pair.id, base_rel)?
+        } catch {
+            bsqlite.Error.Io
+            | bsqlite.Error.Truncated
+            | bsqlite.Error.Corrupt
+            | bsqlite.Error.InvalidHeader
+            | bsqlite.Error.Unsupported
+            | bsqlite.Error.Sql { .. }
+            | bsqlite.Error.NotFound
+            | bsqlite.Error.Usage
+            | bsqlite.Error.Ambiguous
+            | bsqlite.Error.IntegerOverflow
+            | bsqlite.Error.ResourceLimit
+            | bsqlite.Error.Full
+            | bsqlite.Error.BrokenPipe
+            | bsqlite.Error.Busy
+            | bsqlite.Error.Constraint
+            | bsqlite.Error.Mismatch
+            | bsqlite.Error.Transaction => return .None,
+        }
+        match owner_opt {
+            .Some(other) => {
+                if other.id != cid {
+                    return .None
+                }
+            },
+            .None => {},
+        }
+        seen_rels.insert(base_rel.clone(), cid.clone())
+
+        if !remote_content_changed(ex_opt, rf) {
+            match ex_opt {
+                .Some(ex) => {
+                    if ex.remote_version != rf.version || ex.head_rev_id != rf.head_rev_id {
+                        let updated = ex
+                        updated.remote_version = rf.version
+                        updated.head_rev_id = rf.head_rev_id.clone()
+                        meta_items.push(updated)
+                    }
+                },
+                .None => {},
+            }
+            continue
+        }
+
+        let full = sync_config.local_path_for_rel(pair, base_rel)
+        let st_opt = try {
+            Option.Some(std.sys.Fs.lstat(full)?)
+        } catch {
+            e => {
+                if e.kind is .NotFound {
+                    Option<std.sys.Stat>.None
+                } else {
+                    return .None
+                }
+            },
+        }
+        match st_opt {
+            .None => {
+                dl_jobs.push(DownloadJob { rf: rf, rel: base_rel, full: full })
+            },
+            .Some(lst) => {
+                if !(lst.kind is .File) {
+                    return .None
+                }
+                let loc = LocalEntry {
+                    rel: base_rel.clone(),
+                    full: full.clone(),
+                    is_dir: false,
+                    size: lst.len.to_i64(),
+                    mod_ns: lst.modified.ns,
+                    inode: lst.inode,
+                    dev: lst.dev,
+                }
+                match ex_opt {
+                    .Some(ex) => {
+                        if is_local_dirty(loc, ex) {
+                            // Local + remote conflict -> delegate to full reconcile.
+                            return .None
+                        }
+                        dl_jobs.push(DownloadJob { rf: rf, rel: base_rel, full: full })
+                    },
+                    .None => {
+                        let md5_match = if loc.size == rf.size && rf.md5.len() > 0u64 {
+                            let lmd5: Option<str> = try {
+                                Option.Some(sync_paths.md5_file_hex(loc.full)?)
+                            } catch {
+                                std.sys.IoError { .. } => Option.None,
+                            }
+                            match lmd5 {
+                                .Some(hex) => sync_paths.eq_ascii_ci(hex, rf.md5),
+                                .None => false,
+                            }
+                        } else {
+                            false
+                        }
+                        if md5_match {
+                            adopt_items.push(sync_state.DriveItem {
+                                id: rf.id.clone(),
+                                parent_id: pid,
+                                name: rf.name.clone(),
+                                rel_path: base_rel,
+                                is_dir: false,
+                                mime_type: rf.mime_type.clone(),
+                                remote_version: rf.version,
+                                head_rev_id: rf.head_rev_id.clone(),
+                                remote_md5: rf.md5.clone(),
+                                remote_size: rf.size,
+                                remote_mod_ns: rf.mod_ns,
+                                local_size: loc.size,
+                                local_mod_ns: loc.mod_ns,
+                                local_inode: loc.inode,
+                                local_dev: loc.dev,
+                                synced_at: now_s,
+                            })
+                        } else {
+                            return .None
+                        }
+                    },
+                }
+            },
+        }
+    }
+
+    if remote_del_count > opts.max_deletes {
+        fail Error.msg("refusing to delete ${remote_del_count} local files from remote changes (cap ${opts.max_deletes}); check Drive trash or raise max_deletes")
+    }
+
+    // Phase 2: Execute validated remote mutations without loading full DriveState.
+    let stats = Stats.empty()
+    let pending_events: Vec<sync_state.DriveEventSpec> = []
+
+    for dp in doc_plans {
+        if !sync_config.write_google_doc_shortcut(pair, dp.rel, dp.file_id, dp.mime_type) {
+            fail Error.msg("failed to write Google Doc shortcut for ${dp.rel}")
+        }
+    }
+    for del in del_plans {
+        if del.has_local {
+            try {
+                std.sys.Fs.remove(del.local_full)?
+            } catch {
+                e => {
+                    if !(e.kind is .NotFound) {
+                        fail Error.msg("remove ${del.ex.rel_path}: ${e.kind.message()}")
+                    }
+                },
+            }
+            stats.trashed += 1
+            stats.events.push(Event { action: "delete", rel: del.ex.rel_path.clone(), file_id: del.ex.id.clone() })
+            stats.touches.push(LocalTouch { rel: del.ex.rel_path.clone(), size: 0, mod_ns: 0, is_delete: true })
+            pending_events.push(sync_state.DriveEventSpec { pair_id: pair.id.clone(), action: "delete", rel_path: del.ex.rel_path.clone(), file_id: del.ex.id.clone() })
+        }
+        try {
+            db.delete_item_single(pair.id, del.ex.id)?
+        } catch {
+            e => fail Error.msg("delete_item_single ${del.ex.rel_path}: ${sync_state.db_error_text(e)}"),
+        }
+    }
+    for ait in adopt_items {
+        try {
+            db.upsert_item_single(pair.id, ait)?
+        } catch {
+            e => fail Error.msg("upsert_item_single ${ait.rel_path}: ${sync_state.db_error_text(e)}"),
+        }
+        stats.adopted += 1
+    }
+    for mit in meta_items {
+        try {
+            db.upsert_item_single(pair.id, mit)?
+        } catch {
+            e => fail Error.msg("upsert_item_single ${mit.rel_path}: ${sync_state.db_error_text(e)}"),
+        }
+    }
+    if dl_jobs.len() > 0u64 {
+        let blocked_map = sync_config.load_blocked(pair.id)
+        let filtered: Vec<DownloadJob> = []
+        for j in dl_jobs {
+            let clean_b = sync_config.clean_blocked_path(j.rel)
+            if clean_b.len() == 0u64 || !blocked_map.contains(clean_b) {
+                filtered.push(j.clone())
+            }
+        }
+        if filtered.len() > 0u64 {
+            let base_st = sync_state.collect_status(cfg, sync_state.StatusFlags { syncing: true, daemon_alive: daemon_alive }, [], [])
+            let prog = std.sync.Shared.new_mutex(ProgressBox {
+                status_path: sync_paths.status_file(),
+                base_status: base_st,
+                pair_id: pair.id.clone(),
+                provider: pair.provider.clone(),
+                account: if pair.name.len() > 0u64 { pair.name.clone() } else { pair.id.clone() },
+                active: Map.new(),
+                last_flush_ns: 0u64,
+            })
+            defer std.sync.Shared.release_mutex(move prog)
+            for j in filtered {
+                let res = execute_download_one(client, j, prog)
+                if !res.ok {
+                    flush_progress_end(prog)
+                    fail Error.msg(res.err)
+                } else if res.blocked {
+                    if !sync_config.remember_blocked_file(pair.id, res.rel) {
+                        flush_progress_end(prog)
+                        fail Error.msg("failed to record blocked file ${res.rel}")
+                    }
+                } else {
+                    match res.item {
+                        .Some(it) => {
+                            let fid = it.id.clone()
+                            let lsize = it.local_size
+                            let lmod = it.local_mod_ns
+                            try {
+                                db.upsert_item_single(pair.id, it)?
+                            } catch {
+                                e => {
+                                    flush_progress_end(prog)
+                                    fail Error.msg("upsert_item_single ${res.rel}: ${sync_state.db_error_text(e)}")
+                                },
+                            }
+                            stats.downloaded += 1
+                            stats.events.push(Event { action: "download", rel: res.rel.clone(), file_id: fid.clone() })
+                            stats.touches.push(LocalTouch { rel: res.rel.clone(), size: lsize, mod_ns: lmod, is_delete: false })
+                            pending_events.push(sync_state.DriveEventSpec { pair_id: pair.id.clone(), action: "download", rel_path: res.rel.clone(), file_id: fid })
+                        },
+                        .None => {},
+                    }
+                }
+            }
+            flush_progress_end(prog)
+        }
+    }
+    if new_token.len() > 0u64 {
+        update_token_strict(mut db, pair.id, new_token)?
+    }
+    if pending_events.len() > 0u64 {
+        db.record_events_batch(pair.id, pending_events, true)
+    }
+    flush_recent_from_events(stats.events, 0u64, pair.provider)
+    .Some(stats)
+}

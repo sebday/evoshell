@@ -1,0 +1,206 @@
+namespace evotorrent_engine
+
+pub const WEBSEED_COALESCE_BYTES: i64 = 4_194_304
+
+pub struct WebseedJob {
+    pub torrent_id: i64,
+    pub name: str,
+    pub file_path: str,
+    pub webseeds: Vec<str>,
+    pub piece_length: i64,
+    pub total_size: i64,
+    pub start_piece: i64,
+    pub end_piece: i64,
+    pub piece_hashes: Vec<u8>,
+}
+
+pub struct WebseedDone {
+    pub torrent_id: i64,
+    pub verified_pieces: Vec<i64>,
+    pub bytes_downloaded: i64,
+    pub error: str,
+}
+
+priv fn webseed_url(base: str, name: str) -> str {
+    if base.ends_with("/") {
+        return "${base}${url_encode_bytes(std.bytes.of_str(name))}"
+    }
+    base.clone()
+}
+
+priv fn fetch_range(url: str, start: i64, end: i64) -> (i64, Vec<u8>) needs { http.Client } fails { evotorrent_core.TorrentError } {
+    let want_len: u64 = if end >= start { (end - start + 1).to_u64() } else { 0u64 }
+    let cap: u64 = want_len + 65536u64
+    let max_resp: u64 = if cap > 34u64 * 1024u64 * 1024u64 { 34u64 * 1024u64 * 1024u64 } else if cap < 8u64 * 1024u64 * 1024u64 { 8u64 * 1024u64 * 1024u64 } else { cap }
+    let req = http.ClientRequest.get(url).with_header("Range", "bytes=${start}-${end}") catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail evotorrent_core.TorrentError.Failed { message: "webseed range header rejected" },
+    }
+    let timed = req
+        .with_max_response_bytes(max_resp)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 4_000,
+            headers_ms: 8_000,
+            total_ms: 25_000,
+            idle_ms: 8_000,
+        })
+    let resp = http.execute_with_redirects(timed, torrent_redirect_cfg()) catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => fail evotorrent_core.TorrentError.Failed { message: "webseed ${url} failed" },
+    }
+    if resp.status != 206 && resp.status != 200 {
+        fail evotorrent_core.TorrentError.Failed { message: "webseed HTTP ${resp.status}" }
+    }
+    let body = resp.bytes()
+    let out = evotorrent_core.bytes_to_vec(body)
+    (resp.status.to_i64(), out)
+}
+
+priv fn busy_list_has(busy: [i64], index: i64) -> bool {
+    for i in 0u64..busy.len() {
+        if busy[i] == index { return true }
+    }
+    false
+}
+
+pub fn build_webseed_job(t: LiveTorrent, busy_pieces: [i64]) -> Option<WebseedJob> {
+    if t.meta.files.len() != 1u64 || t.meta.webseeds.len() == 0u64 { return .None }
+    let pieces = evotorrent_core.piece_count(t.meta)
+    let start_piece: i64 = -1
+    for i in 0..pieces {
+        if !bit_get(t.have.view_of(), i) && !busy_list_has(busy_pieces, i) {
+            start_piece = i
+            break
+        }
+    }
+    if start_piece < 0 { return .None }
+    let end_piece = start_piece
+    let batch_bytes = evotorrent_core.piece_size(t.meta, start_piece)
+    while end_piece + 1 < pieces {
+        let next = end_piece + 1
+        if bit_get(t.have.view_of(), next) || busy_list_has(busy_pieces, next) { break }
+        let next_sz = evotorrent_core.piece_size(t.meta, next)
+        if batch_bytes + next_sz > WEBSEED_COALESCE_BYTES { break }
+        batch_bytes += next_sz
+        end_piece = next
+    }
+    let hash_start = (start_piece * 20).to_u64()
+    let hash_end = ((end_piece + 1) * 20).to_u64()
+    let hashes = evotorrent_core.slice_bytes(t.meta.pieces.view_of(), hash_start, hash_end)
+    .Some(WebseedJob {
+        torrent_id: t.id,
+        name: t.meta.name.clone(),
+        file_path: torrent_file_path(t, 0u64),
+        webseeds: t.meta.webseeds.clone(),
+        piece_length: t.meta.piece_length,
+        total_size: t.meta.total_size,
+        start_piece: start_piece,
+        end_piece: end_piece,
+        piece_hashes: hashes,
+    })
+}
+
+priv fn job_piece_size(job: WebseedJob, index: i64) -> i64 {
+    let start = index * job.piece_length
+    let rem = job.total_size - start
+    if rem <= 0 { 0 } else if rem < job.piece_length { rem } else { job.piece_length }
+}
+
+pub fn run_webseed_job(job: WebseedJob) -> WebseedDone needs { http.Client, std.sys.Fs } {
+    let start_byte = job.start_piece * job.piece_length
+    let expected_len: i64 = 0
+    for p in job.start_piece..(job.end_piece + 1) {
+        expected_len += job_piece_size(job, p)
+    }
+    let end_byte = start_byte + expected_len - 1
+    let last_err = ""
+    for s_idx in 0u64..job.webseeds.len() {
+        let url = webseed_url(job.webseeds[s_idx], job.name)
+        match try fetch_range(url, start_byte, end_byte) {
+            .Ok((status, data)) => {
+                if status == 200 && start_byte != 0 {
+                    last_err = "webseed ignored Range header"
+                    continue
+                }
+                if data.len().to_i64() != expected_len {
+                    last_err = "webseed short range ${job.start_piece}..${job.end_piece}"
+                    continue
+                }
+                let ok_pieces: Vec<i64> = []
+                let all_ok = true
+                let off: u64 = 0u64
+                for p in job.start_piece..(job.end_piece + 1) {
+                    let psz = job_piece_size(job, p).to_u64()
+                    let slice = std.Vec.view_range(data, off, off + psz)
+                    let digest = evotorrent_core.sha1_bytes(slice)
+                    let h_off = ((p - job.start_piece) * 20).to_u64()
+                    let want = std.Vec.view_range(job.piece_hashes, h_off, h_off + 20u64)
+                    if evotorrent_core.bytes_eq(digest.view_of(), want) {
+                        ok_pieces.push(p)
+                    } else {
+                        all_ok = false
+                    }
+                    off += psz
+                }
+                if all_ok && ok_pieces.len() > 0u64 {
+                    match try write_at_path(job.file_path, start_byte.to_u64(), data.view_of()) {
+                        .Ok(()) => {
+                            return WebseedDone {
+                                torrent_id: job.torrent_id,
+                                verified_pieces: ok_pieces,
+                                bytes_downloaded: expected_len,
+                                error: "",
+                            }
+                        },
+                        .Err(e) => {
+                            return WebseedDone {
+                                torrent_id: job.torrent_id,
+                                verified_pieces: [],
+                                bytes_downloaded: 0,
+                                error: e.text(),
+                            }
+                        },
+                    }
+                }
+                if ok_pieces.len() > 0u64 {
+                    let written: Vec<i64> = []
+                    let written_bytes: i64 = 0
+                    for k in 0u64..ok_pieces.len() {
+                        let p = ok_pieces[k]
+                        let rel = ((p - job.start_piece) * job.piece_length).to_u64()
+                        let psz = job_piece_size(job, p)
+                        let slice = std.Vec.view_range(data, rel, rel + psz.to_u64())
+                        match try write_at_path(job.file_path, (p * job.piece_length).to_u64(), slice) {
+                            .Ok(()) => {
+                                written.push(p)
+                                written_bytes += psz
+                            },
+                            .Err(e) => {
+                                return WebseedDone {
+                                    torrent_id: job.torrent_id,
+                                    verified_pieces: written,
+                                    bytes_downloaded: written_bytes,
+                                    error: e.text(),
+                                }
+                            },
+                        }
+                    }
+                    return WebseedDone {
+                        torrent_id: job.torrent_id,
+                        verified_pieces: written,
+                        bytes_downloaded: written_bytes,
+                        error: "webseed piece failed hash check",
+                    }
+                }
+                last_err = "webseed pieces ${job.start_piece}..${job.end_piece} failed hash check"
+            },
+            .Err(e) => {
+                last_err = e.text()
+            },
+        }
+    }
+    WebseedDone {
+        torrent_id: job.torrent_id,
+        verified_pieces: [],
+        bytes_downloaded: 0,
+        error: last_err,
+    }
+}

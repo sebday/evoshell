@@ -1,0 +1,57 @@
+namespace evotorrent
+
+test "check_ipc_ok fails on ok=false and invalid daemon responses" {
+    let ok_json = "{\"ok\":true,\"activeCount\":0}"
+    assert check_ipc_ok(ok_json)? == ok_json
+
+    match try check_ipc_ok("{\"ok\":false,\"error\":\"torrent #9 not found\"}") {
+        .Ok(_) => assert false,
+        .Err(evotorrent_core.TorrentError.Failed { message }) => assert message == "torrent #9 not found",
+    }
+
+    let empty_failed = match try check_ipc_ok("") {
+        .Ok(_) => false,
+        .Err(evotorrent_core.TorrentError.Failed { .. }) => true,
+    }
+    assert empty_failed
+
+    let bad_failed = match try check_ipc_ok("not-json") {
+        .Ok(_) => false,
+        .Err(evotorrent_core.TorrentError.Failed { .. }) => true,
+    }
+    assert bad_failed
+}
+
+test "torrent_local_path strips file://localhost and resolve_add_target absolutizes relative paths" {
+    assert torrent_local_path("file://localhost/tmp/my%20file.torrent") == "/tmp/my file.torrent"
+    assert torrent_local_path("file:///tmp/my%20file.torrent") == "/tmp/my file.torrent"
+
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.MemFs } {
+            std.sys.Env.Test.set("PWD", "/home/seb/Downloads")
+            assert resolve_add_target("magnet:?xt=urn:btih:abc") == "magnet:?xt=urn:btih:abc"
+            assert resolve_add_target("https://example.com/a.torrent") == "https://example.com/a.torrent"
+
+            let rel_t = resolve_add_target("sub/item.torrent")
+            assert std.path.is_abs(rel_t)
+            assert rel_t.ends_with("/sub/item.torrent")
+
+            let custom = resolve_preset_dir(evotorrent_core.TargetPreset.Custom { path: "tv/season1" })
+            match custom {
+                .Some(p) => {
+                    assert std.path.is_abs(p)
+                    assert p.ends_with("/tv/season1")
+                },
+                .None => assert false,
+            }
+        }
+    }
+}
+
+test "pending_display_name extracts magnet dn or URL basename and status_from_str decodes metadata" {
+    let hex = "0123456789abcdef0123456789abcdef01234567"
+    assert pending_display_name("magnet:?xt=urn:btih:${hex}&dn=Ubuntu+24.04") == "Ubuntu 24.04"
+    assert pending_display_name("magnet:?xt=urn:btih:${hex}") == hex
+    assert pending_display_name("https://example.com/files/demo.torrent") == "demo.torrent"
+    assert status_from_str("metadata") == .Metadata
+}

@@ -1,0 +1,141 @@
+namespace evotorrent_engine
+
+pub fn state_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("EVOTORRENT_STATE") {
+        .Some(p) => p,
+        .None => match std.sys.Env.var_non_empty("XDG_CONFIG_HOME") {
+            .Some(c) => "${c}/evotorrent",
+            .None => match std.sys.Env.var_non_empty("HOME") {
+                .Some(h) => "${h}/.config/evotorrent",
+                .None => "/tmp/evotorrent",
+            },
+        },
+    }
+}
+
+pub fn default_download_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("HOME") {
+        .Some(h) => "${h}/Downloads",
+        .None => ".",
+    }
+}
+
+pub fn ensure_dir(path: str) needs { std.sys.Fs } fails { evotorrent_core.TorrentError } {
+    std.sys.Fs.make_dir_all(path) catch {
+        std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "mkdir ${path}: ${kind.message()}" },
+    }
+}
+
+pub fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { evotorrent_core.TorrentError } {
+    std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "read ${path}: ${kind.message()}" },
+    }
+}
+
+pub fn write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { evotorrent_core.TorrentError } {
+    if (try std.path.parent(path)) is .Ok(dir) {
+        if !dir.is_empty() { ensure_dir(dir)? }
+    }
+    std.sys.Fs.write_atomic(path, bytes) catch {
+        std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "write ${path}: ${kind.message()}" },
+    }
+}
+
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.exists(path)).ok() ?? false
+}
+
+pub fn write_at_path(path: str, offset: u64, bytes: [u8]) needs { std.sys.Fs } fails { evotorrent_core.TorrentError } {
+    if (try std.path.parent(path)) is .Ok(dir) {
+        if !dir.is_empty() { ensure_dir(dir)? }
+    }
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate) catch {
+        std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "open ${path}: ${kind.message()}" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let wrote = std.sys.Fs.write_at(fd, offset, bytes) catch {
+        std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "write ${path}: ${kind.message()}" },
+    }
+    if wrote != bytes.len() {
+        fail evotorrent_core.TorrentError.Failed { message: "short write ${path}" }
+    }
+}
+
+pub fn read_at_path(path: str, offset: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { evotorrent_core.TorrentError } {
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "open ${path}: ${kind.message()}" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.read_exact_at(fd, offset, len) catch {
+        std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "read ${path}: ${kind.message()}" },
+    }
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000u64).to_i64()
+}
+
+pub fn peer_id_new() -> Vec<u8> needs { std.sys.Random } fails { evotorrent_core.TorrentError } {
+    let rnd = std.sys.Random.bytes(12u64) catch {
+        std.os.Errno { .. } => fail evotorrent_core.TorrentError.Failed { message: "peer id entropy failed" },
+    }
+    let out: Vec<u8> = []
+    let prefix: [u8] = "-EV0001-"
+    for i in 0u64..prefix.len() { out.push(prefix[i]) }
+    for i in 0u64..rnd.len() { out.push(rnd[i]) }
+    out
+}
+
+pub fn hex_decode(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if hex.len() % 2u64 != 0u64 { return out }
+    let i: u64 = 0u64
+    while i < hex.len() {
+        let hi = nibble(hex.byte(i))
+        let lo = nibble(hex.byte(i + 1u64))
+        if hi < 0 || lo < 0 { return [] }
+        out.push(((hi << 4) | lo).to_u8())
+        i += 2u64
+    }
+    out
+}
+
+priv fn nibble(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i64() }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_i64() }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_i64() }
+    -1
+}
+
+pub fn bit_get(bits: [u8], index: i64) -> bool {
+    if index < 0 { return false }
+    let byte_i = (index / 8).to_u64()
+    if byte_i >= bits.len() { return false }
+    let mask = 1u8 << (7 - (index % 8)).to_u8()
+    (bits[byte_i] & mask) != 0u8
+}
+
+priv const MAX_BITFIELD_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+pub fn bit_set(mut bits: Vec<u8>, index: i64) {
+    if index < 0 { return }
+    let byte_i = (index / 8).to_u64()
+    if byte_i >= MAX_BITFIELD_BYTES { return }
+    let need = byte_i + 1u64
+    if need > bits.len() { bits.resize_u8(need, 0u8) }
+    let mask = 1u8 << (7 - (index % 8)).to_u8()
+    bits[byte_i] = bits[byte_i] | mask
+}
+
+pub fn bit_count(bits: [u8], pieces: i64) -> i64 {
+    let n: i64 = 0
+    for i in 0..pieces {
+        if bit_get(bits, i) { n += 1 }
+    }
+    n
+}
+
+pub fn empty_bits(pieces: i64) -> Vec<u8> {
+    let n = if pieces <= 0 { 0u64 } else { ((pieces + 7) / 8).to_u64() }
+    std.Vec.zeroed_u8(n)
+}

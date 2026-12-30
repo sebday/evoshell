@@ -1,0 +1,638 @@
+namespace sync_cli
+
+pub const DRIVE_REMOTE_POLL_MS: i64 = 30000
+pub const DRIVE_FULL_SCAN_NS: u64 = 1800000000000u64 // 30 minutes
+priv const QUOTA_TTL_SEC: i64 = 1800 // 30 minutes
+pub const PAIR_BACKOFF_BASE_NS: u64 = 30000000000u64 // 30 seconds
+pub const PAIR_BACKOFF_MAX_NS: u64 = 600000000000u64 // 10 minutes
+
+pub fn print_out(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("${s}\n")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn print_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+pub fn new_cmd(prog: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(prog)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd
+}
+
+pub fn acquire_sync_lock(action_desc: str) -> Option<sync_paths.FileLock> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let lock_res = try {
+        sync_paths.FileLock.try_acquire(sync_paths.lock_file())?
+    } catch {
+        e => {
+            print_err("failed to open sync lock: ${e.kind.message()}")
+            return .None
+        },
+    }
+    match move lock_res {
+        .Some(lk) => .Some(move lk),
+        .None => {
+            print_err("stop EvoSync daemon/sync before ${action_desc}")
+            .None
+        },
+    }
+}
+
+pub fn spawn_detached(cmd: std.sys.Command, move out_stream: std.sys.Stream, move err_stream: std.sys.Stream) -> bool needs { std.sys.Process } {
+    let sopts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: move out_stream,
+        stderr: move err_stream,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child_opt = try {
+        Option.Some(std.sys.spawn_io(cmd, sopts)?)
+    } catch {
+        std.sys.IoError { .. } => Option<std.sys.IoChild>.None,
+    }
+    match move child_opt {
+        .None => false,
+        .Some(child) => match move std.sys.IoChild.detach(move child) {
+            .Ok(_) => true,
+            .Err(de) => {
+                let std.sys.IoDetachError { child: ch2, error: _ } = move de
+                std.sys.IoChild.abort(move ch2)
+                false
+            },
+        },
+    }
+}
+
+pub fn log_info(msg: str) needs { std.Log } {
+    std.Log.info(msg, [])
+}
+
+pub fn log_err(msg: str) needs { std.Log } {
+    std.Log.error(msg, [])
+}
+
+pub fn sleep_ms(ms: i64) needs { std.tasks.Tasks } {
+    if ms <= 0 {
+        return
+    }
+    let _ = try {
+        std.tasks.sleep(std.time.millis(ms))?
+        true
+    } catch {
+        e => {
+            let _ = e
+            false
+        },
+    }
+}
+
+pub fn is_dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat(path)?.kind == .Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.stat(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn empty_status_json(err_msg: str) -> std.json.Value needs { std.sys.Clock } {
+    let root = std.json.object()
+    root.push("ok", std.json.Value.Bool(false))
+    root.push("error", std.json.Value.Str(err_msg.clone()))
+    root.push("status", std.json.Value.Str("Error"))
+    root.push("paused", std.json.Value.Bool(false))
+    root.push("accounts", std.json.Value.List(std.buf.new<std.json.Value>()))
+    root.push("files", std.json.Value.List(std.buf.new<std.json.Value>()))
+    root.push("errors", std.json.Value.List(std.buf.new<std.json.Value>()))
+    root.push("recent", std.json.Value.List(std.buf.new<std.json.Value>()))
+    root.push("syncedFiles", std.json.Value.from_i64(0))
+    root.push("syncedBytes", std.json.Value.from_i64(0))
+    root.push("needsSetup", std.json.Value.Bool(true))
+    root.push("daemon", std.json.Value.Bool(false))
+    root.push("generatedAt", std.json.Value.from_i64(sync_paths.now_unix_sec()))
+    root.finish()
+}
+
+/// Refreshes cached Drive storage quota (`quota.json`) via native Drive v3 `about` API
+/// for any ready pair whose entry is missing or older than `QUOTA_TTL_SEC` (30 min),
+/// reusing the daemon's cached Drive clients and `rclone.conf` stat cache.
+/// Returns `true` if `quota.json` was updated.
+pub fn refresh_quotas_if_stale_cached(
+    mut client_cache: Vec<CachedClient>,
+    mut rclone_cache: sync_config.RcloneConfCache,
+    settings: sync_config.Config,
+) -> bool needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    let cache = sync_state.load_quota()
+    let now = sync_paths.now_unix_sec()
+    let dirty = false
+    for pair in settings.pairs {
+        if !rclone_cache.remote_ready(pair) {
+            continue
+        }
+        let fresh = match cache.get_view(pair.id) {
+            .Some(q) => (now - q.at) < QUOTA_TTL_SEC && q.total > 0,
+            .None => false,
+        }
+        if fresh {
+            continue
+        }
+        let c_opt = try {
+            Option.Some(get_cached_client(mut client_cache, mut rclone_cache, settings, pair)?)
+        } catch {
+            sync_drive.Error { .. } => Option<sync_drive.Client>.None,
+        }
+        match c_opt {
+            .Some(client) => {
+                let about_opt = try {
+                    Option.Some(client.get_about()?)
+                } catch {
+                    sync_drive.Error { .. } => Option<sync_drive.AboutInfo>.None,
+                }
+                sync_drive.Client.close(move client)
+                match about_opt {
+                    .Some(ab) => {
+                        if ab.total > 0 {
+                            cache.insert(pair.id.clone(), sync_state.QuotaEntry {
+                                used: ab.used,
+                                total: ab.total,
+                                free: ab.free,
+                                at: now,
+                            })
+                            dirty = true
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    if dirty {
+        sync_state.save_quota(cache)
+    }
+    dirty
+}
+
+pub fn update_totals_with_db(mut db: sync_state.DriveDb, settings: sync_config.Config) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let files: i64 = 0
+    let bytes: i64 = 0
+    for pair in settings.pairs {
+        match db.pair_totals(pair.id) {
+            .Some((c, b)) => {
+                files += c
+                bytes += b
+                continue
+            },
+            .None => {},
+        }
+        let (c, b) = sync_engine.walk_pair_totals(pair)
+        files += c
+        bytes += b
+    }
+    sync_state.save_totals(files, bytes)
+}
+
+pub fn update_totals(settings: sync_config.Config) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let db_opt = try {
+        Option.Some(sync_state.DriveDb.open()?)
+    } catch {
+        bsqlite.Error.Io
+        | bsqlite.Error.Truncated
+        | bsqlite.Error.Corrupt
+        | bsqlite.Error.InvalidHeader
+        | bsqlite.Error.Unsupported
+        | bsqlite.Error.Sql { .. }
+        | bsqlite.Error.NotFound
+        | bsqlite.Error.Usage
+        | bsqlite.Error.Ambiguous
+        | bsqlite.Error.IntegerOverflow
+        | bsqlite.Error.ResourceLimit
+        | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe
+        | bsqlite.Error.Busy
+        | bsqlite.Error.Constraint
+        | bsqlite.Error.Mismatch
+        | bsqlite.Error.Transaction => Option<sync_state.DriveDb>.None,
+        std.sys.IoError { .. } => Option<sync_state.DriveDb>.None,
+    }
+    match move db_opt {
+        .Some(db) => {
+            let mut_db = move db
+            defer sync_state.DriveDb.close(move mut_db)
+            update_totals_with_db(mut mut_db, settings)
+        },
+        .None => {
+            let files: i64 = 0
+            let bytes: i64 = 0
+            for pair in settings.pairs {
+                let (c, b) = sync_engine.walk_pair_totals(pair)
+                files += c
+                bytes += b
+            }
+            sync_state.save_totals(files, bytes)
+        },
+    }
+}
+
+priv fn load_or_collect_status(cfg: sync_config.Config, daemon_alive: bool) -> std.json.Value needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if daemon_alive {
+        let raw_opt = try {
+            let txt = std.sys.Fs.read_text(sync_paths.status_file())?
+            Option.Some(std.json.Value.parse(txt)?)
+        } catch {
+            std.sys.IoError { .. } => Option<std.json.Value>.None,
+            std.Malformed { .. } => Option<std.json.Value>.None,
+            std.json.Bad { .. } => Option<std.json.Value>.None,
+        }
+        match raw_opt {
+            .Some(parsed) => {
+                // Enrich daemon flag, quotas, and latest excludes while keeping live active files/errors.
+                // Never block `evosync status` on live HTTPS quota calls; daemon refreshes quotas asynchronously.
+                let quotas = sync_state.load_quota()
+                let root = std.json.object()
+                for k in sync_paths.json_obj_keys(parsed) {
+                    if k == "daemon" || k == "accounts" {
+                        continue
+                    }
+                    let v_opt = try { Option.Some(parsed.get(k)?) } catch { e => { let _ = e; Option<std.json.Value>.None } }
+                    match v_opt {
+                        .Some(v) => root.push(k, v),
+                        .None => {},
+                    }
+                }
+                root.push("daemon", std.json.Value.Bool(true))
+                let acc_out = std.buf.new<std.json.Value>()
+                let acc_opt = try { Option.Some(parsed.get("accounts")?) } catch { e => { let _ = e; Option<std.json.Value>.None } }
+                match acc_opt {
+                    .Some(av) => match av {
+                        std.json.Value.List(arr) => {
+                            let ai: u64 = 0u64
+                            while ai < arr.len() {
+                                let item = arr[ai]
+                                ai += 1u64
+                                let id = try { item.get("id")?.as_str() ?? "" } catch { e => { let _ = e; "" } }
+                                let ao = std.json.object()
+                                for ak in sync_paths.json_obj_keys(item) {
+                                    if ak == "exclude" || ak == "usedBytes" || ak == "totalBytes" || ak == "freeBytes" {
+                                        continue
+                                    }
+                                    let av_opt = try { Option.Some(item.get(ak)?) } catch { e => { let _ = e; Option<std.json.Value>.None } }
+                                    match av_opt {
+                                        .Some(v) => ao.push(ak, v),
+                                        .None => {},
+                                    }
+                                }
+                                let ex_arr = std.buf.new<std.json.Value>()
+                                match sync_config.pair_by_id(cfg, id) {
+                                    .Some(p) => {
+                                        for ex in p.exclude {
+                                            std.buf.push(mut ex_arr, std.json.Value.Str(ex.clone()))
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                                ao.push("exclude", std.json.Value.List(move ex_arr))
+                                let ready = try { item.get("ready")?.as_bool() ?? false } catch { e => { let _ = e; false } }
+                                match quotas.get_view(id) {
+                                    .Some(q) => {
+                                        if ready && q.total > 0 {
+                                            ao.push("freeBytes", std.json.Value.from_i64(q.free))
+                                            ao.push("totalBytes", std.json.Value.from_i64(q.total))
+                                            ao.push("usedBytes", std.json.Value.from_i64(q.used))
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                                std.buf.push(mut acc_out, ao.finish())
+                            }
+                        },
+                        _ => {},
+                    },
+                    .None => {},
+                }
+                root.push("accounts", std.json.Value.List(move acc_out))
+                return root.finish()
+            },
+            .None => {},
+        }
+    }
+    sync_state.collect_status(cfg, sync_state.StatusFlags { syncing: false, daemon_alive: daemon_alive }, [], [])
+}
+
+// ---- Subcommand implementations ----
+
+pub fn cmd_status() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cfg = try {
+        sync_config.ensure_config()?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            print_out(empty_status_json("failed to load config: ${path}: ${kind.message()}").encode())
+            return 1u8
+        },
+        std.Malformed { .. } => {
+            print_out(empty_status_json("failed to load config: malformed").encode())
+            return 1u8
+        },
+        std.json.Bad { at, expected, .. } => {
+            print_out(empty_status_json("failed to load config: invalid JSON at byte ${at}, expected ${expected}").encode())
+            return 1u8
+        },
+    }
+    let alive = sync_paths.daemon_running()
+    let payload = load_or_collect_status(cfg, alive)
+    print_out(payload.encode())
+    0u8
+}
+
+pub fn cmd_start() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let _ = try {
+        sync_config.ensure_config()?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            print_err("failed to ensure config: ${path}: ${kind.message()}")
+            return 1u8
+        },
+        std.Malformed { .. } => {
+            print_err("failed to ensure config: malformed")
+            return 1u8
+        },
+        std.json.Bad { at, expected, .. } => {
+            print_err("failed to ensure config: invalid JSON at byte ${at}, expected ${expected}")
+            return 1u8
+        },
+    }
+    if sync_paths.daemon_running() {
+        print_out("already running")
+        return 0u8
+    }
+    let unit = sync_paths.systemd_unit_file()
+    if path_exists(unit) {
+        let cmd = new_cmd("systemctl", ["--user", "start", "evosync.service"])
+        let started_unit = try { std.sys.Process.run_status(cmd)?; true } catch { e => { let _ = e; false } }
+        sleep_ms(400)
+        if sync_paths.daemon_running() {
+            print_out("started")
+            return 0u8
+        }
+        if !started_unit {
+            print_err("systemctl start evosync.service failed; trying direct daemon spawn")
+        }
+    }
+    try {
+        sync_paths.ensure_private_dir(sync_paths.state_dir())?
+    } catch {
+        e => {
+            print_err("failed to create state dir: ${e.kind.message()}")
+            return 1u8
+        },
+    }
+    let exe = resolve_self_exe()
+    let out_log = sync_paths.daemon_out_file()
+    let dargs: Vec<str> = if exe.ends_with("/evo") || exe == "evo" { ["sync", "serve"] } else { ["serve"] }
+    let dcmd = new_cmd(exe, dargs)
+    let ok = spawn_detached(dcmd, move std.sys.Stream.File { path: out_log, append: true }, move std.sys.Stream.MergeStdout)
+    if !ok {
+        print_err("failed to start evosync daemon")
+        return 1u8
+    }
+    let waited: i64 = 0
+    while waited < 10 {
+        sleep_ms(200)
+        if sync_paths.daemon_running() {
+            print_out("started")
+            return 0u8
+        }
+        waited += 1
+    }
+    print_err("evosync daemon did not become ready")
+    1u8
+}
+
+priv fn send_term(pid: i64) -> bool needs { std.sys.Process } {
+    if pid <= 0 {
+        return false
+    }
+    try {
+        std.sys.Process.kill(pid.to_u64(), 15)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+pub fn cmd_stop() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let cmd = new_cmd("systemctl", ["--user", "stop", "evosync.service"])
+    let _ = try { std.sys.Process.run_status(cmd)?; true } catch { e => { let _ = e; false } }
+    if sync_paths.daemon_running() {
+        let pid = sync_paths.daemon_pid()
+        if pid > 0 {
+            let _ = send_term(pid)
+        }
+    }
+    let waited: i64 = 0
+    while waited < 15 && sync_paths.daemon_running() {
+        sleep_ms(200)
+        waited += 1
+    }
+    if sync_paths.daemon_running() {
+        print_err("evosync daemon is still running")
+        return 1u8
+    }
+    print_out("stopped")
+    0u8
+}
+
+pub fn cmd_pause(pair_id: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cfg = try {
+        sync_config.ensure_config()?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            print_err("failed to load config: ${path}: ${kind.message()}")
+            return 1u8
+        },
+        std.Malformed { .. } => {
+            print_err("failed to load config: malformed")
+            return 1u8
+        },
+        std.json.Bad { at, expected, .. } => {
+            print_err("failed to load config: invalid JSON at byte ${at}, expected ${expected}")
+            return 1u8
+        },
+    }
+    if pair_id.len() == 0u64 {
+        let ok = try { sync_state.set_paused(true)?; true } catch { std.sys.IoError { .. } => false }
+        if !ok {
+            print_err("failed to pause")
+            return 1u8
+        }
+    } else {
+        match sync_config.pair_by_id(cfg, pair_id) {
+            .None => {
+                print_err("unknown pair: ${pair_id}")
+                return 1u8
+            },
+            .Some(_) => {},
+        }
+        let ok = try { sync_state.set_pair_paused(pair_id, true)?; true } catch { std.sys.IoError { .. } => false }
+        if !ok {
+            print_err("failed to pause ${pair_id}")
+            return 1u8
+        }
+    }
+    sync_state.save_status(sync_state.collect_status(cfg, sync_state.StatusFlags { syncing: false, daemon_alive: sync_paths.daemon_running() }, [], []))
+    print_out("paused")
+    0u8
+}
+
+pub fn cmd_resume(pair_id: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cfg = try {
+        sync_config.ensure_config()?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            print_err("failed to load config: ${path}: ${kind.message()}")
+            return 1u8
+        },
+        std.Malformed { .. } => {
+            print_err("failed to load config: malformed")
+            return 1u8
+        },
+        std.json.Bad { at, expected, .. } => {
+            print_err("failed to load config: invalid JSON at byte ${at}, expected ${expected}")
+            return 1u8
+        },
+    }
+    if pair_id.len() > 0u64 {
+        match sync_config.pair_by_id(cfg, pair_id) {
+            .None => {
+                print_err("unknown pair: ${pair_id}")
+                return 1u8
+            },
+            .Some(_) => {},
+        }
+        let ok = try { sync_state.set_pair_paused(pair_id, false)?; true } catch { std.sys.IoError { .. } => false }
+        if !ok {
+            print_err("failed to resume ${pair_id}")
+            return 1u8
+        }
+        if sync_state.is_paused() {
+            try {
+                sync_state.set_paused(false)?
+            } catch {
+                e => {
+                    print_err("failed to clear global pause: ${e.kind.message()}")
+                    return 1u8
+                },
+            }
+        }
+    } else {
+        let ok = try { sync_state.set_paused(false)?; true } catch { std.sys.IoError { .. } => false }
+        if !ok {
+            print_err("failed to resume")
+            return 1u8
+        }
+    }
+    sync_state.save_status(sync_state.collect_status(cfg, sync_state.StatusFlags { syncing: false, daemon_alive: sync_paths.daemon_running() }, [], []))
+    print_out("resumed")
+    0u8
+}
+
+pub fn cmd_add(name: str, local_arg: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cfg = try {
+        sync_config.ensure_config()?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            print_err("failed to load config: ${path}: ${kind.message()}")
+            return 1u8
+        },
+        std.Malformed { .. } => {
+            print_err("failed to load config: malformed")
+            return 1u8
+        },
+        std.json.Bad { at, expected, .. } => {
+            print_err("failed to load config: invalid JSON at byte ${at}, expected ${expected}")
+            return 1u8
+        },
+    }
+    let trimmed = name.trim()
+    if trimmed.len() == 0u64 {
+        print_err("account name is required")
+        return 1u8
+    }
+    let base = sync_config.slug_id(trimmed)
+    let id = sync_config.unique_pair_id(cfg, base)
+    let local_dir = if local_arg.trim().len() > 0u64 {
+        sync_paths.expand_home(local_arg.trim())
+    } else if cfg.pairs.len() == 0u64 {
+        std.path.join(sync_paths.home_dir(), "GoogleDrive")
+    } else {
+        std.path.join(sync_paths.home_dir(), "GoogleDrive-${id}")
+    }
+    for other in cfg.pairs {
+        if sync_config.paths_overlap(other.local, local_dir) {
+            print_err("${local_dir} overlaps ${other.local}")
+            return 1u8
+        }
+        for fk in other.folder_locals.keys_view() {
+            match other.folder_locals.get_view(fk) {
+                .Some(fl) => {
+                    if sync_config.paths_overlap(fl.to_owned(), local_dir) {
+                        print_err("${local_dir} overlaps ${fl}")
+                        return 1u8
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    let mk_ok = try { std.sys.Fs.make_dir_all(local_dir)?; true } catch {
+        e => {
+            print_err("could not create ${local_dir}: ${e.kind.message()}")
+            return 1u8
+        },
+    }
+    if !mk_ok {
+        print_err("could not create ${local_dir}")
+        return 1u8
+    }
+    let pair = sync_config.Pair {
+        id: id.clone(),
+        name: trimmed.clone(),
+        email: "",
+        provider: "Google Drive",
+        engine: "drive",
+        local: local_dir.clone(),
+        remote: "gdrive-${id}",
+        remote_path: "",
+        exclude: [],
+        folder_locals: Map.new(),
+        needs_resync: false,
+    }
+    cfg.pairs.push(pair)
+    let sv_ok = try { sync_config.save_config(cfg)?; true } catch {
+        e => {
+            print_err("failed to save config: ${e.kind.message()}")
+            return 1u8
+        },
+    }
+    if !sv_ok {
+        print_err("failed to save config")
+        return 1u8
+    }
+    print_out("added ${id}")
+    print_out("local ${local_dir}")
+    print_out("connect with: evosync connect ${id}")
+    0u8
+}
+

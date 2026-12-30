@@ -1,0 +1,430 @@
+namespace evotorrent_engine
+
+priv fn dummy_torrent(id: i64, complete: bool) -> LiveTorrent {
+    let meta = evotorrent_core.Metainfo {
+        name: "item-${id}",
+        info_hash: [id.to_u8(), 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8],
+        piece_length: 16_384,
+        pieces: [],
+        files: [evotorrent_core.TorrentFile { path: "item-${id}.bin", length: 32_768 }],
+        total_size: 32_768,
+        announce: "",
+        announce_list: [],
+        webseeds: [],
+    }
+    let have = empty_bits(2)
+    let hc: i64 = 1
+    if complete {
+        bit_set(mut have, 0)
+        bit_set(mut have, 1)
+        hc = 2
+    } else {
+        bit_set(mut have, 0)
+    }
+    LiveTorrent {
+        id: id,
+        meta: meta,
+        download_dir: "/tmp",
+        paused: false,
+        queue_pos: id - 1,
+        have: have,
+        have_count: hc,
+        uploaded: 0,
+        downloaded: if complete { 32_768 } else { 16_384 },
+        down_bps: 0,
+        up_bps: 0,
+        peers: 0,
+        error: "",
+        last_announce_ms: 0,
+        peer_addrs: [],
+        peer_cursor: 0,
+        last_peer: "",
+    }
+}
+
+test "prune_completed closes finished torrents with no seeding and promotes queued items" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.MemFs } {
+            std.sys.Env.Test.set("EVOTORRENT_STATE", "/tmp/evotorrent-test-prune")
+            let sess = Session {
+                queue_size: 1,
+                next_id: 3,
+                peer_id: [],
+                download_dir: "/tmp",
+                torrents: [dummy_torrent(1, true), dummy_torrent(2, false)],
+            }
+            let eng = Engine {
+                session: sess,
+                listen_raw: -1,
+                swarms: [],
+                last_tick_ms: 0,
+            }
+            prune_completed(mut eng)
+            assert eng.session.torrents.len() == 1u64
+            assert eng.session.torrents[0].id == 2
+            assert eng.session.torrents[0].queue_pos == 0
+            let snap = eng.snapshot()
+            assert snap.seeding_count == 0
+            assert snap.active_count == 1
+        }
+    }
+}
+
+test "BEP 10 inbound ut_pex and ut_metadata match our advertised ID 1 and handshake validates info_hash" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let t = dummy_torrent(1, false)
+            let s = Swarm.empty()
+            s.peer_have = empty_bits(2)
+
+            // Peer advertises its own ut_pex ID as 7
+            let hs_payload: [u8] = "d1:md6:ut_pexi7eee"
+            let hs_msg: Vec<u8> = [20u8, 0u8]
+            for i in 0u64..hs_payload.len() { hs_msg.push(hs_payload[i]) }
+            let _ = swarm_handle(mut s, mut t, hs_msg.view_of())
+            assert s.ut_pex == 7
+
+            // Inbound message with peer's ID 7 must be ignored
+            let pex_payload: Vec<u8> = []
+            let pre: [u8] = "d5:added6:"
+            for i in 0u64..pre.len() { pex_payload.push(pre[i]) }
+            pex_payload.push(1u8)
+            pex_payload.push(2u8)
+            pex_payload.push(3u8)
+            pex_payload.push(4u8)
+            pex_payload.push(26u8)
+            pex_payload.push(225u8)
+            pex_payload.push(101u8)
+
+            let bad_pex: Vec<u8> = [20u8, 7u8]
+            for i in 0u64..pex_payload.len() { bad_pex.push(pex_payload[i]) }
+            let _ = swarm_handle(mut s, mut t, bad_pex.view_of())
+            assert t.peer_addrs.len() == 0u64
+
+            // Inbound message with OUR advertised ID 1 must be accepted
+            let good_pex: Vec<u8> = [20u8, 1u8]
+            for i in 0u64..pex_payload.len() { good_pex.push(pex_payload[i]) }
+            let _ = swarm_handle(mut s, mut t, good_pex.view_of())
+            assert t.peer_addrs.len() == 1u64
+            assert t.peer_addrs[0] == "1.2.3.4:6881"
+
+            // ut_metadata inbound piece must match OUR advertised ID 1, not peer ID 3
+            let meta_msg: [u8] = "d8:msg_typei1e5:piecei0eeinfo-bytes"
+            assert parse_metadata_piece(3u8, meta_msg, 1) is .None
+            match parse_metadata_piece(1u8, meta_msg, 1) {
+                .Some((idx, chunk)) => {
+                    assert idx == 0
+                    assert evotorrent_core.bytes_to_str_lossy(chunk.view_of()) == "info-bytes"
+                },
+                .None => assert false,
+            }
+
+            // Handshake response validation checks header byte and info_hash
+            let peer_id: Vec<u8> = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8]
+            let good_hs = handshake_bytes(t.meta.info_hash.view_of(), peer_id.view_of())
+            assert validate_handshake_response(good_hs.view_of(), t.meta.info_hash.view_of())
+            let bad_pstrlen = good_hs.clone()
+            bad_pstrlen[0] = 18u8
+            assert !validate_handshake_response(bad_pstrlen.view_of(), t.meta.info_hash.view_of())
+            let bad_hash = good_hs.clone()
+            bad_hash[28] = bad_hash[28] ^ 255u8
+            assert !validate_handshake_response(bad_hash.view_of(), t.meta.info_hash.view_of())
+        }
+    }
+}
+
+test "HAVE and ALLOWED_FAST reject out-of-bounds piece indices and swarm_piece validates exact block_len" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let t = dummy_torrent(1, false)
+            let s = Swarm.empty()
+            s.peer_have = empty_bits(2)
+
+            // Out-of-bounds HAVE (0xFFFFFFFF and 2) must not resize peer_have
+            let huge_have: Vec<u8> = [4u8, 255u8, 255u8, 255u8, 255u8]
+            let _ = swarm_handle(mut s, mut t, huge_have.view_of())
+            let oob_have: Vec<u8> = [4u8, 0u8, 0u8, 0u8, 2u8]
+            let _ = swarm_handle(mut s, mut t, oob_have.view_of())
+            assert s.peer_have.len() == 1u64
+            assert !bit_get(s.peer_have.view_of(), 0)
+            assert !bit_get(s.peer_have.view_of(), 1)
+
+            // Valid HAVE (1) sets bit 1
+            let ok_have: Vec<u8> = [4u8, 0u8, 0u8, 0u8, 1u8]
+            let _ = swarm_handle(mut s, mut t, ok_have.view_of())
+            assert bit_get(s.peer_have.view_of(), 1)
+
+            // Out-of-bounds ALLOWED_FAST ignored, valid accepted
+            let oob_fast: Vec<u8> = [17u8, 0u8, 0u8, 1u8, 0u8]
+            let _ = swarm_handle(mut s, mut t, oob_fast.view_of())
+            assert s.allowed.len() == 0u64
+            let ok_fast: Vec<u8> = [17u8, 0u8, 0u8, 0u8, 1u8]
+            let _ = swarm_handle(mut s, mut t, ok_fast.view_of())
+            assert s.allowed.len() == 1u64
+            assert s.allowed[0] == 1
+
+            // Short PIECE block must not mark block_got or drop inflight
+            start_piece_at(mut s, t, 1)
+            s.inflight = [BlockReq { index: 1, begin: 0 }]
+            let short_piece: Vec<u8> = [7u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 42u8, 43u8]
+            let (got, saved) = swarm_piece(mut s, mut t, short_piece.view_of())
+            assert got == 0
+            assert !saved
+            assert s.pieces[0].block_got[0] == 0u8
+            assert s.inflight.len() == 1u64
+
+            // Request stall timeout clears inflight on first stall and signals drop on second
+            s.last_req_ms = 1_000
+            assert !check_request_stall(mut s, 10_000)
+            assert s.inflight.len() == 1u64
+            assert !check_request_stall(mut s, 20_000)
+            assert s.inflight.len() == 0u64
+            assert s.req_stalls == 1
+            s.inflight = [BlockReq { index: 1, begin: 0 }]
+            s.last_req_ms = 20_000
+            assert check_request_stall(mut s, 40_000)
+            assert s.req_stalls == 2
+        }
+    }
+}
+
+test "Engine.queue_move up at index 0 stays at top of queue" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.MemFs } {
+            std.sys.Env.Test.set("EVOTORRENT_STATE", "/tmp/evotorrent-test-queue")
+            let sess = Session {
+                queue_size: 2,
+                next_id: 4,
+                peer_id: [],
+                download_dir: "/tmp",
+                torrents: [dummy_torrent(1, false), dummy_torrent(2, false), dummy_torrent(3, false)],
+            }
+            let eng = Engine {
+                session: sess,
+                listen_raw: -1,
+                swarms: [],
+                last_tick_ms: 0,
+            }
+            eng.queue_move(1, "up")?
+            assert eng.session.torrents[0].id == 1
+            assert eng.session.torrents[1].id == 2
+            assert eng.session.torrents[2].id == 3
+
+            eng.queue_move(2, "up")?
+            assert eng.session.torrents[0].id == 2
+            assert eng.session.torrents[1].id == 1
+            assert eng.session.torrents[2].id == 3
+        }
+    }
+}
+
+test "BEP 19 webseed_url, magnet announce_left, announce_event_for, and UDP IPv4 filter" {
+    assert webseed_url("https://mirror.example/files/", "My Movie (2025).mkv") == "https://mirror.example/files/My%20Movie%20%282025%29.mkv"
+    assert webseed_url("https://cdn.example/dl?id=42", "movie.mkv") == "https://cdn.example/dl?id=42"
+    assert webseed_url("https://mirror.example/iso/ubuntu.iso", "other.iso") == "https://mirror.example/iso/ubuntu.iso"
+
+    let mag_t = dummy_torrent(1, false)
+    mag_t.meta.total_size = 0
+    assert announce_left(mag_t) == 16_384
+    let norm_t = dummy_torrent(2, false)
+    assert announce_left(norm_t) == 16_384
+
+    assert announce_event_for(0) == "started"
+    assert announce_event_for(5000) == ""
+
+    match pick_ipv4_addr(["::1", "2606:4700::1", "198.51.100.7"], 6969u16) {
+        .Some(addr) => assert addr.is_v4(),
+        .None => assert false,
+    }
+    assert pick_ipv4_addr(["::1", "2606:4700::1"], 6969u16) is .None
+}
+
+test "pause, resume, and remove fail on missing torrent id, and recheck_torrent clears missing-file have bits" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.MemFs } {
+            std.sys.Env.Test.set("EVOTORRENT_STATE", "/tmp/evotorrent-missing-id")
+            let t1 = dummy_torrent(1, false)
+            bit_set(mut t1.have, 0)
+            assert bit_get(t1.have.view_of(), 0)
+            recheck_torrent(mut t1)
+            assert !bit_get(t1.have.view_of(), 0)
+
+            let sess = Session {
+                queue_size: 2,
+                next_id: 2,
+                peer_id: [],
+                download_dir: "/tmp/evotorrent-dl",
+                torrents: [t1],
+            }
+            let eng = Engine {
+                session: sess,
+                listen_raw: -1,
+                swarms: [],
+                last_tick_ms: 0,
+            }
+            assert (try eng.pause(.Some(999))).is_err()
+            assert (try eng.resume(.Some(999))).is_err()
+            assert (try eng.remove(999, false)).is_err()
+            eng.pause(.Some(1))?
+            assert eng.session.torrents[0].paused
+            eng.resume(.Some(1))?
+            assert !eng.session.torrents[0].paused
+            eng.remove(1, false)?
+            assert eng.session.torrents.len() == 0u64
+        }
+    }
+}
+
+priv fn make_test_torrent_bytes(name: str, data: [u8], plen: i64) -> Vec<u8> {
+    let pieces = (data.len().to_i64() + plen - 1) / plen
+    let hashes: Vec<u8> = Vec.with_capacity((pieces * 20).to_u64())
+    for p in 0..pieces {
+        let s = (p * plen).to_u64()
+        let e = s + plen.to_u64()
+        let end = if e > data.len() { data.len() } else { e }
+        let dig = evotorrent_core.sha1_bytes(evotorrent_core.slice_bytes(data, s, end).view_of())
+        for j in 0u64..dig.len() { hashes.push(dig[j]) }
+    }
+    let out: Vec<u8> = []
+    let hdr = std.bytes.of_str("d4:infod6:lengthi${data.len()}e4:name${name.len()}:${name}12:piece lengthi${plen}e6:pieces${hashes.len()}:")
+    for i in 0u64..hdr.len() { out.push(hdr[i]) }
+    for i in 0u64..hashes.len() { out.push(hashes[i]) }
+    out.push(101u8)
+    out.push(101u8)
+    out
+}
+
+test "multi-peer piece assignment avoids duplicates, supports cross-piece pipeline, and falls back to endgame" {
+    let meta = evotorrent_core.Metainfo {
+        name: "multi.bin",
+        info_hash: std.Vec.zeroed_u8(20u64),
+        piece_length: 16_384,
+        pieces: std.Vec.zeroed_u8(120u64),
+        files: [evotorrent_core.TorrentFile { path: "multi.bin", length: 6 * 16_384 }],
+        total_size: 6 * 16_384,
+        announce: "",
+        announce_list: [],
+        webseeds: ["https://mirror.example/files/"],
+    }
+    let t = LiveTorrent {
+        id: 1,
+        meta: meta,
+        download_dir: "/tmp",
+        paused: false,
+        queue_pos: 0,
+        have: empty_bits(6),
+        have_count: 0,
+        uploaded: 0,
+        downloaded: 0,
+        down_bps: 0,
+        up_bps: 0,
+        peers: 0,
+        error: "",
+        last_announce_ms: 0,
+        peer_addrs: [],
+        peer_cursor: 0,
+        last_peer: "",
+    }
+    let s1 = Swarm.empty()
+    s1.unchoked = true
+    s1.have_all = true
+    ensure_pieces_for_pipeline(mut s1, t, [])
+    // Cross-piece pipeline opens up to MAX_PEER_PIECES (4) pieces
+    assert s1.pieces.len() == MAX_PEER_PIECES
+    assert s1.pieces[0].index == 0
+    assert s1.pieces[3].index == 3
+
+    // Second peer avoids pieces 0..3 assigned to s1 and picks pieces 4 and 5
+    let busy: Vec<i64> = [0, 1, 2, 3]
+    let s2 = Swarm.empty()
+    s2.unchoked = true
+    s2.have_all = true
+    ensure_pieces_for_pipeline(mut s2, t, busy.view_of())
+    assert s2.pieces.len() == 2u64
+    assert s2.pieces[0].index == 4
+    assert s2.pieces[1].index == 5
+
+    // Third peer sees all 6 pieces busy -> endgame fallback picks 1 piece rather than sitting idle
+    let all_busy: Vec<i64> = [0, 1, 2, 3, 4, 5]
+    let s3 = Swarm.empty()
+    s3.unchoked = true
+    s3.have_all = true
+    ensure_pieces_for_pipeline(mut s3, t, all_busy.view_of())
+    assert s3.pieces.len() == 1u64
+    assert s3.pieces[0].index == 0
+
+    // Webseed coalesces contiguous missing unassigned pieces into a single range job
+    match build_webseed_job(t, [0, 1]) {
+        .Some(job) => {
+            assert job.start_piece == 2
+            assert job.end_piece == 5
+            assert job.piece_hashes.len() == 80u64
+        },
+        .None => assert false,
+    }
+}
+
+test "compact_inbox only compacts when empty or half-consumed and preserves remaining bytes" {
+    let s = Swarm.empty()
+    let data = std.Vec.zeroed_u8(200_000u64)
+    data[150_000] = 0xABu8
+    s.inbox.push_bytes(data.view_of())
+
+    // Below half of 200_000 (70_000 < 100_000): must NOT compact
+    s.inbox_off = 70_000u64
+    compact_inbox(mut s)
+    assert s.inbox_off == 70_000u64
+    assert s.inbox.len() == 200_000u64
+
+    // At >= half (120_000 >= 100_000): compacts cleanly preserving tail byte at 150_000 - 120_000 = 30_000
+    s.inbox_off = 120_000u64
+    compact_inbox(mut s)
+    assert s.inbox_off == 0u64
+    assert s.inbox.len() == 80_000u64
+    assert s.inbox.byte(30_000u64) == 0xABu8
+
+    // Fully consumed: clears without reallocating
+    s.inbox_off = 80_000u64
+    compact_inbox(mut s)
+    assert s.inbox_off == 0u64
+    assert s.inbox.len() == 0u64
+}
+
+test "startup trusts matching persisted have files, rechecks missing/truncated files, and caches have_count" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.MemFs } {
+            std.sys.Env.Test.set("EVOTORRENT_STATE", "/tmp/evotorrent-startup-recheck")
+            let payload = std.Vec.zeroed_u8(32_768u64)
+            payload[0] = 7u8
+            payload[16_384] = 9u8
+            let raw = make_test_torrent_bytes("sample.bin", payload.view_of(), 16_384)
+
+            let eng = Engine {
+                session: Session.empty(std.Vec.zeroed_u8(20u64), "/tmp/evotorrent-dl2"),
+                listen_raw: -1,
+                swarms: [],
+                last_tick_ms: 0,
+            }
+            // Brand-new torrent with no file on disk skips recheck cleanly
+            let added = eng.add_metainfo(raw.view_of(), .None, false)?
+            assert added.id == 1
+            assert eng.session.torrents[0].have_count == 0
+            assert torrent_files_match_have(eng.session.torrents[0])
+
+            // Mark piece 0 have and write only 16 KiB on disk -> matches persisted have
+            assert mark_piece_have(mut eng.session.torrents[0], 0)
+            assert eng.session.torrents[0].have_count == 1
+            assert have_bytes(eng.session.torrents[0]) == 16_384
+            // File missing -> does NOT match have
+            assert !torrent_files_match_have(eng.session.torrents[0])
+
+            write_at_path("/tmp/evotorrent-dl2/sample.bin", 0u64, std.Vec.zeroed_u8(8_192u64).view_of())?
+            // Truncated file (8 KiB < 16 KiB) -> does NOT match have
+            assert !torrent_files_match_have(eng.session.torrents[0])
+
+            // Full 16 KiB on disk (even with dummy bytes) -> startup trusts persisted have without SHA-1 rehash
+            write_at_path("/tmp/evotorrent-dl2/sample.bin", 0u64, std.Vec.zeroed_u8(16_384u64).view_of())?
+            assert torrent_files_match_have(eng.session.torrents[0])
+        }
+    }
+}

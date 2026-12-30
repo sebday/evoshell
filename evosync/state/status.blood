@@ -1,0 +1,422 @@
+namespace sync_state
+
+
+pub fn clear_pair_pause(pair_id: str) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let p = sync_paths.pair_pause_file(pair_id)
+    if std.sys.Fs.exists(p) ?? false {
+        std.sys.Fs.remove(p)?
+    }
+}
+
+pub fn set_pair_paused(pair_id: str, paused: bool) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let p = sync_paths.pair_pause_file(pair_id)
+    if paused {
+        sync_paths.write_text_atomic(p, "1\n")?
+    } else {
+        if std.sys.Fs.exists(p) ?? false {
+            std.sys.Fs.remove(p)?
+        }
+    }
+}
+
+pub fn load_bootstrapped() -> Map<str, bool> needs { std.sys.Env, std.sys.Fs } {
+    let out: Map<str, bool> = Map.new()
+    let raw = std.sys.Fs.read_text(sync_paths.bootstrapped_file()) ?? ""
+    let parsed = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => return out,
+    }
+    if !parsed.is_object() {
+        return out
+    }
+    for k in sync_paths.json_obj_keys(parsed) {
+        match parsed.get_view(k) {
+            .Some(v) => {
+                let ok = match v.as_bool() {
+                    .Some(b) => b,
+                    .None => !(v.is_null()),
+                }
+                if ok {
+                    out.insert(k.clone(), true)
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+pub fn mark_bootstrapped(pair_id: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let raw = std.sys.Fs.read_text(sync_paths.bootstrapped_file()) ?? "{}"
+    let parsed = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => std.json.object().finish(),
+    }
+    let o = std.json.object()
+    if parsed.is_object() {
+        for k in sync_paths.json_obj_keys(parsed) {
+            if k != pair_id {
+                match parsed.get_view(k) {
+                    .Some(v) => o.push(k, v.to_owned()),
+                    .None => {},
+                }
+            }
+        }
+    }
+    o.push(pair_id, std.json.Value.from_i64(sync_paths.now_unix_sec()))
+    let _ = try {
+        sync_paths.write_json_atomic(sync_paths.bootstrapped_file(), o.finish())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn load_recent() -> Vec<RecentItem> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<RecentItem> = []
+    let raw = std.sys.Fs.read_text(sync_paths.recent_file()) ?? ""
+    let parsed = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => return out,
+    }
+    if !parsed.is_array() {
+        return out
+    }
+    let i: u64 = 0u64
+    while i < parsed.len() && out.len() < 12u64 {
+        match parsed.at_view(i) {
+            .Some(v) => {
+                let name = match v.get_view("name") { .Some(x) => x.as_str() ?? "", .None => "" }
+                let prov = match v.get_view("provider") { .Some(x) => x.as_str() ?? "Google Drive", .None => "Google Drive" }
+                let at = match v.get_view("at") { .Some(x) => x.as_i64() ?? 0, .None => 0 }
+                if name.len() > 0u64 {
+                    out.push(RecentItem { name: name, provider: prov, at: at })
+                }
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn append_recent_batch(entries: Vec<(str, str)>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if entries.len() == 0u64 {
+        return
+    }
+    let cleaned: Vec<(str, str)> = []
+    for ent in entries {
+        let clean = sync_paths.base_name(ent.0)
+        if clean.len() > 0u64 {
+            let prov = if ent.1.len() > 0u64 { ent.1.clone() } else { "Google Drive" }
+            cleaned.push((clean, prov))
+        }
+    }
+    if cleaned.len() == 0u64 {
+        return
+    }
+    let now_s = sync_paths.now_unix_sec()
+    let arr = std.buf.new<std.json.Value>()
+    let count: u64 = 0u64
+    let idx = cleaned.len()
+    while idx > 0u64 && count < 12u64 {
+        idx -= 1u64
+        let it = std.json.object()
+        it.push("at", std.json.Value.from_i64(now_s))
+        it.push("name", std.json.Value.Str(cleaned[idx].0.clone()))
+        it.push("provider", std.json.Value.Str(cleaned[idx].1.clone()))
+        std.buf.push(mut arr, it.finish())
+        count += 1u64
+    }
+    if count < 12u64 {
+        let cur = load_recent()
+        let i: u64 = 0u64
+        while i < cur.len() && count < 12u64 {
+            let it = std.json.object()
+            it.push("at", std.json.Value.from_i64(cur[i].at))
+            it.push("name", std.json.Value.Str(cur[i].name.clone()))
+            it.push("provider", std.json.Value.Str(cur[i].provider.clone()))
+            std.buf.push(mut arr, it.finish())
+            count += 1u64
+            i += 1u64
+        }
+    }
+    let _ = try {
+        sync_paths.write_json_atomic_nosync(sync_paths.recent_file(), std.json.Value.List(move arr))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn load_totals() -> Totals needs { std.sys.Env, std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(sync_paths.totals_file()) ?? ""
+    let parsed = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => return Totals { files: 0, bytes: 0, at: 0 },
+    }
+    Totals {
+        files: match parsed.get_view("files") { .Some(x) => x.as_i64() ?? 0, .None => 0 },
+        bytes: match parsed.get_view("bytes") { .Some(x) => x.as_i64() ?? 0, .None => 0 },
+        at: match parsed.get_view("at") { .Some(x) => x.as_i64() ?? 0, .None => 0 },
+    }
+}
+
+pub fn save_totals(files: i64, bytes: i64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let o = std.json.object()
+    o.push("files", std.json.Value.from_i64(files))
+    o.push("bytes", std.json.Value.from_i64(bytes))
+    o.push("at", std.json.Value.from_i64(sync_paths.now_unix_sec()))
+    let _ = try {
+        sync_paths.write_json_atomic_nosync(sync_paths.totals_file(), o.finish())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn load_quota() -> Map<str, QuotaEntry> needs { std.sys.Env, std.sys.Fs } {
+    let out: Map<str, QuotaEntry> = Map.new()
+    let raw = std.sys.Fs.read_text(sync_paths.quota_file()) ?? ""
+    let parsed = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => return out,
+    }
+    match parsed.get_view("accounts") {
+        .Some(accs_v) => {
+            let accs = accs_v.to_owned()
+            if accs.is_object() {
+                for k in sync_paths.json_obj_keys(accs) {
+                    match accs.get_view(k) {
+                        .Some(ev) => {
+                            let e = ev.to_owned()
+                            out.insert(k.clone(), QuotaEntry {
+                                used: match e.get_view("used") { .Some(x) => x.as_i64() ?? 0, .None => 0 },
+                                total: match e.get_view("total") { .Some(x) => x.as_i64() ?? 0, .None => 0 },
+                                free: match e.get_view("free") { .Some(x) => x.as_i64() ?? 0, .None => 0 },
+                                at: match e.get_view("at") { .Some(x) => x.as_i64() ?? 0, .None => 0 },
+                            })
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+pub fn save_quota(entries: Map<str, QuotaEntry>) needs { std.sys.Env, std.sys.Fs } {
+    let accs = std.json.object()
+    for k in entries.keys_view() {
+        match entries.get_view(k) {
+            .Some(q) => {
+                let eo = std.json.object()
+                eo.push("used", std.json.Value.from_i64(q.used))
+                eo.push("total", std.json.Value.from_i64(q.total))
+                eo.push("free", std.json.Value.from_i64(q.free))
+                eo.push("at", std.json.Value.from_i64(q.at))
+                accs.push(k, eo.finish())
+            },
+            .None => {},
+        }
+    }
+    let root = std.json.object()
+    root.push("accounts", accs.finish())
+    let _ = try {
+        sync_paths.write_json_atomic_nosync(sync_paths.quota_file(), root.finish())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn encode_transfer_row(row: TransferRow) -> std.json.Value {
+    let o = std.json.object()
+    o.push("name", std.json.Value.Str(row.name.clone()))
+    o.push("path", std.json.Value.Str(row.path.clone()))
+    if row.rel.len() > 0u64 {
+        o.push("rel", std.json.Value.Str(row.rel.clone()))
+    }
+    o.push("pair", std.json.Value.Str(row.pair.clone()))
+    if row.provider.len() > 0u64 {
+        o.push("provider", std.json.Value.Str(row.provider.clone()))
+    }
+    if row.account.len() > 0u64 {
+        o.push("account", std.json.Value.Str(row.account.clone()))
+    }
+    o.push("action", std.json.Value.Str(row.action.clone()))
+    if row.direction.len() > 0u64 {
+        o.push("direction", std.json.Value.Str(row.direction.clone()))
+    }
+    o.push("detail", std.json.Value.Str(row.detail.clone()))
+    o.push("percent", std.json.Value.from_i64(row.percent))
+    o.push("done", std.json.Value.from_i64(row.done))
+    o.push("total", std.json.Value.from_i64(row.total))
+    o.finish()
+}
+
+@derive(Copy)
+pub struct StatusFlags {
+    pub syncing: bool,
+    pub daemon_alive: bool,
+}
+
+pub fn collect_status(settings: sync_config.Config, flags: StatusFlags, active_files: Vec<TransferRow>, errors: Vec<str>) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let syncing = flags.syncing
+    let daemon_alive = flags.daemon_alive
+    let global_paused = is_paused()
+    let boot = load_bootstrapped()
+    let quotas = load_quota()
+    let setup_needed = settings.pairs.len() == 0u64
+    let all_pairs_paused = settings.pairs.len() > 0u64
+    let acc_arr = std.buf.new<std.json.Value>()
+    for p in settings.pairs {
+        let ready = sync_config.remote_ready(p)
+        let eng = sync_config.effective_engine(p)
+        let booted = (eng == "drive") || boot.contains(p.id)
+        if !ready || !booted {
+            setup_needed = true
+        }
+        let pair_paused = global_paused || is_pair_paused(p.id)
+        if !pair_paused {
+            all_pairs_paused = false
+        }
+        let ao = std.json.object()
+        ao.push("bootstrapped", std.json.Value.Bool(booted))
+        ao.push("email", std.json.Value.Str(if p.email.len() > 0u64 { p.email.clone() } else { p.name.clone() }))
+        ao.push("engine", std.json.Value.Str(eng))
+        let ex_arr = std.buf.new<std.json.Value>()
+        for ex in p.exclude {
+            std.buf.push(mut ex_arr, std.json.Value.Str(ex.clone()))
+        }
+        ao.push("exclude", std.json.Value.List(move ex_arr))
+        match quotas.get_view(p.id) {
+            .Some(q) => {
+                if ready && q.total > 0 {
+                    ao.push("freeBytes", std.json.Value.from_i64(q.free))
+                    ao.push("totalBytes", std.json.Value.from_i64(q.total))
+                    ao.push("usedBytes", std.json.Value.from_i64(q.used))
+                }
+            },
+            .None => {},
+        }
+        ao.push("id", std.json.Value.Str(p.id.clone()))
+        ao.push("local", std.json.Value.Str(p.local.clone()))
+        ao.push("name", std.json.Value.Str(if p.name.len() > 0u64 { p.name.clone() } else { p.id.clone() }))
+        ao.push("paused", std.json.Value.Bool(pair_paused))
+        ao.push("provider", std.json.Value.Str(if p.provider.len() > 0u64 { p.provider.clone() } else { "Google Drive" }))
+        ao.push("ready", std.json.Value.Bool(ready))
+        ao.push("remote", std.json.Value.Str(sync_config.remote_spec(p)))
+        ao.push("state", std.json.Value.Str(if ready { "ready" } else { "needs sign-in" }))
+        std.buf.push(mut acc_arr, ao.finish())
+    }
+    let effective_paused = global_paused || all_pairs_paused
+    let status_text = if effective_paused {
+        "Paused"
+    } else if syncing {
+        "Syncing"
+    } else if setup_needed {
+        "Setup needed"
+    } else if errors.len() > 0u64 {
+        "Error"
+    } else {
+        "Idle"
+    }
+    let files_arr = std.buf.new<std.json.Value>()
+    if !effective_paused {
+        for f in active_files {
+            std.buf.push(mut files_arr, encode_transfer_row(f))
+        }
+    }
+    let err_arr = std.buf.new<std.json.Value>()
+    for e in errors {
+        std.buf.push(mut err_arr, std.json.Value.Str(e.clone()))
+    }
+    let rec_arr = std.buf.new<std.json.Value>()
+    for r in load_recent() {
+        let ro = std.json.object()
+        ro.push("at", std.json.Value.from_i64(r.at))
+        ro.push("name", std.json.Value.Str(r.name.clone()))
+        ro.push("provider", std.json.Value.Str(r.provider.clone()))
+        std.buf.push(mut rec_arr, ro.finish())
+    }
+    let totals = load_totals()
+    let root = std.json.object()
+    root.push("ok", std.json.Value.Bool(true))
+    root.push("error", std.json.Value.Str(""))
+    root.push("status", std.json.Value.Str(status_text))
+    root.push("paused", std.json.Value.Bool(effective_paused))
+    root.push("accounts", std.json.Value.List(move acc_arr))
+    root.push("files", std.json.Value.List(move files_arr))
+    root.push("errors", std.json.Value.List(move err_arr))
+    root.push("recent", std.json.Value.List(move rec_arr))
+    root.push("syncedFiles", std.json.Value.from_i64(totals.files))
+    root.push("syncedBytes", std.json.Value.from_i64(totals.bytes))
+    root.push("needsSetup", std.json.Value.Bool(setup_needed))
+    root.push("daemon", std.json.Value.Bool(daemon_alive))
+    root.push("generatedAt", std.json.Value.from_i64(sync_paths.now_unix_sec()))
+    root.finish()
+}
+
+pub fn save_status(payload: std.json.Value) needs { std.sys.Env, std.sys.Fs } {
+    let _ = try {
+        sync_paths.write_json_atomic_nosync(sync_paths.status_file(), payload)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn save_status_with_transfers(
+    status_path: str,
+    base_payload: std.json.Value,
+    active_files: Vec<TransferRow>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let files_arr = std.buf.new<std.json.Value>()
+    for f in active_files {
+        std.buf.push(mut files_arr, encode_transfer_row(f))
+    }
+    let root = std.json.object()
+    for k in sync_paths.json_obj_keys(base_payload) {
+        if k == "files" || k == "status" || k == "generatedAt" {
+            continue
+        }
+        let val_opt = try {
+            Option.Some(base_payload.get(k)?)
+        } catch {
+            std.NotFound => Option<std.json.Value>.None,
+        }
+        match val_opt {
+            .Some(v) => root.push(k, v),
+            .None => {},
+        }
+    }
+    let st_text = if active_files.len() > 0u64 {
+        "Syncing"
+    } else {
+        try {
+            match base_payload.get("status")?.as_str() {
+                .Some(s) => s,
+                .None => "Idle",
+            }
+        } catch {
+            std.NotFound => "Idle",
+        }
+    }
+    root.push("status", std.json.Value.Str(st_text))
+    root.push("files", std.json.Value.List(move files_arr))
+    root.push("generatedAt", std.json.Value.from_i64(sync_paths.now_unix_sec()))
+    let _ = try {
+        sync_paths.write_json_atomic_nosync(status_path, root.finish())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

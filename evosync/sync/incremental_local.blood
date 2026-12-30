@@ -1,0 +1,421 @@
+namespace sync_engine
+
+priv fn apply_incremental_local_changes(
+    mut db: sync_state.DriveDb,
+    client: sync_drive.Client,
+    pair: sync_config.Pair,
+    mut st: sync_state.DriveState,
+    opts: Options,
+    mut stats: Stats,
+    mut local_map: Map<str, LocalEntry>,
+    mut remote_touched_ids: std.SecureMap<str, bool>,
+    mut remote_touched_paths: std.SecureMap<str, bool>,
+    blocked_map: Map<str, bool>,
+    prog: std.sync.Shared<std.sync.Mutex<ProgressBox>>,
+    mut dir_by_rel: std.SecureMap<str, str>,
+    move new_token: str,
+) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let by_rel = new_smap<str>()?
+    for id in st.items.keys_view() {
+        match st.items.get_view(id) {
+            .Some(it) => by_rel.insert(it.rel_path.clone(), id.clone()),
+            .None => {},
+        }
+    }
+    let dev_ino_counts: Map<DevIno, u64> = Map.new()
+    for k in local_map.keys_view() {
+        match local_map.get_view(k) {
+            .Some(loc) => {
+                if !loc.is_dir && loc.inode != 0u64 {
+                    let key = DevIno { dev: loc.dev, inode: loc.inode }
+                    let prev = match dev_ino_counts.get_view(key) {
+                        .Some(c) => c,
+                        .None => 0u64,
+                    }
+                    dev_ino_counts.insert(key, prev + 1u64)
+                }
+            },
+            .None => {},
+        }
+    }
+    let local_by_dev_ino: Map<DevIno, str> = Map.new()
+    for k in local_map.keys_view() {
+        match local_map.get_view(k) {
+            .Some(loc) => {
+                if !loc.is_dir && loc.inode != 0u64 {
+                    let key = DevIno { dev: loc.dev, inode: loc.inode }
+                    let cnt = match dev_ino_counts.get_view(key) {
+                        .Some(c) => c,
+                        .None => 0u64,
+                    }
+                    // Exclude multi-hardlink inodes (count > 1) from move detection.
+                    if cnt == 1u64 {
+                        local_by_dev_ino.insert(key, loc.rel.clone())
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    let renamed_dev_inos: Map<DevIno, str> = Map.new()
+    let missing_items: Vec<sync_state.DriveItem> = []
+    let missing_dirs: Vec<sync_state.DriveItem> = []
+    let tracked_ids: Vec<str> = []
+    for k in st.items.keys_view() { tracked_ids.push(k.clone()) }
+    tracked_ids.sort()
+    for tid in tracked_ids {
+        if remote_touched_ids.contains_str(tid) {
+            continue
+        }
+        match st.items.get_view(tid) {
+            .None => {},
+            .Some(it_v) => {
+                if it_v.is_dir {
+                    if !local_map.contains(it_v.rel_path) && !sync_config.excluded_path(pair, it_v.rel_path.clone()) {
+                        missing_dirs.push(it_v.to_owned())
+                    }
+                    continue
+                }
+                if local_map.contains(it_v.rel_path) {
+                    continue
+                }
+                if sync_config.excluded_path(pair, it_v.rel_path.clone()) {
+                    continue
+                }
+                let it = it_v.to_owned()
+                // (dev, inode) move detection (requires non-zero dev & inode, single hardlink).
+                let moved = if it.local_inode != 0u64 && it.local_dev != 0u64 {
+                    let key = DevIno { dev: it.local_dev, inode: it.local_inode }
+                    match local_by_dev_ino.get_view(key) {
+                        .Some(mrel_v) => {
+                            let mrel = mrel_v.to_owned()
+                            if !by_rel.contains_str(mrel) {
+                                let new_parent = ensure_remote_dir(client, mut st, mut dir_by_rel, parent_of_rel(mrel), opts.dry_run)?
+                                let new_name = sync_paths.base_name(mrel)
+                                let add_p = if new_parent != it.parent_id { new_parent.clone() } else { "" }
+                                let rem_p = if new_parent != it.parent_id { it.parent_id.clone() } else { "" }
+                                if !opts.dry_run {
+                                    let updated = try {
+                                        client.move_rename_file(sync_drive.MoveRenameSpec { file_id: it.id.clone(), new_name: new_name.clone(), add_parent: add_p.clone(), remove_parent: rem_p.clone() })?
+                                    } catch {
+                                        e => fail Error.msg("move ${it.rel_path} -> ${mrel}: ${e.message}"),
+                                    }
+                                    it.remote_version = updated.version
+                                    it.head_rev_id = updated.head_rev_id
+                                }
+                                let _ = by_rel.remove(it.rel_path.clone())
+                                it.rel_path = mrel.clone()
+                                it.name = new_name
+                                it.parent_id = new_parent
+                                st.put(it.id, it)
+                                by_rel.insert(it.rel_path.clone(), it.id.clone())
+                                renamed_dev_inos.insert(key, mrel.clone())
+                                stats.moved += 1
+                                stats.events.push(Event { action: "move", rel: mrel.clone(), file_id: it.id.clone() })
+                                if !opts.dry_run {
+                                    st.push_event(sync_state.DriveEventSpec { pair_id: pair.id.clone(), action: "move", rel_path: mrel.clone(), file_id: it.id.clone() })
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                        .None => false,
+                    }
+                } else {
+                    false
+                }
+                if !moved {
+                    missing_items.push(it)
+                }
+            },
+        }
+    }
+
+    // Delete cap safety guard
+    if missing_items.len().to_i64() > opts.max_deletes {
+        fail Error.msg("refusing to trash ${missing_items.len()} deleted files (cap ${opts.max_deletes}); check mount ${pair.local}")
+    }
+
+    // Process local file deletes with remote-edit race pre-check.
+    // Never fall through to trash_file when get_file_meta fails.
+    let redownload_jobs: Vec<DownloadJob> = []
+    for mit in missing_items {
+        if !opts.dry_run {
+            let meta_res = try {
+                Option.Some(client.get_file_meta(mit.id)?)
+            } catch {
+                e => {
+                    if e.status == 404 {
+                        Option<sync_drive.File>.None
+                    } else {
+                        fail Error.msg("delete pre-check ${mit.rel_path}: ${e.message}")
+                    }
+                },
+            }
+            match meta_res {
+                .None => {
+                    // Remote file is already permanently deleted (404); untrack without trashing.
+                    let _ = by_rel.remove(mit.rel_path)
+                    st.remove_item(mit.id)
+                    continue
+                },
+                .Some(m) => {
+                    if m.trashed {
+                        let _ = by_rel.remove(mit.rel_path)
+                        st.remove_item(mit.id)
+                        continue
+                    }
+                    if remote_content_changed(.Some(mit.clone()), m) || (m.version != 0 && m.version != mit.remote_version) {
+                        let clean_b = sync_config.clean_blocked_path(mit.rel_path)
+                        if clean_b.len() == 0u64 || !blocked_map.contains(clean_b) {
+                            redownload_jobs.push(DownloadJob { rf: m, rel: mit.rel_path.clone(), full: sync_config.local_path_for_rel(pair, mit.rel_path) })
+                        }
+                        continue
+                    }
+                },
+            }
+            let _ = try {
+                client.trash_file(mit.id)?
+                true
+            } catch {
+                e => fail Error.msg("trash ${mit.rel_path}: ${e.message}"),
+            }
+            st.push_event(sync_state.DriveEventSpec { pair_id: pair.id.clone(), action: "trash", rel_path: mit.rel_path.clone(), file_id: mit.id.clone() })
+        }
+        let _ = by_rel.remove(mit.rel_path.clone())
+        st.remove_item(mit.id)
+        stats.trashed += 1
+        stats.events.push(Event { action: "trash", rel: mit.rel_path.clone(), file_id: mit.id.clone() })
+    }
+    if !opts.dry_run && redownload_jobs.len() > 0u64 {
+        run_download_pool(mut db, client, pair, mut st, mut stats, redownload_jobs, opts.concurrency, prog)?
+    }
+
+    // Local empty directory deletions (bottom-up, only when no local or tracked descendants remain).
+    if missing_dirs.len() > 0u64 {
+        sort_items_deepest_first(mut missing_dirs)
+        let trashed_dirs: i64 = 0
+        for mdir in missing_dirs {
+            if (missing_items.len().to_i64() + trashed_dirs) >= opts.max_deletes {
+                break
+            }
+            let pref = "${mdir.rel_path}/"
+            let has_child = for lk in local_map.keys_view() {
+                if lk.starts_with(pref) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !has_child {
+                for sk in st.items.keys_view() {
+                    if sk == mdir.id {
+                        continue
+                    }
+                    match st.items.get_view(sk) {
+                        .Some(sit) => {
+                            if sit.rel_path.starts_with(pref) {
+                                has_child = true
+                                break
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+            if !has_child {
+                for rtp in remote_touched_paths.keys_view() {
+                    if rtp.starts_with(pref) {
+                        has_child = true
+                        break
+                    }
+                }
+            }
+            if has_child {
+                continue
+            }
+            if !opts.dry_run {
+                let meta_res = try {
+                    Option.Some(client.get_file_meta(mdir.id)?)
+                } catch {
+                    e => {
+                        if e.status == 404 {
+                            Option<sync_drive.File>.None
+                        } else {
+                            fail Error.msg("dir delete pre-check ${mdir.rel_path}: ${e.message}")
+                        }
+                    },
+                }
+                match meta_res {
+                    .None => {
+                        let _ = dir_by_rel.remove(mdir.rel_path.clone())
+                        let _ = by_rel.remove(mdir.rel_path)
+                        st.remove_item(mdir.id)
+                        continue
+                    },
+                    .Some(m) => {
+                        if m.trashed {
+                            let _ = dir_by_rel.remove(mdir.rel_path.clone())
+                            let _ = by_rel.remove(mdir.rel_path)
+                            st.remove_item(mdir.id)
+                            continue
+                        }
+                    },
+                }
+                let _ = try {
+                    client.trash_file(mdir.id)?
+                    true
+                } catch {
+                    e => fail Error.msg("trash dir ${mdir.rel_path}: ${e.message}"),
+                }
+                st.push_event(sync_state.DriveEventSpec { pair_id: pair.id.clone(), action: "trash", rel_path: mdir.rel_path.clone(), file_id: mdir.id.clone() })
+            }
+            let _ = dir_by_rel.remove(mdir.rel_path.clone())
+            let _ = by_rel.remove(mdir.rel_path.clone())
+            st.remove_item(mdir.id)
+            trashed_dirs += 1
+            stats.trashed += 1
+            stats.events.push(Event { action: "trash", rel: mdir.rel_path.clone(), file_id: mdir.id.clone() })
+        }
+    }
+
+    // Local edits & new files
+    let lrels: Vec<str> = []
+    for k in local_map.keys_view() { lrels.push(k.clone()) }
+    lrels.sort()
+    let up_jobs: Vec<UploadJob> = []
+    for rel in lrels {
+        if remote_touched_paths.contains_str(rel) {
+            continue
+        }
+        match local_map.get_view(rel) {
+            .None => {},
+            .Some(loc_v) => {
+                if loc_v.is_dir {
+                    if !dir_by_rel.contains_str(rel) {
+                        let _ = ensure_remote_dir(client, mut st, mut dir_by_rel, rel, opts.dry_run)?
+                    }
+                    continue
+                }
+                let tracked_opt: Option<sync_state.DriveItem> = match by_rel.get_view_str(rel) {
+                    .Some(tid_v) => match st.items.get_view(tid_v) {
+                        .Some(tv) => {
+                            // Fast-path clean check directly on views BEFORE cloning LocalEntry or DriveItem.
+                            if loc_v.size == tv.local_size && loc_v.mod_ns == tv.local_mod_ns {
+                                if tv.local_inode == loc_v.inode && tv.local_dev == loc_v.dev {
+                                    continue
+                                }
+                                let tracked_up = tv.to_owned()
+                                tracked_up.local_inode = loc_v.inode
+                                tracked_up.local_dev = loc_v.dev
+                                st.put(tracked_up.id, tracked_up)
+                                continue
+                            }
+                            .Some(tv.to_owned())
+                        },
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+                let loc = loc_v.to_owned()
+                match tracked_opt {
+                    .Some(tracked) => {
+                        if !is_local_dirty(loc, tracked) {
+                            if tracked.local_size != loc.size
+                                || tracked.local_mod_ns != loc.mod_ns
+                                || tracked.local_inode != loc.inode
+                                || tracked.local_dev != loc.dev
+                            {
+                                tracked.local_size = loc.size
+                                tracked.local_mod_ns = loc.mod_ns
+                                tracked.local_inode = loc.inode
+                                tracked.local_dev = loc.dev
+                                st.put(tracked.id, tracked)
+                            }
+                            continue
+                        }
+                        // Upload-time remote race pre-check
+                        let upload_tracked_id = tracked.id.clone()
+                        if !opts.dry_run {
+                            let meta_opt = try {
+                                Option.Some(client.get_file_meta(tracked.id)?)
+                            } catch {
+                                e => {
+                                    if e.status == 404 {
+                                        Option<sync_drive.File>.None
+                                    } else {
+                                        fail Error.msg("upload pre-check ${rel}: ${e.message}")
+                                    }
+                                },
+                            }
+                            match meta_opt {
+                                .Some(rm) => {
+                                    if rm.trashed {
+                                        st.remove_item(tracked.id)
+                                        upload_tracked_id = ""
+                                    } else if remote_content_changed(.Some(tracked.clone()), rm) || (rm.version != 0 && rm.version != tracked.remote_version && !sync_paths.eq_ascii_ci(rm.md5, tracked.remote_md5)) {
+                                        handle_conflict(
+                                            mut db, client, pair, mut st, mut stats, mut dir_by_rel,
+                                            mut local_map, mut remote_touched_ids, mut remote_touched_paths,
+                                            rm, rel, loc.full, opts, prog,
+                                        )?
+                                        continue
+                                    }
+                                },
+                                .None => {
+                                    st.remove_item(tracked.id)
+                                    upload_tracked_id = ""
+                                },
+                            }
+                        }
+                        if opts.dry_run {
+                            stats.uploaded += 1
+                            stats.events.push(Event { action: "upload", rel: rel.clone(), file_id: tracked.id })
+                        } else {
+                            up_jobs.push(UploadJob {
+                                rel: rel.clone(),
+                                full: loc.full,
+                                parent_id: tracked.parent_id,
+                                tracked_id: upload_tracked_id,
+                                mod_ns: loc.mod_ns,
+                                size: loc.size,
+                                inode: loc.inode,
+                                dev: loc.dev,
+                            })
+                        }
+                    },
+                    .None => {
+                        if loc.inode != 0u64 && loc.dev != 0u64 {
+                            let key = DevIno { dev: loc.dev, inode: loc.inode }
+                            if renamed_dev_inos.contains(key) {
+                                continue
+                            }
+                        }
+                        let parent_id = ensure_remote_dir(client, mut st, mut dir_by_rel, parent_of_rel(rel), opts.dry_run)?
+                        if opts.dry_run {
+                            stats.uploaded += 1
+                            stats.events.push(Event { action: "upload", rel: rel.clone(), file_id: "" })
+                        } else {
+                            up_jobs.push(UploadJob {
+                                rel: rel.clone(),
+                                full: loc.full,
+                                parent_id: parent_id,
+                                tracked_id: "",
+                                mod_ns: loc.mod_ns,
+                                size: loc.size,
+                                inode: loc.inode,
+                                dev: loc.dev,
+                            })
+                        }
+                    },
+                }
+            },
+        }
+    }
+    if !opts.dry_run {
+        run_upload_pool(mut db, client, pair, mut st, mut stats, up_jobs, opts.concurrency, prog)?
+        st.change_token = new_token
+        save_state_strict(mut db, mut st, "incremental sync")?
+    }
+}

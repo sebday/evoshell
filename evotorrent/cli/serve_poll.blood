@@ -1,0 +1,217 @@
+namespace evotorrent
+
+priv const LISTEN_TOKEN: u64 = 1u64
+priv const IPC_WAKE_TOKEN: u64 = 2u64
+priv const SIGNAL_TOKEN: u64 = 3u64
+priv const WAKE_TOKEN: u64 = 4u64
+priv const PEER_LISTEN_TOKEN: u64 = 5u64
+priv const PEER_TOKEN_BASE: u64 = 100u64
+
+priv const STATUS_DISK_INTERVAL_MS: i64 = 1_000
+
+@derive(Copy)
+priv struct PollTrack {
+    raw: i32,
+    token: u64,
+    interest_kind: u8,
+}
+
+priv struct PollSync {
+    peers: Vec<PollTrack>,
+    listen_registered: bool,
+}
+
+priv fn poll_sync_empty() -> PollSync {
+    PollSync {
+        peers: [],
+        listen_registered: false,
+    }
+}
+
+priv fn find_track_idx(tracks: Vec<PollTrack>, token: u64) -> i64 {
+    for i in 0u64..tracks.len() {
+        if tracks[i].token == token { return i.to_i64() }
+    }
+    -1
+}
+
+priv fn swarm_has_token(engine: evotorrent_engine.Engine, token: u64) -> bool {
+    for i in 0u64..engine.swarms.len() {
+        if !engine.swarms[i].dead && engine.swarms[i].raw >= 0 && engine.swarms[i].token == token {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sync_engine_poller(
+    mut poller: std.sys.Poller,
+    mut sync: PollSync,
+    mut engine: evotorrent_engine.Engine,
+) needs { std.sys.Net, std.sys.Poll } {
+    engine.reap_dead_swarms_with_poll(mut poller)
+
+    let i: u64 = 0u64
+    while i < sync.peers.len() {
+        if !swarm_has_token(engine, sync.peers[i].token) {
+            match try std.Vec.swap_remove(mut sync.peers, i) {
+                .Ok(_) => {},
+                .Err(std.NotFound { .. }) => {},
+            }
+        } else {
+            i += 1u64
+        }
+    }
+
+    for si in 0u64..engine.swarms.len() {
+        let raw = engine.swarms[si].raw
+        if engine.swarms[si].dead || raw < 0 { continue }
+        let tok = engine.swarms[si].token
+        let want: u8 = if engine.swarms[si].state == evotorrent_engine.PEER_STATE_CONNECTING { 1u8 } else { 2u8 }
+        let interest = if want == 1u8 { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+        let idx = find_track_idx(sync.peers, tok)
+        if idx >= 0 {
+            let ui = idx.to_u64()
+            if sync.peers[ui].interest_kind != want {
+                match try std.sys.Poll.modify(mut poller, raw, std.sys.Token { raw: tok }, interest) {
+                    .Ok(()) => { sync.peers[ui].interest_kind = want },
+                    .Err(std.sys.IoError { .. }) => {},
+                }
+            }
+        } else {
+            match try std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: tok }, interest) {
+                .Ok(()) => {
+                    sync.peers.push(PollTrack { raw: raw, token: tok, interest_kind: want })
+                },
+                .Err(std.sys.IoError { .. }) => {},
+            }
+        }
+    }
+
+    if engine.listen_raw >= 0 {
+        let want_listen = engine.needs_incoming_peers()
+        if want_listen && !sync.listen_registered {
+            match try std.sys.Poll.register(mut poller, engine.listen_raw, std.sys.Token { raw: PEER_LISTEN_TOKEN }, std.sys.Interest.of(.Readable)) {
+                .Ok(()) => { sync.listen_registered = true },
+                .Err(std.sys.IoError { .. }) => {},
+            }
+        } else if !want_listen && sync.listen_registered {
+            match try std.sys.Poll.deregister(mut poller, engine.listen_raw) {
+                .Ok(()) => {},
+                .Err(std.sys.IoError { .. }) => {},
+            }
+            sync.listen_registered = false
+        }
+    }
+}
+
+priv struct SnapCache {
+    last_ram_json: str,
+    last_disk_json: str,
+    last_disk_ms: i64,
+}
+
+priv fn snap_cache_new(init_json: str, written_ms: i64) -> SnapCache {
+    SnapCache {
+        last_ram_json: init_json.clone(),
+        last_disk_json: init_json.clone(),
+        last_disk_ms: written_ms,
+    }
+}
+
+priv fn has_pending_disk_snap(cache: SnapCache) -> bool {
+    cache.last_ram_json != cache.last_disk_json
+}
+
+priv fn flush_snapshot_if_due(
+    mut cache: SnapCache,
+    cache_path: str,
+    force: bool,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if cache.last_ram_json == cache.last_disk_json { return }
+    let now = evotorrent_engine.now_ms()
+    if !force && cache.last_disk_ms > 0 && now - cache.last_disk_ms < STATUS_DISK_INTERVAL_MS {
+        return
+    }
+    match try write_atomic_text(cache_path, "${cache.last_ram_json}\n") {
+        .Ok(()) => {
+            cache.last_disk_json = cache.last_ram_json.clone()
+            cache.last_disk_ms = now
+        },
+        .Err(e) => std.sys.Stdio.eprintln("evotorrent: cache write failed: ${e.text()}"),
+    }
+}
+
+priv fn sync_snapshot_throttled(
+    mut cache: SnapCache,
+    snap: evotorrent_core.StatusSnapshot,
+    cache_path: str,
+    snap_shared: std.sync.Shared<std.sync.Mutex<str>>,
+    force_disk: bool,
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let js = evotorrent_core.snapshot_to_json(snap)
+    if js != cache.last_ram_json {
+        std.sync.Shared.with_mutex(snap_shared, { mut cur =>
+            cur = js.clone()
+        })
+        cache.last_ram_json = js
+    }
+    flush_snapshot_if_due(mut cache, cache_path, force_disk)
+    snap.active_count > 0 || snap.queued_count > 0
+}
+
+priv fn recv_ipc_request_on(
+    conn: std.os.Fd,
+    mut poller: std.sys.Poller,
+    max_bytes: u64,
+    timeout_ms: i64,
+) -> Option<str>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+{
+    match try std.sys.Net.set_nonblocking(conn, true) {
+        .Ok(()) => {},
+        .Err(std.sys.IoError { .. }) => return .None,
+    }
+    match try std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(conn), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) {
+        .Ok(()) => {},
+        .Err(std.sys.IoError { .. }) => return .None,
+    }
+    defer {
+        match try std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(conn)) {
+            .Ok(()) => {},
+            .Err(std.sys.IoError { .. }) => {},
+        }
+    }
+    let deadline = evotorrent_engine.now_ms() + timeout_ms
+    let buf = std.bytes.Bytes.with_capacity(512)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+    while buf.len() < max_bytes {
+        let rem = deadline - evotorrent_engine.now_ms()
+        if rem <= 0 { return .None }
+        events.clear()
+        let n = match try std.sys.Poll.wait(mut poller, mut events, .Some(rem.to_u64() * 1_000_000u64)) {
+            .Ok(v) => v,
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind.is_interrupted() { continue }
+                return .None
+            },
+        }
+        if n <= 0u64 { return .None }
+        let remain = max_bytes - buf.len()
+        let got = match try std.sys.Net.recv_upto(conn, mut buf, remain) {
+            .Ok(k) => k,
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is std.sys.IoKind.WouldBlock || kind.is_interrupted() { continue }
+                return .None
+            },
+        }
+        if got == 0u64 || bytes_has_newline(buf) { break }
+    }
+    match try std.sys.Net.set_nonblocking(conn, false) {
+        .Ok(()) => {},
+        .Err(std.sys.IoError { .. }) => {},
+    }
+    let raw = std.bytes.Bytes.into_str_lossy(move buf).trim()
+    if raw.is_empty() { return .None }
+    .Some(raw)
+}

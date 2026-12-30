@@ -1,0 +1,606 @@
+namespace sync_engine
+
+priv fn change_token_expired(e: sync_drive.Error) -> bool {
+    if e.status == 410 { return true }
+    let low = std.text.lower(e.message)
+    e.status == 400 && (low.contains("page token") || low.contains("pagetoken") || low.contains("invalid value"))
+}
+
+/// Fast-path targeted sync for 1..64 inotify-reported local file changes (including single-file
+/// deletes) when Drive has 0 non-echo remote changes.
+/// Never walks the full local tree and never loads the 45k-row `items` table.
+/// Returns `.None` whenever any path needs a full incremental reconcile (e.g. deleted tracked
+/// directory, possible local inode move, dir/symlink, new parent dir, remote conflict/trash race).
+/// Never treats non-`NotFound` lstat errors as locally missing.
+priv fn try_sync_drive_targeted(
+    mut db: sync_state.DriveDb,
+    client: sync_drive.Client,
+    pair: sync_config.Pair,
+    root_id: str,
+    dirty_rels: Vec<str>,
+    max_deletes: i64,
+) -> Option<Stats> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    // Phase 1: Classify and validate all dirty paths before performing any remote mutation.
+    let candidates: Vec<LocalEntry> = []
+    let missing_rels: Vec<str> = []
+    for rel in dirty_rels {
+        if rel.len() == 0u64 || sync_config.excluded_path(pair, rel) || sync_config.drive_ignored(rel) {
+            continue
+        }
+        let full = sync_config.local_path_for_rel(pair, rel)
+        let fst_opt = try {
+            Option.Some(std.sys.Fs.lstat(full)?)
+        } catch {
+            e => {
+                if e.kind is .NotFound {
+                    Option<std.sys.Stat>.None
+                } else {
+                    fail Error.msg("lstat ${rel}: ${e.kind.message()}")
+                }
+            },
+        }
+        match fst_opt {
+            .None => {
+                missing_rels.push(rel.clone())
+            },
+            .Some(fst) => {
+                if !(fst.kind is .File) {
+                    return .None
+                }
+                candidates.push(LocalEntry {
+                    rel: rel.clone(),
+                    full: full,
+                    is_dir: false,
+                    size: fst.len.to_i64(),
+                    mod_ns: fst.modified.ns,
+                    inode: fst.inode,
+                    dev: fst.dev,
+                })
+            },
+        }
+    }
+
+    // Resolve missing paths via indexed DB lookups; bail out on tracked dirs or local inode moves.
+    let delete_items: Vec<sync_state.DriveItem> = []
+    for mrel in missing_rels {
+        let tracked_opt = try {
+            db.load_item_by_rel(pair.id, mrel)?
+        } catch {
+            bsqlite.Error.Io
+            | bsqlite.Error.Truncated
+            | bsqlite.Error.Corrupt
+            | bsqlite.Error.InvalidHeader
+            | bsqlite.Error.Unsupported
+            | bsqlite.Error.Sql { .. }
+            | bsqlite.Error.NotFound
+            | bsqlite.Error.Usage
+            | bsqlite.Error.Ambiguous
+            | bsqlite.Error.IntegerOverflow
+            | bsqlite.Error.ResourceLimit
+            | bsqlite.Error.Full
+            | bsqlite.Error.BrokenPipe
+            | bsqlite.Error.Busy
+            | bsqlite.Error.Constraint
+            | bsqlite.Error.Mismatch
+            | bsqlite.Error.Transaction => return .None,
+        }
+        match tracked_opt {
+            .None => {
+                // Untracked temp file created & deleted during debounce: nothing to trash on Drive.
+                continue
+            },
+            .Some(tracked) => {
+                if tracked.is_dir {
+                    // Deleted tracked directory requires full scan to handle descendants.
+                    return .None
+                }
+                // Check whether any present candidate shares this item's (dev, inode) -> local rename/move!
+                if tracked.local_inode != 0u64 && tracked.local_dev != 0u64 {
+                    for cand in candidates {
+                        if cand.inode == tracked.local_inode && cand.dev == tracked.local_dev {
+                            return .None
+                        }
+                    }
+                }
+                delete_items.push(tracked)
+            },
+        }
+    }
+    if delete_items.len().to_i64() > max_deletes {
+        fail Error.msg("refusing to trash ${delete_items.len()} deleted files (cap ${max_deletes}); check mount ${pair.local}")
+    }
+
+    // Phase 2: Perform targeted deletes and uploads with conflict pre-checks.
+    let stats = Stats.empty()
+    let pending_events: Vec<sync_state.DriveEventSpec> = []
+    let now_s = sync_paths.now_unix_sec()
+
+    // Pre-check all deletes BEFORE mutating Drive so any remote-edit race bails cleanly.
+    let trash_ready: Vec<sync_state.DriveItem> = []
+    let untrack_only: Vec<sync_state.DriveItem> = []
+    for dit in delete_items {
+        let meta_res = try {
+            Option.Some(client.get_file_meta(dit.id)?)
+        } catch {
+            e => {
+                if e.status == 404 {
+                    Option<sync_drive.File>.None
+                } else {
+                    fail Error.msg("delete pre-check ${dit.rel_path}: ${e.message}")
+                }
+            },
+        }
+        match meta_res {
+            .None => untrack_only.push(dit.clone()),
+            .Some(m) => {
+                if m.trashed {
+                    untrack_only.push(dit.clone())
+                } else if remote_content_changed(.Some(dit.clone()), m) || (m.version != 0 && m.version != dit.remote_version) {
+                    // Remote advanced while locally deleted -> bail to full reconcile to re-download.
+                    return .None
+                } else {
+                    trash_ready.push(dit.clone())
+                }
+            },
+        }
+    }
+    for uit in untrack_only {
+        try {
+            db.delete_item_single(pair.id, uit.id)?
+        } catch {
+            e => fail Error.msg("delete_item_single ${uit.rel_path}: ${sync_state.db_error_text(e)}"),
+        }
+    }
+    for tit in trash_ready {
+        let _ = try {
+            client.trash_file(tit.id)?
+            true
+        } catch {
+            e => fail Error.msg("trash ${tit.rel_path}: ${e.message}"),
+        }
+        try {
+            db.delete_item_single(pair.id, tit.id)?
+        } catch {
+            e => fail Error.msg("delete_item_single ${tit.rel_path}: ${sync_state.db_error_text(e)}"),
+        }
+        pending_events.push(sync_state.DriveEventSpec { pair_id: pair.id.clone(), action: "trash", rel_path: tit.rel_path.clone(), file_id: tit.id.clone() })
+        stats.trashed += 1
+        stats.events.push(Event { action: "trash", rel: tit.rel_path.clone(), file_id: tit.id.clone() })
+    }
+
+    for loc in candidates {
+        let rel = loc.rel.clone()
+        let full = loc.full.clone()
+        let tracked_opt = try {
+            db.load_item_by_rel(pair.id, rel)?
+        } catch {
+            bsqlite.Error.Io
+            | bsqlite.Error.Truncated
+            | bsqlite.Error.Corrupt
+            | bsqlite.Error.InvalidHeader
+            | bsqlite.Error.Unsupported
+            | bsqlite.Error.Sql { .. }
+            | bsqlite.Error.NotFound
+            | bsqlite.Error.Usage
+            | bsqlite.Error.Ambiguous
+            | bsqlite.Error.IntegerOverflow
+            | bsqlite.Error.ResourceLimit
+            | bsqlite.Error.Full
+            | bsqlite.Error.BrokenPipe
+            | bsqlite.Error.Busy
+            | bsqlite.Error.Constraint
+            | bsqlite.Error.Mismatch
+            | bsqlite.Error.Transaction => return .None,
+        }
+        match tracked_opt {
+            .Some(tracked) => {
+                if tracked.is_dir {
+                    return .None
+                }
+                if !is_local_dirty(loc, tracked) {
+                    // Refresh tracked mtime/inode/dev so future checks hit the fast stat path without re-hashing.
+                    if tracked.local_size != loc.size
+                        || tracked.local_mod_ns != loc.mod_ns
+                        || tracked.local_inode != loc.inode
+                        || tracked.local_dev != loc.dev
+                    {
+                        let refreshed = tracked
+                        refreshed.local_size = loc.size
+                        refreshed.local_mod_ns = loc.mod_ns
+                        refreshed.local_inode = loc.inode
+                        refreshed.local_dev = loc.dev
+                        let _ = try {
+                            db.upsert_item_single(pair.id, refreshed)?
+                            true
+                        } catch {
+                            e => {
+                                let _ = e
+                                false
+                            },
+                        }
+                    }
+                    continue
+                }
+                let rm = try {
+                    client.get_file_meta(tracked.id)?
+                } catch {
+                    e => {
+                        if e.status == 404 {
+                            return .None
+                        }
+                        fail Error.msg("upload pre-check ${rel}: ${e.message}")
+                    },
+                }
+                if rm.trashed
+                    || rm.name != tracked.name
+                    || rm.parent_id() != tracked.parent_id
+                    || remote_content_changed(.Some(tracked.clone()), rm)
+                    || (rm.version != 0 && rm.version != tracked.remote_version && !sync_paths.eq_ascii_ci(rm.md5, tracked.remote_md5))
+                {
+                    return .None
+                }
+                let name = sync_paths.base_name(rel)
+                let up = try {
+                    client.upload_resumable(true, tracked.id, name, tracked.parent_id, loc.mod_ns, full.clone(), { _, _ => {} })?
+                } catch {
+                    e => fail Error.msg("upload ${rel}: ${e.message}"),
+                }
+                let rf = up.file
+                let rec_mod_ns = if up.local_mod_ns > 0 { up.local_mod_ns } else { loc.mod_ns }
+                let rec_inode = if up.local_inode != 0u64 { up.local_inode } else { loc.inode }
+                let rec_dev = if up.local_dev != 0u64 { up.local_dev } else { loc.dev }
+                let updated = sync_state.DriveItem {
+                    id: rf.id.clone(),
+                    parent_id: if rf.parent_id().len() > 0u64 { rf.parent_id() } else { tracked.parent_id.clone() },
+                    name: if rf.name.len() > 0u64 { rf.name.clone() } else { sync_paths.base_name(rel) },
+                    rel_path: rel.clone(),
+                    is_dir: false,
+                    mime_type: rf.mime_type.clone(),
+                    remote_version: rf.version,
+                    head_rev_id: rf.head_rev_id.clone(),
+                    remote_md5: if rf.md5.len() > 0u64 { rf.md5.clone() } else { up.local_md5.clone() },
+                    remote_size: if rf.size > 0 { rf.size } else { up.local_size },
+                    remote_mod_ns: if rf.mod_ns > 0 { rf.mod_ns } else { rec_mod_ns },
+                    local_size: up.local_size,
+                    local_mod_ns: rec_mod_ns,
+                    local_inode: rec_inode,
+                    local_dev: rec_dev,
+                    synced_at: now_s,
+                }
+                try {
+                    db.upsert_item_single(pair.id, updated)?
+                } catch {
+                    e => fail Error.msg("upsert_item_single ${rel}: ${sync_state.db_error_text(e)}"),
+                }
+                pending_events.push(sync_state.DriveEventSpec { pair_id: pair.id.clone(), action: "upload", rel_path: rel.clone(), file_id: rf.id.clone() })
+                stats.uploaded += 1
+                stats.events.push(Event { action: "upload", rel: rel.clone(), file_id: rf.id.clone() })
+            },
+            .None => {
+                let parent_rel = sync_paths.dir_name(rel)
+                let parent_id = if parent_rel.len() == 0u64 {
+                    root_id.clone()
+                } else {
+                    let pid_opt = try {
+                        db.load_dir_id_by_rel(pair.id, parent_rel)?
+                    } catch {
+                        bsqlite.Error.Io
+                        | bsqlite.Error.Truncated
+                        | bsqlite.Error.Corrupt
+                        | bsqlite.Error.InvalidHeader
+                        | bsqlite.Error.Unsupported
+                        | bsqlite.Error.Sql { .. }
+                        | bsqlite.Error.NotFound
+                        | bsqlite.Error.Usage
+                        | bsqlite.Error.Ambiguous
+                        | bsqlite.Error.IntegerOverflow
+                        | bsqlite.Error.ResourceLimit
+                        | bsqlite.Error.Full
+                        | bsqlite.Error.BrokenPipe
+                        | bsqlite.Error.Busy
+                        | bsqlite.Error.Constraint
+                        | bsqlite.Error.Mismatch
+                        | bsqlite.Error.Transaction => Option<str>.None,
+                    }
+                    match pid_opt {
+                        .Some(pid) => pid,
+                        .None => return .None,
+                    }
+                }
+                let name = sync_paths.base_name(rel)
+                let up = try {
+                    client.upload_resumable(false, "", name, parent_id.clone(), loc.mod_ns, full.clone(), { _, _ => {} })?
+                } catch {
+                    e => fail Error.msg("upload ${rel}: ${e.message}"),
+                }
+                let rf = up.file
+                let rec_mod_ns = if up.local_mod_ns > 0 { up.local_mod_ns } else { loc.mod_ns }
+                let rec_inode = if up.local_inode != 0u64 { up.local_inode } else { loc.inode }
+                let rec_dev = if up.local_dev != 0u64 { up.local_dev } else { loc.dev }
+                let created = sync_state.DriveItem {
+                    id: rf.id.clone(),
+                    parent_id: if rf.parent_id().len() > 0u64 { rf.parent_id() } else { parent_id },
+                    name: if rf.name.len() > 0u64 { rf.name.clone() } else { sync_paths.base_name(rel) },
+                    rel_path: rel.clone(),
+                    is_dir: false,
+                    mime_type: rf.mime_type.clone(),
+                    remote_version: rf.version,
+                    head_rev_id: rf.head_rev_id.clone(),
+                    remote_md5: if rf.md5.len() > 0u64 { rf.md5.clone() } else { up.local_md5.clone() },
+                    remote_size: if rf.size > 0 { rf.size } else { up.local_size },
+                    remote_mod_ns: if rf.mod_ns > 0 { rf.mod_ns } else { rec_mod_ns },
+                    local_size: up.local_size,
+                    local_mod_ns: rec_mod_ns,
+                    local_inode: rec_inode,
+                    local_dev: rec_dev,
+                    synced_at: now_s,
+                }
+                try {
+                    db.upsert_item_single(pair.id, created)?
+                } catch {
+                    e => fail Error.msg("upsert_item_single ${rel}: ${sync_state.db_error_text(e)}"),
+                }
+                pending_events.push(sync_state.DriveEventSpec { pair_id: pair.id.clone(), action: "upload", rel_path: rel.clone(), file_id: rf.id.clone() })
+                stats.uploaded += 1
+                stats.events.push(Event { action: "upload", rel: rel.clone(), file_id: rf.id.clone() })
+            },
+        }
+    }
+    if pending_events.len() > 0u64 {
+        db.record_events_batch(pair.id, pending_events, true)
+    }
+    flush_recent_from_events(stats.events, 0u64, pair.provider)
+    .Some(stats)
+}
+
+priv fn is_echo_change_single(mut db: sync_state.DriveDb, pair_id: str, ch: sync_drive.Change) -> bool needs { std.sys.Fs } {
+    let ex_opt = try {
+        db.load_item_by_id(pair_id, ch.file_id)?
+    } catch {
+        bsqlite.Error.Io
+        | bsqlite.Error.Truncated
+        | bsqlite.Error.Corrupt
+        | bsqlite.Error.InvalidHeader
+        | bsqlite.Error.Unsupported
+        | bsqlite.Error.Sql { .. }
+        | bsqlite.Error.NotFound
+        | bsqlite.Error.Usage
+        | bsqlite.Error.Ambiguous
+        | bsqlite.Error.IntegerOverflow
+        | bsqlite.Error.ResourceLimit
+        | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe
+        | bsqlite.Error.Busy
+        | bsqlite.Error.Constraint
+        | bsqlite.Error.Mismatch
+        | bsqlite.Error.Transaction => return false,
+    }
+    if ch.removed {
+        return match ex_opt {
+            .None => true,
+            .Some(_) => false,
+        }
+    }
+    match ch.file {
+        .None => match ex_opt {
+            .None => true,
+            .Some(_) => false,
+        },
+        .Some(rf) => {
+            if rf.trashed {
+                return match ex_opt {
+                    .None => true,
+                    .Some(_) => false,
+                }
+            }
+            match ex_opt {
+                .None => false,
+                .Some(ex) => {
+                    if ex.is_dir != rf.is_dir() || ex.name != rf.name || ex.parent_id != rf.parent_id() {
+                        return false
+                    }
+                    if rf.is_dir() {
+                        return true
+                    }
+                    if ex.remote_version != 0 && rf.version == ex.remote_version {
+                        return true
+                    }
+                    ex.remote_md5.len() > 0u64 && sync_paths.eq_ascii_ci(rf.md5, ex.remote_md5)
+                },
+            }
+        },
+    }
+}
+
+priv fn folder_locals_eq(a: Map<str, str>, b: Map<str, str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for k in a.keys_view() {
+        let av = match a.get_view(k) { .Some(v) => v.to_owned(), .None => "" }
+        match b.get_view(k) {
+            .Some(bv) => if bv.to_owned() != av { return false },
+            .None => return false,
+        }
+    }
+    true
+}
+
+pub fn sync_drive_pair_with_db(
+    mut db: sync_state.DriveDb,
+    client: sync_drive.Client,
+    settings: sync_config.Config,
+    pair: sync_config.Pair,
+    options: Options,
+    daemon_alive: bool,
+) -> Stats needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    verify_pair_mounts(pair)?
+    if pair.needs_resync && !options.dry_run {
+        try {
+            db.reset_state(pair.id)?
+        } catch {
+            e => fail Error.msg("reset drive state for ${pair.id}: ${sync_state.db_error_text(e)}"),
+        }
+    }
+    let eff_opts = Options {
+        dry_run: options.dry_run,
+        remote_only: options.remote_only,
+        max_deletes: if options.max_deletes > 0 { options.max_deletes } else { DEFAULT_MAX_DELETES },
+        concurrency: if options.dry_run { 1u64 } else if options.concurrency > 0u64 { options.concurrency } else { DEFAULT_CONCURRENCY },
+        hostname: if options.hostname.len() > 0u64 { options.hostname.clone() } else { "local" },
+        dirty_rels: options.dirty_rels.clone(),
+        targeted_only: options.targeted_only,
+    }
+    let prefetched: Option<(Vec<sync_drive.Change>, str)> = .None
+    if eff_opts.remote_only || (!eff_opts.dry_run && eff_opts.dirty_rels.len() > 0u64) {
+        let meta_opt = try {
+            db.load_pair_meta(pair.id)?
+        } catch {
+            e => fail Error.msg("failed to load pair metadata for ${pair.id}: ${sync_state.db_error_text(e)}"),
+        }
+        match meta_opt {
+            .Some((rid, ctok)) => {
+                if rid.len() > 0u64 && ctok.len() > 0u64 {
+                    let token_reset = false
+                    let (chs, ntok) = try {
+                        client.list_changes(ctok)?
+                    } catch {
+                        e => {
+                            if change_token_expired(e) && !eff_opts.dry_run {
+                                try {
+                                    db.reset_state(pair.id)?
+                                } catch {
+                                    reset_err => fail Error.msg("reset drive state for ${pair.id}: ${sync_state.db_error_text(reset_err)}"),
+                                }
+                                token_reset = true
+                                let empty_changes: Vec<sync_drive.Change> = []
+                                (empty_changes, "")
+                            } else {
+                                fail Error.msg("list_changes: ${e.message}")
+                            }
+                        },
+                    }
+                    if !token_reset {
+                        let all_echo = for ch in chs {
+                            if !is_echo_change_single(mut db, pair.id, ch) {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                        if all_echo {
+                            if eff_opts.remote_only {
+                                if !eff_opts.dry_run && ntok != ctok {
+                                    update_token_strict(mut db, pair.id, ntok)?
+                                }
+                                return Stats.empty()
+                            }
+                            match try_sync_drive_targeted(mut db, client, pair, rid, eff_opts.dirty_rels, eff_opts.max_deletes)? {
+                                .Some(tstats) => {
+                                    if ntok != ctok {
+                                        update_token_strict(mut db, pair.id, ntok)?
+                                    }
+                                    return tstats
+                                },
+                                .None => {},
+                            }
+                        } else if eff_opts.remote_only && !eff_opts.dry_run {
+                            match try_sync_drive_remote_targeted(mut db, client, settings, pair, rid, chs, ntok, eff_opts, daemon_alive)? {
+                                .Some(rstats) => return rstats,
+                                .None => {},
+                            }
+                        }
+                        prefetched = .Some((chs, ntok))
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    if eff_opts.targeted_only {
+        let need = Stats.empty()
+        need.needs_full_scan = true
+        return need
+    }
+    let st = try {
+        db.load_state(pair.id)?
+    } catch {
+        e => fail Error.msg("failed to load drive.db for ${pair.id}: ${sync_state.db_error_text(e)}"),
+    }
+    let stats = if st.change_token.len() == 0u64 || st.root_id.len() == 0u64 {
+        sync_drive_initial(mut db, client, settings, pair, mut st, eff_opts, daemon_alive)?
+    } else {
+        sync_drive_incremental(mut db, client, settings, pair, mut st, eff_opts, daemon_alive, move prefetched)?
+    }
+    if !eff_opts.dry_run {
+        if stats.events.len() > 0u64 {
+            db.prune_events(pair.id)
+            flush_recent_from_events(stats.events, 0u64, pair.provider)
+        }
+    }
+    if pair.needs_resync && !eff_opts.dry_run {
+        let cfg_lk = try {
+            sync_paths.FileLock.acquire_blocking("${sync_paths.config_file()}.lock")?
+        } catch {
+            e => fail Error.msg("lock config for ${pair.id}: ${e.kind.message()}"),
+        }
+        defer sync_paths.FileLock.release(move cfg_lk)
+        let latest = try {
+            sync_config.load_config()?
+        } catch {
+            std.sys.IoError { kind, .. } => fail Error.msg("reload config for ${pair.id}: ${kind.message()}"),
+            std.Malformed { .. } => fail Error.msg("reload config for ${pair.id}: malformed"),
+            std.json.Bad { .. } => fail Error.msg("reload config for ${pair.id}: invalid JSON"),
+        }
+        let idx = sync_config.pair_index(latest, pair.id)
+        if idx >= 0 {
+            let cur = latest.pairs[idx.to_u64()].clone()
+            if cur.local == pair.local
+                && cur.remote_path == pair.remote_path
+                && cur.exclude == pair.exclude
+                && folder_locals_eq(cur.folder_locals, pair.folder_locals)
+            {
+                latest.pairs[idx.to_u64()].needs_resync = false
+                try {
+                    sync_config.save_config(latest)?
+                } catch {
+                    e => fail Error.msg("clear needs_resync for ${pair.id}: ${e.kind.message()}"),
+                }
+            }
+        }
+    }
+    stats
+}
+
+pub fn sync_drive_pair(
+    client: sync_drive.Client,
+    settings: sync_config.Config,
+    pair: sync_config.Pair,
+    options: Options,
+    daemon_alive: bool,
+) -> Stats needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let db = try {
+        sync_state.DriveDb.open()?
+    } catch {
+        bsqlite.Error.Io
+        | bsqlite.Error.Truncated
+        | bsqlite.Error.Corrupt
+        | bsqlite.Error.InvalidHeader
+        | bsqlite.Error.Unsupported
+        | bsqlite.Error.Sql { .. }
+        | bsqlite.Error.NotFound
+        | bsqlite.Error.Usage
+        | bsqlite.Error.Ambiguous
+        | bsqlite.Error.IntegerOverflow
+        | bsqlite.Error.ResourceLimit
+        | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe
+        | bsqlite.Error.Busy
+        | bsqlite.Error.Constraint
+        | bsqlite.Error.Mismatch
+        | bsqlite.Error.Transaction => fail Error.msg("failed to open drive.db for ${pair.id}: sqlite error"),
+        std.sys.IoError { kind, .. } => fail Error.msg("failed to open drive.db for ${pair.id}: ${kind.message()}"),
+    }
+    defer sync_state.DriveDb.close(move db)
+    sync_drive_pair_with_db(mut db, client, settings, pair, options, daemon_alive)?
+}

@@ -1,0 +1,728 @@
+namespace evotorrent
+
+priv const MAX_IPC_REQ: u64 = 16_384
+priv const IPC_READ_TIMEOUT_MS: i64 = 1_000
+priv const ACTIVE_TICK_MS: i64 = 250
+priv const IDLE_POLL_NS: u64 = 60_000_000_000u64
+
+pub fn runtime_socket_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("EVOTORRENT_SOCKET") {
+        .Some(p) => p,
+        .None => match std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") {
+            .Some(rt) => "${rt}/evotorrent/ipc.sock",
+            .None => "/tmp/evotorrent-ipc.sock",
+        },
+    }
+}
+
+pub fn cache_snapshot_path() -> str needs { std.sys.Env } {
+    let base = match std.sys.Env.var_non_empty("EVOSHELL_CACHE") {
+        .Some(c) => c,
+        .None => match std.sys.Env.var_non_empty("XDG_CACHE_HOME") {
+            .Some(c) => "${c}/evoshell",
+            .None => match std.sys.Env.var_non_empty("HOME") {
+                .Some(h) => "${h}/.cache/evoshell",
+                .None => "/tmp/evoshell-cache",
+            },
+        },
+    }
+    "${base}/evotorrent/status.json"
+}
+
+pub fn write_atomic_text(path: str, text: str)
+    needs { std.sys.Fs }
+    fails { evotorrent_core.TorrentError }
+{
+    if (try std.path.parent(path)) is .Ok(dir) {
+        if !dir.is_empty() {
+            std.sys.Fs.make_dir_all(dir) catch {
+                std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "mkdir ${dir}: ${kind.message()}" },
+            }
+        }
+    }
+    let tmp = "${path}.tmp"
+    std.sys.write_text(tmp, text) catch {
+        std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "write ${tmp}: ${kind.message()}" },
+    }
+    std.sys.Fs.rename(tmp, path) catch {
+        std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "rename ${path}: ${kind.message()}" },
+    }
+}
+
+priv struct PendingAddWork {
+    pending_id: i64,
+    target: str,
+    dir: Option<str>,
+    paused: bool,
+    peer_id: Vec<u8>,
+    conn_raw: i32,
+}
+
+priv struct PendingAddReq {
+    target: str,
+    dir: Option<str>,
+    paused: bool,
+}
+
+priv struct PendingAddDone {
+    pending_id: i64,
+    target: str,
+    dir: Option<str>,
+    paused: bool,
+    raw: Option<Vec<u8>>,
+    err: str,
+    conn_raw: i32,
+}
+
+priv fn pending_display_name(target: str) -> str {
+    if target.starts_with("magnet:") || target.starts_with("MAGNET:") {
+        match try evotorrent_core.parse_magnet(target) {
+            .Ok(mag) => if mag.name.trim_view().len() > 0u64 { return mag.name.trim().clone() },
+            .Err(_) => {},
+        }
+        return "Magnet link"
+    }
+    let clean = target.trim()
+    let cut = clean.len()
+    let i = cut
+    while i > 0u64 {
+        i -= 1u64
+        if clean.byte(i) == 47u8 {
+            let tail = clean[(i + 1u64)..cut].trim()
+            if tail.len() > 0u64 { return tail.clone() }
+            break
+        }
+    }
+    "Remote torrent"
+}
+
+priv struct IpcCmdMsg {
+    line: str,
+    conn_raw: i32,
+}
+
+priv fn send_and_close_reply(conn_raw: i32, reply: str) needs { std.sys.Net, std.sys.Stdio } {
+    if conn_raw < 0 { return }
+    let conn = std.os.from_raw(conn_raw)
+    defer std.sys.Net.close_quiet(move conn)
+    let wire = "${reply}\n"
+    match try std.sys.Net.send(conn, wire) {
+        .Ok(()) => {},
+        .Err(std.sys.IoError { kind, .. }) => std.sys.Stdio.eprintln("evotorrent: ipc send: ${kind.message()}"),
+    }
+}
+
+priv fn json_err_reply(msg: str) -> str {
+    let err_obj = std.json.object()
+    err_obj.push("ok", std.json.Value.Bool { value: false })
+    err_obj.push("error", std.json.Value.Str { value: msg.clone() })
+    std.json.Value.encode(err_obj.finish())
+}
+
+priv fn is_remote_target(target: str) -> bool {
+    target.starts_with("magnet:") || target.starts_with("MAGNET:")
+        || target.starts_with("http://") || target.starts_with("https://")
+}
+
+priv fn dispatch_ipc(
+    mut engine: evotorrent_engine.Engine,
+    line: str,
+) -> (str, evotorrent_core.StatusSnapshot, Option<PendingAddReq>)
+    needs { http.Client, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random }
+{
+    let cmd = match try evotorrent_core.parse_ipc_command(line) {
+        .Ok(c) => c,
+        .Err(e) => {
+            let err_obj = std.json.object()
+            err_obj.push("ok", std.json.Value.Bool { value: false })
+            err_obj.push("error", std.json.Value.Str { value: e.text() })
+            let snap = engine.snapshot()
+            return (std.json.Value.encode(err_obj.finish()), snap, .None)
+        },
+    }
+    let async_add: Option<PendingAddReq> = .None
+    let action_res: Result<(), evotorrent_core.TorrentError> = match cmd {
+        .Status => .Ok(()),
+        .Add { target, dir, paused } => {
+            if is_remote_target(target) {
+                if target.starts_with("magnet:") || target.starts_with("MAGNET:") {
+                    match try evotorrent_core.parse_magnet(target) {
+                        .Ok(mag) => {
+                            if engine.has_info_hash(mag.info_hash.view_of()) is .None {
+                                async_add = .Some(PendingAddReq { target: target.clone(), dir: dir.clone(), paused })
+                            }
+                            .Ok(())
+                        },
+                        .Err(e) => .Err(e),
+                    }
+                } else {
+                    async_add = .Some(PendingAddReq { target: target.clone(), dir: dir.clone(), paused })
+                    .Ok(())
+                }
+            } else {
+                match try engine.add_target(target, dir, paused) {
+                    .Ok(_) => .Ok(()),
+                    .Err(e) => .Err(e),
+                }
+            }
+        },
+        .Pause { id } => try engine.pause(id),
+        .Resume { id } => try engine.resume(id),
+        .QueueTop { id } => try engine.queue_move(id, "top"),
+        .QueueUp { id } => try engine.queue_move(id, "up"),
+        .QueueDown { id } => try engine.queue_move(id, "down"),
+        .Remove { id, delete_data } => try engine.remove(id, delete_data),
+        .SetLimit { count } => try engine.set_queue_size(count),
+    }
+    let snap = engine.snapshot()
+    match action_res {
+        .Ok(()) => (evotorrent_core.snapshot_to_json(snap), snap, async_add),
+        .Err(e) => {
+            let err_obj = std.json.object()
+            err_obj.push("ok", std.json.Value.Bool { value: false })
+            err_obj.push("error", std.json.Value.Str { value: e.text() })
+            (std.json.Value.encode(err_obj.finish()), snap, .None)
+        },
+    }
+}
+
+priv fn handle_ipc_conn_detached(
+    move conn: std.os.Fd,
+    mut conn_poller: std.sys.Poller,
+    snap_shared: std.sync.Shared<std.sync.Mutex<str>>,
+    cmd_ch: std.sync.Channel<IpcCmdMsg>,
+    main_waker: view std.sys.Waker,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let .Some(raw) = recv_ipc_request_on(conn, mut conn_poller, MAX_IPC_REQ, IPC_READ_TIMEOUT_MS) else {
+        std.sys.Net.close_quiet(move conn)
+        return
+    }
+    let first_line = match raw.lines().get_view(0) {
+        .Some(l) => l.to_owned(),
+        .None => raw,
+    }
+    let conn_raw = std.os.into_raw(move conn)
+    let parsed = try evotorrent_core.parse_ipc_command(first_line)
+    match parsed {
+        .Ok(.Status) => {
+            let reply = std.sync.Shared.with_mutex(snap_shared, { cur => cur.clone() })
+            send_and_close_reply(conn_raw, reply)
+        },
+        .Ok(_) => {
+            match cmd_ch.send(IpcCmdMsg { line: first_line, conn_raw }) {
+                .Ok(_) => std.sys.Waker.wake(main_waker),
+                .Err(_) => send_and_close_reply(conn_raw, json_err_reply("daemon shutting down")),
+            }
+        },
+        .Err(evotorrent_core.TorrentError.Failed { message }) => {
+            send_and_close_reply(conn_raw, json_err_reply(message))
+        },
+    }
+}
+
+priv fn prepare_unix_listener(sock_path: str) -> std.os.Fd
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix }
+    fails { evotorrent_core.TorrentError }
+{
+    if (try std.path.parent(sock_path)) is .Ok(dir) {
+        if !dir.is_empty() {
+            std.sys.Fs.make_dir_all(dir) catch {
+                std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "mkdir ${dir}: ${kind.message()}" },
+            }
+        }
+    }
+    if (try std.sys.Fs.exists(sock_path)).ok() ?? false {
+        match try std.sys.Unix.connect(sock_path) {
+            .Ok(existing) => {
+                std.sys.Net.close_quiet(move existing)
+                fail evotorrent_core.TorrentError.Failed { message: "evotorrent serve is already listening at ${sock_path}" }
+            },
+            .Err(std.sys.IoError { .. }) => {
+                match try std.sys.Fs.remove(sock_path) {
+                    .Ok(()) => {},
+                    .Err(std.sys.IoError { kind, .. }) => fail evotorrent_core.TorrentError.Failed { message: "remove stale ${sock_path}: ${kind.message()}" },
+                }
+            },
+        }
+    }
+    let listener = std.sys.Unix.listen_with_mode(sock_path, 16, 384u32) catch {
+        std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "listen ${sock_path}: ${kind.message()}" },
+    }
+    std.sys.Net.set_nonblocking(listener, true) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Net.close_quiet(move listener)
+            match try std.sys.Fs.remove(sock_path) {
+                .Ok(()) => {},
+                .Err(std.sys.IoError { .. }) => {},
+            }
+            fail evotorrent_core.TorrentError.Failed { message: "nonblocking ${sock_path}: ${kind.message()}" }
+        },
+    }
+    listener
+}
+
+priv fn unlink_socket(sock_path: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.remove(sock_path) {
+        .Ok(()) => {},
+        .Err(std.sys.IoError { .. }) => {},
+    }
+}
+
+priv fn ipc_accept_loop(
+    listener_raw: i32,
+    ipc_waker_shared: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
+    stop_shared: std.sync.Shared<std.sync.Mutex<bool>>,
+    snap_shared: std.sync.Shared<std.sync.Mutex<str>>,
+    cmd_ch: std.sync.Channel<IpcCmdMsg>,
+    main_waker: view std.sys.Waker,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix } {
+    let lpoller_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(lpoller) = move lpoller_opt else { return }
+    defer {
+        match try std.sys.Poll.close(mut lpoller) {
+            .Ok(()) => {},
+            .Err(std.sys.IoError { .. }) => {},
+        }
+    }
+    let waker_opt: Option<std.sys.Waker> = try {
+        .Some(std.sys.Poller.waker(mut lpoller, std.sys.Token { raw: IPC_WAKE_TOKEN })?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(ipc_waker) = move waker_opt else { return }
+    let reg_ok = match try std.sys.Poll.register(mut lpoller, listener_raw, std.sys.Token { raw: LISTEN_TOKEN }, std.sys.Interest.of(.Readable)) {
+        .Ok(()) => true,
+        .Err(std.sys.IoError { .. }) => false,
+    }
+    if !reg_ok {
+        std.sys.Waker.release(move ipc_waker)
+        return
+    }
+    let prev_waker: Option<std.sys.Waker> = std.sync.Shared.with_mutex(ipc_waker_shared, { mut slot =>
+        let old = move slot
+        slot = .Some(move ipc_waker)
+        old
+    })
+    match move prev_waker {
+        .Some(w) => std.sys.Waker.release(move w),
+        .None => {},
+    }
+    let cpoller_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(conn_poller) = move cpoller_opt else { return }
+    defer {
+        match try std.sys.Poll.close(mut conn_poller) {
+            .Ok(()) => {},
+            .Err(std.sys.IoError { .. }) => {},
+        }
+    }
+    let levs: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    while !std.sync.Shared.with_mutex(stop_shared, { f => f }) {
+        levs.clear()
+        let n = match try std.sys.Poll.wait(mut lpoller, mut levs, .None) {
+            .Ok(v) => v,
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind.is_interrupted() { 0u64 } else { break }
+            },
+        }
+        if n == 0u64 { continue }
+        if std.sync.Shared.with_mutex(stop_shared, { f => f }) { break }
+        let accepting = true
+        while accepting {
+            let lf = std.os.from_raw(listener_raw)
+            let acc = try std.sys.Unix.accept(lf)
+            let _ = std.os.into_raw(move lf)
+            match move acc {
+                .Ok(conn) => handle_ipc_conn_detached(move conn, mut conn_poller, snap_shared, cmd_ch, main_waker),
+                .Err(std.sys.IoError { .. }) => { accepting = false },
+            }
+        }
+    }
+}
+
+pub fn run_serve(mut engine: evotorrent_engine.Engine)
+    needs { http.Client, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Unix, std.sys.Stdio, std.tasks.Tasks }
+    fails { evotorrent_core.TorrentError }
+{
+    let sock_path = runtime_socket_path()
+    let cache_path = cache_snapshot_path()
+    let listener = prepare_unix_listener(sock_path)?
+    let listener_raw = std.os.into_raw(move listener)
+    defer engine.close()
+    defer unlink_socket(sock_path)
+    defer std.sys.Net.close_quiet(std.os.from_raw(listener_raw))
+
+    let sig_watcher = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int]) catch {
+        std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "signal watcher: ${kind.message()}" },
+    }
+    defer {
+        match try sig_watcher.close() {
+            .Ok(()) => {},
+            .Err(std.sys.IoError { kind, .. }) => std.sys.Stdio.eprintln("evotorrent: signal close: ${kind.message()}"),
+        }
+    }
+
+    let main_poller = std.sys.Poll.open() catch {
+        std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "poll open: ${kind.message()}" },
+    }
+    defer {
+        match try std.sys.Poll.close(mut main_poller) {
+            .Ok(()) => {},
+            .Err(std.sys.IoError { kind, .. }) => std.sys.Stdio.eprintln("evotorrent: poll close: ${kind.message()}"),
+        }
+    }
+    match std.sys.Signals.poll_fd(sig_watcher) {
+        .Some(sfd) => {
+            std.sys.Poll.register_fd(mut main_poller, sfd, std.sys.Token { raw: SIGNAL_TOKEN }, std.sys.Interest.of(.Readable)) catch {
+                std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "signal poll register: ${kind.message()}" },
+            }
+        },
+        .None => {},
+    }
+    let main_waker = std.sys.Poller.waker(mut main_poller, std.sys.Token { raw: WAKE_TOKEN }) catch {
+        std.sys.IoError { kind, .. } => fail evotorrent_core.TorrentError.Failed { message: "main waker: ${kind.message()}" },
+    }
+    defer std.sys.Waker.release(move main_waker)
+
+    let init_snap = engine.snapshot()
+    let init_json = evotorrent_core.snapshot_to_json(init_snap)
+    let init_written = 0
+    match try write_atomic_text(cache_path, "${init_json}\n") {
+        .Ok(()) => { init_written = evotorrent_engine.now_ms() },
+        .Err(e) => std.sys.Stdio.eprintln("evotorrent: cache write failed: ${e.text()}"),
+    }
+    let snap_cache = snap_cache_new(init_json, init_written)
+    let has_active = init_snap.active_count > 0 || init_snap.queued_count > 0
+    let snap_shared = std.sync.Shared.new_mutex(init_json)
+    let stop_shared = std.sync.Shared.new_mutex(false)
+
+    let running = true
+    let next_tick_ms = evotorrent_engine.now_ms()
+    let ipc_waker_shared = std.sync.Shared.new_mutex<Option<std.sys.Waker>>(.None)
+    let cmd_ch = std.sync.Channel.new<IpcCmdMsg>(64u64)
+    let req_ch = std.sync.Channel.new<PendingAddWork>(32u64)
+    let add_ch = std.sync.Channel.new<PendingAddDone>(32u64)
+    let tracker_req_ch = std.sync.Channel.new<evotorrent_engine.TrackerJob>(64u64)
+    let tracker_done_ch = std.sync.Channel.new<evotorrent_engine.TrackerDone>(64u64)
+    let webseed_req_ch = std.sync.Channel.new<evotorrent_engine.WebseedJob>(32u64)
+    let webseed_done_ch = std.sync.Channel.new<evotorrent_engine.WebseedDone>(32u64)
+    let in_flight_adds: i64 = 0
+    let in_flight_trackers: i64 = 0
+    let in_flight_webseeds: i64 = 0
+    let poll_sync = poll_sync_empty()
+    let main_events: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
+
+    scope {
+        let ipc_task = fork {
+            ipc_accept_loop(listener_raw, ipc_waker_shared, stop_shared, snap_shared, cmd_ch, main_waker)
+        }
+
+        let add_workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..2 {
+            let wt = fork {
+                loop {
+                    let work = try {
+                        req_ch.recv()?
+                    } catch {
+                        std.sync.ChannelClosed {} => break,
+                    }
+                    let res = try {
+                        let bytes = evotorrent_engine.fetch_remote_target_metainfo(work.target, work.peer_id.view_of())?
+                        PendingAddDone { pending_id: work.pending_id, target: work.target, dir: work.dir, paused: work.paused, raw: .Some(move bytes), err: "", conn_raw: work.conn_raw }
+                    } catch {
+                        evotorrent_core.TorrentError.Failed { message } => PendingAddDone { pending_id: work.pending_id, target: work.target, dir: work.dir, paused: work.paused, raw: .None, err: message, conn_raw: work.conn_raw },
+                    }
+                    if add_ch.send(move res) is .Err(_) {
+                        send_and_close_reply(work.conn_raw, json_err_reply("daemon shutting down"))
+                    } else {
+                        std.sys.Waker.wake(main_waker)
+                    }
+                    continue
+                }
+            }
+            add_workers.push(move wt)
+        }
+
+        let tracker_workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..2 {
+            let tw = fork {
+                loop {
+                    let job = try {
+                        tracker_req_ch.recv()?
+                    } catch {
+                        std.sync.ChannelClosed {} => break,
+                    }
+                    let is_stopped = job.event == "stopped"
+                    let done = evotorrent_engine.run_tracker_job(job)
+                    if !is_stopped {
+                        if tracker_done_ch.send(move done) is .Ok(_) {
+                            std.sys.Waker.wake(main_waker)
+                        }
+                    }
+                    continue
+                }
+            }
+            tracker_workers.push(move tw)
+        }
+
+        let webseed_workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..2 {
+            let ww = fork {
+                loop {
+                    let job = try {
+                        webseed_req_ch.recv()?
+                    } catch {
+                        std.sync.ChannelClosed {} => break,
+                    }
+                    let done = evotorrent_engine.run_webseed_job(job)
+                    if webseed_done_ch.send(move done) is .Ok(_) {
+                        std.sys.Waker.wake(main_waker)
+                    }
+                    continue
+                }
+            }
+            webseed_workers.push(move ww)
+        }
+
+        while running {
+            // Drain mutating IPC commands from listener thread.
+            let draining_cmds = true
+            while draining_cmds {
+                match cmd_ch.try_recv() {
+                    .Ok(msg) => {
+                        let prev_active = has_active
+                        let (reply, snap, async_req) = dispatch_ipc(mut engine, msg.line)
+                        has_active = sync_snapshot_throttled(mut snap_cache, snap, cache_path, snap_shared, true)
+                        match async_req {
+                            .Some(req) => {
+                                let pending_id = engine.begin_pending_add(pending_display_name(req.target), req.dir)
+                                let p_snap = engine.snapshot()
+                                has_active = sync_snapshot_throttled(mut snap_cache, p_snap, cache_path, snap_shared, true)
+                                let work = PendingAddWork {
+                                    pending_id: pending_id,
+                                    target: req.target,
+                                    dir: req.dir,
+                                    paused: req.paused,
+                                    peer_id: engine.peer_id_bytes(),
+                                    conn_raw: msg.conn_raw,
+                                }
+                                match req_ch.send(move work) {
+                                    .Ok(_) => {
+                                        in_flight_adds += 1
+                                        next_tick_ms = evotorrent_engine.now_ms() + ACTIVE_TICK_MS
+                                    },
+                                    .Err(_) => {
+                                        engine.finish_pending_add(pending_id)
+                                        let r_snap = engine.snapshot()
+                                        has_active = sync_snapshot_throttled(mut snap_cache, r_snap, cache_path, snap_shared, true)
+                                        send_and_close_reply(msg.conn_raw, json_err_reply("add queue closed"))
+                                    },
+                                }
+                            },
+                            .None => send_and_close_reply(msg.conn_raw, reply),
+                        }
+                        if has_active && !prev_active {
+                            next_tick_ms = evotorrent_engine.now_ms()
+                        }
+                    },
+                    .Err(_) => { draining_cmds = false },
+                }
+            }
+
+            // Drain completed remote magnet/HTTP metadata fetches.
+            if running && in_flight_adds > 0 {
+                let draining = true
+                while draining {
+                    match add_ch.try_recv() {
+                        .Ok(done) => {
+                            if in_flight_adds > 0 { in_flight_adds -= 1 }
+                            engine.finish_pending_add(done.pending_id)
+                            match done.raw {
+                                .Some(bytes) => {
+                                    match try engine.add_metainfo(bytes.view_of(), done.dir, done.paused) {
+                                        .Ok(_) => {
+                                            let snap = engine.snapshot()
+                                            let reply = evotorrent_core.snapshot_to_json(snap)
+                                            has_active = sync_snapshot_throttled(mut snap_cache, snap, cache_path, snap_shared, true)
+                                            send_and_close_reply(done.conn_raw, reply)
+                                            next_tick_ms = evotorrent_engine.now_ms()
+                                        },
+                                        .Err(evotorrent_core.TorrentError.Failed { message }) => {
+                                            let snap = engine.snapshot()
+                                            has_active = sync_snapshot_throttled(mut snap_cache, snap, cache_path, snap_shared, true)
+                                            std.sys.Stdio.eprintln("evotorrent: add ${done.target}: ${message}")
+                                            send_and_close_reply(done.conn_raw, json_err_reply(message))
+                                        },
+                                    }
+                                },
+                                .None => {
+                                    let snap = engine.snapshot()
+                                    has_active = sync_snapshot_throttled(mut snap_cache, snap, cache_path, snap_shared, true)
+                                    std.sys.Stdio.eprintln("evotorrent: add ${done.target}: ${done.err}")
+                                    send_and_close_reply(done.conn_raw, json_err_reply(done.err))
+                                },
+                            }
+                        },
+                        .Err(_) => { draining = false },
+                    }
+                }
+            }
+
+            // Drain completed background tracker announces.
+            let got_bg = false
+            loop {
+                match tracker_done_ch.try_recv() {
+                    .Ok(done) => {
+                        if in_flight_trackers > 0 { in_flight_trackers -= 1 }
+                        engine.apply_tracker_done(done)
+                        got_bg = true
+                    },
+                    .Err(_) => break,
+                }
+            }
+
+            // Drain completed background webseed fetches.
+            loop {
+                match webseed_done_ch.try_recv() {
+                    .Ok(done) => {
+                        if in_flight_webseeds > 0 { in_flight_webseeds -= 1 }
+                        engine.apply_webseed_done(done)
+                        got_bg = true
+                    },
+                    .Err(_) => break,
+                }
+            }
+            if got_bg {
+                let prev_active = has_active
+                let snap = engine.snapshot()
+                has_active = sync_snapshot_throttled(mut snap_cache, snap, cache_path, snap_shared, prev_active != (snap.active_count > 0 || snap.queued_count > 0))
+            }
+
+            let now = evotorrent_engine.now_ms()
+            if running && (now >= next_tick_ms) && (has_active || engine.has_active_work()) {
+                let prev_active = has_active
+                let (t_jobs, w_jobs) = engine.tick_housekeeping()
+                for ti in 0u64..t_jobs.len() {
+                    let job = t_jobs[ti].clone()
+                    let is_stopped = job.event == "stopped"
+                    if tracker_req_ch.send(move job) is .Ok(_) && !is_stopped {
+                        in_flight_trackers += 1
+                    }
+                }
+                for wi in 0u64..w_jobs.len() {
+                    let job = w_jobs[wi].clone()
+                    if webseed_req_ch.send(move job) is .Ok(_) {
+                        in_flight_webseeds += 1
+                    }
+                }
+                let snap = engine.snapshot()
+                let next_active = snap.active_count > 0 || snap.queued_count > 0
+                has_active = sync_snapshot_throttled(mut snap_cache, snap, cache_path, snap_shared, prev_active != next_active)
+                next_tick_ms = evotorrent_engine.now_ms() + ACTIVE_TICK_MS
+            }
+
+            flush_snapshot_if_due(mut snap_cache, cache_path, false)
+            sync_engine_poller(mut main_poller, mut poll_sync, mut engine)
+
+            let busy = has_active || engine.has_active_work() || in_flight_adds > 0 || in_flight_trackers > 0 || in_flight_webseeds > 0
+            let wait_ns: Option<u64> = if !busy && !has_pending_disk_snap(snap_cache) {
+                .Some(IDLE_POLL_NS)
+            } else {
+                let tnow = evotorrent_engine.now_ms()
+                let rem_ms: i64 = if busy {
+                    if next_tick_ms > tnow { next_tick_ms - tnow } else { 1 }
+                } else {
+                    1_000
+                }
+                if has_pending_disk_snap(snap_cache) {
+                    let disk_due = snap_cache.last_disk_ms + STATUS_DISK_INTERVAL_MS
+                    let d_rem = if disk_due > tnow { disk_due - tnow } else { 1 }
+                    if d_rem < rem_ms { rem_ms = d_rem }
+                }
+                let clamped = if rem_ms < 1 { 1 } else { rem_ms }
+                .Some(clamped.to_u64() * 1_000_000u64)
+            }
+
+            main_events.clear()
+            let sn = std.sys.Poll.wait(mut main_poller, mut main_events, wait_ns) catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind.is_interrupted() { 0u64 } else { running = false; 0u64 }
+                },
+            }
+            let peer_changed = false
+            for ei in 0u64..sn {
+                let ev = main_events[ei]
+                let tok = ev.token.raw
+                if tok == SIGNAL_TOKEN {
+                    match try std.sys.Signals.try_recv(sig_watcher) {
+                        .Ok(.Some(_)) => { running = false },
+                        .Ok(.None) => {},
+                        .Err(std.sys.IoError { kind, .. }) => std.sys.Stdio.eprintln("evotorrent: signal recv: ${kind.message()}"),
+                    }
+                } else if tok == PEER_LISTEN_TOKEN {
+                    engine.accept_incoming_nonblocking()
+                } else if tok >= PEER_TOKEN_BASE {
+                    let ready = evotorrent_engine.PeerPollReady {
+                        token: tok,
+                        writable: ev.writable,
+                        closed: ev.hangup || ev.error,
+                    }
+                    if engine.service_ready_peer(ready) {
+                        peer_changed = true
+                    }
+                }
+            }
+            if peer_changed {
+                let prev_active = has_active
+                let snap = engine.snapshot()
+                let next_active = snap.active_count > 0 || snap.queued_count > 0
+                has_active = sync_snapshot_throttled(mut snap_cache, snap, cache_path, snap_shared, prev_active != next_active)
+            }
+        }
+
+        engine.flush_session(true)
+        flush_snapshot_if_due(mut snap_cache, cache_path, true)
+
+        std.sync.Shared.with_mutex(stop_shared, { mut f => f = true })
+        std.sync.Shared.with_mutex(ipc_waker_shared, { slot =>
+            if slot is .Some(w) { std.sys.Waker.wake(w) }
+        })
+        std.sync.Channel.close(cmd_ch)
+        std.sync.Channel.close(req_ch)
+        std.sync.Channel.close(add_ch)
+        std.sync.Channel.close(tracker_req_ch)
+        std.sync.Channel.close(tracker_done_ch)
+        std.sync.Channel.close(webseed_req_ch)
+        std.sync.Channel.close(webseed_done_ch)
+        std.tasks.Task.join_ok(move ipc_task)
+        std.Vec.drain_with(move add_workers, { move t => std.tasks.Task.join_ok(move t) })
+        std.Vec.drain_with(move tracker_workers, { move t => std.tasks.Task.join_ok(move t) })
+        std.Vec.drain_with(move webseed_workers, { move t => std.tasks.Task.join_ok(move t) })
+        loop {
+            match cmd_ch.try_recv() {
+                .Ok(msg) => send_and_close_reply(msg.conn_raw, json_err_reply("daemon shutting down")),
+                .Err(_) => break,
+            }
+        }
+        loop {
+            match add_ch.try_recv() {
+                .Ok(done) => send_and_close_reply(done.conn_raw, json_err_reply("daemon shutting down")),
+                .Err(_) => break,
+            }
+        }
+    }
+    std.sync.Shared.release_mutex_with(move ipc_waker_shared, { move opt =>
+        match move opt {
+            .Some(w) => std.sys.Waker.release(move w),
+            .None => {},
+        }
+    })
+    std.sync.Channel.release(move cmd_ch)
+    std.sync.Channel.release(move req_ch)
+    std.sync.Channel.release(move add_ch)
+    std.sync.Channel.release(move tracker_req_ch)
+    std.sync.Channel.release(move tracker_done_ch)
+    std.sync.Channel.release(move webseed_req_ch)
+    std.sync.Channel.release(move webseed_done_ch)
+    let _ = std.sync.Shared.release_mutex(move snap_shared)
+    let _ = std.sync.Shared.release_mutex(move stop_shared)
+}
