@@ -5,11 +5,8 @@ namespace evorun
 @derive(Copy, Eq)
 pub enum RunnerMode {
     Search,
-    Themes,
-    Wallpapers,
     Clipboard,
     Emoji,
-    Looks,
 }
 
 @derive(Copy, Eq)
@@ -20,7 +17,6 @@ pub enum Msg {
     CycleMode
     SetMode { mode: RunnerMode }
     ScrollBy { delta: i32 }
-    AdjustLooks { idx: u64, delta: i32 }
     TogglePin
     Submit
     Quit
@@ -49,23 +45,6 @@ pub struct RunnerItem {
     pub score: i64,
 }
 
-pub struct ThemeEntry {
-    pub name: str,
-    pub preview_path: str,
-    pub active: bool,
-    pub accent: ui.tokens.PackedColor,
-    pub green: ui.tokens.PackedColor,
-    pub blue: ui.tokens.PackedColor,
-    pub yellow: ui.tokens.PackedColor,
-}
-
-pub struct WallpaperEntry {
-    pub path: str,
-    pub filename: str,
-    pub theme_name: str,
-    pub active: bool,
-}
-
 pub struct RunnerState {
     pub paths: config.Paths,
     pub pal: evotui.TuiPalette,
@@ -76,21 +55,12 @@ pub struct RunnerState {
     pub pins: Vec<str>,
     pub runs_map: Map<str, i64>,
     pub results: Vec<RunnerItem>,
-    pub themes: Vec<ThemeEntry>,
-    pub themes_loaded: bool,
-    pub wallpapers: Vec<WallpaperEntry>,
-    pub wallpapers_loaded: bool,
-    pub theme_idxs: Vec<u64>,
-    pub wall_idxs: Vec<u64>,
     pub clip_items: Vec<ClipItem>,
     pub clip_idxs: Vec<u64>,
     pub clip_loaded: bool,
     pub emoji_items: Vec<EmojiItem>,
     pub emoji_idxs: Vec<u64>,
     pub emoji_loaded: bool,
-    pub looks: LooksState,
-    pub looks_rows: Vec<LooksRow>,
-    pub looks_loaded: bool,
     pub sel: u64,
     pub scroll: u64,
     pub preview_path: str,
@@ -233,142 +203,6 @@ priv fn app_pin_index(pins: Vec<str>, app_id: str, app_name: str) -> i64 {
     -1
 }
 
-// ---- Themes & Wallpapers Loaders ----
-
-priv fn is_image_ext(name: str) -> bool {
-    let lo = ascii_lower(name)
-    lo.ends_with(".png") || lo.ends_with(".jpg") || lo.ends_with(".jpeg") || lo.ends_with(".webp")
-}
-
-priv fn hex_nib(c: u8) -> i32 {
-    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i32() }
-    if c >= 97u8 && c <= 102u8 { return (c - 97u8 + 10u8).to_i32() }
-    if c >= 65u8 && c <= 70u8 { return (c - 65u8 + 10u8).to_i32() }
-    -1
-}
-
-priv fn parse_hex_tui_color(hex: str, fb: ui.tokens.PackedColor) -> ui.tokens.PackedColor {
-    let t = hex.trim_view()
-    let off = if t.len() > 0u64 && t.byte(0u64) == 35u8 { 1u64 } else { 0u64 }
-    if off + 6u64 > t.len() { return fb }
-    let r = (hex_nib(t.byte(off)) << 4) | hex_nib(t.byte(off + 1u64))
-    let g = (hex_nib(t.byte(off + 2u64)) << 4) | hex_nib(t.byte(off + 3u64))
-    let b = (hex_nib(t.byte(off + 4u64)) << 4) | hex_nib(t.byte(off + 5u64))
-    if r < 0 || g < 0 || b < 0 { return fb }
-    ui.tokens.PackedColor.rgb(r.to_u8(), g.to_u8(), b.to_u8())
-}
-
-priv fn parse_theme_swatches(toml_txt: str, fb: evotui.TuiPalette) -> (ui.tokens.PackedColor, ui.tokens.PackedColor, ui.tokens.PackedColor, ui.tokens.PackedColor) {
-    let root = try { toml.parse(toml_txt)? } catch { toml.Error { .. } => return (fb.accent, fb.green, fb.blue, fb.yellow) }
-    let accent = fb.accent
-    let green = fb.green
-    let blue = fb.blue
-    let yellow = fb.yellow
-    if root is toml.Value.Table { entries } {
-        for e in entries {
-            if e.value is toml.Value.Str { v } {
-                if e.key == "accent" { accent = parse_hex_tui_color(v, accent) }
-                else if e.key == "color2" { green = parse_hex_tui_color(v, green) }
-                else if e.key == "color4" { blue = parse_hex_tui_color(v, blue) }
-                else if e.key == "color3" { yellow = parse_hex_tui_color(v, yellow) }
-            }
-        }
-    }
-    (accent, green, blue, yellow)
-}
-
-pub fn load_themes(home: str, pal: evotui.TuiPalette) -> Vec<ThemeEntry> needs { std.sys.Fs } {
-    let out: Vec<ThemeEntry> = []
-    let themes_dir = "${home}/.themes"
-    let cur = (read_text_opt("${themes_dir}/current/.theme-name") ?? "").trim()
-    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(themes_dir) catch { std.sys.IoError { .. } => return out }
-    let names: Vec<str> = []
-    for i in 0u64..entries.len() {
-        let nm = entries[i].name
-        if nm != "current" && nm != "shared" && !nm.starts_with(".") {
-            if std.sys.Fs.exists("${themes_dir}/${nm}/colors.toml") ?? false {
-                names.push(nm.clone())
-            }
-        }
-    }
-    names.sort()
-    for i in 0u64..names.len() {
-        let nm = names[i]
-        let toml_txt = read_text_opt("${themes_dir}/${nm}/colors.toml") ?? ""
-        let (ac, gr, bl, yl) = parse_theme_swatches(toml_txt, pal)
-        let prev = "${themes_dir}/${nm}/preview.png"
-        if !(std.sys.Fs.exists(prev) ?? false) {
-            prev = ""
-            let wfiles: Vec<std.sys.DirEntry> = std.sys.Fs.list("${themes_dir}/${nm}/wallpapers") catch { std.sys.IoError { .. } => [] }
-            for wi in 0u64..wfiles.len() {
-                if is_image_ext(wfiles[wi].name) {
-                    prev = "${themes_dir}/${nm}/wallpapers/${wfiles[wi].name}"
-                    break
-                }
-            }
-        }
-        out.push(ThemeEntry {
-            name: nm.clone(),
-            preview_path: prev,
-            active: nm == cur,
-            accent: ac,
-            green: gr,
-            blue: bl,
-            yellow: yl,
-        })
-    }
-    out
-}
-
-pub fn load_wallpapers(home: str, state_dir: str) -> Vec<WallpaperEntry> needs { std.sys.Fs } {
-    let out: Vec<WallpaperEntry> = []
-    let active_wp = (read_text_opt("${state_dir}/wallpaper") ?? "").trim()
-    let themes_dir = "${home}/.themes"
-    let cur_theme = (read_text_opt("${themes_dir}/current/.theme-name") ?? "").trim()
-    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(themes_dir) catch { std.sys.IoError { .. } => return out }
-    let names: Vec<str> = []
-    for i in 0u64..entries.len() {
-        let nm = entries[i].name
-        if nm != "current" && nm != "shared" && !nm.starts_with(".") {
-            if std.sys.Fs.exists("${themes_dir}/${nm}/wallpapers") ?? false {
-                names.push(nm.clone())
-            }
-        }
-    }
-    names.sort()
-    // Put current theme's wallpapers first so they're immediately handy.
-    let ordered: Vec<str> = []
-    if cur_theme.len() > 0u64 {
-        for i in 0u64..names.len() {
-            if names[i] == cur_theme { ordered.push(names[i].clone()) }
-        }
-    }
-    for i in 0u64..names.len() {
-        if names[i] != cur_theme { ordered.push(names[i].clone()) }
-    }
-    for ti in 0u64..ordered.len() {
-        let tname = ordered[ti]
-        let wdir = "${themes_dir}/${tname}/wallpapers"
-        let wfiles: Vec<std.sys.DirEntry> = std.sys.Fs.list(wdir) catch { std.sys.IoError { .. } => continue }
-        let fnames: Vec<str> = []
-        for wi in 0u64..wfiles.len() {
-            if is_image_ext(wfiles[wi].name) { fnames.push(wfiles[wi].name.clone()) }
-        }
-        fnames.sort()
-        for fi in 0u64..fnames.len() {
-            let fn_s = fnames[fi]
-            let full = "${wdir}/${fn_s}"
-            out.push(WallpaperEntry {
-                path: full.clone(),
-                filename: fn_s.clone(),
-                theme_name: tname.clone(),
-                active: full == active_wp || (active_wp.ends_with("/${fn_s}") && tname == cur_theme),
-            })
-        }
-    }
-    out
-}
-
 // ---- Fuzzy Ranking & State Recomputation ----
 
 pub fn fuzzy_score(haystack: str, needle: str) -> i64 {
@@ -460,7 +294,6 @@ pub fn parse_runs_map(raw: str) -> Map<str, i64> {
 pub fn build_search_results(
     query: str,
     apps: Vec<DesktopApp>,
-    themes: Vec<ThemeEntry>,
     home: str,
     runs_map: Map<str, i64>,
     pins: Vec<str>,
@@ -521,8 +354,6 @@ pub fn build_search_results(
         RunnerItem { kind: "cmd", id: "cmd_dash", name: "Dashboard", subtitle: "Shopify, AI & Monitor", icon: "󰕮", icon_name: "", icon_png: "", exec_cmd: "", terminal: false, pinned: false, score: 0 },
         RunnerItem { kind: "cmd", id: "cmd_top", name: "Evotop", subtitle: "System monitor", icon: "󰍛", icon_name: "", icon_png: "", exec_cmd: "", terminal: false, pinned: false, score: 0 },
         RunnerItem { kind: "cmd", id: "cmd_themes", name: "Themes", subtitle: "Switch desktop theme", icon: "󰸌", icon_name: "", icon_png: "", exec_cmd: "", terminal: false, pinned: false, score: 0 },
-        RunnerItem { kind: "cmd", id: "cmd_walls", name: "Wallpapers", subtitle: "Choose wallpaper", icon: "󰏘", icon_name: "", icon_png: "", exec_cmd: "", terminal: false, pinned: false, score: 0 },
-        RunnerItem { kind: "cmd", id: "cmd_looks", name: "Looks & Settings", subtitle: "Gaps, rounding, opacity", icon: "󰒠", icon_name: "", icon_png: "", exec_cmd: "", terminal: false, pinned: false, score: 0 },
         RunnerItem { kind: "cmd", id: "cmd_clip", name: "Clipboard", subtitle: "Clipboard history", icon: "󰅍", icon_name: "", icon_png: "", exec_cmd: "", terminal: false, pinned: false, score: 0 },
         RunnerItem { kind: "cmd", id: "cmd_emoji", name: "Emoji", subtitle: "Emoji picker", icon: "󰞅", icon_name: "", icon_png: "", exec_cmd: "", terminal: false, pinned: false, score: 0 },
         RunnerItem { kind: "cmd", id: "cmd_snap", name: "Screenshot", subtitle: "Capture screen (evosnap)", icon: "󰆴", icon_name: "", icon_png: "", exec_cmd: "", terminal: false, pinned: false, score: 0 },
@@ -586,28 +417,6 @@ pub fn build_search_results(
         }
     }
 
-    if q.len() >= 2u64 {
-        for ti in 0u64..themes.len() {
-            let th = themes[ti]
-            let sc = fuzzy_score(th.name, q)
-            if sc > 0 {
-                out.push(RunnerItem {
-                    kind: "theme",
-                    id: "theme_${th.name}",
-                    name: th.name.clone(),
-                    subtitle: "Theme",
-                    icon: "󰸌",
-                    icon_name: "",
-                    icon_png: "",
-                    exec_cmd: th.name.clone(),
-                    terminal: false,
-                    pinned: false,
-                    score: sc - 40,
-                })
-            }
-        }
-    }
-
     out.sort_by_key { it => 1000000 - it.score }
     if out.len() > 32u64 { out.truncate(32u64) }
     out
@@ -625,26 +434,13 @@ priv fn match_prefix_word(lo: str, prefix: str) -> Option<str> {
 }
 
 pub fn effective_mode_and_filter(s: RunnerState) -> (RunnerMode, str) {
-    if s.mode == RunnerMode.Themes
-        || s.mode == RunnerMode.Wallpapers
-        || s.mode == RunnerMode.Clipboard
-        || s.mode == RunnerMode.Emoji
-        || s.mode == RunnerMode.Looks
-    {
+    if s.mode == RunnerMode.Clipboard || s.mode == RunnerMode.Emoji {
         return (s.mode, s.query.trim())
     }
     let lo = ascii_lower(s.query.trim())
-    if match_prefix_word(lo, "themes") is .Some(r) { return (RunnerMode.Themes, r) }
-    if match_prefix_word(lo, "theme") is .Some(r) { return (RunnerMode.Themes, r) }
-    if match_prefix_word(lo, "wallpapers") is .Some(r) { return (RunnerMode.Wallpapers, r) }
-    if match_prefix_word(lo, "wallpaper") is .Some(r) { return (RunnerMode.Wallpapers, r) }
-    if match_prefix_word(lo, "walls") is .Some(r) { return (RunnerMode.Wallpapers, r) }
-    if match_prefix_word(lo, "wall") is .Some(r) { return (RunnerMode.Wallpapers, r) }
     if match_prefix_word(lo, "clipboard") is .Some(r) { return (RunnerMode.Clipboard, r) }
     if match_prefix_word(lo, "clip") is .Some(r) { return (RunnerMode.Clipboard, r) }
     if match_prefix_word(lo, "emoji") is .Some(r) { return (RunnerMode.Emoji, r) }
-    if match_prefix_word(lo, "looks") is .Some(r) { return (RunnerMode.Looks, r) }
-    if match_prefix_word(lo, "look") is .Some(r) { return (RunnerMode.Looks, r) }
     (RunnerMode.Search, s.query.clone())
 }
 
@@ -652,51 +448,23 @@ pub fn active_list_len(s: RunnerState) -> u64 {
     let (eff, _) = effective_mode_and_filter(s)
     match eff {
         .Search => s.results.len(),
-        .Themes => s.theme_idxs.len(),
-        .Wallpapers => s.wall_idxs.len(),
         .Clipboard => s.clip_idxs.len(),
         .Emoji => s.emoji_idxs.len(),
-        .Looks => s.looks_rows.len(),
     }
 }
 
 pub fn recompute_state(mut s: RunnerState) {
     let (eff, flt) = effective_mode_and_filter(s)
-    let f_lo = ascii_lower(flt)
     match eff {
         .Search => {
-            s.results = build_search_results(s.query, s.apps, s.themes, s.paths.home, s.runs_map, s.pins)
+            s.results = build_search_results(s.query, s.apps, s.paths.home, s.runs_map, s.pins)
             s.preview_path = ""
-        },
-        .Themes => {
-            let idxs: Vec<u64> = []
-            for i in 0u64..s.themes.len() {
-                if f_lo.len() == 0u64 || ascii_lower(s.themes[i].name).contains(f_lo) {
-                    idxs.push(i)
-                }
-            }
-            s.theme_idxs = idxs
-        },
-        .Wallpapers => {
-            let idxs: Vec<u64> = []
-            for i in 0u64..s.wallpapers.len() {
-                if f_lo.len() == 0u64
-                    || ascii_lower(s.wallpapers[i].filename).contains(f_lo)
-                    || ascii_lower(s.wallpapers[i].theme_name).contains(f_lo)
-                {
-                    idxs.push(i)
-                }
-            }
-            s.wall_idxs = idxs
         },
         .Clipboard => {
             s.clip_idxs = filter_clip_indices(s.clip_items, flt)
         },
         .Emoji => {
             s.emoji_idxs = filter_emoji_indices(s.emoji_items, flt, 4096u64)
-        },
-        .Looks => {
-            s.looks_rows = build_looks_rows(s.looks, flt)
         },
     }
     let n = active_list_len(s)
@@ -710,20 +478,11 @@ pub fn recompute_state(mut s: RunnerState) {
     if s.scroll > s.sel { s.scroll = s.sel }
     match eff {
         .Search => { s.preview_path = "" },
-        .Themes => {
-            s.preview_path = s.themes[s.theme_idxs[s.sel]].preview_path.clone()
-        },
-        .Wallpapers => {
-            s.preview_path = s.wallpapers[s.wall_idxs[s.sel]].path.clone()
-        },
         .Clipboard => {
             let it = s.clip_items[s.clip_idxs[s.sel]]
             s.preview_path = if it.is_image { it.image_path.clone() } else { "" }
         },
         .Emoji => {
-            s.preview_path = ""
-        },
-        .Looks => {
             s.preview_path = ""
         },
     }
@@ -747,21 +506,12 @@ pub fn empty_state(move pal: evotui.TuiPalette) -> RunnerState {
         pins: [],
         runs_map: Map.new<str, i64>(),
         results: [],
-        themes: [],
-        themes_loaded: false,
-        wallpapers: [],
-        wallpapers_loaded: false,
-        theme_idxs: [],
-        wall_idxs: [],
         clip_items: [],
         clip_idxs: [],
         clip_loaded: false,
         emoji_items: [],
         emoji_idxs: [],
         emoji_loaded: false,
-        looks: LooksState.default(),
-        looks_rows: [],
-        looks_loaded: false,
         sel: 0u64,
         scroll: 0u64,
         preview_path: "",

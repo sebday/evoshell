@@ -12,33 +12,12 @@ priv fn ensure_mode_data(mut s: RunnerState) needs { std.sys.Fs } {
         s.emoji_items = load_emoji_items(s.paths.evoshell_root, s.paths.state_dir)
         s.emoji_loaded = true
         recompute_state(mut s)
-    } else if eff == RunnerMode.Looks && !s.looks_loaded {
-        s.looks = load_looks_live(s.paths.config_dir)
-        s.looks_loaded = true
+    } else if eff == RunnerMode.Search && !s.apps_loaded {
+        s.apps = load_desktop_apps(s.paths.home)
+        s.pins = load_pins(s.paths.config_dir, s.paths.evoshell_root)
+        s.runs_map = parse_runs_map(read_text_opt("${s.paths.state_dir}/runner-runs.json") ?? "")
+        s.apps_loaded = true
         recompute_state(mut s)
-    } else if eff == RunnerMode.Themes && !s.themes_loaded {
-        s.themes = load_themes(s.paths.home, s.pal)
-        s.themes_loaded = true
-        recompute_state(mut s)
-    } else if eff == RunnerMode.Wallpapers && !s.wallpapers_loaded {
-        s.wallpapers = load_wallpapers(s.paths.home, s.paths.state_dir)
-        s.wallpapers_loaded = true
-        recompute_state(mut s)
-    } else if eff == RunnerMode.Search {
-        let changed = false
-        if !s.apps_loaded {
-            s.apps = load_desktop_apps(s.paths.home)
-            s.pins = load_pins(s.paths.config_dir, s.paths.evoshell_root)
-            s.runs_map = parse_runs_map(read_text_opt("${s.paths.state_dir}/runner-runs.json") ?? "")
-            s.apps_loaded = true
-            changed = true
-        }
-        if s.query.trim().len() >= 2u64 && !s.themes_loaded {
-            s.themes = load_themes(s.paths.home, s.pal)
-            s.themes_loaded = true
-            changed = true
-        }
-        if changed { recompute_state(mut s) }
     }
 }
 
@@ -84,15 +63,6 @@ priv fn load_initial_state(init_mode: RunnerMode) -> RunnerState needs { std.sys
     } else if init_mode == RunnerMode.Emoji {
         s.emoji_items = load_emoji_items(p.evoshell_root, p.state_dir)
         s.emoji_loaded = true
-    } else if init_mode == RunnerMode.Looks {
-        s.looks = load_looks_live(p.config_dir)
-        s.looks_loaded = true
-    } else if init_mode == RunnerMode.Themes {
-        s.themes = load_themes(p.home, s.pal)
-        s.themes_loaded = true
-    } else if init_mode == RunnerMode.Wallpapers {
-        s.wallpapers = load_wallpapers(p.home, p.state_dir)
-        s.wallpapers_loaded = true
     } else {
         s.apps = load_desktop_apps(p.home)
         s.pins = load_pins(p.config_dir, p.evoshell_root)
@@ -145,148 +115,6 @@ priv fn want_kitty() -> bool needs { std.sys.Env } {
         || (std.sys.Env.var("KITTY_WINDOW_ID") ?? "").len() > 0u64
 }
 
-priv fn select_active_theme(mut s: RunnerState, rows: u16) -> str {
-    let vis = visible_list_rows(rows)
-    for i in 0u64..s.theme_idxs.len() {
-        let th = s.themes[s.theme_idxs[i]]
-        if th.active {
-            s.sel = i
-            if vis > 0u64 && s.sel >= vis {
-                s.scroll = s.sel - vis + 1u64
-            } else {
-                s.scroll = 0u64
-            }
-            recompute_state(mut s)
-            return th.name.clone()
-        }
-    }
-    ""
-}
-
-priv fn active_theme_name(s: RunnerState) -> str {
-    for i in 0u64..s.themes.len() {
-        if s.themes[i].active { return s.themes[i].name.clone() }
-    }
-    ""
-}
-
-priv fn queue_live_theme_swap(
-    s: RunnerState,
-    last_applied: str,
-    mut pending_theme: str,
-    mut pending_due: u64,
-    now_ns: u64,
-) {
-    let (eff, _) = effective_mode_and_filter(s)
-    if eff != RunnerMode.Themes || s.sel >= s.theme_idxs.len() {
-        pending_theme = ""
-        pending_due = 0u64
-        return
-    }
-    let nm = s.themes[s.theme_idxs[s.sel]].name
-    if nm.len() > 0u64 && nm != last_applied {
-        pending_theme = nm.clone()
-        pending_due = now_ns + 60_000_000u64
-    } else {
-        pending_theme = ""
-        pending_due = 0u64
-    }
-}
-
-priv fn spawn_evotheme_child(home: str, theme_name: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
-    let cmd = std.sys.command("${home}/.local/bin/evotheme")
-    std.sys.arg(mut cmd, "--preview")
-    std.sys.arg(mut cmd, theme_name)
-    let opts = std.sys.SpawnOptions {
-        stdin: .Null,
-        stdout: .Null,
-        stderr: .Null,
-        own_group: false,
-        reset_sigpipe: true,
-    }
-    try {
-        .Some(std.sys.spawn_io(cmd, opts)?)
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-}
-
-priv fn poll_theme_child(move child_opt: Option<std.sys.IoChild>) -> (bool, Option<std.sys.IoChild>) needs { std.sys.Process } {
-    match move child_opt {
-        .None => (true, .None),
-        .Some(child) => {
-            let done = try {
-                std.sys.IoChild.try_wait(mut child)?.is_some()
-            } catch {
-                std.sys.IoError { .. } => true,
-            }
-            if done {
-                let _ = try { std.sys.IoChild.close(move child)?; true } catch { std.sys.IoError { .. } => false }
-                (true, .None)
-            } else {
-                (false, .Some(move child))
-            }
-        },
-    }
-}
-
-priv fn wait_theme_child(move child_opt: Option<std.sys.IoChild>) needs { std.sys.Process } {
-    match move child_opt {
-        .None => {},
-        .Some(child) => {
-            let _ = try {
-                let _ = std.sys.IoChild.wait(move child)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-        },
-    }
-}
-
-priv fn flush_live_theme_swap(
-    s: RunnerState,
-    mut last_applied: str,
-    mut pending_theme: str,
-    mut pending_due: u64,
-    move theme_child: Option<std.sys.IoChild>,
-    now_ns: u64,
-) -> (bool, Option<std.sys.IoChild>) needs { std.sys.Process } {
-    let (idle, next_child) = poll_theme_child(move theme_child)
-    if !idle {
-        if pending_theme.len() > 0u64 && pending_due <= now_ns {
-            pending_due = now_ns + 25_000_000u64
-        }
-        return (false, move next_child)
-    }
-    if pending_theme.len() == 0u64 || now_ns < pending_due { return (false, move next_child) }
-    let target = pending_theme.clone()
-    pending_theme = ""
-    pending_due = 0u64
-    if target == last_applied { return (false, move next_child) }
-    last_applied = target.clone()
-    wait_theme_child(move next_child)
-    (true, spawn_evotheme_child(s.paths.home, target))
-}
-
-priv fn revert_preview_theme(
-    s: RunnerState,
-    orig_theme: str,
-    mut last_applied: str,
-    mut pending_theme: str,
-    mut pending_due: u64,
-    move theme_child: Option<std.sys.IoChild>,
-    committed: bool,
-) needs { std.sys.Process } {
-    pending_theme = ""
-    pending_due = 0u64
-    wait_theme_child(move theme_child)
-    if !committed && orig_theme.len() > 0u64 && last_applied.len() > 0u64 && last_applied != orig_theme {
-        last_applied = orig_theme.clone()
-        proc.spawn_detached("${s.paths.home}/.local/bin/evotheme", [orig_theme.clone()])
-    }
-}
-
 priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
     std.sys.Fs,
     std.sys.Env,
@@ -319,7 +147,7 @@ priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
     let caps = terminal.caps_from_env()
     state.kitty_ok = want_kitty()
     let ws = host.size()
-    let cols = if ws.ws_col > 0u16 { ws.ws_col } else { 76u16 }
+    let cols = if ws.ws_col > 0u16 { ws.ws_col } else { 56u16 }
     let rows = if ws.ws_row > 0u16 { ws.ws_row } else { 20u16 }
     let mode = if state.pal.is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
 
@@ -343,26 +171,9 @@ priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
     let kitty_force_redraw = true
     let last_kitty_mode = init_mode
     let running = true
-    let orig_theme = if init_mode == RunnerMode.Themes {
-        select_active_theme(mut state, rows)
-    } else {
-        active_theme_name(state)
-    }
-    let last_applied_theme = orig_theme.clone()
-    let theme_committed = false
-    let preview_applied = false
-    let pending_theme = ""
-    let pending_theme_due: u64 = 0u64
-    let theme_child: Option<std.sys.IoChild> = .None
 
     while running {
         let frame_now = host.now()
-        let (flushed_f, next_tc_f) = flush_live_theme_swap(state, mut last_applied_theme, mut pending_theme, mut pending_theme_due, move theme_child, frame_now)
-        theme_child = move next_tc_f
-        if flushed_f {
-            preview_applied = true
-            rt.mark_dirty()
-        }
         if rt.is_dirty() || !painted_once {
             ensure_mode_data(mut state)
             ensure_selected_clip_body(mut state)
@@ -386,7 +197,7 @@ priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
                     let lrect = list_inner_rect(rt.view.decl, rt.laid)
                     let seq = render_search_row_icons(mut kp, state, lrect)
                     write_raw_host(mut host, seq)
-                } else if eff == RunnerMode.Emoji || eff == RunnerMode.Looks {
+                } else if eff == RunnerMode.Emoji {
                     if kp.active_id != 0u32 {
                         kp.active_id = 0u32
                         kp.last_placement_key = ""
@@ -404,21 +215,12 @@ priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
 
         let poll_now = host.now()
         let next_due = rt.keys.wait_deadline(poll_now + 2_000_000_000u64)
-        if pending_theme_due > 0u64 && pending_theme_due < next_due {
-            next_due = pending_theme_due
-        }
         let wait_ns: i64 = if next_due > poll_now { (next_due - poll_now).to_i64() } else { 0 }
         host.sync_input_deadline(rt.keys.deadline)
         let ready = wch.wait_host(mut host, watcher.raw_fd(), wait_ns)
         if ready == -std.os.EINTR { continue }
         if ready < 0 { break }
         let wake_now = host.now()
-        let (flushed_w, next_tc_w) = flush_live_theme_swap(state, mut last_applied_theme, mut pending_theme, mut pending_theme_due, move theme_child, wake_now)
-        theme_child = move next_tc_w
-        if flushed_w {
-            preview_applied = true
-            rt.mark_dirty()
-        }
 
         if (ready & terminal.WAIT_RESIZE) != 0 {
             rt.note_host_size(host.size())
@@ -487,76 +289,43 @@ priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
                                 state.sel = 0u64
                                 state.scroll = 0u64
                                 recompute_state(mut state)
-                                queue_live_theme_swap(state, last_applied_theme, mut pending_theme, mut pending_theme_due, wake_now)
                                 rt.mark_dirty()
                             } else {
                                 running = false
                             }
                         } else if code == terminal.KEY_ENTER {
-                            let (eeff, _) = effective_mode_and_filter(state)
-                            if eeff == RunnerMode.Themes && state.sel < state.theme_idxs.len() {
-                                let chosen = state.themes[state.theme_idxs[state.sel]].name.clone()
-                                theme_committed = true
-                                orig_theme = chosen.clone()
-                                pending_theme = ""
-                                pending_theme_due = 0u64
-                                wait_theme_child(move theme_child)
-                                theme_child = .None
-                                if chosen != last_applied_theme || preview_applied {
-                                    last_applied_theme = chosen.clone()
-                                    let _ = activate_selected(mut state)
-                                }
-                                running = false
-                            } else {
-                                let act = activate_selected(mut state)
-                                match act {
-                                    .Quit => { running = false },
-                                    .Redraw => { rt.mark_dirty() },
-                                    .None => {},
-                                }
+                            let act = activate_selected(mut state)
+                            match act {
+                                .Quit => { running = false },
+                                .Redraw => { rt.mark_dirty() },
+                                .None => {},
                             }
                         } else if code == terminal.KEY_TAB && !has_ctrl && !has_alt {
-                            revert_preview_theme(state, orig_theme, mut last_applied_theme, mut pending_theme, mut pending_theme_due, move theme_child, theme_committed)
-                            theme_child = .None
-                            let _ = apply_ui_msg(mut state, Msg.CycleMode, rt.rows)
-                            ensure_mode_data(mut state)
-                            if state.mode == RunnerMode.Themes {
-                                theme_committed = false
-                                preview_applied = false
-                                let cur = select_active_theme(mut state, rt.rows)
-                                if cur.len() > 0u64 {
-                                    orig_theme = cur.clone()
-                                    last_applied_theme = cur
-                                }
+                            if apply_ui_msg(mut state, Msg.CycleMode, rt.rows) is tui.Action.Redraw {
+                                ensure_mode_data(mut state)
+                                rt.mark_dirty()
                             }
-                            rt.mark_dirty()
                         } else if code == terminal.KEY_UP || (has_ctrl && code == 107u32) {
                             let (eff, _) = effective_mode_and_filter(state)
                             let step = if eff == RunnerMode.Emoji { -emoji_grid_cols(rt.cols).to_i32() } else { -1i32 }
                             let _ = apply_ui_msg(mut state, Msg.StepRow { delta: step }, rt.rows)
-                            queue_live_theme_swap(state, last_applied_theme, mut pending_theme, mut pending_theme_due, wake_now)
                             rt.mark_dirty()
                         } else if code == terminal.KEY_DOWN || (has_ctrl && code == 106u32) {
                             let (eff, _) = effective_mode_and_filter(state)
                             let step = if eff == RunnerMode.Emoji { emoji_grid_cols(rt.cols).to_i32() } else { 1i32 }
                             let _ = apply_ui_msg(mut state, Msg.StepRow { delta: step }, rt.rows)
-                            queue_live_theme_swap(state, last_applied_theme, mut pending_theme, mut pending_theme_due, wake_now)
                             rt.mark_dirty()
                         } else if code == terminal.KEY_LEFT {
                             let (eff, _) = effective_mode_and_filter(state)
                             if eff == RunnerMode.Emoji {
                                 let _ = apply_ui_msg(mut state, Msg.StepRow { delta: -1i32 }, rt.rows)
                                 rt.mark_dirty()
-                            } else if eff == RunnerMode.Looks {
-                                if handle_looks_horiz(mut state, -1i32) is tui.Action.Redraw { rt.mark_dirty() }
                             }
                         } else if code == terminal.KEY_RIGHT {
                             let (eff, _) = effective_mode_and_filter(state)
                             if eff == RunnerMode.Emoji {
                                 let _ = apply_ui_msg(mut state, Msg.StepRow { delta: 1i32 }, rt.rows)
                                 rt.mark_dirty()
-                            } else if eff == RunnerMode.Looks {
-                                if handle_looks_horiz(mut state, 1i32) is tui.Action.Redraw { rt.mark_dirty() }
                             }
                         } else if code == terminal.KEY_DELETE || (has_alt && (code == 100u32 || code == 68u32)) {
                             if delete_clip_selected(mut state) { rt.mark_dirty() }
@@ -593,28 +362,16 @@ priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
                         let wheel_step = if meff == RunnerMode.Emoji { emoji_grid_cols(rt.cols).to_i32() } else { 1i32 }
                         if mk == terminal.MOUSE_SCROLL_DOWN {
                             if apply_ui_msg(mut state, Msg.ScrollBy { delta: wheel_step }, rt.rows) is tui.Action.Redraw {
-                                queue_live_theme_swap(state, last_applied_theme, mut pending_theme, mut pending_theme_due, wake_now)
                                 rt.mark_dirty()
                             }
                         } else if mk == terminal.MOUSE_SCROLL_UP {
                             if apply_ui_msg(mut state, Msg.ScrollBy { delta: -wheel_step }, rt.rows) is tui.Action.Redraw {
-                                queue_live_theme_swap(state, last_applied_theme, mut pending_theme, mut pending_theme_due, wake_now)
                                 rt.mark_dirty()
                             }
                         } else if mk == terminal.MOUSE_PRESS && hit_test_mode_tab(rt.view.decl, rt.laid, state, col.to_u16(), row.to_u16()) is .Some(target_mode) {
                             if target_mode != meff {
-                                revert_preview_theme(state, orig_theme, mut last_applied_theme, mut pending_theme, mut pending_theme_due, move theme_child, theme_committed)
-                                theme_child = .None
                                 let _ = apply_ui_msg(mut state, Msg.SetMode { mode: target_mode }, rt.rows)
                                 ensure_mode_data(mut state)
-                                if state.mode == RunnerMode.Themes {
-                                    theme_committed = false
-                                    let cur = select_active_theme(mut state, rt.rows)
-                                    if cur.len() > 0u64 {
-                                        orig_theme = cur.clone()
-                                        last_applied_theme = cur
-                                    }
-                                }
                                 rt.mark_dirty()
                             }
                         } else if rt.route_event(ev) is .Some(ix) {
@@ -622,32 +379,11 @@ priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
                                 match m {
                                     Msg.ActivateRow { idx } => {
                                         let _ = apply_ui_msg(mut state, Msg.SelectRow { idx }, rt.rows)
-                                        let (aeff, _) = effective_mode_and_filter(state)
-                                        if aeff == RunnerMode.Themes && state.sel < state.theme_idxs.len() {
-                                            let chosen = state.themes[state.theme_idxs[state.sel]].name.clone()
-                                            theme_committed = true
-                                            orig_theme = chosen.clone()
-                                            pending_theme = ""
-                                            pending_theme_due = 0u64
-                                            wait_theme_child(move theme_child)
-                                            theme_child = .None
-                                            if chosen != last_applied_theme || preview_applied {
-                                                last_applied_theme = chosen.clone()
-                                                let _ = activate_selected(mut state)
-                                            }
-                                            running = false
-                                        } else {
-                                            let act = activate_selected(mut state)
-                                            match act {
-                                                .Quit => { running = false },
-                                                .Redraw => { rt.mark_dirty() },
-                                                .None => {},
-                                            }
-                                        }
-                                    },
-                                    Msg.AdjustLooks { idx, delta } => {
-                                        if adjust_looks_opacity(mut state, idx, delta) is tui.Action.Redraw {
-                                            rt.mark_dirty()
+                                        let act = activate_selected(mut state)
+                                        match act {
+                                            .Quit => { running = false },
+                                            .Redraw => { rt.mark_dirty() },
+                                            .None => {},
                                         }
                                     },
                                     other => {
@@ -666,7 +402,6 @@ priv fn run_tui(init_mode: RunnerMode) -> u8 needs {
         }
     }
 
-    revert_preview_theme(state, orig_theme, mut last_applied_theme, mut pending_theme, mut pending_theme_due, move theme_child, theme_committed)
     if state.kitty_ok {
         write_raw_host(mut host, kitty_clear_all())
     }
@@ -764,11 +499,8 @@ pub fn main() -> u8 {
         while i < args.len() {
             if args[i] == "--view" && i + 1u64 < args.len() {
                 let v = ascii_lower(args[i + 1u64])
-                if v == "themes" || v == "theme" { init_mode = RunnerMode.Themes }
-                else if v == "wallpapers" || v == "wallpaper" || v == "walls" { init_mode = RunnerMode.Wallpapers }
-                else if v == "clipboard" || v == "clip" { init_mode = RunnerMode.Clipboard }
+                if v == "clipboard" || v == "clip" { init_mode = RunnerMode.Clipboard }
                 else if v == "emoji" || v == "emojis" { init_mode = RunnerMode.Emoji }
-                else if v == "looks" || v == "look" || v == "menu" || v == "settings" { init_mode = RunnerMode.Looks }
                 i += 2u64
                 continue
             }

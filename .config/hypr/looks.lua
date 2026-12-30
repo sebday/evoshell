@@ -6,12 +6,12 @@ local function evoshell_looks()
 	local home = os.getenv("HOME") or ""
 	local path = (os.getenv("EVOSHELL_CONFIG") or (home .. "/.config/evoshell")) .. "/hypr-looks.json"
 	local looks = {
-		rounding = 0,
-		gaps_in = 0,
-		gaps_out = 0,
+		rounding = 7,
+		gaps_in = 8,
+		gaps_out = 16,
 		animations = true,
-		active_opacity = 0.97,
-		inactive_opacity = 0.88,
+		active_opacity = 0.99,
+		inactive_opacity = 0.89,
 	}
 	local f = io.open(path, "r")
 	if not f then
@@ -32,13 +32,20 @@ local function evoshell_looks()
 	local function num(key)
 		return tonumber(text:match('"' .. key .. '"%s*:%s*([%d%.]+)'))
 	end
-	if flag("roundingOn") then
+	local rounding_on = flag("roundingOn")
+	if rounding_on == false then
+		looks.rounding = 0
+	elseif rounding_on == true then
 		looks.rounding = num("rounding") or 7
 		if looks.rounding <= 0 then
 			looks.rounding = 7
 		end
 	end
-	if flag("gapsOn") then
+	local gaps_on = flag("gapsOn")
+	if gaps_on == false then
+		looks.gaps_in = 0
+		looks.gaps_out = 0
+	elseif gaps_on == true then
 		looks.gaps_in = 8
 		looks.gaps_out = 16
 	end

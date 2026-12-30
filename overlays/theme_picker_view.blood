@@ -1,0 +1,361 @@
+namespace overlays
+
+// Pure GPU view & data models for the evodesk Visual Theme & Wallpaper Switcher (`Super+Home`).
+
+pub const THEME_GRID_COLS: u64 = 5u64
+pub const THEME_CARD_W: f32 = 176.0
+pub const THEME_CARD_H: f32 = 158.0
+pub const THEME_THUMB_W: f32 = 160.0
+pub const THEME_THUMB_H: f32 = 90.0
+pub const WALL_THUMB_W: f32 = 166.0
+pub const WALL_THUMB_H: f32 = 94.0
+
+pub struct ThemeCard {
+    pub name: str,
+    pub label: str,
+    pub pal: theme.Palette,
+    pub thumb_path: str,
+    pub wallpapers: Vec<str>,
+    pub active: bool,
+}
+
+pub struct ThemePickerState {
+    pub open: bool = false,
+    pub cards: Vec<ThemeCard> = [],
+    pub sel: u64 = 0u64,
+    pub active_wallpaper: str = "",
+    pub tex_map: Map<str, ui.ImageId>,
+    pub failed_thumbs: Set<str>,
+    pub tex_dirty: bool = false,
+    pub rev: u64 = 0u64,
+}
+
+pub fn ThemePickerState.empty() -> ThemePickerState {
+    ThemePickerState {
+        tex_map: Map.new<str, ui.ImageId>(),
+        failed_thumbs: Set.new<str>(),
+    }
+}
+
+/// Converts a theme folder slug (e.g. `"rose-pink"`) into a clean display label (`"Rose Pink"`).
+pub fn theme_display_name(slug: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(slug.len())
+    let cap_next = true
+    for i in 0u64..slug.len() {
+        let ch = slug.byte(i)
+        if ch == 45u8 || ch == 95u8 {
+            b.push_byte(32u8)
+            cap_next = true
+        } else if cap_next && ch >= 97u8 && ch <= 122u8 {
+            b.push_byte(ch - 32u8)
+            cap_next = false
+        } else {
+            b.push_byte(ch)
+            cap_next = false
+        }
+    }
+    ((try { Option.Some(std.bytes.to_str(b.view_of())?) } catch { std.Malformed { .. } => .None }) ?? slug.clone())
+}
+
+pub fn theme_picker_selected_walls(tp: ThemePickerState) -> Vec<str> {
+    if tp.cards.len() == 0u64 { return [] }
+    let idx = if tp.sel < tp.cards.len() { tp.sel } else { 0u64 }
+    tp.cards[idx].wallpapers.clone()
+}
+
+pub fn theme_picker_rows(count: u64) -> u64 {
+    if count == 0u64 { return 1u64 }
+    let r = (count + THEME_GRID_COLS - 1u64) / THEME_GRID_COLS
+    if r > 3u64 { 3u64 } else { r }
+}
+
+/// Content-fitted `(width, height)` for the centered Theme Switcher overlay.
+pub fn theme_picker_size(tp: ThemePickerState) -> (f32, f32) {
+    let w: f32 = 972.0
+    let rows = theme_picker_rows(tp.cards.len())
+    let grid_h = rows.to_f32() * THEME_CARD_H + (rows - 1u64).to_f32() * theme.CARD_GAP
+    // Root (pad 7+14 + border 4 = 25) + Themes fieldset (fwrap 7 + pad 14+10 + border 2.5 = 33.5)
+    // + section gap (10) + Wallpapers fieldset (fwrap 7 + pad 14+10 + border 2.5 + thumb row 102 = 135.5)
+    let h = 25.0 + 34.0 + grid_h + theme.SECTION_GAP + 136.0
+    (w, h)
+}
+
+priv fn theme_tex_id(tp: ThemePickerState, path: str) -> Option<ui.ImageId> {
+    if path.len() == 0u64 { return .None }
+    match tp.tex_map.get_view_str(path) {
+        .Some(id) => .Some(id),
+        .None => .None,
+    }
+}
+
+priv fn open_picker_fieldset(
+    mut v: ui.View<Msg>,
+    key: str,
+    gap: f32,
+    hue: ui.Color,
+    p: theme.Palette,
+) -> theme.FieldsetGroup {
+    let frame_st = v.style(ui.Style {
+        pad: ui.Insets { left: theme.SPACE_MD, top: 14.0, right: theme.SPACE_MD, bottom: theme.SPACE_MD, specified: true },
+        radius: theme.RADIUS_MD,
+        bg: .Some(p.bg),
+        border_w: 1.25,
+        border: .Some(theme.tui_border_color(p, hue, true)),
+        clip_children: true,
+    })
+    let st = v.open_stack(key, ui.Box { w: .Fill, h: .Hug })
+    let wr = v.open_col("fwrap", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        pad: ui.Insets { left: 0.0, top: 7.0, right: 0.0, bottom: 0.0, specified: true },
+    })
+    let fr = v.open_col("frame", ui.Box { style: frame_st, w: .Fill, h: .Hug, gap })
+    theme.FieldsetGroup { st, wr, fr }
+}
+
+priv fn close_picker_fieldset(
+    mut v: ui.View<Msg>,
+    move g: theme.FieldsetGroup,
+    title: str,
+    right_meta: str,
+    show_close: bool,
+    hue: ui.Color,
+    p: theme.Palette,
+) {
+    v.end(move g.fr)
+    v.end(move g.wr)
+    let chip_st = v.style(theme.fieldset_chip_style(p))
+    let close_st = v.style(ui.Style {
+        pad: ui.Insets.xy(theme.SPACE_SM, 0.0),
+        radius: theme.RADIUS_XS,
+        bg: .Some(p.bg),
+        hover_bg: .Some(theme.hover_bar_surface(p.bg, p)),
+        pressed_bg: .Some(theme.pressed_surface(p.bg, p)),
+    })
+    let title_st = v.style(theme.text_style(theme.tui_title_color(p, hue, true), theme.TYPE_TERM, true))
+    let meta_st = v.style(theme.muted_style(p, theme.TYPE_SUB))
+    let x_st = v.style(theme.text_style(p.muted, theme.TYPE_TERM, true))
+    v.row("lwrap", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        justify: .SpaceBetween,
+        align: .Center,
+        gap: theme.SPACE_SM,
+        pad: ui.Insets { left: theme.SPACE_MD, top: 0.0, right: theme.SPACE_MD, bottom: 0.0, specified: true },
+    }) { mut v =>
+        v.row("lchip", ui.Box { style: chip_st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+            v.text("lbl", title, title_st)
+        }
+        v.row("rgrp", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_XS, align: .Center }) { mut v =>
+            if right_meta.len() > 0u64 {
+                v.row("rchip", ui.Box { style: chip_st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                    v.text("meta", right_meta, meta_st)
+                }
+            }
+            if show_close {
+                v.row("rclose", ui.Box { style: close_st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                    v.on_click(Msg.ThemeClose)
+                    v.text("x", "×", x_st)
+                }
+            }
+        }
+    }
+    v.end(move g.st)
+}
+
+priv fn draw_swatch_pill(mut v: ui.View<Msg>, key: str, col: ui.Color) {
+    let st = v.style(ui.Style {
+        bg: .Some(col),
+        radius: theme.RADIUS_FULL,
+    })
+    v.rect(key, ui.Box { style: st, w: .Fill, h: .Fixed(6.0) })
+}
+
+priv fn draw_theme_card(mut v: ui.View<Msg>, tp: ThemePickerState, card: ThemeCard, idx: u64, shell_pal: theme.Palette) {
+    let cp = card.pal
+    let is_sel = idx == tp.sel
+    let border_col = if card.active || is_sel { cp.accent } else { cp.divider }
+    let border_w: f32 = if card.active || is_sel { theme.BORDER_FOCUS } else { theme.BORDER_THIN }
+    let card_st = v.style(ui.Style {
+        pad: ui.Insets.all(theme.CARD_GAP),
+        radius: theme.RADIUS_MD,
+        bg: .Some(cp.bg),
+        hover_bg: .Some(theme.hover_surface(cp.bg, cp)),
+        pressed_bg: .Some(theme.pressed_surface(cp.bg, cp)),
+        border_w,
+        border: .Some(border_col),
+        clip_children: true,
+    })
+    let thumb_wrap_st = v.style(ui.Style {
+        radius: theme.RADIUS_SM,
+        bg: .Some(cp.mantle),
+        clip_children: true,
+    })
+    let is_light = theme.color_luma(cp.bg) >= 0.45
+    let mode_lbl = if card.active { "Active" } else if is_light { "Light" } else { "Dark" }
+    let title_col = if card.active || is_sel { cp.accent } else { cp.fg }
+    let badge_col = if card.active { cp.accent } else { cp.muted }
+    let _ = shell_pal
+
+    v.col("tc_${idx}", ui.Box {
+        style: card_st,
+        w: .Fixed(THEME_CARD_W),
+        h: .Fixed(THEME_CARD_H),
+        gap: theme.SPACE_SM,
+    }) { mut v =>
+        v.on_click(Msg.ThemeSelect { idx })
+        v.row("thw", ui.Box {
+            style: thumb_wrap_st,
+            w: .Fixed(THEME_THUMB_W),
+            h: .Fixed(THEME_THUMB_H),
+            align: .Center,
+            justify: .Center,
+        }) { mut v =>
+            match theme_tex_id(tp, card.thumb_path) {
+                .Some(img) => { v.image("im", ui.Size { w: THEME_THUMB_W, h: THEME_THUMB_H }, img) },
+                .None => {
+                    v.text("ph", card.label.clone(), v.style(theme.text_style(cp.muted, theme.TYPE_SUB, false)))
+                },
+            }
+        }
+        v.row("sw", ui.Box { w: .Fill, h: .Fixed(6.0), gap: theme.SPACE_XS, align: .Center }) { mut v =>
+            draw_swatch_pill(mut v, "s0", cp.accent)
+            draw_swatch_pill(mut v, "s1", cp.green)
+            draw_swatch_pill(mut v, "s2", cp.blue)
+            draw_swatch_pill(mut v, "s3", cp.cyan)
+            draw_swatch_pill(mut v, "s4", cp.yellow)
+            draw_swatch_pill(mut v, "s5", cp.urgent)
+        }
+        v.row("ft", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, gap: theme.SPACE_XS }) { mut v =>
+            v.text("nm", theme.truncate_utf8(card.label, 14u64), v.style(theme.text_style(title_col, theme.TYPE_UI, true)))
+            v.text("md", mode_lbl, v.style(theme.text_style(badge_col, theme.TYPE_SUB, card.active)))
+        }
+    }
+}
+
+priv fn wallpaper_stem(path: str) -> str {
+    let base = path.clone()
+    let slash: i64 = -1
+    for i in 0u64..path.len() {
+        if path.byte(i) == 47u8 { slash = i.to_i64() }
+    }
+    if slash >= 0 && (slash.to_u64() + 1u64) < path.len() {
+        let tail: view str = path[(slash.to_u64() + 1u64)..path.len()]
+        base = tail.to_owned()
+    }
+    let dot: i64 = -1
+    for j in 0u64..base.len() {
+        if base.byte(j) == 46u8 { dot = j.to_i64() }
+    }
+    if dot > 0 {
+        let stem: view str = base[0u64..dot.to_u64()]
+        return stem.to_owned()
+    }
+    base
+}
+
+priv fn is_wallpaper_active(wp_path: str, active_wp: str) -> bool {
+    if wp_path.len() == 0u64 || active_wp.len() == 0u64 { return false }
+    if wp_path == active_wp { return true }
+    wallpaper_stem(wp_path) == wallpaper_stem(active_wp)
+}
+
+/// 100% transparent full-screen scrim that catches click-outside to dismiss the Theme Switcher.
+pub fn draw_theme_scrim(s: OverlayUiState, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.with_alpha(s.pal.bg, 0.0)) })
+    v.rect("theme_scrim_root", ui.Box { style: st, w: .Fill, h: .Fill })
+}
+
+/// Pure GPU view for the Visual Theme & Wallpaper Switcher.
+pub fn draw_theme_picker(s: OverlayUiState, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let tp = s.themes
+    let root_st = v.style(ui.Style {
+        pad: ui.Insets { left: theme.PANEL_PAD, top: 7.0, right: theme.PANEL_PAD, bottom: theme.PANEL_PAD, specified: true },
+        bg: .Some(p.bg),
+        border_w: theme.BORDER_FOCUS,
+        border: .Some(theme.hypr_border_color(p, true)),
+        radius: theme.RADIUS_MD,
+        clip_children: true,
+    })
+
+    let sel_label = if tp.cards.len() > 0u64 && tp.sel < tp.cards.len() {
+        tp.cards[tp.sel].label.clone()
+    } else {
+        ""
+    }
+    let walls = theme_picker_selected_walls(tp)
+    let wall_meta = if walls.len() == 1u64 {
+        "${sel_label} · 1 wallpaper"
+    } else if walls.len() > 1u64 {
+        "${sel_label} · ${walls.len()} wallpapers"
+    } else {
+        sel_label.clone()
+    }
+
+    v.col("theme_pick_root", ui.Box { style: root_st, w: .Fill, h: .Fill, gap: theme.SECTION_GAP }) { mut v =>
+        // Section 1: 5-column visual Theme Card Grid
+        let g1 = open_picker_fieldset(mut v, "tp_grid_sec", theme.CARD_GAP, p.accent, p)
+        if tp.cards.len() == 0u64 {
+            v.row("tp_empty", ui.Box { w: .Fill, h: .Fixed(THEME_CARD_H), align: .Center, justify: .Center }) { mut v =>
+                v.text("t", "No themes found", v.style(theme.muted_style(p, theme.TYPE_TERM)))
+            }
+        } else {
+            let max_cards: u64 = if tp.cards.len() > 15u64 { 15u64 } else { tp.cards.len() }
+            let rows = theme_picker_rows(max_cards)
+            for r in 0u64..rows {
+                let row_start = r * THEME_GRID_COLS
+                v.row("tp_r_${r}", ui.Box { w: .Fill, h: .Fixed(THEME_CARD_H), gap: theme.CARD_GAP, align: .Center, justify: .Start }) { mut v =>
+                    for c in 0u64..THEME_GRID_COLS {
+                        let idx = row_start + c
+                        if idx >= max_cards { break }
+                        draw_theme_card(mut v, tp, tp.cards[idx], idx, p)
+                    }
+                }
+            }
+        }
+        close_picker_fieldset(mut v, move g1, "Themes", "${tp.cards.len()} themes", true, p.accent, p)
+
+        // Section 2: Wallpapers Strip for Selected Theme
+        let g2 = open_picker_fieldset(mut v, "tp_wall_sec", theme.SPACE_XS, p.cyan, p)
+        if walls.len() == 0u64 {
+            v.row("wp_empty", ui.Box { w: .Fill, h: .Fixed(WALL_THUMB_H + 8.0), align: .Center, justify: .Center }) { mut v =>
+                v.text("t", "No wallpapers in this theme", v.style(theme.muted_style(p, theme.TYPE_UI)))
+            }
+        } else {
+            let wcap: u64 = if walls.len() > 5u64 { 5u64 } else { walls.len() }
+            v.row("wp_strip", ui.Box { w: .Fill, h: .Fixed(WALL_THUMB_H + 8.0), gap: theme.CARD_GAP, align: .Center, justify: .Start }) { mut v =>
+                for wi in 0u64..wcap {
+                    let wp = walls[wi]
+                    let is_act = is_wallpaper_active(wp, tp.active_wallpaper)
+                    let wp_st = v.style(ui.Style {
+                        pad: ui.Insets.all(theme.SPACE_XS),
+                        radius: theme.RADIUS_SM,
+                        bg: .Some(if is_act { theme.active_surface(p.bg, p) } else { p.mantle }),
+                        hover_bg: .Some(theme.hover_bar_surface(p.bg, p)),
+                        pressed_bg: .Some(theme.pressed_surface(p.bg, p)),
+                        border_w: if is_act { theme.BORDER_FOCUS } else { theme.BORDER_THIN },
+                        border: .Some(if is_act { p.cyan } else { p.divider }),
+                        clip_children: true,
+                    })
+                    v.row("wp_${wi}", ui.Box {
+                        style: wp_st,
+                        w: .Fixed(WALL_THUMB_W + 8.0),
+                        h: .Fixed(WALL_THUMB_H + 8.0),
+                        align: .Center,
+                        justify: .Center,
+                    }) { mut v =>
+                        v.on_click(Msg.ThemeWallpaper { idx: wi })
+                        match theme_tex_id(tp, wp) {
+                            .Some(img) => { v.image("im", ui.Size { w: WALL_THUMB_W, h: WALL_THUMB_H }, img) },
+                            .None => {
+                                v.text("nm", theme.truncate_utf8(wallpaper_stem(wp), 16u64), v.style(theme.muted_style(p, theme.TYPE_SUB)))
+                            },
+                        }
+                    }
+                }
+            }
+        }
+        close_picker_fieldset(mut v, move g2, "Wallpapers", wall_meta, false, p.cyan, p)
+    }
+}

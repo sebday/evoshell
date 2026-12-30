@@ -225,7 +225,7 @@ popout_window_rule({
 	float = true,
 	center = true,
 	no_anim = true,
-	size = { tui_cols_w(76), tui_rows_h(20) },
+	size = { tui_cols_w(56), tui_rows_h(20) },
 })
 
 hl.window_rule({

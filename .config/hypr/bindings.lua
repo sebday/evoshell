@@ -82,7 +82,7 @@ if window_mode then
 	bindd("SUPER + L", "Lock Screen", hl.dsp.exec_cmd(evo .. " system lock"))
 	bindd("SUPER + F5", "Restart evoshell", hl.dsp.exec_cmd(evo .. " system restart"))
 	bindd("SUPER + V", "Clipboard", hl.dsp.exec_cmd(evorun .. " --launch toggle --view clipboard"))
-	bindd("SUPER + Home", "Theme picker", hl.dsp.exec_cmd(evorun .. " --launch toggle --view themes"))
+	bindd("SUPER + Home", "Theme picker", hl.dsp.exec_cmd(shell_ipc .. " shell toggle themes"))
 
 	bindd("SUPER + SHIFT + S", "Screenshot", hl.dsp.exec_cmd("evosnap"))
 
@@ -131,7 +131,7 @@ bindd("SUPER + minus", "Previous wallpaper", hl.dsp.exec_cmd(lib .. "/evo-wallpa
 bindd("SUPER + equal", "Next wallpaper", hl.dsp.exec_cmd(lib .. "/evo-wallpaper next"))
 bindd("SUPER + ALT + minus", "Previous theme", hl.dsp.exec_cmd(lib .. "/evo-theme prev"))
 bindd("SUPER + ALT + equal", "Next theme", hl.dsp.exec_cmd(lib .. "/evo-theme next"))
-bindd("SUPER + Home", "Theme picker", hl.dsp.exec_cmd(evorun .. " --launch toggle --view themes"))
+bindd("SUPER + Home", "Theme picker", hl.dsp.exec_cmd(shell_ipc .. " shell toggle themes"))
 bindd("SUPER + L", "Lock Screen", hl.dsp.exec_cmd(evo .. " system lock"))
 bindd("SUPER + F5", "Restart evoshell", hl.dsp.exec_cmd(evo .. " system restart"))
 bindd("SUPER + I", "Colour Picker", hl.dsp.exec_cmd("hyprpicker -al"))

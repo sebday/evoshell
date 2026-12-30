@@ -92,7 +92,7 @@ local function format_entry_line(item, max_w)
 		local ok, icon = pcall(function()
 			return th.icon:match(file)
 		end)
-		if ok and icon then
+		if ok and icon and not (file.cha and file.cha.is_dummy and icon.text == "") then
 			icon_text = icon.text
 			icon_style = icon.style
 		end

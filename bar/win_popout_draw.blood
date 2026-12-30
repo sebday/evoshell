@@ -182,7 +182,7 @@ pub fn win_popout_size(s: State) -> (f32, f32) {
                 let pins = start_grid_pins(s)
                 let cnt = if pins.len() > 12u64 { 12u64 } else { pins.len() }
                 let grid_rows: u64 = if cnt == 0u64 { 1u64 } else { (cnt + 3u64) / 4u64 }
-                (520.0, 144.0 + grid_rows.to_f32() * 94.0)
+                (520.0, 206.0 + grid_rows.to_f32() * 94.0)
             }
         },
         .Audio => (330.0, 94.0),
@@ -206,10 +206,6 @@ pub fn win_popout_size(s: State) -> (f32, f32) {
             }
         },
         .Battery => (310.0, 170.0),
-        .Weather => {
-            let d = if s.weather.days.len() > 3u64 { 3u64 } else { s.weather.days.len() }
-            if d == 0u64 { (320.0, 118.0) } else { (320.0, 124.0 + d.to_f32() * 28.0) }
-        },
         .Calendar => {
             let y = if s.cal_year > 0 { s.cal_year } else { 2026 }
             let m = if s.cal_month >= 1 && s.cal_month <= 12 { s.cal_month } else { 1 }
@@ -373,14 +369,68 @@ priv fn draw_win_start(s: State, mut v: ui.View<Msg>) {
                 for ri in 0u64..res.len() {
                     let app = res[ri]
                     let hot = ri == s.start_sel
+                    let app_lo = ascii_lower_str(strip_desktop_ext(app.id))
+                    let is_pinned = for pi in 0u64..s.taskbar_pins.len() {
+                        if ascii_lower_str(strip_desktop_ext(s.taskbar_pins[pi].id)) == app_lo { break true }
+                    } else { false }
                     let r_st = v.style(theme.selectable_row_style(p, p.bg, hot))
-                    v.row("sm_a_${ri}", ui.Box { style: r_st, w: .Fill, h: .Fixed(36.0), gap: theme.SPACE_MD, align: .Center }) { mut v =>
+                    v.row("sm_a_${ri}", ui.Box { style: r_st, w: .Fill, h: .Fixed(36.0), gap: theme.SPACE_MD, align: .Center, justify: .SpaceBetween }) { mut v =>
                         v.on_click(Msg.StartLaunchApp { id: app.id.clone(), exec_cmd: app.exec_cmd.clone(), terminal: app.terminal })
-                        match pop_icon_id(s, app.icon_path) {
-                            .Some(img) => { v.image("im", ui.Size { w: 22.0, h: 22.0 }, img) },
-                            .None => { v.text("ic", "󰀻", v.style(theme.icon_style(p.muted, theme.ICON_SM))) },
+                        v.row("sm_al", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_MD, align: .Center }) { mut v =>
+                            match pop_icon_id(s, app.icon_path) {
+                                .Some(img) => { v.image("im", ui.Size { w: 22.0, h: 22.0 }, img) },
+                                .None => { v.text("ic", "󰀻", v.style(theme.icon_style(p.muted, theme.ICON_SM))) },
+                            }
+                            v.text("nm", theme.truncate_utf8(app.name, 30u64), v.style(theme.text_style(p.fg, theme.TYPE_TERM, hot)))
                         }
-                        v.text("nm", theme.truncate_utf8(app.name, 34u64), v.style(theme.text_style(p.fg, theme.TYPE_TERM, hot)))
+                        if is_pinned {
+                            v.text("pn", "󰐃", v.style(theme.icon_style(p.accent, theme.ICON_SM)))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Embedded compact Weather widget (when not searching; click to refresh)
+    if !searching {
+        let w = s.weather
+        let wx_st = v.style(ui.Style {
+            pad: ui.Insets.xy(theme.SPACE_MD, theme.SPACE_SM),
+            radius: theme.RADIUS_MD,
+            bg: .Some(theme.hover_surface(p.bg, p)),
+            hover_bg: .Some(theme.hover_bar_surface(p.bg, p)),
+            pressed_bg: .Some(theme.pressed_surface(p.bg, p)),
+            border_w: theme.BORDER_THIN,
+            border: .Some(p.divider),
+        })
+        v.row("sm_wx", ui.Box { style: wx_st, w: .Fill, h: .Fixed(52.0), gap: theme.SPACE_MD, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.on_click(Msg.WeatherRefreshNow)
+            v.row("sm_wxl", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_SM, align: .Center }) { mut v =>
+                v.text("ic", pop_weather_icon(w.weather_code, w.is_day), v.style(theme.icon_style(p.cyan, theme.ICON_LG)))
+                v.col("sm_wxt", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_XXS }) { mut v =>
+                    let temp_s = if w.ok { "${w.temp_c}°C" } else { "--°C" }
+                    let cond_s = if w.ok {
+                        if w.location.len() > 0u64 { "${pop_weather_label(w.weather_code)} · ${theme.truncate_utf8(w.location, 14u64)}" } else { pop_weather_label(w.weather_code) }
+                    } else {
+                        "Weather unavailable"
+                    }
+                    v.text("tp", temp_s, v.style(theme.text_style(p.fg, theme.TYPE_TERM, true)))
+                    v.text("lb", cond_s, v.style(theme.muted_style(p, theme.TYPE_SUB)))
+                }
+            }
+            if w.days.len() > 0u64 {
+                let dcap: u64 = if w.days.len() > 3u64 { 3u64 } else { w.days.len() }
+                v.row("sm_wxd", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_MD, align: .Center }) { mut v =>
+                    for di in 0u64..dcap {
+                        let d = w.days[di]
+                        v.col("wd_${di}", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_XXS, align: .Center }) { mut v =>
+                            v.row("wdt", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_XS, align: .Center }) { mut v =>
+                                v.text("ic", pop_weather_icon(d.weather_code, true), v.style(theme.icon_style(p.cyan, theme.ICON_XS)))
+                                v.text("dn", theme.truncate_utf8(d.day_name, 3u64), v.style(theme.muted_style(p, theme.TYPE_SUB)))
+                            }
+                            v.text("hl", "${d.max_c}°/${d.min_c}°", v.style(theme.text_style(p.fg, theme.TYPE_SUB, false)))
+                        }
                     }
                 }
             }
@@ -564,39 +614,6 @@ priv fn draw_win_battery(s: State, mut v: ui.View<Msg>) {
     close_win_fieldset(mut v, move g, "Battery", "", hue, p)
 }
 
-priv fn draw_win_weather(s: State, mut v: ui.View<Msg>) {
-    let p = s.pal
-    let w = s.weather
-    let g = open_win_fieldset(mut v, "win_wx", theme.CARD_GAP, p.cyan, p)
-
-    v.row("wx_top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
-        v.row("wx_tl", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_MD, align: .Center }) { mut v =>
-            v.text("ic", pop_weather_icon(w.weather_code, w.is_day), v.style(theme.icon_style(p.cyan, theme.ICON_XL)))
-            v.text("tp", "${w.temp_c}°C", v.style(theme.text_style(p.fg, theme.TYPE_KPI, true)))
-        }
-        pop_btn(mut v, "wx_rf", "Refresh", false, p.cyan, Msg.WeatherRefreshNow, p)
-    }
-    v.text("wx_sub", "${pop_weather_label(w.weather_code)} · Feels ${w.feels_c}° · Wind ${w.wind_kmh} km/h · ${w.humidity}%", v.style(theme.muted_style(p, theme.TYPE_SUB)))
-
-    if w.days.len() > 0u64 {
-        v.col("wx_days", ui.Box { w: .Fill, h: .Fill, gap: theme.SPACE_XXS }) { mut v =>
-            let cap = if w.days.len() > 3u64 { 3u64 } else { w.days.len() }
-            for i in 0u64..cap {
-                let d = w.days[i]
-                v.row("wd_${i}", ui.Box { w: .Fill, h: .Fixed(26.0), align: .Center, justify: .SpaceBetween }) { mut v =>
-                    v.row("wd_l", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_SM, align: .Center }) { mut v =>
-                        v.text("ic", pop_weather_icon(d.weather_code, true), v.style(theme.icon_style(p.cyan, theme.ICON_SM)))
-                        v.text("dn", d.day_name.clone(), v.style(theme.text_style(p.fg, theme.TYPE_UI, false)))
-                    }
-                    v.text("hl", "${d.max_c}° / ${d.min_c}°", v.style(theme.muted_style(p, theme.TYPE_UI)))
-                }
-            }
-        }
-    }
-
-    close_win_fieldset(mut v, move g, "Weather", w.location, p.cyan, p)
-}
-
 priv fn draw_win_calendar(s: State, mut v: ui.View<Msg>) {
     let p = s.pal
     let y = if s.cal_year > 0 { s.cal_year } else { 2026 }
@@ -672,7 +689,6 @@ pub fn draw_win_popout(s: State, mut v: ui.View<Msg>) {
             .Wifi => draw_win_wifi(s, mut v),
             .Bluetooth => draw_win_bluetooth(s, mut v),
             .Battery => draw_win_battery(s, mut v),
-            .Weather => draw_win_weather(s, mut v),
             .Calendar => draw_win_calendar(s, mut v),
             _ => {},
         }

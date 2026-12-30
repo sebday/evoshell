@@ -10,6 +10,8 @@ priv fn screenshot_surface_headless(path: str, s: OverlayUiState, w: f32, h: f32
     let sc = ui.Scene.open<Msg>(4096u64, w, h)
     let kind = if target == "osd" {
         sc.step_host_with(s, mut win, draw_osd)
+    } else if target == "themes" {
+        sc.step_host_with(s, mut win, draw_theme_picker)
     } else {
         sc.step_host_with(s, mut win, draw_notifications)
     }
@@ -50,9 +52,12 @@ priv fn handle_screenshot(
     path: str,
     target_in: str,
     toast_win: ui.Window,
+    theme_win: ui.Window,
     s: OverlayUiState,
     toast_w: f32,
     toast_h: f32,
+    theme_w: f32,
+    theme_h: f32,
 ) -> str needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
     if !config.screenshot_path_ok(path) {
         return "{\"ok\":false,\"error\":\"bad_screenshot_path\"}\n"
@@ -60,6 +65,9 @@ priv fn handle_screenshot(
     let target = if target_in.len() == 0u64 { "bar" } else { target_in.clone() }
     if target == "osd" || target == "notify" || target == "notif" {
         return screenshot_window(toast_win, path, target, s, toast_w, toast_h)
+    }
+    if target == "themes" {
+        return screenshot_window(theme_win, path, target, s, theme_w, theme_h)
     }
     if target == "bar" {
         return request_bar_screenshot(path, target)
@@ -146,6 +154,7 @@ priv fn apply_notif_msg(mut s: OverlayUiState, msg: Msg) needs { std.sys.Process
         Msg.NotifDismiss { id } => {
             let _ = s.notifs.dismiss(id)
         },
+        _ => {},
     }
 }
 
@@ -155,8 +164,11 @@ priv fn handle_ipc_clients(
     dirs: OverlayDirs,
     now_ns: u64,
     toast_win: ui.Window,
+    theme_win: ui.Window,
     toast_w: f32,
     toast_h: f32,
+    theme_w: f32,
+    theme_h: f32,
 ) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, ui.WindowHost } {
     let home = dirs.home
     let state_dir = dirs.state_dir
@@ -188,8 +200,35 @@ priv fn handle_ipc_clients(
                 let osd_s = if s.ctrl.osd_visible { "true" } else { "false" }
                 "{\"ok\":true,\"overlay\":\"none\",\"osd\":${osd_s}}\n"
             },
+            IpcRequest.Toggle { panel, payload } => {
+                let _ = payload
+                if panel == "evo.themes" || panel == "evo.sys.themes" || panel == "themes" {
+                    if s.ctrl.locked {
+                        "{\"ok\":false,\"error\":\"locked\"}\n"
+                    } else if s.themes.open {
+                        close_theme_picker_state(mut s)
+                        "{\"ok\":true,\"themes\":false}\n"
+                    } else {
+                        let (mn, mw, mh) = focused_monitor_info()
+                        s.mon_name = mn; s.mon_w = mw; s.mon_h = mh
+                        open_theme_picker_state(mut s, home, state_dir)
+                        "{\"ok\":true,\"themes\":true}\n"
+                    }
+                } else {
+                    "{\"ok\":false,\"error\":\"unsupported_panel\"}\n"
+                }
+            },
             IpcRequest.Summon { panel, payload } => {
-                if panel == "evo.osd" || panel == "osd" {
+                if panel == "evo.themes" || panel == "evo.sys.themes" || panel == "themes" {
+                    if s.ctrl.locked {
+                        "{\"ok\":false,\"error\":\"locked\"}\n"
+                    } else {
+                        let (mn, mw, mh) = focused_monitor_info()
+                        s.mon_name = mn; s.mon_w = mw; s.mon_h = mh
+                        open_theme_picker_state(mut s, home, state_dir)
+                        "{\"ok\":true,\"themes\":true}\n"
+                    }
+                } else if panel == "evo.osd" || panel == "osd" {
                     if s.notif_output.len() == 0u64 {
                         let (mn, mw, mh) = focused_monitor_info()
                         s.mon_name = mn; s.mon_w = mw; s.mon_h = mh
@@ -203,7 +242,11 @@ priv fn handle_ipc_clients(
                 }
             },
             IpcRequest.Hide { panel } => {
-                if panel == "evo.osd" || panel == "osd" || panel.len() == 0u64 {
+                if panel == "evo.themes" || panel == "evo.sys.themes" || panel == "themes" {
+                    close_theme_picker_state(mut s)
+                    "{\"ok\":true,\"themes\":false}\n"
+                } else if panel == "evo.osd" || panel == "osd" || panel.len() == 0u64 {
+                    if panel.len() == 0u64 { close_theme_picker_state(mut s) }
                     let _ = s.ctrl.hide_osd()
                     s.osd_rev = s.osd_rev.wrapping_add(1u64)
                     "{\"ok\":true,\"osd\":false}\n"
@@ -318,6 +361,7 @@ priv fn handle_ipc_clients(
             IpcRequest.LockEngage => {
                 remove_polkit_prompt_file()
                 cancel_polkit_if_active(mut s, home)
+                close_theme_picker_state(mut s)
                 let _ = s.ctrl.engage_lock()
                 s.osd_rev = s.osd_rev.wrapping_add(1u64)
                 s.notifs.rev = s.notifs.rev.wrapping_add(1u64)
@@ -328,7 +372,7 @@ priv fn handle_ipc_clients(
                 s.notifs.rev = s.notifs.rev.wrapping_add(1u64)
                 "{\"ok\":true,\"locked\":false}\n"
             },
-            IpcRequest.Screenshot { path, target } => handle_screenshot(path, target, toast_win, s, toast_w, toast_h),
+            IpcRequest.Screenshot { path, target } => handle_screenshot(path, target, toast_win, theme_win, s, toast_w, toast_h, theme_w, theme_h),
             IpcRequest.Shutdown => {
                 remove_polkit_prompt_file()
                 cancel_polkit_if_active(mut s, home)
@@ -381,9 +425,13 @@ priv fn reload_on_inotify(
     }
     s.osd_rev = s.osd_rev.wrapping_add(1u64)
     s.notifs.rev = s.notifs.rev.wrapping_add(1u64)
+    sync_theme_picker_active(mut s, home, state_dir)
 }
 
-priv fn compute_idle_wait_ms(now_ns: u64, osd_open: bool, osd_deadline_ns: u64, notif_open: bool, notifs: NotifQueue) -> Option<u64> {
+priv fn compute_idle_wait_ms(now_ns: u64, osd_open: bool, osd_deadline_ns: u64, notif_open: bool, notifs: NotifQueue, theme_open: bool) -> Option<u64> {
+    if theme_open {
+        return .Some(16u64)
+    }
     if !osd_open && !notif_open {
         return .None
     }

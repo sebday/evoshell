@@ -160,6 +160,7 @@ pub fn main() -> u8 {
             wallpaper_path: resolve_wallpaper_path(home, state_dir),
             wallpaper_rev: 1u64,
             polkit: PolkitPromptState.empty(),
+            themes: ThemePickerState.empty(),
             mon_name: "DP-1",
             mon_w: 2560,
             mon_h: 1440,
@@ -185,11 +186,23 @@ pub fn main() -> u8 {
         let nk: u64 = 0u64
         while nk < 16u64 { notif_evs.push(ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }); nk += 1u64 }
 
+        let theme_scrim = ui.Window.headless(.Dark)
+        let theme_scrim_scene = ui.Scene.open<Msg>(16u64, 1920.0, 1080.0)
+        let theme_scrim_painted = false
+        let theme_win = ui.Window.headless(.Dark)
+        let theme_scene = ui.Scene.open<Msg>(2048u64, 972.0, 510.0)
+        let theme_open = false
+        let theme_open_w: f32 = 0.0
+        let theme_open_h: f32 = 0.0
+        let last_theme_rev: u64 = 0u64
+
         let poll_evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(16u64)
 
         defer {
             remove_polkit_prompt_file()
             cancel_polkit_if_active(mut s, home)
+            if theme_open && theme_win.is_open() { theme_win.close() }
+            if theme_open && theme_scrim.is_open() { theme_scrim.close() }
             if toast_open && toast_win.is_open() { toast_win.close() }
             if wp_ok { WpHost.close() }
             let _ = try { std.sys.Signals.close(move sig_watcher)?; true } catch { std.sys.IoError { .. } => false }
@@ -202,7 +215,7 @@ pub fn main() -> u8 {
         while !s.quit {
             let now_ns = std.sys.Clock.now()
 
-            handle_ipc_clients(listen_fd, mut s, dirs, now_ns, toast_win, toast_open_w, toast_open_h)
+            handle_ipc_clients(listen_fd, mut s, dirs, now_ns, toast_win, theme_win, toast_open_w, toast_open_h, theme_open_w, theme_open_h)
 
             if s.ctrl.osd_visible && s.osd.deadline_ns > 0u64 && now_ns >= s.osd.deadline_ns {
                 let _ = s.ctrl.hide_osd()
@@ -326,7 +339,74 @@ pub fn main() -> u8 {
                 }
             }
 
-            let wait_opt: Option<u64> = match compute_idle_wait_ms(now_ns, toast_open && s.ctrl.osd_visible, s.osd.deadline_ns, toast_open && s.notifs.items.len() > 0u64, s.notifs) {
+            // Reconcile Visual Theme Switcher overlay + transparent click-outside scrim (0 VRAM when closed)
+            let want_theme = !s.ctrl.locked && s.themes.open
+            if !want_theme && theme_open {
+                if theme_win.is_open() { theme_win.close() }
+                if theme_scrim.is_open() { theme_scrim.close() }
+                s.themes.tex_map.clear()
+                s.themes.failed_thumbs.clear()
+                s.themes.tex_dirty = false
+                theme_open = false
+                theme_scrim_painted = false
+                theme_open_w = 0.0
+                theme_open_h = 0.0
+                last_theme_rev = 0u64
+            } else if want_theme {
+                let (pw, ph) = theme_picker_size(s.themes)
+                let need_reopen_theme = !theme_open || theme_open_w != pw || theme_open_h != ph
+                if need_reopen_theme {
+                    if theme_open && theme_win.is_open() { theme_win.close() }
+                    let p_out = cached_wl_output_index(mut wl_out_cache, s.mon_name)
+                    if !theme_open || !theme_scrim.is_open() {
+                        let sw = if s.mon_w > 0 { s.mon_w.to_f32() } else { 1920.0 }
+                        let sh = if s.mon_h > 0 { s.mon_h.to_f32() } else { 1080.0 }
+                        theme_scrim = open_theme_scrim_window(sw, sh, p_out)
+                        theme_scrim_scene = ui.Scene.open<Msg>(16u64, sw, sh)
+                        theme_scrim_painted = false
+                    }
+                    if theme_scrim.is_open() && !theme_scrim_painted {
+                        theme_scrim_scene.invalidate()
+                        let sk = theme_scrim_scene.step_host_with(s, mut theme_scrim, draw_theme_scrim)
+                        if !(sk is ui.engine.FrameKind.Idle) {
+                            let _ = ui.Window.present(mut theme_scrim, mut theme_scrim_scene, sk, false)
+                            theme_scrim_painted = true
+                        }
+                    }
+                    s.themes.tex_map.clear()
+                    s.themes.failed_thumbs.clear()
+                    s.themes.tex_dirty = true
+                    theme_win = open_theme_picker_window(pw, ph, p_out)
+                    theme_scene = ui.Scene.open<Msg>(2048u64, pw, ph)
+                    theme_open = theme_win.is_open()
+                    theme_open_w = pw
+                    theme_open_h = ph
+                    last_theme_rev = 0u64
+                }
+                if theme_open && theme_win.is_open() {
+                    if s.themes.tex_dirty {
+                        sync_theme_picker_textures(mut theme_win, mut s)
+                    }
+                    if last_theme_rev != s.themes.rev {
+                        last_theme_rev = s.themes.rev
+                        theme_scene.invalidate()
+                    }
+                    let pk = theme_scene.step_host_with(s, mut theme_win, draw_theme_picker)
+                    if !(pk is ui.engine.FrameKind.Idle) {
+                        let _ = ui.Window.present(mut theme_win, mut theme_scene, pk, false)
+                    }
+                    let th_rev_before = s.themes.rev
+                    pump_theme_scrim(mut theme_scrim, mut s, mut notif_evs)
+                    if s.themes.open {
+                        pump_theme_picker(mut theme_win, mut theme_scene, mut s, mut notif_evs, home)
+                    }
+                    if s.themes.rev != th_rev_before || !s.themes.open {
+                        continue
+                    }
+                }
+            }
+
+            let wait_opt: Option<u64> = match compute_idle_wait_ms(now_ns, toast_open && s.ctrl.osd_visible, s.osd.deadline_ns, toast_open && s.notifs.items.len() > 0u64, s.notifs, theme_open) {
                 .Some(ms) => .Some(ms * 1_000_000u64),
                 .None => .None,
             }
