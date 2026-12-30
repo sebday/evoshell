@@ -125,7 +125,7 @@ local function tui_cols_w(cols)
 end
 
 local function tui_rows_h(rows)
-	return rows * 20 + 32
+	return math.max(124, rows * 20 + 32)
 end
 
 local TUI_POPOUT_W = tui_cols_w(50)      -- 50 cols (532px)
@@ -158,7 +158,7 @@ local EVOPANEL_POPOUT_SPECS = {
 	{ slug = "secmon", title = "Security", size = { TUI_POPOUT_W, tui_rows_h(20) } },
 	{ slug = "network", title = "Network", size = { TUI_POPOUT_W_40, tui_rows_h(9) } },
 	{ slug = "wifi", title = "Wi-Fi", size = { TUI_POPOUT_W_40, tui_rows_h(18) } },
-	{ slug = "bluetooth", title = "Bluetooth", size = { TUI_POPOUT_W_40, tui_rows_h(4) } },
+	{ slug = "bluetooth", title = "Bluetooth", size = { TUI_POPOUT_W_40, tui_rows_h(5) } },
 	{ slug = "audio", title = "Volume", size = { TUI_POPOUT_W_40, tui_rows_h(7) } },
 	{ slug = "nowplaying", title = "Now Playing", size = { TUI_POPOUT_W_40, tui_rows_h(20) } },
 	{ slug = "battery", title = "Battery", size = { TUI_POPOUT_W_40, tui_rows_h(17) } },
