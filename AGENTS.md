@@ -1,6 +1,6 @@
 # Agent guide
 
-Native Blood (`0.0.26`) Hyprland desktop shell, TUIs, C bridges, themes, and Arch dotfiles. Zero Quickshell. Per-host overrides live in gitignored `hosts/`; secrets live in `pass` (`evoshell/`).
+Native Blood (`0.0.29`) Hyprland desktop shell, TUIs, C bridges, themes, and Arch dotfiles. Zero Quickshell. Per-host overrides live in gitignored `hosts/`; secrets live in `pass` (`evoshell/`).
 
 > **UI changes:** Read [docs/HIG.md](docs/HIG.md) before modifying any UI (`bar/`, `overlays/`, `lock/`, `theme/`, `evotui/`, `evopanel/`, `evorun/`, `evodash/`, `evoplayer/`, `evotop/tui/`). Use canonical tokens/primitives, fit panels to content, avoid full-row background fills, decorative leading arrows, and redundant footer help lines.
 
@@ -58,7 +58,7 @@ evo system restart
 
 ## Operational Gotchas
 
-- **`unset BLOOD_CC` before `--lto thin`**: Blood `0.0.26` rejects `--lto thin` if `BLOOD_CC` doesn't match `clang*`. Never leave `.blood/` directories in repos.
+- **`unset BLOOD_CC` before `--lto thin`**: Blood `0.0.29` rejects `--lto thin` if `BLOOD_CC` doesn't match `clang*`. Never leave `.blood/` directories in repos.
 - **Purity, size & test gates**: `config/purity_tests.blood` enforces `<= 800` lines/file, auto-discovered pure views, and domain-named files (no numbered `*_2.blood` / `*_2_tests.blood` chops). Split files by feature/responsibility; test files end with `_tests.blood` (e.g. `layout_tests.blood`). Use `std.r#test.TempDir` instead of hardcoded `/tmp/...` paths in tests. Keep `blood lint` (`lexicon: true`) and `blood lint --dead` at `0` findings.
 - **Screenshots (zero `grim`)**: GPU windows via `evo ipc shell screenshot /tmp/shot.png [bar|osd|notify]`; full monitor via `evosnap -f -s -o /tmp/screen.png` (`-m <monitor>`).
 - **Native notify & clip**: Always use `evo notify send` and `evo clip` (never `notify-send`, `wl-copy`, `wl-paste --watch`, or `cliphist`).

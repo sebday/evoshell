@@ -1,6 +1,6 @@
 # EvoShell
 
-My personal Arch + Hyprland + Ghostty desktop shell, themes, dotfiles, machine bootstrapper (`.install/`), and native [Blood](https://github.com/anomalyco/blood) (`v0.0.26`) desktop apps — built for my own setup (and Elena's laptop in Windows mode), not a general-purpose product, leaning into that whenever it removes code or complexity.
+My personal Arch + Hyprland + Ghostty desktop shell, themes, dotfiles, machine bootstrapper (`.install/`), and native [Blood](https://github.com/anomalyco/blood) (`v0.0.29`) desktop apps — built for my own setup (and Elena's laptop in Windows mode), not a general-purpose product, leaning into that whenever it removes code or complexity.
 
 Massive thanks to [Vaxry](https://blog.vaxry.net/) for reigniting my long-time love for [tinkering](https://sebday.dev/2025/07/18-desktop-appreciation/) with my desktop.
 
@@ -53,7 +53,7 @@ The bundled [`webthemes/`](webthemes/) Brave extension themes websites directly 
 
 ### Requirements
 
-- [Blood](https://github.com/anomalyco/blood) `v0.0.26` on `PATH`
+- [Blood](https://github.com/anomalyco/blood) `v0.0.29` on `PATH`
 - Clang 19+, `jq`, `pass`, Hyprland
 - `mise` and `gh` (`gh` comes from mise; the GitHub panel uses it)
 - `wgpu-native` v29 installed in `/usr/local` and a Vulkan driver for GPU apps (`evobar`, `evodesk`)
