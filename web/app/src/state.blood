@@ -1,0 +1,648 @@
+namespace evoshell_web
+
+// Pure Blood + WASM interactive EvoShell desktop demo (https://evoshell.dev).
+// Drives evobar, Windows Mode taskbar, evotop, evodash (Work + Home),
+// evoplayer (with clickable waveform + Web Audio ambient dubstep loop),
+// evorun spotlight launcher, and evotheme 10-theme live switcher.
+
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub struct Props {}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct State {
+    pub tick: u32 = 0u32
+    // Workspace: 0 = 2x2 Desktop (all 4 apps), 1 = evotop, 2 = evodash (Work+Home), 3 = evoplayer
+    pub workspace: u8 = 0u8
+    // Theme index 0..9 (0=blood, 1=catppuccin, 2=darkula, 3=everforest, 4=gruvbox,
+    //                   5=lumon, 6=matte-black, 7=nord, 8=osaka-jade, 9=rose-pink)
+    pub theme_idx: u8 = 0u8
+    // Overlay: 0 = none, 1 = evorun, 2 = evotheme, 3 = start menu (win mode), 4 = about
+    pub overlay: u8 = 0u8
+    pub win_mode: bool = false
+
+    // evotop state
+    pub host_idx: u8 = 0u8        // 0=shed, 1=zotac, 2=pie, 3=laptop
+    pub proc_sel: u8 = 0u8
+    pub proc_sort: u8 = 0u8       // 0=cpu, 1=mem, 2=pid
+
+    // evoplayer state
+    pub track_idx: u8 = 0u8
+    pub player_tab: u8 = 0u8      // 0=Now Playing, 1=Playlists, 2=Genres, 3=Mixes
+    pub playing: bool = true
+    pub audio_on: bool = false
+    pub shuffle: bool = false
+    pub repeat: bool = true
+    pub play_sec: u32 = 211u32    // 3:31
+    pub player_q: str = ""
+    pub loved_mask: u32 = 0x0Du32 // bitmask of hearted tracks
+
+    // evodash state
+    pub dash_store: u8 = 0u8      // 0=SGS Engineering, 1=Day Store, 2=Toolcraft
+    pub dash_focus: u8 = 0u8      // 0=Stores, 1=Services, 2=Security
+    pub cal_year: i32 = 2027i32
+    pub cal_month: i32 = 1i32     // 1..12
+
+    // evorun state
+    pub run_q: str = ""
+    pub run_sel: u8 = 0u8
+    pub toast: str = ""
+    pub toast_ttl: u8 = 0u8
+    // Bumps the panel-fit timer so measured Ghostty size can reflow the TUI grids.
+    pub fit_seq: u32 = 0u32
+}
+
+pub enum Msg {
+    Tick
+    Fit
+    SetWorkspace(u8)
+    SetTheme(u8)
+    ToggleOverlay(u8)
+    CloseOverlay
+    ToggleWinMode
+    // evotop
+    SelectHost(u8)
+    SelectProc(u8)
+    SortProc(u8)
+    // evoplayer
+    TogglePlay
+    ToggleAudio
+    PrevTrack
+    NextTrack
+    SelectTrack(u8)
+    SeekPct(u8)
+    SetPlayerTab(u8)
+    ToggleShuffle
+    ToggleRepeat
+    ToggleLove(u8)
+    PlayerQuery(str)
+    // evodash
+    SelectStore(u8)
+    FocusDash(u8)
+    StepMonth(i32)
+    TodayMonth
+    // evorun
+    RunQuery(str)
+    RunKey(str)
+    RunExec(u8)
+}
+
+pub fn init(move _p: Props) -> State {
+    State {}
+}
+
+// ── Theme catalog (10 authentic EvoShell palettes + real .webp wallpapers) ──
+
+pub fn theme_count() -> u8 { 10u8 }
+
+pub fn theme_slug(idx: u8) -> str {
+    if idx == 0u8 { "blood" }
+    else if idx == 1u8 { "catppuccin" }
+    else if idx == 2u8 { "darkula" }
+    else if idx == 3u8 { "everforest" }
+    else if idx == 4u8 { "gruvbox" }
+    else if idx == 5u8 { "lumon" }
+    else if idx == 6u8 { "matte-black" }
+    else if idx == 7u8 { "nord" }
+    else if idx == 8u8 { "osaka-jade" }
+    else { "rose-pink" }
+}
+
+pub fn theme_name(idx: u8) -> str {
+    if idx == 0u8 { "Blood" }
+    else if idx == 1u8 { "Catppuccin" }
+    else if idx == 2u8 { "Darkula" }
+    else if idx == 3u8 { "Everforest" }
+    else if idx == 4u8 { "Gruvbox" }
+    else if idx == 5u8 { "Lumon" }
+    else if idx == 6u8 { "Matte Black" }
+    else if idx == 7u8 { "Nord" }
+    else if idx == 8u8 { "Osaka Jade" }
+    else { "Rose Pink" }
+}
+
+pub fn theme_tag(idx: u8) -> str {
+    if idx == 0u8 { "crimson · default" }
+    else if idx == 1u8 { "mocha · pastel" }
+    else if idx == 2u8 { "cyan · midnight" }
+    else if idx == 3u8 { "sage · forest" }
+    else if idx == 4u8 { "warm · retro" }
+    else if idx == 5u8 { "macrodata · ice" }
+    else if idx == 6u8 { "amber · stealth" }
+    else if idx == 7u8 { "arctic · slate" }
+    else if idx == 8u8 { "jade · terminal" }
+    else { "blush · light" }
+}
+
+// ── Track catalog (from preview.png) ─────────────────────────────────────────
+
+pub struct Track {
+    pub artist: str
+    pub title: str
+    pub tag: str
+    pub year: str
+    pub dur_sec: u32
+    pub dur_str: str
+    pub bpm: u32
+}
+
+pub fn track_count() -> u8 { 8u8 }
+
+pub fn track_at(i: u8) -> Track {
+    if i == 0u8 {
+        Track { artist: "Radio Punctum", title: "Shakhta Records 12/25 by WZ", tag: "Dubstep", year: "2025", dur_sec: 3596u32, dur_str: "59:56", bpm: 140u32 }
+    } else if i == 1u8 {
+        Track { artist: "RIZ LA TEEF", title: "Dubstep Vinyl Special 12/10/25", tag: "Dubstep", year: "2025", dur_sec: 7072u32, dur_str: "117:52", bpm: 140u32 }
+    } else if i == 2u8 {
+        Track { artist: "Silent Motion Records", title: "Silent Motion Showcase™ — Episode 1 | GISAZA (Subtle Radio)", tag: "Dubstep", year: "2025", dur_sec: 3203u32, dur_str: "53:23", bpm: 140u32 }
+    } else if i == 3u8 {
+        Track { artist: "SWU.FM", title: "Innamind Recordings with Saule — 03 March 2025", tag: "Dubstep", year: "2025", dur_sec: 7200u32, dur_str: "120:00", bpm: 140u32 }
+    } else if i == 4u8 {
+        Track { artist: "Censored The Audio", title: "Shroom Soup (feat. Emilian Wonk & Asura)", tag: "Dubstep", year: "2025", dur_sec: 213u32, dur_str: "3:33", bpm: 142u32 }
+    } else if i == 5u8 {
+        Track { artist: "Damna", title: "Damna — Maniac", tag: "Dubstep", year: "2025", dur_sec: 226u32, dur_str: "3:46", bpm: 140u32 }
+    } else if i == 6u8 {
+        Track { artist: "Rupture LDN", title: "Mantra & Double O — Jungle Foundations", tag: "Jungle", year: "2025", dur_sec: 3840u32, dur_str: "64:00", bpm: 165u32 }
+    } else {
+        Track { artist: "1985 Music", title: "Alix Perez — Deep Halftime Session", tag: "DnB", year: "2025", dur_sec: 3420u32, dur_str: "57:00", bpm: 172u32 }
+    }
+}
+
+pub fn fmt_mmss(sec: u32) -> str {
+    let m = sec / 60u32
+    let s = sec % 60u32
+    if s < 10u32 { "${m}:0${s}" } else { "${m}:${s}" }
+}
+
+// ── Deterministic pseudo-wave & telemetry math ───────────────────────────────
+
+@overflow(wrap)
+pub fn wave_val(seed: u32, idx: u32, max_v: u32) -> u32 {
+    let x = (seed * 37u32 + idx * 17u32 + 13u32) ^ ((seed + idx * 7u32) << 3u32)
+    let y = ((x * 2654435761u32) >> 20u32) & 0xFFu32
+    let smooth = (y + (((idx * 29u32 + seed * 11u32) % 97u32) * 2u32)) / 3u32
+    if max_v == 0u32 { 0u32 } else { smooth % max_v }
+}
+
+// ── Inline math for evorun ───────────────────────────────────────────────────
+
+struct MathP {
+    s: str
+    pos: u64
+    ok: bool
+    has_op: bool
+}
+
+fn MathP.ws(mut p: MathP) {
+    while p.pos < p.s.len() && p.s.byte(p.pos) == 32u8 { p.pos += 1u64 }
+}
+
+fn MathP.peek(mut p: MathP) -> u8 {
+    p.ws()
+    if p.pos < p.s.len() { p.s.byte(p.pos) } else { 0u8 }
+}
+
+fn MathP.expr(mut p: MathP) -> f64 {
+    let v = p.term()
+    while p.ok {
+        let c = p.peek()
+        if c == 43u8 { p.pos += 1u64; p.has_op = true; v = v + p.term() }
+        else if c == 45u8 { p.pos += 1u64; p.has_op = true; v = v - p.term() }
+        else { break }
+    }
+    v
+}
+
+fn MathP.term(mut p: MathP) -> f64 {
+    let v = p.factor()
+    while p.ok {
+        let c = p.peek()
+        if c == 42u8 || c == 120u8 || c == 88u8 { p.pos += 1u64; p.has_op = true; v = v * p.factor() }
+        else if c == 47u8 {
+            p.pos += 1u64
+            p.has_op = true
+            let rhs = p.factor()
+            if rhs == 0.0f64 { p.ok = false; return 0.0f64 }
+            v = v / rhs
+        } else { break }
+    }
+    v
+}
+
+fn MathP.factor(mut p: MathP) -> f64 {
+    let c = p.peek()
+    if c == 45u8 { p.pos += 1u64; return 0.0f64 - p.factor() }
+    if c == 43u8 { p.pos += 1u64; return p.factor() }
+    if c == 40u8 {
+        p.pos += 1u64
+        p.has_op = true
+        let v = p.expr()
+        if p.peek() != 41u8 { p.ok = false; return 0.0f64 }
+        p.pos += 1u64
+        return v
+    }
+    p.ws()
+    let start = p.pos
+    let val = 0.0f64
+    let digs = 0u64
+    while p.pos < p.s.len() {
+        let b = p.s.byte(p.pos)
+        if b >= 48u8 && b <= 57u8 {
+            val = val * 10.0f64 + (b - 48u8).to_f64()
+            digs += 1u64
+            p.pos += 1u64
+        } else { break }
+    }
+    if p.pos < p.s.len() && p.s.byte(p.pos) == 46u8 {
+        p.pos += 1u64
+        let frac = 0.1f64
+        while p.pos < p.s.len() {
+            let b = p.s.byte(p.pos)
+            if b >= 48u8 && b <= 57u8 {
+                val = val + (b - 48u8).to_f64() * frac
+                frac = frac * 0.1f64
+                digs += 1u64
+                p.pos += 1u64
+            } else { break }
+        }
+    }
+    if digs == 0u64 || p.pos == start { p.ok = false; return 0.0f64 }
+    val
+}
+
+pub fn eval_math(q: str) -> (bool, str) {
+    let t = q.trim()
+    if t.len() < 3u64 { return (false, "") }
+    let p = MathP { s: t.clone(), pos: 0u64, ok: true, has_op: false }
+    let val = p.expr()
+    p.ws()
+    if !p.ok || !p.has_op || p.pos != p.s.len() { return (false, "") }
+    let neg = val < 0.0f64
+    let av = if neg { 0.0f64 - val } else { val }
+    if av > 1000000000000.0f64 { return (false, "") }
+    let scaled = (av * 1000.0f64 + 0.5f64).to_u64()
+    let whole = scaled / 1000u64
+    let frac = scaled % 1000u64
+    let sign = if neg && scaled > 0u64 { "-" } else { "" }
+    if frac == 0u64 { return (true, "${sign}${whole}") }
+    let f = frac
+    let d = 3u64
+    while d > 0u64 && (f % 10u64) == 0u64 { f = f / 10u64; d -= 1u64 }
+    let fs = "${f}"
+    let pad = ""
+    while pad.len() + fs.len() < d { pad = "${pad}0" }
+    (true, "${sign}${whole}.${pad}${fs}")
+}
+
+pub fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn contains_ci(hay: str, needle: str) -> bool {
+    let n = needle.len()
+    let h = hay.len()
+    if n == 0u64 { return true }
+    if n > h { return false }
+    let i = 0u64
+    while i + n <= h {
+        let j = 0u64
+        let ok = true
+        while j < n {
+            if ascii_lower(hay.byte(i + j)) != ascii_lower(needle.byte(j)) {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok { return true }
+        i += 1u64
+    }
+    false
+}
+
+// ── Optional subtle Web Audio deep dubstep sub-bass loop in pure Blood ───────
+
+priv fn start_synth_loop(s: State, mut cmds: web.Cmds<Msg>) {
+    // Generate a 2-second seamless 140 BPM warm dubstep sub-bass + hi-hat loop at 22050 Hz f32 PCM
+    let sr: u32 = 22050u32
+    let len_u32: u32 = sr * 2u32
+    let pcm = Vec.with_capacity<f32>(len_u32.to_u64())
+    let tr = track_at(s.track_idx)
+    let base_hz: f64 = if s.track_idx % 4u8 == 0u8 { 55.0 }
+        else if s.track_idx % 4u8 == 1u8 { 49.0 }
+        else if s.track_idx % 4u8 == 2u8 { 46.25 }
+        else { 61.74 }
+    let beat_len: u32 = (sr * 60u32) / tr.bpm
+    let phase: f64 = 0.0
+    let lfo_phase: f64 = 0.0
+    let lfo_step: f64 = (3.5 * 6.283185307179586) / sr.to_f64()
+    let lfsr: u32 = 0xACE1u32
+    for i in 0u32..len_u32 {
+        let beat_idx = i / beat_len
+        let in_beat = i % beat_len
+        let note_mul: f64 = if (beat_idx % 4u32) == 2u32 { 1.1892 }
+            else if (beat_idx % 4u32) == 3u32 { 0.8909 }
+            else { 1.0 }
+        let step: f64 = (base_hz * note_mul * 6.283185307179586) / sr.to_f64()
+        let env: f64 = if in_beat < 600u32 {
+            in_beat.to_f64() / 600.0
+        } else {
+            let rem = (beat_len - in_beat).to_f64() / beat_len.to_f64()
+            0.25 + 0.75 * rem
+        }
+        let x = phase - 3.141592653589793
+        let sin_sub = (4.0 / 3.141592653589793) * x - (4.0 / (3.141592653589793 * 3.141592653589793)) * x * (if x < 0.0 { -x } else { x })
+        let lx = lfo_phase - 3.141592653589793
+        let lfo = 0.55 + 0.45 * ((4.0 / 3.141592653589793) * lx - (4.0 / (3.141592653589793 * 3.141592653589793)) * lx * (if lx < 0.0 { -lx } else { lx }))
+        let sub = sin_sub * env * lfo * 0.24
+        lfsr = (lfsr >> 1u32) ^ (if (lfsr & 1u32) != 0u32 { 0xB400u32 } else { 0u32 })
+        let half_beat = beat_len / 2u32
+        let hat = if in_beat >= half_beat && in_beat < half_beat + 320u32 {
+            let h_env = (320u32 - (in_beat - half_beat)).to_f64() / 320.0
+            let nz = ((lfsr & 0xFFu32).to_f64() / 128.0) - 1.0
+            nz * h_env * 0.04
+        } else { 0.0 }
+        let v = (sub + hat).to_f32()
+        pcm.push(v)
+        phase = phase + step
+        if phase >= 6.283185307179586 { phase = phase - 6.283185307179586 }
+        lfo_phase = lfo_phase + lfo_step
+        if lfo_phase >= 6.283185307179586 { lfo_phase = lfo_phase - 6.283185307179586 }
+    }
+    let aud = web.AudioBuf.new()
+    aud.unlock()
+    aud.set_master_gain(0.85f32)
+    aud.stop(1u32, 0.05f32)
+    aud.load_pcm_f32(1u32, sr, 1u16, pcm.view_of())
+    aud.play(1u32, 1u32, 0.8f32, 1.0f32, 0.0f32, true, 0.0f32)
+    cmds.audio(aud.to_vec())
+}
+
+priv fn stop_synth_loop(mut cmds: web.Cmds<Msg>) {
+    let aud = web.AudioBuf.new()
+    aud.stop(1u32, 0.12f32)
+    cmds.audio(aud.to_vec())
+}
+
+// ── Runner command catalog ───────────────────────────────────────────────────
+
+pub struct RunEntry {
+    pub id: u8
+    pub title: str
+    pub sub: str
+    pub badge: str
+}
+
+pub fn runner_matches(q: str) -> Vec<RunEntry> {
+    let all: Vec<RunEntry> = [
+        RunEntry { id: 0u8, title: "Desktop (2×2 Tiled)", sub: "evotop · evoplayer · evodash · home", badge: "WS 1" },
+        RunEntry { id: 1u8, title: "evotop", sub: "Fleet system monitor — shed, zotac, pie, laptop", badge: "WS 2" },
+        RunEntry { id: 2u8, title: "evodash", sub: "Work & Home TUI dashboards side-by-side", badge: "WS 3" },
+        RunEntry { id: 3u8, title: "evoplayer", sub: "Music player, waveform scrubber & queue", badge: "WS 4" },
+        RunEntry { id: 4u8, title: "evotheme — Theme Picker", sub: "Switch across all 10 palettes & wallpapers", badge: "T" },
+        RunEntry { id: 5u8, title: "Toggle Windows Mode", sub: "Switch between tiling top bar & bottom taskbar", badge: "W" },
+        RunEntry { id: 6u8, title: "Toggle Audio Synth", sub: "Play / mute live Web Audio sub-bass groove", badge: "AUDIO" },
+        RunEntry { id: 7u8, title: "About EvoShell", sub: "Architecture, Blood stack & keyboard shortcuts", badge: "INFO" },
+        RunEntry { id: 8u8, title: "GitHub — sebday/evoshell", sub: "Open source repository on GitHub", badge: "↗" },
+        RunEntry { id: 9u8, title: "AmiBlood — amiblood.dev", sub: "Amiga A1200 emulator in Blood + WASM", badge: "↗" },
+        RunEntry { id: 10u8, title: "sebday.dev", sub: "Sebastien Day — home & writing", badge: "↗" },
+    ]
+    // Also expose all 10 themes directly in evorun (id 20..29)
+    for t in 0u8..theme_count() {
+        all.push(RunEntry {
+            id: 20u8 + t,
+            title: "Theme: ${theme_name(t)}",
+            sub: "${theme_tag(t)} — repaint shell & wallpaper",
+            badge: "THEME",
+        })
+    }
+    let out: Vec<RunEntry> = []
+    let trimmed = q.trim()
+    for i in 0u64..all.len() {
+        let e = all[i]
+        if trimmed.len() == 0u64 || contains_ci(e.title, trimmed) || contains_ci(e.sub, trimmed) {
+            if out.len() < 8u64 {
+                out.push(RunEntry {
+                    id: e.id,
+                    title: e.title.clone(),
+                    sub: e.sub.clone(),
+                    badge: e.badge.clone(),
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn exec_runner_id(mut s: State, id: u8, mut cmds: web.Cmds<Msg>) {
+    s.overlay = 0u8
+    s.run_q = ""
+    s.run_sel = 0u8
+    if id <= 3u8 {
+        s.workspace = id
+    } else if id == 4u8 {
+        s.overlay = 2u8
+    } else if id == 5u8 {
+        s.win_mode = !s.win_mode
+        s.toast = if s.win_mode { "Windows Mode enabled" } else { "Tiling Mode enabled" }
+        s.toast_ttl = 3u8
+    } else if id == 6u8 {
+        s.audio_on = !s.audio_on
+        if s.audio_on {
+            s.playing = true
+            start_synth_loop(s, mut cmds)
+        } else {
+            stop_synth_loop(mut cmds)
+        }
+        s.toast = if s.audio_on { "Synth audio ON" } else { "Synth audio muted" }
+        s.toast_ttl = 3u8
+    } else if id == 7u8 {
+        s.overlay = 4u8
+    } else if id == 8u8 {
+        cmds.navigate("https://github.com/sebday/evoshell")
+    } else if id == 9u8 {
+        cmds.navigate("https://amiblood.dev")
+    } else if id == 10u8 {
+        cmds.navigate("https://sebday.dev")
+    } else if id >= 20u8 && id < 30u8 {
+        let tidx = id - 20u8
+        s.theme_idx = tidx
+        s.toast = "evotheme → ${theme_name(tidx)}"
+        s.toast_ttl = 3u8
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut cmds: web.Cmds<Msg>) {
+    match msg {
+        .Fit => {
+            s.fit_seq += 1u32
+        },
+        .Tick => {
+            s.tick += 1u32
+            if s.toast_ttl > 0u8 {
+                s.toast_ttl -= 1u8
+                if s.toast_ttl == 0u8 { s.toast = "" }
+            }
+            if s.playing {
+                let tr = track_at(s.track_idx)
+                s.play_sec += 1u32
+                if s.play_sec >= tr.dur_sec {
+                    s.play_sec = 0u32
+                    if !s.repeat {
+                        s.track_idx = (s.track_idx + 1u8) % track_count()
+                    }
+                }
+            }
+        },
+        .SetWorkspace(ws) => {
+            s.workspace = ws
+            s.overlay = 0u8
+        },
+        .SetTheme(idx) => {
+            if idx < theme_count() {
+                s.theme_idx = idx
+                s.toast = "evotheme → ${theme_name(idx)}"
+                s.toast_ttl = 3u8
+            }
+        },
+        .ToggleOverlay(ov) => {
+            if s.overlay == ov {
+                s.overlay = 0u8
+            } else {
+                s.overlay = ov
+                if ov == 1u8 {
+                    s.run_q = ""
+                    s.run_sel = 0u8
+                }
+            }
+        },
+        .CloseOverlay => {
+            s.overlay = 0u8
+        },
+        .ToggleWinMode => {
+            s.win_mode = !s.win_mode
+            s.overlay = 0u8
+            s.toast = if s.win_mode { "Windows Mode enabled" } else { "Hyprland Tiling Mode" }
+            s.toast_ttl = 3u8
+        },
+        .SelectHost(h) => {
+            s.host_idx = h
+            s.proc_sel = 0u8
+        },
+        .SelectProc(p) => {
+            s.proc_sel = p
+        },
+        .SortProc(col) => {
+            s.proc_sort = col
+        },
+        .TogglePlay => {
+            s.playing = !s.playing
+            if s.audio_on {
+                if s.playing { start_synth_loop(s, mut cmds) } else { stop_synth_loop(mut cmds) }
+            }
+        },
+        .ToggleAudio => {
+            s.audio_on = !s.audio_on
+            if s.audio_on {
+                s.playing = true
+                start_synth_loop(s, mut cmds)
+            } else {
+                stop_synth_loop(mut cmds)
+            }
+            s.toast = if s.audio_on { "WebAudio synth ON" } else { "Audio muted" }
+            s.toast_ttl = 3u8
+        },
+        .PrevTrack => {
+            s.track_idx = if s.track_idx == 0u8 { track_count() - 1u8 } else { s.track_idx - 1u8 }
+            s.play_sec = 0u32
+            s.playing = true
+            if s.audio_on { start_synth_loop(s, mut cmds) }
+        },
+        .NextTrack => {
+            s.track_idx = if s.shuffle {
+                ((s.track_idx.to_u32() + 3u32 + (s.tick % 5u32)) % track_count().to_u32()).to_u8()
+            } else {
+                (s.track_idx + 1u8) % track_count()
+            }
+            s.play_sec = 0u32
+            s.playing = true
+            if s.audio_on { start_synth_loop(s, mut cmds) }
+        },
+        .SelectTrack(i) => {
+            s.track_idx = i
+            s.play_sec = 18u32
+            s.playing = true
+            s.player_tab = 0u8
+            if s.audio_on { start_synth_loop(s, mut cmds) }
+        },
+        .SeekPct(pct) => {
+            let tr = track_at(s.track_idx)
+            s.play_sec = (tr.dur_sec * pct.to_u32()) / 100u32
+        },
+        .SetPlayerTab(t) => {
+            s.player_tab = t
+        },
+        .ToggleShuffle => {
+            s.shuffle = !s.shuffle
+        },
+        .ToggleRepeat => {
+            s.repeat = !s.repeat
+        },
+        .ToggleLove(i) => {
+            let bit = 1u32 << i.to_u32()
+            s.loved_mask = s.loved_mask ^ bit
+        },
+        .PlayerQuery(q) => {
+            s.player_q = move q
+        },
+        .SelectStore(st) => {
+            s.dash_store = st
+        },
+        .FocusDash(sec) => {
+            s.dash_focus = sec
+        },
+        .StepMonth(delta) => {
+            let m = s.cal_month + delta
+            if m < 1i32 {
+                s.cal_month = 12i32
+                s.cal_year -= 1i32
+            } else if m > 12i32 {
+                s.cal_month = 1i32
+                s.cal_year += 1i32
+            } else {
+                s.cal_month = m
+            }
+        },
+        .TodayMonth => {
+            s.cal_year = 2027i32
+            s.cal_month = 1i32
+        },
+        .RunQuery(q) => {
+            s.run_q = move q
+            s.run_sel = 0u8
+        },
+        .RunKey(k) => {
+            if k == "Escape" {
+                s.overlay = 0u8
+            } else if k == "ArrowDown" {
+                let items = runner_matches(s.run_q)
+                if items.len() > 0u64 {
+                    s.run_sel = ((s.run_sel.to_u64() + 1u64) % items.len()).to_u8()
+                }
+            } else if k == "ArrowUp" {
+                let items = runner_matches(s.run_q)
+                if items.len() > 0u64 {
+                    s.run_sel = if s.run_sel == 0u8 { (items.len() - 1u64).to_u8() } else { s.run_sel - 1u8 }
+                }
+            } else if k == "Enter" {
+                let items = runner_matches(s.run_q)
+                if items.len() > 0u64 {
+                    let pick = if s.run_sel.to_u64() < items.len() { s.run_sel.to_u64() } else { 0u64 }
+                    exec_runner_id(mut s, items[pick].id, mut cmds)
+                }
+            }
+        },
+        .RunExec(id) => {
+            exec_runner_id(mut s, id, mut cmds)
+        },
+    }
+}

@@ -1,0 +1,235 @@
+namespace evoshell_web
+
+// Headless render of the real TUI views, then paint the terminal grid as HTML.
+
+priv fn ghostty_caps() -> terminal.Caps {
+    terminal.caps_for("xterm-ghostty", "truecolor", .None, .Some("ghostty"))
+}
+
+priv fn color_rgb(c: terminal.Color, fallback: (u8, u8, u8)) -> (u8, u8, u8) {
+    match c {
+        .Rgb { r, g, b } => (r, g, b),
+        .Default => fallback,
+        .Ansi { idx } => ansi_rgb(idx),
+        .Palette { idx } => (idx, idx, idx),
+    }
+}
+
+priv fn ansi_rgb(idx: u8) -> (u8, u8, u8) {
+    if idx == 0u8 { (0u8, 0u8, 0u8) }
+    else if idx == 1u8 { (205u8, 49u8, 49u8) }
+    else if idx == 2u8 { (13u8, 188u8, 121u8) }
+    else if idx == 3u8 { (229u8, 229u8, 16u8) }
+    else if idx == 4u8 { (36u8, 114u8, 200u8) }
+    else if idx == 5u8 { (188u8, 63u8, 188u8) }
+    else if idx == 6u8 { (17u8, 168u8, 205u8) }
+    else if idx == 7u8 { (229u8, 229u8, 229u8) }
+    else if idx == 8u8 { (102u8, 102u8, 102u8) }
+    else if idx == 9u8 { (241u8, 76u8, 76u8) }
+    else if idx == 10u8 { (35u8, 209u8, 139u8) }
+    else if idx == 11u8 { (245u8, 245u8, 67u8) }
+    else if idx == 12u8 { (59u8, 142u8, 234u8) }
+    else if idx == 13u8 { (214u8, 112u8, 214u8) }
+    else if idx == 14u8 { (41u8, 184u8, 219u8) }
+    else { (255u8, 255u8, 255u8) }
+}
+
+priv fn hex_rgb(rgb: (u8, u8, u8)) -> str {
+    let (r, g, b) = rgb
+    "#${tui_hex_byte(r)}${tui_hex_byte(g)}${tui_hex_byte(b)}"
+}
+
+priv fn tui_hex_byte(v: u8) -> str {
+    let digits = "0123456789abcdef"
+    let hi = (v >> 4u8).to_u64()
+    let lo = (v & 15u8).to_u64()
+    "${digits[hi..hi + 1u64]}${digits[lo..lo + 1u64]}"
+}
+
+priv fn style_key(st: terminal.Style, pal: evotui.TuiPalette) -> str {
+    let fg_fb = evotui.color_rgb(pal.fg)
+    let bg_fb = evotui.color_rgb(pal.bg)
+    let rev = (st.attr.bits & terminal.ATTR_REVERSE.bits) != 0u16
+    let fg = if rev { color_rgb(st.bg, bg_fb) } else { color_rgb(st.fg, fg_fb) }
+    let bg = if rev { color_rgb(st.fg, fg_fb) } else { color_rgb(st.bg, bg_fb) }
+    let bold = if (st.attr.bits & terminal.ATTR_BOLD.bits) != 0u16 { "font-weight:700;" } else { "" }
+    let ital = if (st.attr.bits & terminal.ATTR_ITALIC.bits) != 0u16 { "font-style:italic;" } else { "" }
+    let und = if (st.attr.bits & terminal.ATTR_UNDERLINE.bits) != 0u16 { "text-decoration:underline;" } else { "" }
+    "color:${hex_rgb(fg)};background:${hex_rgb(bg)};${bold}${ital}${und}"
+}
+
+priv fn styles_eq(a: terminal.Style, b: terminal.Style) -> bool {
+    a.fg == b.fg && a.bg == b.bg && a.attr.bits == b.attr.bits
+}
+
+pub fn paint_grid(grid: terminal.Grid, pal: evotui.TuiPalette, cols_n: u16, rows_n: u16, mut v: web.View<Msg>) {
+    let cls = "tui-grid"
+    v.div(class: cls) { v =>
+        let row = 0u64
+        while row < grid.rows {
+            v.div(class: "tui-row") { v =>
+                let col = 0u64
+                while col < grid.cols {
+                    if terminal.cell_width(grid, col, row) == 0u8 {
+                        col += 1u64
+                    } else {
+                        let st = terminal.cell_style(grid, col, row)
+                        let run = std.bytes.Bytes.with_capacity(64u64)
+                        let piece = terminal.cell_text(grid, col, row)
+                        if piece.len() == 0u64 { run.push_str(" ") } else { run.push_str(piece) }
+                        col += 1u64
+                        while col < grid.cols {
+                            if terminal.cell_width(grid, col, row) == 0u8 {
+                                col += 1u64
+                            } else if styles_eq(st, terminal.cell_style(grid, col, row)) {
+                                let next = terminal.cell_text(grid, col, row)
+                                if next.len() == 0u64 { run.push_str(" ") } else { run.push_str(next) }
+                                col += 1u64
+                            } else {
+                                break
+                            }
+                        }
+                        let text = std.bytes.Bytes.into_str_lossy(move run)
+                        v.span() { v =>
+                            v.attr("style", style_key(st, pal))
+                            v.text(text)
+                        }
+                    }
+                }
+            }
+            row += 1u64
+        }
+    }
+}
+
+priv fn draw_ghostty(key: str, title: str, pal: evotui.TuiPalette, cols: u16, rows: u16, grid: terminal.Grid, mut v: web.View<Msg>) {
+    let bg = packed_hex(pal.bg)
+    let cls = "ghostty-win ${key}"
+    v.section(class: cls, title: title) { v =>
+        v.attr("style", "background:${bg}")
+        v.div(class: "ghostty-body") { v =>
+            paint_grid(grid, pal, cols, rows, mut v)
+        }
+    }
+}
+
+pub fn render_evotop(s: State, cols: u16, rows: u16, mut v: web.View<Msg>) {
+    let pal = theme_palette(s.theme_idx)
+    let app = fixture_top(s, pal.clone())
+    evotop_tui.prepare_frame(mut app, cols, rows)
+    let caps = ghostty_caps()
+    let mode = if pal.is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    let cfg = tui.RunConfig { alt_screen: true, init_cap: 512u64 }
+    let rt = tui.Runtime.new<evotop_tui.Msg>(cols, rows, mode, caps, cfg)
+    rt.set_theme(evotui.to_tui_theme(pal, caps.color))
+    let _ = rt.render_with_canvas(
+        1000u64,
+        { mut tv => evotop_tui.draw_tui(app, mut tv) },
+        { decl, laid, mut grid => evotop_tui.paint_all_canvases(decl, laid, mut grid, app) },
+    )
+    draw_ghostty("tile-evotop", "Evotop", pal, cols, rows, rt.grid, mut v)
+}
+
+pub fn render_work(s: State, cols: u16, rows: u16, mut v: web.View<Msg>) {
+    let pal = theme_palette(s.theme_idx)
+    let dash = fixture_dash(s, pal.clone())
+    let caps = ghostty_caps()
+    let mode = if pal.is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    let cfg = tui.RunConfig { title: "evodash" }
+    let rt = tui.Runtime.new<evodash.Msg>(cols, rows, mode, caps, cfg)
+    rt.set_theme(evotui.to_tui_theme(pal, caps.color))
+    let _ = rt.render_with_canvas(
+        1000u64,
+        { mut tv => evodash.draw_dash(dash, mut tv) },
+        { d, l, mut g => evodash.paint_dash_canvases(d, l, mut g, dash) },
+    )
+    draw_ghostty("tile-evodash", "Work", pal, cols, rows, rt.grid, mut v)
+}
+
+pub fn render_home(s: State, cols: u16, rows: u16, mut v: web.View<Msg>) {
+    let pal = theme_palette(s.theme_idx)
+    let home = fixture_home(s, pal.clone())
+    let caps = ghostty_caps()
+    let mode = if pal.is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    let cfg = tui.RunConfig { title: "Dashboard" }
+    let rt = tui.Runtime.new<evodash.HomeMsg>(cols, rows, mode, caps, cfg)
+    rt.set_ground_follow(false)
+    rt.set_theme(evotui.to_tui_theme(pal, caps.color))
+    let _ = rt.render_with_canvas(
+        1000u64,
+        { mut tv => evodash.draw_home_dash(home, mut tv) },
+        { decl, laid, mut grid => evodash.paint_home_canvases(decl, laid, mut grid, home) },
+    )
+    draw_ghostty("tile-home", "Dashboard", pal, cols, rows, rt.grid, mut v)
+}
+
+pub fn render_player(s: State, cols: u16, rows: u16, mut v: web.View<Msg>) {
+    let pal = theme_palette(s.theme_idx)
+    let model = fixture_player(s, pal.clone())
+    evoplayer.sync_layout_metrics(mut model, cols, rows)
+    let caps = ghostty_caps()
+    let mode = if pal.is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    let cfg = tui.RunConfig { alt_screen: true, init_cap: 512u64 }
+    let rt = tui.Runtime.new<evoplayer.Msg>(cols, rows, mode, caps, cfg)
+    rt.set_theme(evotui.to_tui_theme(pal, caps.color))
+    let _ = rt.render_with_canvas(
+        1000u64,
+        { mut tv => evoplayer.draw_tui(model, mut tv) },
+        { decl, laid, mut grid => evoplayer.paint_all_canvases(decl, laid, mut grid, model) },
+    )
+    draw_ghostty("tile-evoplayer", "Evoplayer", pal, cols, rows, rt.grid, mut v)
+}
+
+// CaskaydiaMono Nerd Font at Ghostty 13 pt: advance 0.5859375 em, row 1.162 em.
+const CELL_W: f32 = 10.15625f32
+const CELL_H: f32 = 20.140946f32
+const STAGE_PAD: f32 = 16.0f32
+const TILE_GAP: f32 = 8.0f32
+const TILE_CHROME: f32 = 28.0f32 // 2 px border + 12 px Ghostty padding, both edges
+
+priv fn clamp_cells(n: u16, lo: u16, hi: u16) -> u16 {
+    if n < lo { lo } else if n > hi { hi } else { n }
+}
+
+priv fn cells_for(px: f32, cell: f32) -> u16 {
+    if px <= cell { return 1u16 }
+    (px / cell).to_u16()
+}
+
+priv fn default_cols(workspace: u8) -> u16 {
+    if workspace == 1u8 || workspace == 3u8 { 246u16 } else { 121u16 }
+}
+
+priv fn default_rows(workspace: u8) -> u16 {
+    if workspace == 0u8 { 32u16 } else { 66u16 }
+}
+
+priv fn tile_axes(workspace: u8) -> (u16, u16) {
+    if workspace == 0u8 { (2u16, 2u16) }
+    else if workspace == 2u8 { (2u16, 1u16) }
+    else { (1u16, 1u16) }
+}
+
+// Measure the stage after layout and size each Ghostty grid to the panel, like a real PTY.
+pub fn fit_tile(s: State, mut v: web.View<Msg>) -> (u16, u16) {
+    let stage = v.child_id("evo-stage")
+    let w_n = v.follow("stage-w", stage.edge(.Width))
+    let h_n = v.follow("stage-h", stage.edge(.Height))
+    let .Some(stage_w) = v.core.store.spring_value(w_n) else {
+        return (default_cols(s.workspace), default_rows(s.workspace))
+    }
+    let .Some(stage_h) = v.core.store.spring_value(h_n) else {
+        return (default_cols(s.workspace), default_rows(s.workspace))
+    }
+    if stage_w < 80.0f32 || stage_h < 80.0f32 {
+        return (default_cols(s.workspace), default_rows(s.workspace))
+    }
+    let (nx, ny) = tile_axes(s.workspace)
+    let gaps_x = TILE_GAP * (nx - 1u16).to_f32()
+    let gaps_y = TILE_GAP * (ny - 1u16).to_f32()
+    let tile_w = (stage_w - STAGE_PAD * 2.0f32 - gaps_x) / nx.to_f32()
+    let tile_h = (stage_h - STAGE_PAD * 2.0f32 - gaps_y) / ny.to_f32()
+    let cols = clamp_cells(cells_for(tile_w - TILE_CHROME, CELL_W), 40u16, 400u16)
+    let rows = clamp_cells(cells_for(tile_h - TILE_CHROME, CELL_H), 12u16, 120u16)
+    (cols, rows)
+}

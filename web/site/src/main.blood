@@ -1,0 +1,95 @@
+namespace evoshell_site
+
+const SITE_URL: str = "https://evoshell.dev"
+const SITE_TITLE: str = "EvoShell — Arch + Hyprland Desktop Shell in Blood"
+const SITE_DESC: str = "Interactive browser demo of EvoShell: Wayland bar, evotop fleet monitor, evodash work & home dashboards, evoplayer, evorun launcher, Windows Mode, and 10 live themes written in Blood."
+
+priv fn preload_font(href: str) -> web.Tag {
+    let t = web.Tag.link("preload", href)
+    let t = web.Tag.attr(move t, "as", "font")
+    let t = web.Tag.attr(move t, "type", "font/ttf")
+    web.Tag.attr(move t, "crossorigin", "")
+}
+
+priv struct HeadBits {
+    title: str
+    desc: str
+    canonical: str
+    audio_js_url: str
+}
+
+priv fn head_tags(bits: HeadBits) -> Vec<web.Tag> {
+    let more: Vec<web.Tag> = []
+    more.push(web.Tag.meta("color-scheme", "dark"))
+    more.push(web.Tag.meta("author", "Sebastien Day"))
+    more.push(web.Tag.meta("og:site_name", "evoshell.dev"))
+    more.push(web.Tag.meta("og:title", bits.title))
+    more.push(web.Tag.meta("og:description", bits.desc))
+    more.push(web.Tag.link("canonical", bits.canonical))
+    more.push(web.Tag.meta("og:url", bits.canonical))
+    more.push(preload_font("/fonts/CaskaydiaMonoNerdFont-Regular.ttf"))
+    more.push(web.Tag.script(bits.audio_js_url, true))
+    more
+}
+
+pub fn build_site(root: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let pub_dir = std.path.join(root, "public")
+    let dist_dir = std.path.join(root, "dist")
+    let js_dir = std.path.join(root, "vendor/blood-web/js")
+
+    let site = web_build.Site.new(dist_dir)
+    site.origin = SITE_URL
+    site.public_dir = pub_dir.clone()
+    site.tap_file = std.path.join(js_dir, "blood-tap.min.js")
+    site.runtime_file = std.path.join(js_dir, "blood-boot.min.js")
+    site.emit_cf_headers = false
+    site.emit_sitemap = true
+    site.emit_robots = true
+    site.emit_manifest = true
+
+    let css_url = site.add_asset("evoshell.css", std.path.join(pub_dir, "assets/evoshell.css"))?
+    let wasm_url = site.add_asset("evoshell-web.wasm", std.path.join(root, ".build/evoshell-web.wasm"))?
+    let audio_js_url = site.add_asset("blood-audio.min.js", std.path.join(js_dir, "blood-audio.min.js"))?
+
+    let props = evoshell_web.Props {}
+    let head = web.Head {
+        title: SITE_TITLE,
+        description: SITE_DESC,
+        canonical: site.canonical("/"),
+        icon: "/favicon.svg",
+        theme_color: "#0b0708",
+        styles: css_url,
+        preload: wasm_url,
+        more: head_tags(HeadBits { title: SITE_TITLE, desc: SITE_DESC, canonical: site.canonical("/"), audio_js_url }),
+    }
+    let html = web.page(head) { v =>
+        v.island(
+            evoshell_web.part_with(props),
+            src: wasm_url,
+            build_id: "1",
+            boot: .Eager,
+            class: "evo-island",
+        )
+    }
+    site.add_html("/", move html)
+
+    let rep = site.build()?
+    std.sys.Stdio.write_out(rep.format_table())?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let ok = try {
+            let a = std.os.args()
+            let root = if a.len() > 0u64 { a[0u64].clone() } else { "." }
+            build_site(root)?
+            true
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("evoshell site build failed")
+                false
+            }
+        }
+        if ok { 0u8 } else { 1u8 }
+    }
+}
