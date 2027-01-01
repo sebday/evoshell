@@ -84,6 +84,76 @@ priv fn fetch_zone_routes(token: str, zone_id: str, zone_name: str) -> ZoneRoute
     ZoneRoutesRes { zone_name: zone_name.clone(), res }
 }
 
+@derive(Copy, Eq)
+priv enum ZoneFetchKind { Settings, Dns, Routes }
+
+priv struct ZoneFetchJob {
+    kind: ZoneFetchKind,
+    token: str,
+    zone_id: str,
+    zone_name: str,
+}
+
+priv enum ZoneFetchDone {
+    Settings { res: ZoneSettingsRes },
+    Dns { res: ZoneDnsRes },
+    Routes { res: ZoneRoutesRes },
+}
+
+priv fn zone_fetch_worker(
+    jobs: std.sync.Channel<ZoneFetchJob>,
+    done: std.sync.Channel<ZoneFetchDone>,
+) needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        let job = try {
+            jobs.recv()?
+        } catch {
+            std.sync.ChannelClosed {} => break,
+        }
+        let out = match job.kind {
+            .Settings => ZoneFetchDone.Settings { res: fetch_zone_settings(job.token, job.zone_id, job.zone_name) },
+            .Dns => ZoneFetchDone.Dns { res: fetch_zone_dns(job.token, job.zone_id, job.zone_name) },
+            .Routes => ZoneFetchDone.Routes { res: fetch_zone_routes(job.token, job.zone_id, job.zone_name) },
+        }
+        let _ = done.send(move out)
+    }
+}
+
+priv fn push_zone_job(
+    jobs: std.sync.Channel<ZoneFetchJob>,
+    kind: ZoneFetchKind,
+    token: str,
+    zone_id: str,
+    zone_name: str,
+    section: str,
+    mut batch: CfRestBatch,
+) -> u64 {
+    match jobs.send(ZoneFetchJob { kind, token: token.clone(), zone_id: zone_id.clone(), zone_name: zone_name.clone() }) {
+        .Ok(_) => 1u64,
+        .Err(_) => {
+            batch.unavailable.push(sec_rules.CfUnavailable { section: section.clone(), error: "zone fetch queue closed" })
+            0u64
+        },
+    }
+}
+
+priv fn apply_zone_done(move done: ZoneFetchDone, mut batch: CfRestBatch) {
+    match move done {
+        .Settings { res } => match res.res {
+            .Ok(sm) => batch.settings.insert(res.zone_name, move sm),
+            .Err(e) => batch.unavailable.push(sec_rules.CfUnavailable { section: "zone settings (${res.zone_name})", error: sec_model.clip_str(e.message, 300u64) }),
+        },
+        .Dns { res } => match res.res {
+            .Ok(dl) => batch.dns.insert(res.zone_name, move dl),
+            .Err(e) => batch.unavailable.push(sec_rules.CfUnavailable { section: "DNS (${res.zone_name})", error: sec_model.clip_str(e.message, 300u64) }),
+        },
+        .Routes { res } => match res.res {
+            .Ok(rl) => batch.routes.insert(res.zone_name, move rl),
+            .Err(e) => batch.unavailable.push(sec_rules.CfUnavailable { section: "Worker routes (${res.zone_name})", error: sec_model.clip_str(e.message, 300u64) }),
+        },
+    }
+}
+
 priv fn fetch_cf_workers(token: str, acct: str) -> Result<Vec<sec_rules.CfWorkerInfo>, CfErr> needs { http.Client, std.sys.Clock } {
     try {
         let arr = cf_get_result(token, "${acct}/workers/scripts", [])?
@@ -344,17 +414,12 @@ priv fn fetch_cf_zones_and_account(
         tokens: .None,
         unavailable: [],
     }
+    let jobs = std.sync.Channel.new<ZoneFetchJob>(0u64)
+    let done = std.sync.Channel.new<ZoneFetchDone>(0u64)
     scope(max_concurrency = 3) {
-        let z_set_tasks: Vec<std.tasks.Task<ZoneSettingsRes, std.tasks.NoError>> = []
-        let z_dns_tasks: Vec<std.tasks.Task<ZoneDnsRes, std.tasks.NoError>> = []
-        let z_rts_tasks: Vec<std.tasks.Task<ZoneRoutesRes, std.tasks.NoError>> = []
-        for i in 0u64..zones.len() {
-            let idx = i
-            z_set_tasks.push(fork { fetch_zone_settings(token, zones[idx].id, zones[idx].name) })
-            z_dns_tasks.push(fork { fetch_zone_dns(token, zones[idx].id, zones[idx].name) })
-            z_rts_tasks.push(fork { fetch_zone_routes(token, zones[idx].id, zones[idx].name) })
-        }
-
+        let zone_worker_0 = fork { zone_fetch_worker(jobs, done) }
+        let zone_worker_1 = fork { zone_fetch_worker(jobs, done) }
+        let zone_worker_2 = fork { zone_fetch_worker(jobs, done) }
         let tw = fork { fetch_cf_workers(token, acct) }
         let td = fork { fetch_cf_domains(token, acct) }
         let ta = fork { fetch_cf_apps(token, acct) }
@@ -362,27 +427,30 @@ priv fn fetch_cf_zones_and_account(
         let tm = fork { fetch_cf_members(token, acct) }
         let tk = fork { fetch_cf_tokens(token, acct) }
 
-        std.Vec.drain_with(move z_set_tasks) { move task =>
-            let r = std.tasks.Task.join_ok(move task)
-            match r.res {
-                .Ok(sm) => batch.settings.insert(r.zone_name, move sm),
-                .Err(e) => batch.unavailable.push(sec_rules.CfUnavailable { section: "zone settings (${r.zone_name})", error: sec_model.clip_str(e.message, 300u64) }),
+        let pending = 0u64
+        for i in 0u64..zones.len() {
+            pending = pending + push_zone_job(jobs, .Settings, token, zones[i].id, zones[i].name, "zone settings (${zones[i].name})", mut batch)
+            pending = pending + push_zone_job(jobs, .Dns, token, zones[i].id, zones[i].name, "DNS (${zones[i].name})", mut batch)
+            pending = pending + push_zone_job(jobs, .Routes, token, zones[i].id, zones[i].name, "Worker routes (${zones[i].name})", mut batch)
+        }
+        std.sync.Channel.close(jobs)
+        for _ in 0u64..pending {
+            let got: Option<ZoneFetchDone> = try {
+                Option.Some(done.recv()?)
+            } catch {
+                std.sync.ChannelClosed {} => .None,
+            }
+            if got is .Some(item) {
+                apply_zone_done(move item, mut batch)
+            } else {
+                batch.unavailable.push(sec_rules.CfUnavailable { section: "zone fetch", error: "zone fetch queue closed" })
+                break
             }
         }
-        std.Vec.drain_with(move z_dns_tasks) { move task =>
-            let r = std.tasks.Task.join_ok(move task)
-            match r.res {
-                .Ok(dl) => batch.dns.insert(r.zone_name, move dl),
-                .Err(e) => batch.unavailable.push(sec_rules.CfUnavailable { section: "DNS (${r.zone_name})", error: sec_model.clip_str(e.message, 300u64) }),
-            }
-        }
-        std.Vec.drain_with(move z_rts_tasks) { move task =>
-            let r = std.tasks.Task.join_ok(move task)
-            match r.res {
-                .Ok(rl) => batch.routes.insert(r.zone_name, move rl),
-                .Err(e) => batch.unavailable.push(sec_rules.CfUnavailable { section: "Worker routes (${r.zone_name})", error: sec_model.clip_str(e.message, 300u64) }),
-            }
-        }
+        std.sync.Channel.close(done)
+        std.tasks.Task.join_ok(move zone_worker_0)
+        std.tasks.Task.join_ok(move zone_worker_1)
+        std.tasks.Task.join_ok(move zone_worker_2)
 
         match std.tasks.Task.join_ok(move tw) {
             .Ok(ws) => batch.workers = .Some(move ws),
@@ -409,6 +477,8 @@ priv fn fetch_cf_zones_and_account(
             .Err(e) => batch.unavailable.push(sec_rules.CfUnavailable { section: "API tokens", error: sec_model.clip_str(e.message, 300u64) }),
         }
     }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
     batch
 }
 

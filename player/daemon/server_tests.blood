@@ -1,0 +1,238 @@
+namespace player_daemon
+
+test "state.get starts stopped" {
+    provide { std.sys.Host } {
+        let s = server_new()
+        let req = player_ipc.Request { id: 1, method: "state.get", params: std.json.Value.Null }
+        let out = handle(mut s, req)
+        assert out.ok
+        assert out.data.get_view("state") is .Some(_)
+    }
+}
+
+test "unknown methods keep the Go error code" {
+    provide { std.sys.Host } {
+        let s = server_new()
+        let req = player_ipc.Request { id: 1, method: "nope", params: std.json.Value.Null }
+        let out = handle(mut s, req)
+        assert !out.ok
+        assert out.code == player_ipc.CODE_UNKNOWN_METHOD
+        let leftover = player_ipc.Request { id: 2, method: "library.nope", params: std.json.Value.Null }
+        let missed = handle(mut s, leftover)
+        assert !missed.ok
+        assert missed.code == player_ipc.CODE_UNKNOWN_METHOD
+    }
+}
+
+test "reply_slow drops stale response when fd is reused by a newer conn_id" {
+    provide { std.sys.Host } {
+        let s = server_new()
+        s.conns.push(conn_slot_new(7, 2u64))
+        // Stale reply for old connection conn_id=1 on fd=7 must NOT be written.
+        reply_slow(mut s, SlowDone {
+            fd: 7,
+            conn_id: 1u64,
+            id: 10,
+            method: "library.index",
+            path: "",
+            ok: true,
+            line: "{\"id\":10,\"ok\":true}",
+        })
+        assert s.conns[0].outbox.len() == 0u64
+        // Matching conn_id=2 reply IS delivered.
+        reply_slow(mut s, SlowDone {
+            fd: 7,
+            conn_id: 2u64,
+            id: 11,
+            method: "library.index",
+            path: "",
+            ok: true,
+            line: "{\"id\":11,\"ok\":true}",
+        })
+        assert s.conns[0].outbox.len() > 0u64
+    }
+}
+
+test "playlist_known rejects path traversal names" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-pl-known")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.join(dir.path(), "music")
+        let state = std.path.join(root, ".evoplayer")
+        let pl_dir = std.path.join(state, "playlists")
+        std.sys.Fs.make_dir_all(pl_dir)?
+        let outside_dir = std.path.join(dir.path(), "secret_dir")
+        std.sys.Fs.make_dir_all(outside_dir)?
+        std.sys.write_text(std.path.join(state, "escape.m3u"), "#EXTM3U\n")?
+        std.sys.write_text(std.path.join(pl_dir, "good.m3u"), "#EXTM3U\n")?
+        let s = server_from_paths(ServerPaths {
+            music_root: root,
+            state_dir: state,
+        })
+        assert playlist_known(s, "good")
+        assert !playlist_known(s, "../secret_dir")
+        assert !playlist_known(s, "../escape")
+        assert !playlist_known(s, "../../etc")
+        assert !playlist_known(s, "..")
+    }
+}
+
+test "play_follow pauses player and gates ended checks while waiting for uncached preview" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-follow-wait")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = server_from_paths(ServerPaths {
+            music_root: dir.path(),
+            state_dir: std.path.join(dir.path(), ".evoplayer"),
+            blood_bin: "/nonexistent/evoplayer",
+        })
+        s.player.replace_queue(["/music/a.mp3"], "/music/a.mp3")
+        s.player.apply_meta(player_playback.TrackMeta { duration: 10.0 })
+        s.player.seek(10.0)
+        assert s.player.ended()
+        s.follow.paths = [
+            std.path.join(dir.path(), "missing_a.mp3"),
+            std.path.join(dir.path(), "missing_b.mp3"),
+        ]
+        advance_follow(mut s)
+        assert s.follow.idx == 0
+        assert s.follow.wait == 0
+        assert !s.player.ended()
+        if s.player.ended() && s.follow.wait < 0 {
+            advance_follow(mut s)
+        }
+        assert s.follow.idx == 0
+        assert s.follow.wait == 0
+    }
+}
+
+test "ensure_socket_parent creates 0700 dir, rejects /tmp, and listen_with_mode sets 0600" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "es")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let priv_dir = std.path.join(dir.path(), "p")
+        let sock = std.path.join(priv_dir, "s.sock")
+        ensure_socket_parent(sock)?
+        let dst = std.sys.Fs.stat(priv_dir)?
+        assert dst.kind is .Dir
+        assert (dst.mode & 511u16) == 448u16
+        let listener = std.sys.Unix.listen_with_mode(sock, 16, 384u32)?
+        defer std.sys.Net.close_quiet(move listener)
+        let sst = std.sys.Fs.stat(sock)?
+        assert (sst.mode & 511u16) == 384u16
+        let rejected = try {
+            ensure_socket_parent("/tmp/evoplayer.sock")?
+            false
+        } catch {
+            std.sys.IoError { kind, path: _ } => kind is .Denied,
+        }
+        assert rejected
+    }
+}
+
+test "remove_stale_socket refuses non-sockets and unlinks stale Unix sockets" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "es-sock")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let priv_dir = std.path.join(dir.path(), "p")
+        let reg = std.path.join(priv_dir, "regular.txt")
+        ensure_socket_parent(reg)?
+        std.sys.write_text(reg, "keep-me")?
+
+        let reg_refused = try {
+            remove_stale_socket(reg)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .Denied,
+        }
+        assert reg_refused
+        assert std.sys.Fs.exists(reg)?
+
+        let dir_refused = try {
+            remove_stale_socket(priv_dir)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .Denied,
+        }
+        assert dir_refused
+
+        let sock = std.path.join(priv_dir, "stale.sock")
+        let listener = std.sys.Unix.listen_with_mode(sock, 4, 384u32)?
+        std.sys.Net.close_quiet(move listener)
+        assert std.sys.Fs.exists(sock)?
+        remove_stale_socket(sock)?
+        assert !(std.sys.Fs.exists(sock)?)
+    }
+}
+
+test "check_peercred accepts same-UID Unix socketpair" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        assert check_peercred(a)
+        assert check_peercred(b)
+    }
+}
+
+test "clamp_f64 handles NaN and Inf without contract trap" {
+    assert clamp_f64(std.f64.NAN, 0.0, 1.0) == 0.0
+    assert clamp_f64(std.f64.INFINITY, 0.0, 1.0) == 1.0
+    assert clamp_f64(std.f64.NEG_INFINITY, 0.0, 1.0) == 0.0
+    assert clamp_f64(0.5, 0.0, 1.0) == 0.5
+}
+
+test "eq.set updates in-memory DSP immediately and debounces music.toml writes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-eq-debounce")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = std.path.join(dir.path(), "music.toml")
+        let s = server_from_paths(ServerPaths { music_config: cfg.clone() })
+        let params = std.json.Value.parse("{\"enabled\":true,\"preamp\":3.5,\"bands\":[4.0,-2.0,0,0,0,0,0,0,0,0]}") ?? std.json.Value.Null
+        let out = handle(mut s, player_ipc.Request { id: 1, method: "eq.set", params: params })
+        assert out.ok
+        assert s.eq.dirty
+        ensure_eq_loaded(mut s)
+        assert s.eq.filter_cache.contains("volume=3.5dB")
+        assert s.eq.filter_cache.contains("equalizer=f=31:t=q:w=1.1:g=4")
+        assert !(std.sys.Fs.exists(cfg) ?? false)
+        let got = handle(mut s, player_ipc.Request { id: 2, method: "eq.get", params: std.json.Value.Null })
+        assert got.ok
+        let pre_got = match got.data.get_view("preamp") {
+            .Some(v) => v.as_f64() ?? 0.0,
+            .None => 0.0,
+        }
+        assert pre_got == 3.5
+        flush_eq(mut s, false)
+        assert s.eq.dirty
+        assert !(std.sys.Fs.exists(cfg) ?? false)
+        flush_eq(mut s, true)
+        assert !s.eq.dirty
+        assert std.sys.Fs.exists(cfg) ?? false
+        let persisted = player_config.load_eq(cfg)
+        assert persisted.preamp == 3.5
+        assert persisted.gains[0] == 4.0
+        assert persisted.gains[1] == -2.0
+    }
+}
+
+test "persist_blood writes an empty queue file after stop" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evo-blood-persist-stop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = dir.path()
+        let track = std.path.join(state, "keep.mp3")
+        std.sys.Fs.write(track, b"ID3")?
+        let m3u = std.path.join(state, "current-blood.m3u")
+        player_library.write_queue_m3u(m3u, [track.clone()])?
+        let s = server_from_paths(ServerPaths { state_dir: state.clone() })
+        s.player.replace_queue([track.clone()], track)
+        persist_blood(mut s)
+        assert std.sys.Fs.read_text(m3u)?.contains(track)
+        s.player.stop()
+        persist_blood(mut s)
+        let cleared = std.sys.Fs.read_text(m3u)?
+        assert cleared == "#EXTM3U\n"
+        assert player_library.read_m3u(m3u).len() == 0
+    }
+}

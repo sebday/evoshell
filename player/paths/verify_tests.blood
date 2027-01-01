@@ -21,3 +21,55 @@ test "property: load honors non-empty socket overrides and never emits bare /tmp
         }
     }
 }
+
+test "socket defaults to evoplayer.sock and honors override" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/seb")
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let env = load()
+        assert env.socket_path == "/run/user/1000/evoplayer.sock"
+        std.sys.Env.Test.set("EVOPLAYER_SOCKET", "/tmp/custom.sock")
+        let custom = load()
+        assert custom.socket_path == "/tmp/custom.sock"
+    }
+}
+
+test "socket fallback never uses bare /tmp/evoplayer.sock" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let env = load()
+        assert env.socket_path != "/tmp/evoplayer.sock"
+        assert env.socket_path.ends_with("/evoplayer.sock")
+        match std.os.current_euid() {
+            .Some(uid) => assert env.socket_path == "/tmp/evoplayer-${uid}/evoplayer.sock",
+            .None => assert env.socket_path.contains("/evoplayer/evoplayer.sock"),
+        }
+    }
+}
+
+test "music_root reads paths.root from music.toml with comments and escapes" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/home/tester/.config")
+        std.sys.Fs.make_dir_all("/home/tester/.config/evoplayer")?
+        std.sys.Fs.make_dir_all("/mnt/custom \"music\"\\dir")?
+        std.sys.write_text(
+            "/home/tester/.config/evoplayer/music.toml",
+            "[paths] # header comment\nroot = \"/mnt/custom \\\"music\\\"\\\\dir\" # inline comment\n",
+        )?
+        let env = load()
+        assert env.music_root == "/mnt/custom \"music\"\\dir"
+    }
+}
+
+test "empty env vars are treated as unset" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "   ")
+        std.sys.Env.Test.set("EVOPLAYER_SOCKET", "")
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/42")
+        let env = load()
+        assert env.music_config == "/tmp/.config/evoplayer/music.toml"
+        assert env.socket_path == "/run/user/42/evoplayer.sock"
+    }
+}

@@ -201,3 +201,237 @@ test "copy_ring_window copies only the 4096-sample slice centered at ring_len - 
         assert win[i] == full[expected_start + i]
     }
 }
+
+test "pace_write_want and push_pcm_to_ring_aligned preserve 4-byte s16le framing across arbitrary partial writes" {
+    let raw = std.bytes.Bytes.new()
+    let oracle: Vec<f64> = []
+    for i in 0..32u64 {
+        let lf = (i.to_f64() - 16.0) / 32.0
+        let rf = (16.0 - i.to_f64()) / 32.0
+        push_s16le(mut raw, lf)
+        push_s16le(mut raw, rf)
+        oracle.push((lf + rf) * 0.5)
+    }
+    let pending = std.bytes.Bytes.new()
+    pending.push_bytes(raw.view_of())
+    let pending_head: u64 = 0
+    let delivered = std.bytes.Bytes.new()
+    let ring = make_ring()
+    let ring_pos: u64 = 0
+    let ring_len: u64 = 0
+    let ring_carry = frame_carry_empty()
+    let bytes_fed: u64 = 0
+    // Simulate adversarial partial writes: 1, 2, 3, 5, 7, 1, 3 bytes...
+    let splits: Vec<u64> = [1, 2, 3, 5, 7, 1, 3, 2, 9, 13, 64, 64]
+    let si: u64 = 0
+    loop {
+        let avail = pending_avail(pending, pending_head)
+        if avail == 0 {
+            break
+        }
+        let want = pace_write_want(avail, bytes_fed, avail)
+        assert want > 0
+        // Complete write must always land on a 4-byte frame boundary.
+        assert (bytes_fed + want) % 4 == 0
+        let cap = if si < splits.len() { splits[si] } else { want }
+        si += 1
+        let wrote = if cap < want { cap } else { want }
+        let slice = pending.view_range(pending_head, pending_head + wrote)
+        delivered.push_bytes(slice)
+        push_pcm_to_ring_aligned(mut ring, mut ring_pos, mut ring_len, mut ring_carry, slice)
+        bytes_fed += wrote
+        pending_head += wrote
+    }
+    assert bytes_fed == raw.len()
+    assert frame_carry_len(ring_carry) == 0
+    assert delivered.view_of() == raw.view_of()
+    let snap = ring_chronological(ring, ring_pos, ring_len)
+    assert snap.len() == oracle.len()
+    for i in 0..oracle.len() {
+        let diff = snap[i] - oracle[i]
+        assert diff > -0.001 && diff < 0.001
+    }
+}
+
+test "Engine.reap drains exited PCM decoder stdout to EOF before closing" {
+    provide { std.sys.Host } {
+        // Spawn a fast child that writes 4096 bytes of s16le PCM to stdout and exits immediately.
+        let cmd = std.sys.command("head")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "4096")
+        std.sys.arg(mut cmd, "/dev/zero")
+        let opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let child = std.sys.spawn_io(cmd, opts)?
+        errdefer std.sys.IoChild.abort(move child)
+        // Keep a live dummy sink reading stdin until closed.
+        let sink_cmd = std.sys.command("cat")
+        let sink_opts = std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let sink = std.sys.spawn_io(sink_cmd, sink_opts)?
+        // Wait until the child has actually exited while its 4096 bytes sit unread in the pipe.
+        loop (tries: u64 = 0) {
+            let waited = std.sys.IoChild.try_wait(mut child) ?? .None
+            if waited is .Some(_) || tries >= 200000 {
+                break
+            }
+            continue(tries + 1)
+        }
+        let s = EngineState.idle_with(100, "")
+        s.path = "/tmp/test.wav"
+        s.paused = false
+        s.seek_gen = 1
+        let e = Engine {
+            pipe: .Pcm {
+                decoder: .Some(child),
+                sink: sink,
+                decoder_eof: false,
+                sink_closed_stdin: false,
+            },
+            state: s,
+        }
+        let (after, st) = reap_engine(move e)
+        // Pending must have received all 4096 bytes (not truncated), so track has NOT ended yet.
+        assert st == SyncStatus.Running
+        assert after.pipe is Pipe.Pcm { decoder_eof: true, .. }
+        assert pending_avail(after.state.pending, after.state.pending_head) == 4096
+        Engine.close(move after)
+    }
+}
+
+test "Engine.reap tears down cleanly when sink exits prematurely" {
+    provide { std.sys.Host } {
+        let dec_cmd = std.sys.command("sleep")
+        std.sys.arg(mut dec_cmd, "10")
+        let dec_opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let dec = std.sys.spawn_io(dec_cmd, dec_opts)?
+        errdefer std.sys.IoChild.abort(move dec)
+        let sink_cmd = std.sys.command("true")
+        let sink_opts = std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let sink = std.sys.spawn_io(sink_cmd, sink_opts)?
+        loop (tries: u64 = 0) {
+            let waited = std.sys.IoChild.try_wait(mut sink) ?? .None
+            if waited is .Some(_) || tries >= 200000 {
+                break
+            }
+            continue(tries + 1)
+        }
+        let s = EngineState.idle_with(100, "")
+        s.path = "/tmp/test.wav"
+        s.paused = false
+        s.seek_gen = 1
+        s.pending.push_bytes([1u8, 2u8, 3u8, 4u8])
+        let e = Engine {
+            pipe: .Pcm {
+                decoder: .Some(dec),
+                sink: sink,
+                decoder_eof: false,
+                sink_closed_stdin: false,
+            },
+            state: s,
+        }
+        let (after, st) = reap_engine(move e)
+        assert st == SyncStatus.Failed
+        assert after.pipe is Pipe.Idle
+        assert after.state.start_failed
+        Engine.close(move after)
+    }
+}
+
+test "Engine.reap skips draining decoder while paused" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("head")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "4096")
+        std.sys.arg(mut cmd, "/dev/zero")
+        let opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let child = std.sys.spawn_io(cmd, opts)?
+        errdefer std.sys.IoChild.abort(move child)
+        let sink_cmd = std.sys.command("cat")
+        let sink_opts = std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let sink = std.sys.spawn_io(sink_cmd, sink_opts)?
+        loop (tries: u64 = 0) {
+            let waited = std.sys.IoChild.try_wait(mut child) ?? .None
+            if waited is .Some(_) || tries >= 200000 {
+                break
+            }
+            continue(tries + 1)
+        }
+        let s = EngineState.idle_with(100, "")
+        s.path = "/tmp/test.wav"
+        s.paused = true
+        s.seek_gen = 1
+        let e = Engine {
+            pipe: .Pcm {
+                decoder: .Some(child),
+                sink: sink,
+                decoder_eof: false,
+                sink_closed_stdin: false,
+            },
+            state: s,
+        }
+        let (after, st) = reap_engine(move e)
+        assert st == SyncStatus.Running
+        assert pending_avail(after.state.pending, after.state.pending_head) == 0
+        Engine.close(move after)
+    }
+}
+
+test "circular ring preserves chronological sample order and copy_ring_into reuses buffer" {
+    let ring = make_ring()
+    let pos: u64 = 0
+    let len: u64 = 0
+    let ring_carry = frame_carry_empty()
+    let dsp = eq_dsp_flat()
+    let chunk = std.bytes.Bytes.new()
+    // 2 stereo frames: (0.5, 0.5) and (-0.5, -0.5)
+    push_s16le(mut chunk, 0.5)
+    push_s16le(mut chunk, 0.5)
+    push_s16le(mut chunk, -0.5)
+    push_s16le(mut chunk, -0.5)
+    let out = std.bytes.Bytes.new()
+    let rest = process_frames_only(mut dsp, 100, frame_carry_empty(), chunk.view_of(), mut out)
+    push_pcm_to_ring_aligned(mut ring, mut pos, mut len, mut ring_carry, out.view_of())
+    assert frame_carry_len(rest) == 0
+    assert out.len() == 8
+    assert len == 2
+    let dst: Vec<f64> = [99.0, 99.0, 99.0]
+    copy_ring_slices(ring, pos, len, mut dst)
+    assert dst.len() == 2
+    assert dst[0] > 0.49 && dst[0] < 0.51
+    assert dst[1] < -0.49 && dst[1] > -0.51
+}
