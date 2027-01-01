@@ -1,89 +1,73 @@
 namespace evodash
 
-// Pure responsive Blood TUI view for `evodash --home` (quarter-screen 122x32, wide, and compact).
-// Combines ¹SPCX, ²BTC, ³Clock, ⁴Calendar, and ⁵Weather + Live Radar in the evodash visual grammar.
+// Pure responsive Blood TUI view for `evodash --home`.
+// Left: SPCX + BTC, GitHub, Watch. Right: Clock, Calendar, Weather + radar.
 
-priv const HOME_HELP_KEYS: [str; 7] = [
-    "1-5 / Tab",
+priv const HOME_HELP_KEYS: [str; 8] = [
+    "1-7 / Tab",
     "h / l / ← →",
     "t",
     "Click",
     "r",
+    "j / k / ↑ ↓",
     "? / Esc",
     "q / Ctrl+C",
 ]
 
-priv const HOME_HELP_DESCS: [str; 7] = [
-    "Focus section (SPCX, BTC, Clock, Calendar, Weather)",
+priv const HOME_HELP_DESCS: [str; 8] = [
+    "Focus section (SPCX, BTC, GitHub, Watch, Clock, Calendar, Weather)",
     "Step calendar month backward / forward",
     "Jump calendar back to today",
-    "Open news article or step calendar month",
-    "Force refresh BTC, SPCX, Weather & Radar",
+    "Open news, commit, push, or step calendar month",
+    "Force refresh markets, GitHub, Watch, Weather & Radar",
+    "Scroll vertically",
     "Toggle help / Close modal",
     "Quit evodash home",
 ]
 
-// ---- Big Block-Digit Clock (3 rows, 17 cols for HH:MM) ----
-
-priv fn home_big_digit_row(ch: u8, row: u8) -> str {
-    if ch == 48u8 {
-        if row == 0u8 { "█▀█" } else if row == 1u8 { "█ █" } else { "▀▀▀" }
-    } else if ch == 49u8 {
-        if row == 0u8 { " ▀█" } else if row == 1u8 { "  █" } else { "  ▀" }
-    } else if ch == 50u8 {
-        if row == 0u8 { "▀▀█" } else if row == 1u8 { "█▀▀" } else { "▀▀▀" }
-    } else if ch == 51u8 {
-        if row == 0u8 { "▀▀█" } else if row == 1u8 { "▀▀█" } else { "▀▀▀" }
-    } else if ch == 52u8 {
-        if row == 0u8 { "█ █" } else if row == 1u8 { "▀▀█" } else { "  ▀" }
-    } else if ch == 53u8 {
-        if row == 0u8 { "█▀▀" } else if row == 1u8 { "▀▀█" } else { "▀▀▀" }
-    } else if ch == 54u8 {
-        if row == 0u8 { "█▀▀" } else if row == 1u8 { "█▀█" } else { "▀▀▀" }
-    } else if ch == 55u8 {
-        if row == 0u8 { "▀▀█" } else if row == 1u8 { "  █" } else { "  ▀" }
-    } else if ch == 56u8 {
-        if row == 0u8 { "█▀█" } else if row == 1u8 { "█▀█" } else { "▀▀▀" }
-    } else if ch == 57u8 {
-        if row == 0u8 { "█▀█" } else if row == 1u8 { "▀▀█" } else { "▀▀▀" }
-    } else if ch == 58u8 {
-        if row == 0u8 { "▄" } else if row == 1u8 { "▄" } else { " " }
-    } else {
-        if row == 1u8 { "▀▀▀" } else { "   " }
-    }
-}
-
-priv fn home_big_clock_row(time_str: str, row: u8) -> str {
-    let out = ""
-    for i in 0u64..time_str.len() {
-        if i > 0u64 { out.push(" ") }
-        out.push(home_big_digit_row(time_str.byte(i), row))
-    }
-    out
-}
-
-// ---- Reusable 2-Row KPI Tile ----
-
-priv fn draw_home_kpi_tile(
+priv fn home_chip(
     mut v: tui.View<HomeMsg>,
     key: str,
     label: str,
-    value: str,
+    hue: ui.tokens.PackedColor,
+    move msg: HomeMsg,
+    pal: evotui.TuiPalette,
+) {
+    let w = std.text.str_width(label).to_u16()
+    let bg = ui.tokens.PackedColor.tint(pal.bg, hue, 36u8)
+    let hbg = ui.tokens.PackedColor.tint(pal.bg, hue, 72u8)
+    v.box_keyed(key, tui.Box {
+        background: bg,
+        hover_background: hbg,
+        width: .Fixed { cells: w },
+        height: .Fixed { cells: 1u16 },
+    }) { mut v =>
+        v.on_click(move msg)
+        v.text(label, tui.TextOptions {
+            foreground: hue,
+            background: ui.tokens.PackedColor.default(),
+            width: .Fixed { cells: w },
+            bold: true,
+        })
+    }
+}
+
+priv fn home_kpi_pair(
+    mut v: tui.View<HomeMsg>,
+    label: str,
+    val: str,
     val_col: ui.tokens.PackedColor,
     pal: evotui.TuiPalette,
 ) {
     let muted = muted_text_color(pal)
-    v.col_keyed(key, tui.Box {
-        background: pal.bg,
-        width: .FillWeight { weight: 1u8 },
-        height: .Fixed { cells: 2u16 },
-    }) { mut v =>
-        v.text(label, tui.TextOptions { foreground: muted, background: pal.bg, width: .Fill })
-        v.text(value, tui.TextOptions { foreground: val_col, background: pal.bg, width: .Fill, bold: value != "—" })
+    let bg = ui.tokens.PackedColor.default()
+    v.rich(tui.TextOptions { background: bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+        v.span("${label} ", tui.Style { foreground: muted, background: bg })
+        v.span(val, tui.Style { foreground: val_col, background: bg, bold: true })
     }
 }
 
-// ---- 1 & 2. Market Panels (¹BTC, ²SPCX) ----
+// ---- 1 & 2. Market Panels (¹SPCX, ²BTC) ----
 
 priv fn draw_home_market_panel(
     mut v: tui.View<HomeMsg>,
@@ -98,16 +82,15 @@ priv fn draw_home_market_panel(
     let hue = home_market_hue(m, pal)
     let muted = muted_text_color(pal)
     let inner_w: u16 = if est_w > 4u16 { est_w - 4u16 } else { 24u16 }
-    let show_news: u64 = if m.news.len() == 0u64 || box_h < 15u16 {
+    let show_news: u64 = if m.news.len() == 0u64 || box_h < 9u16 {
         0u64
-    } else if box_h >= 19u16 {
+    } else if box_h >= 13u16 {
         if m.news.len() > 3u64 { 3u64 } else { m.news.len() }
     } else {
         if m.news.len() > 2u64 { 2u64 } else { m.news.len() }
     }
-    let news_overhead: u16 = if show_news > 0u64 { show_news.to_u16() + 1u16 } else { 0u16 }
-    // borders(2) + kpi(2) + range_row(1) + news_overhead
-    let fixed_h: u16 = 5u16 + news_overhead
+    // borders(2) + price/pos/range(3) + news
+    let fixed_h: u16 = 5u16 + show_news.to_u16()
     let chart_h: u16 = if box_h > fixed_h + 2u16 { box_h - fixed_h } else { 3u16 }
 
     v.col_keyed(key, tui.Box {
@@ -118,39 +101,43 @@ priv fn draw_home_market_panel(
         width: .Fill,
         height: .Fixed { cells: box_h },
     }) { mut v =>
-        // 4-across KPI strip
         let price_s = home_fmt_usd(m.price, m.is_btc)
         let chg_s = if m.ok { home_fmt_signed_pct(m.chg_pct) } else { "—" }
         let chg_col = if m.ok { home_delta_color(m.chg_pct, pal) } else { muted }
-        let k3_lbl = if m.has_pos { "Holdings" } else { "High" }
-        let k3_val = if m.has_pos { home_fmt_gbp(m.pos_val) } else { home_fmt_usd_compact(m.high_val, m.is_btc) }
-        let k3_col = if m.has_pos { pal.fg } else { pal.cyan }
-        let k4_lbl = if m.has_pos { "P/L" } else { "Low" }
-        let k4_val = if m.has_pos { home_fmt_signed_pct(m.pos_upnl) } else { home_fmt_usd_compact(m.low_val, m.is_btc) }
-        let k4_col = if m.has_pos { home_delta_color(m.pos_upnl, pal) } else { muted }
-
-        v.row_keyed("${key}_kpis", tui.Box {
+        v.row_keyed("${key}_px", tui.Box {
             background: pal.bg,
             width: .Fill,
-            height: .Fixed { cells: 2u16 },
-            gap: 1u8,
+            height: .Fixed { cells: 1u16 },
+            justify: .SpaceBetween,
         }) { mut v =>
-            draw_home_kpi_tile(mut v, "${key}_k0", "Price", price_s, hue, pal)
-            draw_home_kpi_tile(mut v, "${key}_k1", m.chg_label.clone(), chg_s, chg_col, pal)
-            if inner_w >= 34u16 {
-                draw_home_kpi_tile(mut v, "${key}_k2", k3_lbl, k3_val, k3_col, pal)
-                draw_home_kpi_tile(mut v, "${key}_k3", k4_lbl, k4_val, k4_col, pal)
-            }
+            v.text(price_s, tui.TextOptions { foreground: hue, background: pal.bg, bold: true })
+            v.text(chg_s, tui.TextOptions { foreground: chg_col, background: pal.bg, bold: true })
         }
 
-        // 30d summary line (left: 30d delta, right: min–max range)
+        let left_pos = if m.has_pos { home_fmt_gbp(m.pos_val) } else { home_fmt_usd_compact(m.high_val, m.is_btc) }
+        let right_pos = if m.has_pos {
+            if m.ok { home_fmt_signed_pct(m.pos_upnl) } else { "—" }
+        } else {
+            home_fmt_usd_compact(m.low_val, m.is_btc)
+        }
+        let right_pos_col = if m.has_pos { home_delta_color(m.pos_upnl, pal) } else { muted }
+        v.row_keyed("${key}_pos", tui.Box {
+            background: pal.bg,
+            width: .Fill,
+            height: .Fixed { cells: 1u16 },
+            justify: .SpaceBetween,
+        }) { mut v =>
+            v.text(left_pos, tui.TextOptions { foreground: pal.fg, background: pal.bg })
+            v.text(right_pos, tui.TextOptions { foreground: right_pos_col, background: pal.bg, bold: m.has_pos })
+        }
+
         let left_30 = if m.has_p_chg { "${m.p_days}d ${home_fmt_signed_pct(m.p_chg)}" } else { "${m.p_days}d Close" }
         let right_30 = if m.max_close > 0.0 {
             "${home_fmt_usd_compact(m.min_close, m.is_btc)}–${home_fmt_usd_compact(m.max_close, m.is_btc)}"
         } else {
             m.source.clone()
         }
-        v.row_keyed("${key}_hdr", tui.Box {
+        v.row_keyed("${key}_rng", tui.Box {
             background: pal.bg,
             width: .Fill,
             height: .Fixed { cells: 1u16 },
@@ -160,7 +147,6 @@ priv fn draw_home_market_panel(
             v.text(right_30, tui.TextOptions { foreground: muted, background: pal.bg })
         }
 
-        // High-res Braille area chart
         v.canvas("${key}_chart", tui.CanvasOptions {
             background: pal.bg,
             tag: canvas_tag,
@@ -168,14 +154,11 @@ priv fn draw_home_market_panel(
             height: .Fixed { cells: chart_h },
         })
 
-        // Clickable news headlines when height permits
         if show_news > 0u64 {
-            v.spacer(.Fill, .Fixed { cells: 1u16 })
             let cell_bg = ui.tokens.PackedColor.default()
             for ni in 0u64..show_news {
                 let item = m.news[ni]
-                let src_w = if inner_w >= 44u16 && item.source.len() > 0u64 { std.text.str_width(item.source) + 1u64 } else { 0u64 }
-                let title_cap: u64 = if inner_w.to_u64() > src_w + 3u64 { inner_w.to_u64() - src_w - 3u64 } else { 12u64 }
+                let title_cap: u64 = if inner_w > 3u16 { inner_w.to_u64() - 3u64 } else { 12u64 }
                 let t_str = evotui.truncate_width(item.title, title_cap)
                 let hover = if item.url.len() > 0u64 { hover_row_bg(pal) } else { pal.bg }
                 v.row_keyed("${key}_n_${ni}", tui.Box {
@@ -183,269 +166,130 @@ priv fn draw_home_market_panel(
                     hover_background: hover,
                     width: .Fill,
                     height: .Fixed { cells: 1u16 },
-                    justify: .SpaceBetween,
                 }) { mut v =>
                     if item.url.len() > 0u64 {
                         v.on_click(HomeMsg.OpenUrl { url: item.url.clone() })
                     }
-                    v.rich(tui.TextOptions { background: cell_bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                    v.rich(tui.TextOptions { background: cell_bg, width: .Fill, height: .Fixed { cells: 1u16 } }) { mut v =>
                         v.span("󰎕 ", tui.Style { foreground: pal.blue, background: cell_bg })
                         v.span(t_str, tui.Style { foreground: pal.fg, background: cell_bg })
                     }
-                    if src_w > 0u64 {
-                        v.text(item.source, tui.TextOptions { foreground: muted, background: cell_bg })
-                    }
                 }
             }
         }
     }
 }
 
-// ---- 3. Clock Panel (³Clock) ----
+// ---- 3. GitHub + local repo (³@sebday) ----
 
-priv fn draw_home_clock_panel(
+priv fn draw_home_github_panel(
     mut v: tui.View<HomeMsg>,
     s: HomeState,
     focused: bool,
-    box_w: tui.Sizing,
     est_w: u16,
     box_h: u16,
 ) {
     let pal = s.pal
     let muted = muted_text_color(pal)
-    let clk = s.clock
-    let inner_w: u16 = if est_w > 4u16 { est_w - 4u16 } else { 16u16 }
-    let time_s = "${home_pad2(clk.hh)}:${home_pad2(clk.mm)}"
-    let date_s = "${home_wday_short(clk.wday)} ${clk.today_day} ${home_month_short(clk.today_month)}"
-    let yr_pct: i64 = if clk.diy > 0 { (clk.doy * 100 + clk.diy / 2) / clk.diy } else { 0 }
-    let use_big = inner_w >= 17u16 && box_h >= 9u16
+    let g = s.github
+    let inner_w: u16 = if est_w > 4u16 { est_w - 4u16 } else { 24u16 }
 
-    v.col_keyed("home_clock", tui.Box {
+    v.col_keyed("home_github", tui.Box {
         background: pal.bg,
         border: .Rounded,
-        border_color: evotui.border_color(pal, pal.accent, focused),
+        border_color: evotui.border_color(pal, pal.magenta, focused),
         padding: tui.Insets.x(1u8),
-        width: box_w,
-        height: .Fixed { cells: box_h },
-        align: .Center,
-        justify: .Center,
-    }) { mut v =>
-        if use_big {
-            for r in 0u8..3u8 {
-                v.text(home_big_clock_row(time_s, r), tui.TextOptions {
-                    foreground: pal.accent,
-                    background: pal.bg,
-                    width: .Fill,
-                    align: .Center,
-                    bold: true,
-                })
-            }
-        } else {
-            v.text(time_s, tui.TextOptions {
-                foreground: pal.accent,
-                background: pal.bg,
-                width: .Fill,
-                align: .Center,
-                bold: true,
-            })
-        }
-        v.spacer(.Fill, .Fixed { cells: 1u16 })
-        v.text(date_s, tui.TextOptions {
-            foreground: pal.fg,
-            background: pal.bg,
-            width: .Fill,
-            align: .Center,
-            bold: true,
-        })
-        let has_sun = s.weather.sunrise.len() > 0u64 && s.weather.sunset.len() > 0u64
-        if box_h >= 10u16 {
-            if has_sun {
-                let sun_sep = if inner_w >= 16u16 { "  " } else { " " }
-                let icon_sp = if inner_w >= 15u16 { " " } else { "" }
-                v.rich(tui.TextOptions { background: pal.bg, width: .Fill, height: .Fixed { cells: 1u16 }, align: .Center }) { mut v =>
-                    v.span("󰖜${icon_sp}", tui.Style { foreground: pal.yellow, background: pal.bg })
-                    v.span(s.weather.sunrise, tui.Style { foreground: muted, background: pal.bg })
-                    v.span(sun_sep, tui.Style { foreground: muted, background: pal.bg })
-                    v.span("󰖛${icon_sp}", tui.Style { foreground: pal.orange, background: pal.bg })
-                    v.span(s.weather.sunset, tui.Style { foreground: muted, background: pal.bg })
-                }
-            } else if box_h >= 11u16 {
-                v.spacer(.Fill, .Fixed { cells: 1u16 })
-            }
-        }
-        if box_h >= 11u16 {
-            let bar_w: u64 = if inner_w >= 18u16 { 10u64 } else { 6u64 }
-            let (bf, be) = evotui.meter_bar(yr_pct.to_f64(), bar_w)
-            v.rich(tui.TextOptions { background: pal.bg, width: .Fill, height: .Fixed { cells: 1u16 }, align: .Center }) { mut v =>
-                v.span(bf, tui.Style { foreground: pal.accent, background: pal.bg })
-                v.span(be, tui.Style { foreground: pal.faint, background: pal.bg })
-                v.span(" ${yr_pct}%", tui.Style { foreground: muted, background: pal.bg })
-            }
-        }
-    }
-}
-
-// ---- 4. Calendar Panel (⁴Calendar) ----
-
-priv fn cal_chip(
-    mut v: tui.View<HomeMsg>,
-    key: str,
-    lbl: str,
-    hue: ui.tokens.PackedColor,
-    active: bool,
-    move msg: HomeMsg,
-    pal: evotui.TuiPalette,
-) {
-    let w = std.text.str_width(lbl).to_u16()
-    let bg = if active { pal.accent } else { evotui.mix_color(pal.bg, hue, 0.16) }
-    let hbg = evotui.mix_color(pal.bg, hue, 0.28)
-    let fg = if active { evotui.on_fill(pal, bg) } else { hue }
-    v.box_keyed(key, tui.Box {
-        background: bg,
-        hover_background: hbg,
-        width: .Fixed { cells: w },
-        height: .Fixed { cells: 1u16 },
-    }) { mut v =>
-        v.on_click(move msg)
-        v.text(lbl, tui.TextOptions { foreground: fg, background: ui.tokens.PackedColor.default(), width: .Fixed { cells: w }, bold: true })
-    }
-}
-
-priv fn draw_home_calendar_panel(
-    mut v: tui.View<HomeMsg>,
-    s: HomeState,
-    focused: bool,
-    box_w: tui.Sizing,
-    est_w: u16,
-    box_h: u16,
-) {
-    let pal = s.pal
-    let muted = muted_text_color(pal)
-    let clk = s.clock
-    let inner_w: u16 = if est_w > 4u16 { est_w - 4u16 } else { 22u16 }
-    let vy = clk.cal_year
-    let vm = clk.cal_month
-    let viewing_cur = vy == clk.today_year && vm == clk.today_month
-
-    let show_wk = inner_w >= 26u16
-    let wk_w: u16 = if show_wk { 4u16 } else { 0u16 }
-    let cell_w: u16 = if inner_w >= wk_w + 28u16 { 4u16 } else { 3u16 }
-    let grid_w: u16 = wk_w + cell_w * 7u16
-
-    let first_days = home_days_from_civil(vy, vm, 1)
-    let lead = home_monday_wday(first_days)
-    let start_days = first_days - lead
-    let wds: [str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
-    let out_col = evotui.mix_color(pal.bg, muted, 0.42)
-    let today_fg = evotui.on_fill(pal, pal.accent)
-
-    v.col_keyed("home_cal", tui.Box {
-        background: pal.bg,
-        border: .Rounded,
-        border_color: evotui.border_color(pal, pal.cyan, focused),
-        padding: tui.Insets.x(1u8),
-        width: box_w,
+        width: .Fill,
         height: .Fixed { cells: box_h },
     }) { mut v =>
-        // Nav bar
-        let hdr_lbl = if inner_w >= 30u16 { "${home_month_long(vm)} ${vy}" } else { "${home_month_short(vm)} ${vy}" }
-        v.row_keyed("hcal_nav", tui.Box {
+        let today_s = format_commas(g.today)
+        let tot_s = format_commas(g.total_30)
+        let streak_s = "${g.streak}d"
+        let streak_col = if g.streak > 0 { pal.green } else { muted }
+        v.row_keyed("home_gh_kpi", tui.Box {
             background: pal.bg,
             width: .Fill,
             height: .Fixed { cells: 1u16 },
             justify: .SpaceBetween,
         }) { mut v =>
-            cal_chip(mut v, "hcal_prev", " ‹ ", pal.blue, false, HomeMsg.CalStep { delta: -1 }, pal)
-            v.box_keyed("hcal_hdr", tui.Box {
+            home_kpi_pair(mut v, "Today", today_s, pal.fg, pal)
+            home_kpi_pair(mut v, "30d", tot_s, pal.cyan, pal)
+            home_kpi_pair(mut v, "Streak", streak_s, streak_col, pal)
+        }
+
+        if g.cells.len() == 0u64 {
+            v.text("No contribution data cached", tui.TextOptions { foreground: muted, background: pal.bg, width: .Fill })
+        } else {
+            let avail = g.cells.len()
+            let cols_n = if avail < inner_w.to_u64() { avail } else { inner_w.to_u64() }
+            let start_i = if avail > cols_n { avail - cols_n } else { 0u64 }
+            v.row_keyed("home_gh_hm", tui.Box {
                 background: pal.bg,
-                hover_background: hover_row_bg(pal),
-                width: .Hug,
+                width: .Fill,
                 height: .Fixed { cells: 1u16 },
             }) { mut v =>
-                v.on_click(HomeMsg.CalToday)
-                v.text(hdr_lbl, tui.TextOptions { foreground: pal.fg, background: ui.tokens.PackedColor.default(), bold: true })
-            }
-            v.row(tui.Box { background: pal.bg, width: .Hug, height: .Fixed { cells: 1u16 }, gap: 1u8 }) { mut v =>
-                cal_chip(mut v, "hcal_today", " • ", pal.accent, viewing_cur, HomeMsg.CalToday, pal)
-                cal_chip(mut v, "hcal_next", " › ", pal.blue, false, HomeMsg.CalStep { delta: 1 }, pal)
-            }
-        }
-
-        if box_h >= 11u16 {
-            v.spacer(.Fill, .Fixed { cells: 1u16 })
-        }
-
-        // Centered 6-week calendar grid
-        v.col_keyed("hcal_wrap", tui.Box {
-            background: pal.bg,
-            width: .Fill,
-            height: .Fill,
-            align: .Center,
-            justify: .Center,
-        }) { mut v =>
-            v.col_keyed("hcal_grid", tui.Box {
-                background: pal.bg,
-                width: .Fixed { cells: grid_w },
-                height: .Hug,
-            }) { mut v =>
-                v.row_keyed("hcal_dow", tui.Box {
-                    background: pal.bg,
-                    width: .Fixed { cells: grid_w },
-                    height: .Fixed { cells: 1u16 },
-                }) { mut v =>
-                    if show_wk {
-                        v.text("Wk  ", tui.TextOptions { foreground: out_col, background: pal.bg, width: .Fixed { cells: wk_w }, bold: true })
-                    }
-                    for ci in 0u64..7u64 {
-                        let col = if ci >= 5u64 { pal.cyan } else { muted }
-                        let txt = if cell_w >= 4u16 { " ${wds[ci]} " } else { "${wds[ci]} " }
-                        v.text(txt, tui.TextOptions { foreground: col, background: pal.bg, width: .Fixed { cells: cell_w }, bold: true })
+                for ci in 0u64..cols_n {
+                    let idx = start_i + ci
+                    if idx < g.cells.len() {
+                        let cell = g.cells[idx]
+                        let fg_col = home_heatmap_color(cell.level, pal)
+                        v.text("■", tui.TextOptions {
+                            foreground: fg_col,
+                            background: pal.bg,
+                            width: .Fixed { cells: 1u16 },
+                        })
+                    } else {
+                        v.spacer(.Fixed { cells: 1u16 }, .Fixed { cells: 1u16 })
                     }
                 }
+            }
+        }
 
-                for wi in 0u64..6u64 {
-                    let w_start = start_days + wi.to_i64() * 7
-                    let iso_w = home_iso_week(w_start)
-                    v.row_keyed("hcal_w_${wi}", tui.Box {
-                        background: pal.bg,
-                        width: .Fixed { cells: grid_w },
-                        height: .Fixed { cells: 1u16 },
-                    }) { mut v =>
-                        if show_wk {
-                            let wl = if iso_w < 10 { "W0${iso_w} " } else { "W${iso_w} " }
-                            v.text(wl, tui.TextOptions { foreground: out_col, background: pal.bg, width: .Fixed { cells: wk_w } })
-                        }
-                        for ci in 0u64..7u64 {
-                            let day_idx = w_start + ci.to_i64()
-                            let (cy, cm, cd) = home_civil_from_days(day_idx)
-                            let in_m = cy == vy && cm == vm
-                            let is_today = cy == clk.today_year && cm == clk.today_month && cd == clk.today_day
-                            let ds = if cd < 10 { " ${cd}" } else { "${cd}" }
-                            let cell_txt = if cell_w >= 4u16 { " ${ds} " } else { "${ds} " }
-                            if is_today {
-                                v.box_keyed("hc_${wi}_${ci}", tui.Box {
-                                    background: pal.accent,
-                                    width: .Fixed { cells: cell_w },
-                                    height: .Fixed { cells: 1u16 },
-                                }) { mut v =>
-                                    v.on_click(HomeMsg.CalToday)
-                                    v.text(cell_txt, tui.TextOptions { foreground: today_fg, background: ui.tokens.PackedColor.default(), width: .Fixed { cells: cell_w }, bold: true })
-                                }
-                            } else {
-                                let fg = if !in_m { out_col } else if ci >= 5u64 { pal.cyan } else { pal.fg }
-                                v.box_keyed("hc_${wi}_${ci}", tui.Box {
-                                    background: pal.bg,
-                                    hover_background: hover_row_bg(pal),
-                                    width: .Fixed { cells: cell_w },
-                                    height: .Fixed { cells: 1u16 },
-                                }) { mut v =>
-                                    if !in_m {
-                                        v.on_click(HomeMsg.CalStep { delta: if wi == 0u64 { -1 } else { 1 } })
-                                    }
-                                    v.text(cell_txt, tui.TextOptions { foreground: fg, background: ui.tokens.PackedColor.default(), width: .Fixed { cells: cell_w } })
-                                }
-                            }
-                        }
+        let repo = g.repo
+        let show_commit = repo.dirty_count > 0 && repo.path.len() > 0u64
+        let show_push = repo.unpushed > 0 && repo.path.len() > 0u64
+        v.row_keyed("home_repo_r1", tui.Box {
+            background: pal.bg,
+            width: .Fill,
+            height: .Fixed { cells: 1u16 },
+            justify: .SpaceBetween,
+        }) { mut v =>
+            v.rich(tui.TextOptions { background: pal.bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                v.span(repo.name, tui.Style { foreground: pal.fg, background: pal.bg, bold: true })
+                if repo.branch.len() > 0u64 {
+                    v.span("  ${repo.branch}", tui.Style { foreground: pal.cyan, background: pal.bg })
+                }
+            }
+            if show_commit || show_push {
+                v.row(tui.Box { background: pal.bg, width: .Hug, height: .Fixed { cells: 1u16 }, gap: 1u8 }) { mut v =>
+                    if show_commit {
+                        home_chip(mut v, "home_commit", "[commit]", pal.urgent, HomeMsg.CommitRepo, pal)
+                    }
+                    if show_push {
+                        home_chip(mut v, "home_push", "[push]", pal.blue, HomeMsg.PushRepo, pal)
+                    }
+                }
+            }
+        }
+
+        let path_s = home_short_path(repo.path, s.paths.home)
+        let dirty_txt = if repo.dirty_count > 0 { "●${repo.dirty_count}" } else { "" }
+        let ahead_txt = if repo.unpushed > 0 { "↑${repo.unpushed}" } else { "" }
+        v.row_keyed("home_repo_r2", tui.Box {
+            background: pal.bg,
+            width: .Fill,
+            height: .Fixed { cells: 1u16 },
+            justify: .SpaceBetween,
+        }) { mut v =>
+            v.text(path_s, tui.TextOptions { foreground: muted, background: pal.bg })
+            if dirty_txt.len() > 0u64 || ahead_txt.len() > 0u64 {
+                v.rich(tui.TextOptions { background: pal.bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+                    if dirty_txt.len() > 0u64 {
+                        v.span(dirty_txt, tui.Style { foreground: pal.urgent, background: pal.bg, bold: true })
+                    }
+                    if ahead_txt.len() > 0u64 {
+                        let pad = if dirty_txt.len() > 0u64 { " " } else { "" }
+                        v.span("${pad}${ahead_txt}", tui.Style { foreground: pal.blue, background: pal.bg, bold: true })
                     }
                 }
             }
@@ -453,9 +297,35 @@ priv fn draw_home_calendar_panel(
     }
 }
 
-// ---- 5. Weather + Forecast + Live Radar Panel (⁵Weather) ----
+// ---- 4. Watch library ----
 
-priv fn draw_home_weather_panel(
+priv fn draw_home_show_cell(
+    mut v: tui.View<HomeMsg>,
+    key: str,
+    item: HomeShowItem,
+    col_w: u16,
+    pal: evotui.TuiPalette,
+) {
+    let muted = muted_text_color(pal)
+    let count_s = "${item.episodes}"
+    let count_w = std.text.str_width(count_s)
+    let name_cap: u64 = if col_w.to_u64() > count_w + 4u64 { col_w.to_u64() - count_w - 3u64 } else { 6u64 }
+    let name_s = evotui.truncate_width(item.name, name_cap)
+    v.row_keyed(key, tui.Box {
+        background: pal.bg,
+        width: .Fixed { cells: col_w },
+        height: .Fixed { cells: 1u16 },
+        justify: .SpaceBetween,
+    }) { mut v =>
+        v.rich(tui.TextOptions { background: pal.bg, width: .Hug, height: .Fixed { cells: 1u16 } }) { mut v =>
+            v.span("󰕧 ", tui.Style { foreground: pal.orange, background: pal.bg })
+            v.span(name_s, tui.Style { foreground: pal.fg, background: pal.bg })
+        }
+        v.text(count_s, tui.TextOptions { foreground: muted, background: pal.bg })
+    }
+}
+
+priv fn draw_home_watch_panel(
     mut v: tui.View<HomeMsg>,
     s: HomeState,
     focused: bool,
@@ -464,83 +334,80 @@ priv fn draw_home_weather_panel(
 ) {
     let pal = s.pal
     let muted = muted_text_color(pal)
-    let w = s.weather
+    let w = s.watch
     let inner_w: u16 = if est_w > 4u16 { est_w - 4u16 } else { 24u16 }
-    let temp_col = if w.temp_c >= 24 { pal.orange } else if w.temp_c <= 5 { pal.cyan } else { pal.yellow }
+    let two_col = inner_w >= 36u16
+    let col_w: u16 = if two_col {
+        if inner_w > 2u16 { (inner_w - 2u16) / 2u16 } else { inner_w }
+    } else {
+        inner_w
+    }
+    let list_h: u16 = if box_h > 4u16 { box_h - 4u16 } else { 1u16 }
+    let rows_n: u64 = list_h.to_u64()
+    let vis_n: u64 = if two_col { rows_n * 2u64 } else { rows_n }
+    let show_n: u64 = if w.items.len() < vis_n { w.items.len() } else { vis_n }
+    let left_n: u64 = if two_col { (show_n + 1u64) / 2u64 } else { show_n }
 
-    let show_radar = inner_w >= 26u16 && box_h >= 12u16
-    let fc_max: u64 = if inner_w >= 46u16 { 5u64 } else { 3u64 }
-    let fc_n: u64 = if w.daily.len() < fc_max { w.daily.len() } else { fc_max }
-    let fc_h: u16 = if fc_n > 0u64 { 2u16 } else { 1u16 }
-    // borders(2) + kpis(2) + spacer(1) + fc_h(2) + spacer(1)
-    let overhead_h: u16 = 6u16 + fc_h
-    let radar_h: u16 = if show_radar && box_h > overhead_h + 2u16 { box_h - overhead_h } else { 0u16 }
-
-    v.col_keyed("home_weather", tui.Box {
+    v.col_keyed("home_watch", tui.Box {
         background: pal.bg,
         border: .Rounded,
-        border_color: evotui.border_color(pal, pal.yellow, focused),
+        border_color: evotui.border_color(pal, pal.orange, focused),
         padding: tui.Insets.x(1u8),
         width: .Fill,
         height: .Fixed { cells: box_h },
     }) { mut v =>
-        // Row 1: 5-across Current KPIs (aligned 1:1 with the 5 forecast columns below)
-        v.row_keyed("hwx_kpis", tui.Box {
+        v.row_keyed("home_watch_kpi", tui.Box {
             background: pal.bg,
             width: .Fill,
-            height: .Fixed { cells: 2u16 },
-            gap: 1u8,
+            height: .Fixed { cells: 1u16 },
+            justify: .SpaceBetween,
         }) { mut v =>
-            let t_s = if w.ok { "${w.glyph} ${w.temp_c}°C" } else { "—" }
-            let f_s = if w.ok { "${w.feels_c}°C" } else { "—" }
-            let wi_s = if w.ok { "${w.wind_kmh} km/h" } else { "—" }
-            let hu_s = if w.ok { "${w.humidity}%" } else { "—" }
-            let rn_s = if w.daily.len() > 0u64 && w.daily[0u64].precip_pct >= 0 { "${w.daily[0u64].precip_pct}%" } else { "—" }
-            draw_home_kpi_tile(mut v, "hwx_k0", "Temp", t_s, temp_col, pal)
-            draw_home_kpi_tile(mut v, "hwx_k1", "Feels", f_s, pal.orange, pal)
-            draw_home_kpi_tile(mut v, "hwx_k2", "Wind", wi_s, pal.cyan, pal)
-            if inner_w >= 46u16 {
-                draw_home_kpi_tile(mut v, "hwx_k3", "Hum", hu_s, pal.blue, pal)
-                draw_home_kpi_tile(mut v, "hwx_k4", "Rain", rn_s, pal.blue, pal)
-            }
+            home_kpi_pair(mut v, "Shows", "${w.shows}", pal.fg, pal)
+            home_kpi_pair(mut v, "Episodes", format_commas(w.episodes), pal.cyan, pal)
+            home_kpi_pair(mut v, "Films", format_commas(w.films), pal.fg, pal)
         }
 
-        // Row 2: 5-across Forecast KPI tiles (Today + 4 days, matching top KPI row format)
-        v.spacer(.Fill, .Fixed { cells: 1u16 })
-        if fc_n == 0u64 {
-            v.text("No forecast data", tui.TextOptions { foreground: muted, background: pal.bg, width: .Fill })
-        } else {
-            v.row_keyed("hwx_fc", tui.Box {
-                background: pal.bg,
-                width: .Fill,
-                height: .Fixed { cells: 2u16 },
-                gap: 1u8,
-            }) { mut v =>
-                for fi in 0u64..fc_n {
-                    let d = w.daily[fi]
-                    let t_col = if d.hi_c >= 24 { pal.orange } else if d.hi_c >= 12 { pal.yellow } else { pal.cyan }
-                    let val_s = "${d.glyph} ${d.lo_c}°/${d.hi_c}°"
-                    draw_home_kpi_tile(mut v, "hfc_${fi}", d.label.clone(), val_s, if d.is_today { pal.yellow } else { t_col }, pal)
+        if w.items.len() == 0u64 {
+            let msg = if w.ok { "No shows cached" } else { "No watch library cached" }
+            v.text(msg, tui.TextOptions { foreground: muted, background: pal.bg, width: .Fill })
+        } else if two_col {
+            for ri in 0u64..rows_n {
+                if ri >= left_n { break }
+                v.row_keyed("home_watch_r_${ri}", tui.Box {
+                    background: pal.bg,
+                    width: .Fill,
+                    height: .Fixed { cells: 1u16 },
+                    justify: .SpaceBetween,
+                    gap: 2u8,
+                }) { mut v =>
+                    draw_home_show_cell(mut v, "home_sh_l_${ri}", w.items[ri], col_w, pal)
+                    let right_i = left_n + ri
+                    if right_i < show_n {
+                        draw_home_show_cell(mut v, "home_sh_r_${ri}", w.items[right_i], col_w, pal)
+                    } else {
+                        v.spacer(.Fixed { cells: col_w }, .Fixed { cells: 1u16 })
+                    }
                 }
             }
-        }
-
-        // Tall Full-Width High-Res Kitty Radar Map
-        if radar_h >= 3u16 {
-            v.spacer(.Fill, .Fixed { cells: 1u16 })
-            v.canvas("hwx_radar", tui.CanvasOptions {
-                background: pal.bg,
-                tag: CANVAS_HOME_RADAR,
-                width: .Fill,
-                height: .Fixed { cells: radar_h },
-            })
+        } else {
+            for ri in 0u64..show_n {
+                draw_home_show_cell(mut v, "home_sh_${ri}", w.items[ri], col_w, pal)
+            }
         }
     }
 }
 
+// Two FillWeight columns with a 1-cell gap. The leftover cell goes to the left pane.
+priv fn home_fill_pair_left(total: u16) -> u16 {
+    if total <= 1u16 { return total }
+    let rem: u16 = total - 1u16
+    let base: u16 = rem / 2u16
+    if (rem % 2u16) == 1u16 { base + 1u16 } else { base }
+}
+
 priv fn draw_home_help_modal(mut v: tui.View<HomeMsg>, s: HomeState, cols: u16) {
     let rows: Vec<evotui.HelpRow> = []
-    for i in 0u64..7u64 {
+    for i in 0u64..8u64 {
         rows.push(evotui.HelpRow { key: HOME_HELP_KEYS[i], desc: HOME_HELP_DESCS[i] })
     }
     evotui.draw_help_modal(
@@ -554,12 +421,68 @@ priv fn draw_home_help_modal(mut v: tui.View<HomeMsg>, s: HomeState, cols: u16) 
     )
 }
 
-// ---- Root Responsive Home Dashboard View ----
+priv fn draw_home_stack(
+    mut v: tui.View<HomeMsg>,
+    s: HomeState,
+    pal: evotui.TuiPalette,
+    mkt_w: u16,
+    full_w: u16,
+    mkt_h: u16,
+    gh_h: u16,
+    watch_h: u16,
+    side_by_side: bool,
+) {
+    if side_by_side {
+        v.row_keyed("home_mkts", tui.Box {
+            background: pal.bg,
+            width: .Fill,
+            height: .Fixed { cells: mkt_h },
+            gap: 1u8,
+        }) { mut v =>
+            draw_home_market_panel(mut v, "home_spcx", CANVAS_HOME_SPCX, s.spcx, s.focused_section == HOME_SEC_SPCX, pal, mkt_w, mkt_h)
+            draw_home_market_panel(mut v, "home_btc", CANVAS_HOME_BTC, s.btc, s.focused_section == HOME_SEC_BTC, pal, mkt_w, mkt_h)
+        }
+    } else {
+        draw_home_market_panel(mut v, "home_spcx", CANVAS_HOME_SPCX, s.spcx, s.focused_section == HOME_SEC_SPCX, pal, full_w, mkt_h)
+        draw_home_market_panel(mut v, "home_btc", CANVAS_HOME_BTC, s.btc, s.focused_section == HOME_SEC_BTC, pal, full_w, mkt_h)
+    }
+    draw_home_github_panel(mut v, s, s.focused_section == HOME_SEC_GITHUB, full_w, gh_h)
+    draw_home_watch_panel(mut v, s, s.focused_section == HOME_SEC_WATCH, full_w, watch_h)
+}
+
+priv fn draw_home_right(
+    mut v: tui.View<HomeMsg>,
+    s: HomeState,
+    right_w: u16,
+    top_h: u16,
+    wx_h: u16,
+    fill_h: bool,
+) {
+    let pal = s.pal
+    let clk_w: u16 = if right_w >= 58u16 { 23u16 } else { 21u16 }
+    let cal_w: u16 = if right_w > clk_w + 1u16 { right_w - clk_w - 1u16 } else { right_w / 2u16 }
+    let col_h = if fill_h { tui.Sizing.Fill } else { tui.Sizing.Hug }
+    v.col_keyed("home_right", tui.Box {
+        background: pal.bg,
+        width: .FillWeight { weight: 1u8 },
+        height: col_h,
+    }) { mut v =>
+        v.row_keyed("home_top_r", tui.Box {
+            background: pal.bg,
+            width: .Fill,
+            height: .Fixed { cells: top_h },
+            gap: 1u8,
+        }) { mut v =>
+            draw_home_clock_panel(mut v, s, s.focused_section == HOME_SEC_CLOCK, .Fixed { cells: clk_w }, clk_w, top_h)
+            draw_home_calendar_panel(mut v, s, s.focused_section == HOME_SEC_CALENDAR, .Fill, cal_w, top_h)
+        }
+        draw_home_weather_panel(mut v, s, s.focused_section == HOME_SEC_WEATHER, right_w, wx_h)
+    }
+}
 
 /// Responsive Blood TUI view for `evodash --home`:
-/// - Two-column (`cols >= 100`, fits quarter-screen `122x32` with zero overflow):
-///   Left: `¹BTC` + `²SPCX`; Right: `³Clock` | `⁴Calendar` + `⁵Weather` (with live radar).
-/// - Compact (`cols < 100`): clean scrollable vertical stack.
+/// - Wide (`cols >= 100`): left SPCX | BTC, GitHub, Watch; right Clock | Calendar + Weather.
+/// - Compact (`cols < 100`): scrollable vertical stack with SPCX first.
 pub fn draw_home_dash(s: HomeState, mut v: tui.View<HomeMsg>) {
     let cols = v.width()
     let rows = v.height()
@@ -571,23 +494,19 @@ pub fn draw_home_dash(s: HomeState, mut v: tui.View<HomeMsg>) {
         height: .Fill,
     }) { mut v =>
         if cols >= 100u16 {
-            let left_w: u16 = (cols - 1u16) / 2u16
-            let right_w: u16 = if cols > left_w + 1u16 { cols - left_w - 1u16 } else { left_w }
-            let need_h: u16 = 26u16
-            let eff_h: u16 = if rows >= need_h { rows } else { need_h }
-            let btc_h: u16 = eff_h / 2u16
-            let spcx_h: u16 = eff_h - btc_h
-            let top_h: u16 = if eff_h >= 30u16 { 11u16 } else { 10u16 }
-            let wx_h: u16 = if eff_h > top_h { eff_h - top_h } else { 15u16 }
-
-            let clk_w: u16 = if right_w >= 58u16 { 23u16 } else { 21u16 }
-            let cal_w: u16 = if right_w > clk_w + 1u16 { right_w - clk_w - 1u16 } else { right_w / 2u16 }
+            let need_h: u16 = 32u16
+            let body_w: u16 = if rows < need_h && cols > 1u16 { cols - 1u16 } else { cols }
+            let left_w: u16 = home_fill_pair_left(body_w)
+            let right_w: u16 = if body_w > left_w + 1u16 { body_w - left_w - 1u16 } else { left_w }
+            let mkt_w: u16 = if left_w > 1u16 { (left_w - 1u16) / 2u16 } else { left_w }
+            let side_mkts = left_w >= 52u16
+            let gh_h: u16 = 6u16
+            let mkt_h: u16 = if rows >= 36u16 { 13u16 } else if rows >= 32u16 { 11u16 } else { 9u16 }
+            let watch_h: u16 = if rows > mkt_h + gh_h { rows - mkt_h - gh_h } else { 10u16 }
+            let top_h: u16 = if rows >= 30u16 { 11u16 } else { 10u16 }
+            let wx_h: u16 = if rows > top_h { rows - top_h } else { 15u16 }
 
             if rows < need_h {
-                let s_cols: u16 = if cols > 2u16 { cols - 1u16 } else { cols }
-                let s_left: u16 = (s_cols - 1u16) / 2u16
-                let s_right: u16 = if s_cols > s_left + 1u16 { s_cols - s_left - 1u16 } else { s_left }
-                let s_cal: u16 = if s_right > clk_w + 1u16 { s_right - clk_w - 1u16 } else { s_right / 2u16 }
                 v.scroll("home_scroll", tui.Scroll {
                     background: pal.bg,
                     offset_y: s.scroll_y,
@@ -595,37 +514,40 @@ pub fn draw_home_dash(s: HomeState, mut v: tui.View<HomeMsg>) {
                     height: .Fill,
                     scrollbar: true,
                 }) { mut v =>
-                    v.row_keyed("home_body", tui.Box { background: pal.bg, width: .Fill, height: .Hug, gap: 1u8 }) { mut v =>
-                        v.col_keyed("home_left", tui.Box { background: pal.bg, width: .FillWeight { weight: 1u8 }, height: .Hug }) { mut v =>
-                            draw_home_market_panel(mut v, "home_spcx", CANVAS_HOME_SPCX, s.spcx, s.focused_section == HOME_SEC_SPCX, pal, s_left, spcx_h)
-                            draw_home_market_panel(mut v, "home_btc", CANVAS_HOME_BTC, s.btc, s.focused_section == HOME_SEC_BTC, pal, s_left, btc_h)
+                    v.row_keyed("home_body", tui.Box {
+                        background: pal.bg,
+                        width: .Fill,
+                        height: .Hug,
+                        gap: 1u8,
+                    }) { mut v =>
+                        v.col_keyed("home_left", tui.Box {
+                            background: pal.bg,
+                            width: .FillWeight { weight: 1u8 },
+                            height: .Hug,
+                        }) { mut v =>
+                            draw_home_stack(mut v, s, pal, mkt_w, left_w, mkt_h, gh_h, 10u16, side_mkts)
                         }
-                        v.col_keyed("home_right", tui.Box { background: pal.bg, width: .FillWeight { weight: 1u8 }, height: .Hug }) { mut v =>
-                            v.row_keyed("home_top_r", tui.Box { background: pal.bg, width: .Fill, height: .Fixed { cells: top_h }, gap: 1u8 }) { mut v =>
-                                draw_home_clock_panel(mut v, s, s.focused_section == HOME_SEC_CLOCK, .Fixed { cells: clk_w }, clk_w, top_h)
-                                draw_home_calendar_panel(mut v, s, s.focused_section == HOME_SEC_CALENDAR, .Fill, s_cal, top_h)
-                            }
-                            draw_home_weather_panel(mut v, s, s.focused_section == HOME_SEC_WEATHER, s_right, wx_h)
-                        }
+                        draw_home_right(mut v, s, right_w, top_h, 18u16, false)
                     }
                 }
             } else {
-                v.row_keyed("home_body", tui.Box { background: pal.bg, width: .Fill, height: .Fill, gap: 1u8 }) { mut v =>
-                    v.col_keyed("home_left", tui.Box { background: pal.bg, width: .FillWeight { weight: 1u8 }, height: .Fill }) { mut v =>
-                        draw_home_market_panel(mut v, "home_spcx", CANVAS_HOME_SPCX, s.spcx, s.focused_section == HOME_SEC_SPCX, pal, left_w, spcx_h)
-                        draw_home_market_panel(mut v, "home_btc", CANVAS_HOME_BTC, s.btc, s.focused_section == HOME_SEC_BTC, pal, left_w, btc_h)
+                v.row_keyed("home_body", tui.Box {
+                    background: pal.bg,
+                    width: .Fill,
+                    height: .Fill,
+                    gap: 1u8,
+                }) { mut v =>
+                    v.col_keyed("home_left", tui.Box {
+                        background: pal.bg,
+                        width: .FillWeight { weight: 1u8 },
+                        height: .Fill,
+                    }) { mut v =>
+                        draw_home_stack(mut v, s, pal, mkt_w, left_w, mkt_h, gh_h, watch_h, side_mkts)
                     }
-                    v.col_keyed("home_right", tui.Box { background: pal.bg, width: .FillWeight { weight: 1u8 }, height: .Fill }) { mut v =>
-                        v.row_keyed("home_top_r", tui.Box { background: pal.bg, width: .Fill, height: .Fixed { cells: top_h }, gap: 1u8 }) { mut v =>
-                            draw_home_clock_panel(mut v, s, s.focused_section == HOME_SEC_CLOCK, .Fixed { cells: clk_w }, clk_w, top_h)
-                            draw_home_calendar_panel(mut v, s, s.focused_section == HOME_SEC_CALENDAR, .Fill, cal_w, top_h)
-                        }
-                        draw_home_weather_panel(mut v, s, s.focused_section == HOME_SEC_WEATHER, right_w, wx_h)
-                    }
+                    draw_home_right(mut v, s, right_w, top_h, wx_h, true)
                 }
             }
         } else {
-            // Compact vertical stack (cols < 100)
             let eff_w: u16 = if cols > 2u16 { cols - 1u16 } else { cols }
             v.scroll("home_compact_scroll", tui.Scroll {
                 background: pal.bg,
@@ -635,11 +557,10 @@ pub fn draw_home_dash(s: HomeState, mut v: tui.View<HomeMsg>) {
                 scrollbar: true,
             }) { mut v =>
                 v.col_keyed("home_compact", tui.Box { background: pal.bg, width: .Fill, height: .Hug }) { mut v =>
+                    draw_home_stack(mut v, s, pal, eff_w, eff_w, 10u16, 6u16, 10u16, false)
                     draw_home_clock_panel(mut v, s, s.focused_section == HOME_SEC_CLOCK, .Fill, eff_w, 10u16)
                     draw_home_calendar_panel(mut v, s, s.focused_section == HOME_SEC_CALENDAR, .Fill, eff_w, 11u16)
                     draw_home_weather_panel(mut v, s, s.focused_section == HOME_SEC_WEATHER, eff_w, 17u16)
-                    draw_home_market_panel(mut v, "home_spcx", CANVAS_HOME_SPCX, s.spcx, s.focused_section == HOME_SEC_SPCX, pal, eff_w, 13u16)
-                    draw_home_market_panel(mut v, "home_btc", CANVAS_HOME_BTC, s.btc, s.focused_section == HOME_SEC_BTC, pal, eff_w, 13u16)
                 }
             }
         }

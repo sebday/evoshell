@@ -1,17 +1,19 @@
 namespace evodash
 
-// Pure models, date/calendar helpers, formatting, and state transitions for `evodash --home`.
+// Pure models, formatting, and state transitions for `evodash --home`.
 
 pub const CANVAS_HOME_BTC: u32 = 10u32
 pub const CANVAS_HOME_SPCX: u32 = 11u32
 pub const CANVAS_HOME_RADAR: u32 = 13u32
 
-pub const HOME_SEC_COUNT: u8 = 5u8
+pub const HOME_SEC_COUNT: u8 = 7u8
 pub const HOME_SEC_SPCX: u8 = 0u8
 pub const HOME_SEC_BTC: u8 = 1u8
-pub const HOME_SEC_CLOCK: u8 = 2u8
-pub const HOME_SEC_CALENDAR: u8 = 3u8
-pub const HOME_SEC_WEATHER: u8 = 4u8
+pub const HOME_SEC_GITHUB: u8 = 2u8
+pub const HOME_SEC_WATCH: u8 = 3u8
+pub const HOME_SEC_CLOCK: u8 = 4u8
+pub const HOME_SEC_CALENDAR: u8 = 5u8
+pub const HOME_SEC_WEATHER: u8 = 6u8
 
 @derive(Eq)
 pub enum HomeMsg {
@@ -26,6 +28,8 @@ pub enum HomeMsg {
     ToggleHelp
     CloseHelp
     OpenUrl { url: str }
+    CommitRepo
+    PushRepo
     Quit
 }
 
@@ -56,6 +60,43 @@ pub struct HomeMarketData {
     pub closes: Vec<f64> = [],
     pub dates: Vec<str> = [],
     pub news: Vec<HomeNewsItem> = [],
+}
+
+@derive(Copy)
+pub struct HomeHeatCell {
+    pub level: u8 = 0u8,
+    pub count: i64 = 0,
+}
+
+pub struct HomeRepoData {
+    pub name: str = "evoshell",
+    pub path: str = "",
+    pub branch: str = "",
+    pub dirty_count: i64 = 0,
+    pub unpushed: i64 = 0,
+}
+
+pub struct HomeGithubData {
+    pub ok: bool = false,
+    pub username: str = "sebday",
+    pub today: i64 = 0,
+    pub total_30: i64 = 0,
+    pub streak: i64 = 0,
+    pub cells: Vec<HomeHeatCell> = [],
+    pub repo: HomeRepoData = HomeRepoData {},
+}
+
+pub struct HomeShowItem {
+    pub name: str,
+    pub episodes: i64,
+}
+
+pub struct HomeWatchData {
+    pub ok: bool = false,
+    pub shows: i64 = 0,
+    pub episodes: i64 = 0,
+    pub films: i64 = 0,
+    pub items: Vec<HomeShowItem> = [],
 }
 
 pub struct HomeForecastDay {
@@ -116,6 +157,8 @@ pub struct HomeState {
     pub pal: evotui.TuiPalette,
     pub btc: HomeMarketData,
     pub spcx: HomeMarketData,
+    pub github: HomeGithubData,
+    pub watch: HomeWatchData,
     pub weather: HomeWeatherData,
     pub clock: HomeClockData,
     pub btc_mtime: i64 = -1,
@@ -126,6 +169,12 @@ pub struct HomeState {
     pub spcx_size: u64 = 0u64,
     pub spcx_news_mtime: i64 = -1,
     pub spcx_news_size: u64 = 0u64,
+    pub gh_mtime: i64 = -1,
+    pub gh_size: u64 = 0u64,
+    pub dirty_mtime: i64 = -1,
+    pub dirty_size: u64 = 0u64,
+    pub watch_mtime: i64 = -1,
+    pub watch_size: u64 = 0u64,
     pub wx_loc_mtime: i64 = -1,
     pub wx_loc_size: u64 = 0u64,
     pub wx_hr_mtime: i64 = -1,
@@ -144,7 +193,7 @@ pub struct HomeState {
     pub last_refresh_ns: i64 = 0,
 }
 
-// ---- Formatting & Civil Calendar Helpers ----
+// ---- Formatting Helpers ----
 
 pub fn home_pad2(n: i64) -> str {
     feeds.pad2(n)
@@ -170,6 +219,10 @@ pub fn home_fmt_usd_compact(price: f64, is_btc: bool) -> str {
     if is_btc && price >= 10000.0 {
         let tenths = home_round_i64(price / 100.0)
         return "${dl}${tenths / 10}.${tenths % 10}k"
+    }
+    if !is_btc {
+        let tenths = home_round_i64(price * 10.0)
+        return "${dl}${tenths / 10}.${tenths % 10}"
     }
     home_fmt_usd(price, is_btc)
 }
@@ -225,6 +278,42 @@ pub fn home_market_hue(m: HomeMarketData, pal: evotui.TuiPalette) -> ui.tokens.P
 
 pub fn home_delta_color(v: f64, pal: evotui.TuiPalette) -> ui.tokens.PackedColor {
     if v > 0.005 { pal.green } else if v < -0.005 { pal.urgent } else { muted_text_color(pal) }
+}
+
+pub fn home_heatmap_level(count: i64) -> u8 {
+    if count >= 30 { return 4u8 }
+    if count >= 18 { return 3u8 }
+    if count >= 10 { return 2u8 }
+    if count >= 1 { return 1u8 }
+    0u8
+}
+
+pub fn home_heatmap_color(level: u8, pal: evotui.TuiPalette) -> ui.tokens.PackedColor {
+    match level {
+        0u8 => ui.tokens.PackedColor.tint(pal.bg, pal.fg, 40u8),
+        1u8 => pal.blue,
+        2u8 => evotui.mix_color(pal.blue, pal.cyan, 0.55),
+        3u8 => pal.cyan,
+        _ => pal.magenta,
+    }
+}
+
+pub fn home_short_path(path: str, home: str) -> str {
+    if home.len() > 0u64 && path.starts_with(home) {
+        let rest: view str = path[home.len()..path.len()]
+        return "~${rest}"
+    }
+    path.clone()
+}
+
+pub fn home_repo_root(p: config.Paths) -> str {
+    if p.evoshell_root.ends_with("/evoshell") && p.evoshell_root.len() > 9u64 {
+        let cut = p.evoshell_root.len() - 9u64
+        let v: view str = p.evoshell_root[0u64..cut]
+        return v.to_owned()
+    }
+    if p.home.len() > 0u64 { return "${p.home}/Projects/evoshell" }
+    p.evoshell_root.clone()
 }
 
 pub fn apply_home_scroll(mut s: HomeState, delta: i32, max_y: u32) -> tui.Action {

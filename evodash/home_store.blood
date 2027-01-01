@@ -1,6 +1,6 @@
 namespace evodash
 
-// Cache loaders, JSON parsers, local clock updater, and background refreshers for `evodash --home`.
+// Cache loaders, JSON parsers, and background refreshers for `evodash --home`.
 
 priv fn hj_str(node: std.json.DocNode, key: str) -> str {
     match node.get(key) {
@@ -58,6 +58,7 @@ priv fn h_weather_cond(wmo: i64) -> str {
 priv fn h_weather_glyph(wmo: i64, is_day: bool) -> str {
     feeds.weather_glyph(wmo, is_day)
 }
+
 
 // ---- Pure Parsers ----
 
@@ -192,6 +193,128 @@ pub fn parse_home_market(raw: str, news_raw: str, is_btc: bool) -> HomeMarketDat
     m
 }
 
+priv fn home_count_files(node: std.json.DocNode) -> i64 {
+    if hj_str(node, "kind") == "file" { return 1 }
+    let n: i64 = 0
+    match node.get("entries") {
+        .Some(arr) => {
+            if arr.is_array() {
+                let it = arr.elems()
+                while it.next(arr) is .Some(ch) {
+                    n += home_count_files(ch)
+                }
+            }
+        },
+        .None => {},
+    }
+    n
+}
+
+priv fn parse_home_repo(dirty_raw: str, fallback_path: str) -> HomeRepoData {
+    let repo = HomeRepoData { path: fallback_path.clone() }
+    let trimmed = std.text.trim_view(dirty_raw)
+    if trimmed.len() == 0u64 { return repo }
+    let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(d) = move d_opt else { return repo }
+    let doc = d.root()
+    match doc.get("repos") {
+        .Some(arr) => {
+            if arr.is_array() {
+                let it = arr.elems()
+                while it.next(arr) is .Some(r) {
+                    let name = config.plain_text(hj_str(r, "name"), 40u64)
+                    let path = hj_str(r, "path")
+                    if name == "evoshell" || path == fallback_path {
+                        repo.name = if name.len() > 0u64 { name } else { "evoshell" }
+                        if path.len() > 0u64 { repo.path = path }
+                        repo.branch = config.plain_text(hj_str(r, "branch"), 24u64)
+                        repo.dirty_count = hj_i64(r, "dirtyCount")
+                        if repo.dirty_count <= 0 { repo.dirty_count = hj_i64(r, "dirty_count") }
+                        repo.unpushed = hj_i64(r, "unpushed")
+                        if repo.unpushed <= 0 { repo.unpushed = hj_i64(r, "ahead") }
+                        return repo
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    repo
+}
+
+pub fn parse_home_github(gh_raw: str, dirty_raw: str, fallback_path: str) -> HomeGithubData {
+    let g = HomeGithubData { repo: parse_home_repo(dirty_raw, fallback_path) }
+    let trimmed = std.text.trim_view(gh_raw)
+    if trimmed.len() == 0u64 { return g }
+    let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(d) = move d_opt else { return g }
+    let doc = d.root()
+    let user = config.plain_text(hj_str(doc, "username"), 40u64)
+    if user.len() > 0u64 { g.username = user }
+    g.today = hj_i64(doc, "today")
+    g.total_30 = hj_i64(doc, "total30")
+    g.streak = hj_i64(doc, "streak")
+    match doc.get("cells") {
+        .Some(arr) => {
+            if arr.is_array() {
+                let n = arr.len()
+                let start = if n > 366u64 { n - 366u64 } else { 0u64 }
+                let it = arr.elems()
+                let idx: u64 = 0u64
+                while it.next(arr) is .Some(c) {
+                    if idx >= start {
+                        let cnt = hj_i64(c, "count")
+                        let lv_raw = hj_i64(c, "level")
+                        let lv: u8 = if lv_raw >= 0 && lv_raw <= 4 { lv_raw.to_u8() } else { home_heatmap_level(cnt) }
+                        g.cells.push(HomeHeatCell { level: lv, count: cnt })
+                    }
+                    idx += 1u64
+                }
+            }
+        },
+        .None => {},
+    }
+    g.ok = g.username.len() > 0u64 || g.cells.len() > 0u64
+    g
+}
+
+pub fn parse_home_watch(raw: str) -> HomeWatchData {
+    let w = HomeWatchData {}
+    let trimmed = std.text.trim_view(raw)
+    if trimmed.len() == 0u64 { return w }
+    let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(d) = move d_opt else { return w }
+    let doc = d.root()
+    w.episodes = hj_i64(doc, "tvCount")
+    w.films = hj_i64(doc, "filmCount")
+    match doc.get("tv") {
+        .Some(arr) => {
+            if arr.is_array() {
+                w.shows = arr.len().to_i64()
+                let it = arr.elems()
+                while it.next(arr) is .Some(sh) {
+                    let name = config.plain_text(hj_str(sh, "name"), 40u64)
+                    if name.len() == 0u64 { continue }
+                    let eps = home_count_files(sh)
+                    w.items.push(HomeShowItem { name, episodes: eps })
+                    if w.episodes <= 0 { w.episodes += eps }
+                }
+            }
+        },
+        .None => {},
+    }
+    if w.films <= 0 {
+        match doc.get("films") {
+            .Some(farr) => {
+                if farr.is_array() { w.films = farr.len().to_i64() }
+            },
+            .None => {},
+        }
+    }
+    w.ok = w.shows > 0 || w.films > 0 || w.items.len() > 0u64
+    w
+}
+
 pub fn parse_home_radar(raw: str, fb_lat: f64, fb_lon: f64) -> HomeRadarData {
     let r = feeds.parse_radar_json(raw, fb_lat, fb_lon)
     HomeRadarData { ok: r.ok, time: r.time, grid: r.grid, zoom: r.zoom, lat: r.lat, lon: r.lon, cells: r.cells }
@@ -298,7 +421,13 @@ pub fn parse_home_weather(raw: HomeWeatherRaw) -> HomeWeatherData {
     w
 }
 
-// ---- Clock & Host Cache Loader ----
+pub fn home_watch_cache_path(home: str) -> str {
+    if home.len() == 0u64 { return "" }
+    "${home}/.cache/evo-watch/library.json"
+}
+
+// ---- Host Cache Loader ----
+
 
 pub fn update_home_clock(mut clk: HomeClockData) -> bool needs { std.sys.Clock } {
     let wall = std.sys.Clock.wall().ns
@@ -344,6 +473,8 @@ pub fn load_home_state(move p: config.Paths) -> HomeState needs { std.sys.Fs, st
         pal,
         btc: HomeMarketData { is_btc: true },
         spcx: HomeMarketData { is_btc: false },
+        github: HomeGithubData {},
+        watch: HomeWatchData {},
         weather: HomeWeatherData {},
         clock: clk,
     }
@@ -358,6 +489,9 @@ pub fn reload_home_caches(mut s: HomeState) -> bool needs { std.sys.Fs, std.sys.
     let btc_np = "${s.paths.cache_dir}/stocks/bar/news-btc.json"
     let spcx_p = "${s.paths.cache_dir}/stocks/bar/spcx-30.json"
     let spcx_np = "${s.paths.cache_dir}/stocks/bar/news-spcx.json"
+    let gh_p = "${s.paths.cache_dir}/github/github.json"
+    let dirty_p = "${s.paths.cache_dir}/github/repo-dirty.json"
+    let watch_p = home_watch_cache_path(s.paths.home)
     let loc_p = "${s.paths.state_dir}/weather/location.json"
     let hr_p = "${s.paths.cache_dir}/weather/hourly.json"
     let cur_p = "${s.paths.cache_dir}/weather/current.json"
@@ -383,6 +517,25 @@ pub fn reload_home_caches(mut s: HomeState) -> bool needs { std.sys.Fs, std.sys.
         let raw = if sm >= 0 { config.read_text_opt(spcx_p) ?? "" } else { "" }
         let nraw = if snm >= 0 { config.read_text_opt(spcx_np) ?? "" } else { "" }
         s.spcx = parse_home_market(raw, nraw, false)
+        changed = true
+    }
+
+    let (gm, gs) = stat_mtime_size(gh_p)
+    let (dm, ds) = stat_mtime_size(dirty_p)
+    if gm != s.gh_mtime || gs != s.gh_size || dm != s.dirty_mtime || ds != s.dirty_size {
+        s.gh_mtime = gm; s.gh_size = gs
+        s.dirty_mtime = dm; s.dirty_size = ds
+        let graw = if gm >= 0 { config.read_text_opt(gh_p) ?? "" } else { "" }
+        let draw = if dm >= 0 { config.read_text_opt(dirty_p) ?? "" } else { "" }
+        s.github = parse_home_github(graw, draw, home_repo_root(s.paths))
+        changed = true
+    }
+
+    let (wm, ws) = stat_mtime_size(watch_p)
+    if wm != s.watch_mtime || ws != s.watch_size {
+        s.watch_mtime = wm; s.watch_size = ws
+        let wraw = if wm >= 0 { config.read_text_opt(watch_p) ?? "" } else { "" }
+        s.watch = parse_home_watch(wraw)
         changed = true
     }
 
@@ -432,6 +585,8 @@ pub fn spawn_home_refreshes(s: HomeState, force_radar: bool) needs { std.sys.Pro
     let coll = "${s.paths.home}/.local/bin/evocollect"
     proc.spawn_detached(coll, ["btc"])
     proc.spawn_detached(coll, ["spcx"])
+    proc.spawn_detached(coll, ["github"])
+    proc.spawn_detached(coll, ["repo-dirty", "--refresh"])
     let rad_args: Vec<str> = ["weather-radar", "${s.weather.lat}", "${s.weather.lon}"]
     if force_radar { rad_args.push("--force") }
     proc.spawn_detached(coll, rad_args)
@@ -444,4 +599,26 @@ pub fn spawn_home_refreshes(s: HomeState, force_radar: bool) needs { std.sys.Pro
         url,
         dest,
     ])
+    let cache_dir = "${s.paths.home}/.cache/evo-watch"
+    proc.spawn_detached("/usr/bin/bash", [
+        "-c",
+        "mkdir -p \"$1\" && \"$2\" watch list > \"$1/library.json.tmp\" && mv -f \"$1/library.json.tmp\" \"$1/library.json\"",
+        "_",
+        cache_dir,
+        coll,
+    ])
+}
+
+pub fn spawn_home_commit(s: HomeState) needs { std.sys.Process } {
+    if s.github.repo.path.len() == 0u64 || s.github.repo.dirty_count <= 0 { return }
+    if s.paths.evoshell_root.len() == 0u64 { return }
+    let script = "${s.paths.evoshell_root}/modules/github/bin/repo-agent-commit"
+    proc.spawn_detached("/usr/bin/bash", [script, s.github.repo.path.clone()])
+}
+
+pub fn spawn_home_push(s: HomeState) needs { std.sys.Process } {
+    if s.github.repo.path.len() == 0u64 || s.github.repo.unpushed <= 0 { return }
+    if s.paths.evoshell_root.len() == 0u64 { return }
+    let script = "${s.paths.evoshell_root}/modules/github/bin/repo-git-push"
+    proc.spawn_detached("/usr/bin/bash", [script, s.github.repo.path.clone()])
 }

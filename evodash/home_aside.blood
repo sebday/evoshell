@@ -1,0 +1,402 @@
+namespace evodash
+
+// Clock, calendar, and weather panels for the home dash right column.
+
+// ---- Big Block-Digit Clock (3 rows, 17 cols for HH:MM) ----
+
+priv fn home_big_digit_row(ch: u8, row: u8) -> str {
+    if ch == 48u8 {
+        if row == 0u8 { "█▀█" } else if row == 1u8 { "█ █" } else { "▀▀▀" }
+    } else if ch == 49u8 {
+        if row == 0u8 { " ▀█" } else if row == 1u8 { "  █" } else { "  ▀" }
+    } else if ch == 50u8 {
+        if row == 0u8 { "▀▀█" } else if row == 1u8 { "█▀▀" } else { "▀▀▀" }
+    } else if ch == 51u8 {
+        if row == 0u8 { "▀▀█" } else if row == 1u8 { "▀▀█" } else { "▀▀▀" }
+    } else if ch == 52u8 {
+        if row == 0u8 { "█ █" } else if row == 1u8 { "▀▀█" } else { "  ▀" }
+    } else if ch == 53u8 {
+        if row == 0u8 { "█▀▀" } else if row == 1u8 { "▀▀█" } else { "▀▀▀" }
+    } else if ch == 54u8 {
+        if row == 0u8 { "█▀▀" } else if row == 1u8 { "█▀█" } else { "▀▀▀" }
+    } else if ch == 55u8 {
+        if row == 0u8 { "▀▀█" } else if row == 1u8 { "  █" } else { "  ▀" }
+    } else if ch == 56u8 {
+        if row == 0u8 { "█▀█" } else if row == 1u8 { "█▀█" } else { "▀▀▀" }
+    } else if ch == 57u8 {
+        if row == 0u8 { "█▀█" } else if row == 1u8 { "▀▀█" } else { "▀▀▀" }
+    } else if ch == 58u8 {
+        if row == 0u8 { "▄" } else if row == 1u8 { "▄" } else { " " }
+    } else {
+        if row == 1u8 { "▀▀▀" } else { "   " }
+    }
+}
+
+priv fn home_big_clock_row(time_str: str, row: u8) -> str {
+    let out = ""
+    for i in 0u64..time_str.len() {
+        if i > 0u64 { out.push(" ") }
+        out.push(home_big_digit_row(time_str.byte(i), row))
+    }
+    out
+}
+
+// ---- Reusable 2-Row KPI Tile ----
+
+priv fn draw_home_kpi_tile(
+    mut v: tui.View<HomeMsg>,
+    key: str,
+    label: str,
+    value: str,
+    val_col: ui.tokens.PackedColor,
+    pal: evotui.TuiPalette,
+) {
+    let muted = muted_text_color(pal)
+    v.col_keyed(key, tui.Box {
+        background: pal.bg,
+        width: .FillWeight { weight: 1u8 },
+        height: .Fixed { cells: 2u16 },
+    }) { mut v =>
+        v.text(label, tui.TextOptions { foreground: muted, background: pal.bg, width: .Fill })
+        v.text(value, tui.TextOptions { foreground: val_col, background: pal.bg, width: .Fill, bold: value != "—" })
+    }
+}
+
+
+// ---- 3. Clock Panel (³Clock) ----
+
+priv fn draw_home_clock_panel(
+    mut v: tui.View<HomeMsg>,
+    s: HomeState,
+    focused: bool,
+    box_w: tui.Sizing,
+    est_w: u16,
+    box_h: u16,
+) {
+    let pal = s.pal
+    let muted = muted_text_color(pal)
+    let clk = s.clock
+    let inner_w: u16 = if est_w > 4u16 { est_w - 4u16 } else { 16u16 }
+    let time_s = "${home_pad2(clk.hh)}:${home_pad2(clk.mm)}"
+    let date_s = "${home_wday_short(clk.wday)} ${clk.today_day} ${home_month_short(clk.today_month)}"
+    let yr_pct: i64 = if clk.diy > 0 { (clk.doy * 100 + clk.diy / 2) / clk.diy } else { 0 }
+    let use_big = inner_w >= 17u16 && box_h >= 9u16
+
+    v.col_keyed("home_clock", tui.Box {
+        background: pal.bg,
+        border: .Rounded,
+        border_color: evotui.border_color(pal, pal.accent, focused),
+        padding: tui.Insets.x(1u8),
+        width: box_w,
+        height: .Fixed { cells: box_h },
+        align: .Center,
+        justify: .Center,
+    }) { mut v =>
+        if use_big {
+            for r in 0u8..3u8 {
+                v.text(home_big_clock_row(time_s, r), tui.TextOptions {
+                    foreground: pal.accent,
+                    background: pal.bg,
+                    width: .Fill,
+                    align: .Center,
+                    bold: true,
+                })
+            }
+        } else {
+            v.text(time_s, tui.TextOptions {
+                foreground: pal.accent,
+                background: pal.bg,
+                width: .Fill,
+                align: .Center,
+                bold: true,
+            })
+        }
+        v.spacer(.Fill, .Fixed { cells: 1u16 })
+        v.text(date_s, tui.TextOptions {
+            foreground: pal.fg,
+            background: pal.bg,
+            width: .Fill,
+            align: .Center,
+            bold: true,
+        })
+        let has_sun = s.weather.sunrise.len() > 0u64 && s.weather.sunset.len() > 0u64
+        if box_h >= 10u16 {
+            if has_sun {
+                let sun_sep = if inner_w >= 16u16 { "  " } else { " " }
+                let icon_sp = if inner_w >= 15u16 { " " } else { "" }
+                v.rich(tui.TextOptions { background: pal.bg, width: .Fill, height: .Fixed { cells: 1u16 }, align: .Center }) { mut v =>
+                    v.span("󰖜${icon_sp}", tui.Style { foreground: pal.yellow, background: pal.bg })
+                    v.span(s.weather.sunrise, tui.Style { foreground: muted, background: pal.bg })
+                    v.span(sun_sep, tui.Style { foreground: muted, background: pal.bg })
+                    v.span("󰖛${icon_sp}", tui.Style { foreground: pal.orange, background: pal.bg })
+                    v.span(s.weather.sunset, tui.Style { foreground: muted, background: pal.bg })
+                }
+            } else if box_h >= 11u16 {
+                v.spacer(.Fill, .Fixed { cells: 1u16 })
+            }
+        }
+        if box_h >= 11u16 {
+            let bar_w: u64 = if inner_w >= 18u16 { 10u64 } else { 6u64 }
+            let (bf, be) = evotui.meter_bar(yr_pct.to_f64(), bar_w)
+            v.rich(tui.TextOptions { background: pal.bg, width: .Fill, height: .Fixed { cells: 1u16 }, align: .Center }) { mut v =>
+                v.span(bf, tui.Style { foreground: pal.accent, background: pal.bg })
+                v.span(be, tui.Style { foreground: pal.faint, background: pal.bg })
+                v.span(" ${yr_pct}%", tui.Style { foreground: muted, background: pal.bg })
+            }
+        }
+    }
+}
+
+// ---- 4. Calendar Panel (⁴Calendar) ----
+
+priv fn cal_chip(
+    mut v: tui.View<HomeMsg>,
+    key: str,
+    lbl: str,
+    hue: ui.tokens.PackedColor,
+    active: bool,
+    move msg: HomeMsg,
+    pal: evotui.TuiPalette,
+) {
+    let w = std.text.str_width(lbl).to_u16()
+    let bg = if active { pal.accent } else { evotui.mix_color(pal.bg, hue, 0.16) }
+    let hbg = evotui.mix_color(pal.bg, hue, 0.28)
+    let fg = if active { evotui.on_fill(pal, bg) } else { hue }
+    v.box_keyed(key, tui.Box {
+        background: bg,
+        hover_background: hbg,
+        width: .Fixed { cells: w },
+        height: .Fixed { cells: 1u16 },
+    }) { mut v =>
+        v.on_click(move msg)
+        v.text(lbl, tui.TextOptions { foreground: fg, background: ui.tokens.PackedColor.default(), width: .Fixed { cells: w }, bold: true })
+    }
+}
+
+priv fn draw_home_calendar_panel(
+    mut v: tui.View<HomeMsg>,
+    s: HomeState,
+    focused: bool,
+    box_w: tui.Sizing,
+    est_w: u16,
+    box_h: u16,
+) {
+    let pal = s.pal
+    let muted = muted_text_color(pal)
+    let clk = s.clock
+    let inner_w: u16 = if est_w > 4u16 { est_w - 4u16 } else { 22u16 }
+    let vy = clk.cal_year
+    let vm = clk.cal_month
+    let viewing_cur = vy == clk.today_year && vm == clk.today_month
+
+    let show_wk = inner_w >= 26u16
+    let wk_w: u16 = if show_wk { 4u16 } else { 0u16 }
+    let cell_w: u16 = if inner_w >= wk_w + 28u16 { 4u16 } else { 3u16 }
+    let grid_w: u16 = wk_w + cell_w * 7u16
+
+    let first_days = home_days_from_civil(vy, vm, 1)
+    let lead = home_monday_wday(first_days)
+    let start_days = first_days - lead
+    let wds: [str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+    let out_col = evotui.mix_color(pal.bg, muted, 0.42)
+    let today_fg = evotui.on_fill(pal, pal.accent)
+
+    v.col_keyed("home_cal", tui.Box {
+        background: pal.bg,
+        border: .Rounded,
+        border_color: evotui.border_color(pal, pal.cyan, focused),
+        padding: tui.Insets.x(1u8),
+        width: box_w,
+        height: .Fixed { cells: box_h },
+    }) { mut v =>
+        // Nav bar
+        let hdr_lbl = if inner_w >= 30u16 { "${home_month_long(vm)} ${vy}" } else { "${home_month_short(vm)} ${vy}" }
+        v.row_keyed("hcal_nav", tui.Box {
+            background: pal.bg,
+            width: .Fill,
+            height: .Fixed { cells: 1u16 },
+            justify: .SpaceBetween,
+        }) { mut v =>
+            cal_chip(mut v, "hcal_prev", " ‹ ", pal.blue, false, HomeMsg.CalStep { delta: -1 }, pal)
+            v.box_keyed("hcal_hdr", tui.Box {
+                background: pal.bg,
+                hover_background: hover_row_bg(pal),
+                width: .Hug,
+                height: .Fixed { cells: 1u16 },
+            }) { mut v =>
+                v.on_click(HomeMsg.CalToday)
+                v.text(hdr_lbl, tui.TextOptions { foreground: pal.fg, background: ui.tokens.PackedColor.default(), bold: true })
+            }
+            v.row(tui.Box { background: pal.bg, width: .Hug, height: .Fixed { cells: 1u16 }, gap: 1u8 }) { mut v =>
+                cal_chip(mut v, "hcal_today", " • ", pal.accent, viewing_cur, HomeMsg.CalToday, pal)
+                cal_chip(mut v, "hcal_next", " › ", pal.blue, false, HomeMsg.CalStep { delta: 1 }, pal)
+            }
+        }
+
+        if box_h >= 11u16 {
+            v.spacer(.Fill, .Fixed { cells: 1u16 })
+        }
+
+        // Centered 6-week calendar grid
+        v.col_keyed("hcal_wrap", tui.Box {
+            background: pal.bg,
+            width: .Fill,
+            height: .Fill,
+            align: .Center,
+            justify: .Center,
+        }) { mut v =>
+            v.col_keyed("hcal_grid", tui.Box {
+                background: pal.bg,
+                width: .Fixed { cells: grid_w },
+                height: .Hug,
+            }) { mut v =>
+                v.row_keyed("hcal_dow", tui.Box {
+                    background: pal.bg,
+                    width: .Fixed { cells: grid_w },
+                    height: .Fixed { cells: 1u16 },
+                }) { mut v =>
+                    if show_wk {
+                        v.text("Wk  ", tui.TextOptions { foreground: out_col, background: pal.bg, width: .Fixed { cells: wk_w }, bold: true })
+                    }
+                    for ci in 0u64..7u64 {
+                        let col = if ci >= 5u64 { pal.cyan } else { muted }
+                        let txt = if cell_w >= 4u16 { " ${wds[ci]} " } else { "${wds[ci]} " }
+                        v.text(txt, tui.TextOptions { foreground: col, background: pal.bg, width: .Fixed { cells: cell_w }, bold: true })
+                    }
+                }
+
+                for wi in 0u64..6u64 {
+                    let w_start = start_days + wi.to_i64() * 7
+                    let iso_w = home_iso_week(w_start)
+                    v.row_keyed("hcal_w_${wi}", tui.Box {
+                        background: pal.bg,
+                        width: .Fixed { cells: grid_w },
+                        height: .Fixed { cells: 1u16 },
+                    }) { mut v =>
+                        if show_wk {
+                            let wl = if iso_w < 10 { "W0${iso_w} " } else { "W${iso_w} " }
+                            v.text(wl, tui.TextOptions { foreground: out_col, background: pal.bg, width: .Fixed { cells: wk_w } })
+                        }
+                        for ci in 0u64..7u64 {
+                            let day_idx = w_start + ci.to_i64()
+                            let (cy, cm, cd) = home_civil_from_days(day_idx)
+                            let in_m = cy == vy && cm == vm
+                            let is_today = cy == clk.today_year && cm == clk.today_month && cd == clk.today_day
+                            let ds = if cd < 10 { " ${cd}" } else { "${cd}" }
+                            let cell_txt = if cell_w >= 4u16 { " ${ds} " } else { "${ds} " }
+                            if is_today {
+                                v.box_keyed("hc_${wi}_${ci}", tui.Box {
+                                    background: pal.accent,
+                                    width: .Fixed { cells: cell_w },
+                                    height: .Fixed { cells: 1u16 },
+                                }) { mut v =>
+                                    v.on_click(HomeMsg.CalToday)
+                                    v.text(cell_txt, tui.TextOptions { foreground: today_fg, background: ui.tokens.PackedColor.default(), width: .Fixed { cells: cell_w }, bold: true })
+                                }
+                            } else {
+                                let fg = if !in_m { out_col } else if ci >= 5u64 { pal.cyan } else { pal.fg }
+                                v.box_keyed("hc_${wi}_${ci}", tui.Box {
+                                    background: pal.bg,
+                                    hover_background: hover_row_bg(pal),
+                                    width: .Fixed { cells: cell_w },
+                                    height: .Fixed { cells: 1u16 },
+                                }) { mut v =>
+                                    if !in_m {
+                                        v.on_click(HomeMsg.CalStep { delta: if wi == 0u64 { -1 } else { 1 } })
+                                    }
+                                    v.text(cell_txt, tui.TextOptions { foreground: fg, background: ui.tokens.PackedColor.default(), width: .Fixed { cells: cell_w } })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- 5. Weather + Forecast + Live Radar Panel (⁵Weather) ----
+
+priv fn draw_home_weather_panel(
+    mut v: tui.View<HomeMsg>,
+    s: HomeState,
+    focused: bool,
+    est_w: u16,
+    box_h: u16,
+) {
+    let pal = s.pal
+    let muted = muted_text_color(pal)
+    let w = s.weather
+    let inner_w: u16 = if est_w > 4u16 { est_w - 4u16 } else { 24u16 }
+    let temp_col = if w.temp_c >= 24 { pal.orange } else if w.temp_c <= 5 { pal.cyan } else { pal.yellow }
+
+    let show_radar = inner_w >= 26u16 && box_h >= 12u16
+    let fc_max: u64 = if inner_w >= 46u16 { 5u64 } else { 3u64 }
+    let fc_n: u64 = if w.daily.len() < fc_max { w.daily.len() } else { fc_max }
+    let fc_h: u16 = if fc_n > 0u64 { 2u16 } else { 1u16 }
+    // borders(2) + kpis(2) + spacer(1) + fc_h(2) + spacer(1)
+    let overhead_h: u16 = 6u16 + fc_h
+    let radar_h: u16 = if show_radar && box_h > overhead_h + 2u16 { box_h - overhead_h } else { 0u16 }
+
+    v.col_keyed("home_weather", tui.Box {
+        background: pal.bg,
+        border: .Rounded,
+        border_color: evotui.border_color(pal, pal.yellow, focused),
+        padding: tui.Insets.x(1u8),
+        width: .Fill,
+        height: .Fixed { cells: box_h },
+    }) { mut v =>
+        // Row 1: 5-across Current KPIs (aligned 1:1 with the 5 forecast columns below)
+        v.row_keyed("hwx_kpis", tui.Box {
+            background: pal.bg,
+            width: .Fill,
+            height: .Fixed { cells: 2u16 },
+            gap: 1u8,
+        }) { mut v =>
+            let t_s = if w.ok { "${w.glyph} ${w.temp_c}°C" } else { "—" }
+            let f_s = if w.ok { "${w.feels_c}°C" } else { "—" }
+            let wi_s = if w.ok { "${w.wind_kmh} km/h" } else { "—" }
+            let hu_s = if w.ok { "${w.humidity}%" } else { "—" }
+            let rn_s = if w.daily.len() > 0u64 && w.daily[0u64].precip_pct >= 0 { "${w.daily[0u64].precip_pct}%" } else { "—" }
+            draw_home_kpi_tile(mut v, "hwx_k0", "Temp", t_s, temp_col, pal)
+            draw_home_kpi_tile(mut v, "hwx_k1", "Feels", f_s, pal.orange, pal)
+            draw_home_kpi_tile(mut v, "hwx_k2", "Wind", wi_s, pal.cyan, pal)
+            if inner_w >= 46u16 {
+                draw_home_kpi_tile(mut v, "hwx_k3", "Hum", hu_s, pal.blue, pal)
+                draw_home_kpi_tile(mut v, "hwx_k4", "Rain", rn_s, pal.blue, pal)
+            }
+        }
+
+        // Row 2: 5-across Forecast KPI tiles (Today + 4 days, matching top KPI row format)
+        v.spacer(.Fill, .Fixed { cells: 1u16 })
+        if fc_n == 0u64 {
+            v.text("No forecast data", tui.TextOptions { foreground: muted, background: pal.bg, width: .Fill })
+        } else {
+            v.row_keyed("hwx_fc", tui.Box {
+                background: pal.bg,
+                width: .Fill,
+                height: .Fixed { cells: 2u16 },
+                gap: 1u8,
+            }) { mut v =>
+                for fi in 0u64..fc_n {
+                    let d = w.daily[fi]
+                    let t_col = if d.hi_c >= 24 { pal.orange } else if d.hi_c >= 12 { pal.yellow } else { pal.cyan }
+                    let val_s = "${d.glyph} ${d.lo_c}°/${d.hi_c}°"
+                    draw_home_kpi_tile(mut v, "hfc_${fi}", d.label.clone(), val_s, if d.is_today { pal.yellow } else { t_col }, pal)
+                }
+            }
+        }
+
+        // Tall Full-Width High-Res Kitty Radar Map
+        if radar_h >= 3u16 {
+            v.spacer(.Fill, .Fixed { cells: 1u16 })
+            v.canvas("hwx_radar", tui.CanvasOptions {
+                background: pal.bg,
+                tag: CANVAS_HOME_RADAR,
+                width: .Fill,
+                height: .Fixed { cells: radar_h },
+            })
+        }
+    }
+}
+
