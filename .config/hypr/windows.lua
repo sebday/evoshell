@@ -218,18 +218,6 @@ popout_window_rule({
 	size = { tui_cols_w(32), tui_rows_h(7) },
 })
 
-popout_window_rule({
-	name = "evorun-tui",
-	match = {
-		class = "^(com\\.mitchellh\\.ghostty|evo\\.run)$",
-		title = "^Runner$",
-	},
-	float = true,
-	center = true,
-	no_anim = true,
-	size = { tui_cols_w(56), tui_rows_h(20) },
-})
-
 hl.window_rule({
 	name = "opacity-media-players",
 	match = { class = "^(mpv|imv|imv-dir)$" },
@@ -428,13 +416,10 @@ local function is_centered_tui_popout(win)
 		return false
 	end
 	local class = win.class or win.initial_class or win.initialClass or ""
-	if class == "evo.run" or class == "evorun" then
-		return true
-	end
 	if class == "com.mitchellh.ghostty" or class == "evo.panel" then
 		local title = win.title or ""
 		local initial = win.initial_title or win.initialTitle or ""
-		return title == "Runner" or initial == "Runner" or title == "Power" or initial == "Power"
+		return title == "Power" or initial == "Power"
 	end
 	return false
 end

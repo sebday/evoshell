@@ -1,6 +1,6 @@
 # EvoShell Human Interface Guidelines (HIG)
 
-Design system, interaction contracts, and automated enforcement rules for EvoShell's native Blood interfaces: GPU surfaces (`bar/`, `overlays/`, `theme/`) and terminal TUIs (`evotui/`, `evopanel/`, `evorun/`, `evodash/`, `evoplayer/`, `evotop/tui/`).
+Design system, interaction contracts, and automated enforcement rules for EvoShell's native Blood interfaces: GPU surfaces (`bar/`, `overlays/`, `theme/`) and terminal TUIs (`evotui/`, `evopanel/`, `evodash/`, `evoplayer/`, `evotop/tui/`).
 
 *(Out of scope for the workspace scanner: `lock/` is a small Cairo/PAM C shim, and `evosnap` lives in its own companion repo with its own purity suite.)*
 
@@ -13,7 +13,7 @@ Design system, interaction contracts, and automated enforcement rules for EvoShe
 3. **One grammar across GPU and TUI** — Whether rendered in `pkg/ui` (`evobar`, `evodesk`) or Ghostty TUI (`evotui/`), every surface shares the same fieldset framing, density, status tones, and typography hierarchy.
 4. **Tokenized design attributes** — Never invent raw font sizes (`size_pt:`), hardcoded RGB/hex colors, spacing rhythm, radii, or border widths in view code. Compose from `theme/tokens.blood` (GPU) and `evotui/` (TUI). Widget-specific layout geometry (e.g. heatmap cell sizes, scroll viewport caps) may live in the widget.
 5. **Single live theme source** — `evotheme` compiles the active theme's full 13-color palette (`background`, `mantle`, `surface`, `foreground`, `muted`, `accent`, `urgent`, `green`, `blue`, `yellow`, `cyan`, `magenta`, `orange`) plus font/icon metadata into `$EVOSHELL_STATE/theme.json`. GPU (`theme/`), TUI (`evotui/`), `lock/`, and `evosnap` read that compiled artifact directly (falling back to `colors.toml` only when `theme.json` is absent or incomplete) and react live via `inotify`.
-6. **Pure views, verified layouts** — View files perform zero host process/network/FFI calls (`config/purity_tests.blood`). All 5 TUI packages pass `tui.audit_frame` and `tui.lint_layout` across desktop and compact widths.
+6. **Pure views, verified layouts** — View files perform zero host process/network/FFI calls (`config/purity_tests.blood`). All 4 TUI packages pass `tui.audit_frame` and `tui.lint_layout` across desktop and compact widths.
 
 ---
 
@@ -22,9 +22,8 @@ Design system, interaction contracts, and automated enforcement rules for EvoShe
 | Surface | Opened By | Stack & Geometry |
 | --- | --- | --- |
 | **Top/bottom status bar** (`evobar`) | Always-on layer-shell (`evod.service`), drag-to-relocate edge/monitor (with live click-through `.Overlay` snap preview) & drag-to-reorder items | `pkg/ui` + `theme/` (`BAR_HEIGHT` = 34px / 42px Windows mode), opaque `pal.bg`, 13pt `TYPE_TERM`, flat idle items, always-inactive `2px` Hyprland window border on window-facing edge |
-| **System overlays & Theme Switcher** (`evodesk`) | OSD, Notifications, Wallpaper, `Super+Home` floating Theme Switcher (unified TUI-styled `FieldsetBox` cards + C bridges) | `pkg/ui` layer-shell + `theme/fieldset.blood`, 100% opaque `pal.bg`, 13pt `TYPE_TERM`, OSD/notifs centered `10px` from bar (`margin_v = 44`), Theme Switcher centered floating pill (`380×100px`) over the live desktop with multi-monitor `ext-image-copy-capture-v1` curtain wipe |
+| **System overlays, Theme Switcher & Runner** (`evodesk`) | OSD, Notifications, Wallpaper, `Super+Home` floating Theme Switcher, `Super+D` search-box runner, `Super+V` runner clipboard (unified TUI-styled `FieldsetBox` cards + C bridges) | `pkg/ui` layer-shell + `theme/fieldset.blood`, 100% opaque `pal.bg`, 13pt `TYPE_TERM`, OSD/notifs centered `10px` from bar (`margin_v = 44`), Theme Switcher centered floating pill (`380×100px`) over the live desktop with multi-monitor `ext-image-copy-capture-v1` curtain wipe, Runner opens as a centered search box; Up/Down expands pinned apps, typing expands results, clipboard, emoji, and files |
 | **Bar popout panels** (`evopanel`) | Clicking bar tray items (`EvoSync`, `Watch`, `Network`, `Wi-Fi`, `Bluetooth`, `Volume`, `Battery`, `BTC`, `SPCX`, `Weather`, `Calendar`, `GitHub`, `Security`, `Agents`) | Shared single-instance Ghostty TUI launched via direct D-Bus (`com.mitchellh.ghostty` `new-window-command`, ~46ms map) — **40 cols** (`432px`, `532px` Security/Agents), content-fitted height (re-pinned to top or bottom bar on resize), right-click anywhere to pin open (`󰐃`) |
-| **Runner & Clipboard** (`evorun`) | `Super+R` (`Search`) and `Super+V` (`Clipboard · Emoji`) | Centered floating Ghostty TUI (`56×20`, `592×432px`) + Kitty graphics icons/preview; active tab sits in the left fieldset slot, remaining cycle tabs right-aligned |
 | **System dialogs** (`evopanel polkit`, `evopanel power`) | `pkexec` via `evo-polkit-bridge`, `Super+Escape` Power | Centered, pinned floating Ghostty TUI (`40×8` Polkit, `32×7` Power) |
 | **Full-screen TUI apps** (`evodash`, `evoplayer`, `evotop`) | `Super+Alt+D` (Home), `Super+Alt+W` (Work), `Super+Alt+P`, `Super+Alt+T` | Shared single-instance Ghostty (`+new-window` / D-Bus), tiled on workspace 10 + `evotui/` |
 | **Third-party apps** (Brave, Ghostty, Yazi, `mpv`, GTK) | User launch | Thin theme-token configs/CSS generated by `evotheme` |
@@ -85,7 +84,7 @@ Never hardcode RGB or hex color literals in UI views. Map semantic roles through
 
 ### Fieldset Framing (`theme/fieldset.blood`, `evotui/fieldset.blood`)
 - Frame logical sections with a rounded FieldsetBox (`theme.open_fieldset_hue` / `theme.close_fieldset_tui` on GPU, `evotui.paint_top_notch` on TUI) with bold top-left legend (plus superscript hotkey `¹`–`⁹` on numbered sections).
-- For multi-mode surfaces (`evorun` Clipboard/Emoji), place the **active tab in the first (left) fieldset slot** highlighted in its mode hue, and right-align the remaining cycle tab in `muted` as a clickable top-border notch (`┐ Clipboard ┌──────┐ Emoji ┌`).
+- For the Super+D runner, the collapsed surface is the search fieldset alone. Up/Down expands the pinned apps list. Typing expands results; `clip` / `clipboard` / `emoji` / `files` prefixes (or the matching command rows) expand those feature lists. `Super+V` opens the same runner already in clipboard view.
 - For `evoplayer`'s Now Playing panel, keep transport (`⏮ [▶] ⏭`), heart (`♡`/`♥`), track title, and a `+`/`×` toggle for inline settings/shuffle/repeat/volume controls in the top border, with `1` row of vertical breathing room (`Insets.y(1)`) above and below the Braille waveform when height allows (`inner_h >= 4`).
 - Place concise section-level metadata in the **top-right border notch** (e.g. IP address, username, item count, active transfer rate, or `󰐃` when pinned) instead of burning an extra summary row inside the box.
 - Size floating TUI popouts tightly to their content via `sys/hypr.blood` (`hypr_resize_floating_panel` re-pins the bar-adjacent edge on both top and bottom bar placements, zero dead vertical padding).
@@ -135,7 +134,7 @@ Use a 3-line vertical rhythm:
 ## 8. Verification Checklist (Required Before Finishing UI Changes)
 
 1. `blood check --all-errors && blood test && blood lint --no-color && blood lint --dead --no-color` — `0` findings, `0` dead, all purity, HIG, WCAG, and TUI layout audits green.
-2. **GPU windows**: capture live with `evo ipc shell screenshot /tmp/shot.png [bar|osd|notify]` and inspect the PNG.
+2. **GPU windows**: capture live with `evo ipc shell screenshot /tmp/shot.png [bar|osd|notify|themes|runner]` and inspect the PNG.
 3. **Full desktop / monitor**: capture with `evosnap -f -s -o /tmp/screen.png` (never `grim`).
 
 ---
@@ -144,14 +143,14 @@ Use a 3-line vertical rhythm:
 
 Every check below runs automatically on `blood test` and fails the build on regression:
 
-- **[config/hig_tests.blood](../config/hig_tests.blood)** — Auto-scans every non-test `.blood` file under `bar/`, `overlays/`, `evopanel/`, `evorun/`, `evodash/`, `evoplayer/`, and `evotop/tui/` to reject:
+- **[config/hig_tests.blood](../config/hig_tests.blood)** — Auto-scans every non-test `.blood` file under `bar/`, `overlays/`, `evopanel/`, `evodash/`, `evoplayer/`, and `evotop/tui/` to reject:
   - GPU `size_pt: <digit>` raw font literals in `bar/` and `overlays/`.
   - Hardcoded `ui.Color.rgb`/`rgba`/`from_rgb(<digit>`, `tui.Color.rgb(<digit>`, and quoted `"#rrggbb"` color literals.
   - Redundant modal help footer strings (`"Enter/Ctrl+S"`, `"Ctrl+S save"`).
   - Legacy external tool literals (`"grim"`, `"wl-copy"`, `"cliphist"`, `"notify-send"`).
-  - Toolkit API drift (`theme`/`evotui` `Tone` & `tone_color`, `progress_bar`, `solid_bar`), `AGENTS.md` -> `docs/HIG.md` linkage, presence of both `tui.audit_frame(` and `tui.lint_layout(` across all 5 TUI test suites (including the 14-panel `evopanel` sweep), and presence of `ui.lint_layout_frame(` across GPU test suites (`bar`, `overlays`, `theme`).
+  - Toolkit API drift (`theme`/`evotui` `Tone` & `tone_color`, `progress_bar`, `solid_bar`), `AGENTS.md` -> `docs/HIG.md` linkage, presence of both `tui.audit_frame(` and `tui.lint_layout(` across all 4 TUI test suites (including the 14-panel `evopanel` sweep), and presence of `ui.lint_layout_frame(` across GPU test suites (`bar`, `overlays`, `theme`).
 - **[config/purity_tests.blood](../config/purity_tests.blood)** — Enforces `<= 800` lines/file workspace-wide, domain-named files (zero numbered `*_2.blood` / `*_2_tests.blood`), pure core packages, and auto-discovers every GPU/TUI view file (`ui.View<` / `tui.View<` or view filename) to keep all views free of `proc.`, `std.sys.Process`, `std.sys.Net`, and `extern`.
 - **[theme/verify_tests.blood](../theme/verify_tests.blood)** — Verifies strict monotonicity of `TYPE_*`, `SPACE_*`, `RADIUS_*`, `BORDER_*`, `ICON_*`, and `ICON_BTN_*` scales, all 10 `Tone` mappings, headless `ui.lint_layout_frame` on GPU primitives, and contrast floors (`fg/bg >= 4.5`, `muted/bg >= 3.0`, `on_fill(accent/green/urgent) >= 3.0`) across all 10 shipped themes in `evoshell/themes/`.
-- **GPU layout audits (`bar`, `overlays`, `theme`)** — Headless `ui.lint_layout_frame` runs across the bar (normal + Windows taskbar mode), `evodesk` OSD & Notification stack, and shared `theme` primitives.
-- **TUI layout audits (`evorun`, `evodash`, `evopanel`, `evoplayer`, `evotop/tui`)** — All 5 TUI packages (including every panel in the `evopanel` sweep + GitHub) run both `tui.audit_frame` and `tui.lint_layout` across desktop and compact widths.
+- **GPU layout audits (`bar`, `overlays`, `theme`)** — Headless `ui.lint_layout_frame` runs across the bar (normal + Windows taskbar mode), `evodesk` OSD, Notification stack, Theme Switcher, Super+D runner, and shared `theme` primitives.
+- **TUI layout audits (`evodash`, `evopanel`, `evoplayer`, `evotop/tui`)** — All 4 TUI packages (including every panel in the `evopanel` sweep + GitHub) run both `tui.audit_frame` and `tui.lint_layout` across desktop and compact widths.
 - **Suite-wide runner ([scripts/verify-all](../scripts/verify-all))** — Runs `blood check --all-errors`, `blood test`, `blood lint --no-color`, and `blood lint --dead --no-color` across all 6 Blood repositories.

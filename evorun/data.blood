@@ -7,6 +7,7 @@ pub enum RunnerMode {
     Search,
     Clipboard,
     Emoji,
+    Files,
 }
 
 @derive(Copy, Eq)
@@ -32,7 +33,7 @@ pub struct DesktopApp {
 }
 
 pub struct RunnerItem {
-    pub kind: str, // "app", "cmd", "theme", "math", "place"
+    pub kind: str, // "app", "cmd", "theme", "math", "place", "file", "dir"
     pub id: str,
     pub name: str,
     pub subtitle: str,
@@ -45,9 +46,17 @@ pub struct RunnerItem {
     pub score: i64,
 }
 
+pub struct FileItem {
+    pub path: str,
+    pub name: str,
+    pub rel: str,
+    pub is_dir: bool,
+}
+
 pub struct RunnerState {
     pub paths: config.Paths,
-    pub pal: evotui.TuiPalette,
+    pub open: bool,
+    pub rev: u64,
     pub mode: RunnerMode,
     pub query: str,
     pub apps: Vec<DesktopApp>,
@@ -61,10 +70,13 @@ pub struct RunnerState {
     pub emoji_items: Vec<EmojiItem>,
     pub emoji_idxs: Vec<u64>,
     pub emoji_loaded: bool,
+    pub files: Vec<FileItem>,
+    pub file_idxs: Vec<u64>,
+    pub files_loaded: bool,
     pub sel: u64,
     pub scroll: u64,
     pub preview_path: str,
-    pub kitty_ok: bool,
+    pub browse: bool,
 }
 
 pub fn ascii_lower(s: str) -> str {
@@ -356,6 +368,7 @@ pub fn build_search_results(
         RunnerItem { kind: "cmd", id: "cmd_themes", name: "Themes", subtitle: "Switch desktop theme", icon: "󰸌", icon_name: "", icon_png: "", exec_cmd: "", terminal: false, pinned: false, score: 0 },
         RunnerItem { kind: "cmd", id: "cmd_clip", name: "Clipboard", subtitle: "Clipboard history", icon: "󰅍", icon_name: "", icon_png: "", exec_cmd: "", terminal: false, pinned: false, score: 0 },
         RunnerItem { kind: "cmd", id: "cmd_emoji", name: "Emoji", subtitle: "Emoji picker", icon: "󰞅", icon_name: "", icon_png: "", exec_cmd: "", terminal: false, pinned: false, score: 0 },
+        RunnerItem { kind: "cmd", id: "cmd_files", name: "Files", subtitle: "Local files", icon: "󰉋", icon_name: "", icon_png: "", exec_cmd: "", terminal: false, pinned: false, score: 0 },
         RunnerItem { kind: "cmd", id: "cmd_snap", name: "Screenshot", subtitle: "Capture screen (evosnap)", icon: "󰆴", icon_name: "", icon_png: "", exec_cmd: "", terminal: false, pinned: false, score: 0 },
         RunnerItem { kind: "cmd", id: "cmd_lock", name: "Lock", subtitle: "Lock screen", icon: "󰌾", icon_name: "", icon_png: "", exec_cmd: "", terminal: false, pinned: false, score: 0 },
         RunnerItem { kind: "cmd", id: "cmd_restart", name: "Restart shell", subtitle: "Restart evoshell", icon: "󰑐", icon_name: "", icon_png: "", exec_cmd: "", terminal: false, pinned: false, score: 0 },
@@ -434,14 +447,56 @@ priv fn match_prefix_word(lo: str, prefix: str) -> Option<str> {
 }
 
 pub fn effective_mode_and_filter(s: RunnerState) -> (RunnerMode, str) {
-    if s.mode == RunnerMode.Clipboard || s.mode == RunnerMode.Emoji {
+    if s.mode == RunnerMode.Clipboard || s.mode == RunnerMode.Emoji || s.mode == RunnerMode.Files {
         return (s.mode, s.query.trim())
     }
     let lo = ascii_lower(s.query.trim())
     if match_prefix_word(lo, "clipboard") is .Some(r) { return (RunnerMode.Clipboard, r) }
     if match_prefix_word(lo, "clip") is .Some(r) { return (RunnerMode.Clipboard, r) }
     if match_prefix_word(lo, "emoji") is .Some(r) { return (RunnerMode.Emoji, r) }
+    if match_prefix_word(lo, "files") is .Some(r) { return (RunnerMode.Files, r) }
+    if match_prefix_word(lo, "file") is .Some(r) { return (RunnerMode.Files, r) }
     (RunnerMode.Search, s.query.clone())
+}
+
+pub fn runner_is_expanded(s: RunnerState) -> bool {
+    let (eff, _) = effective_mode_and_filter(s)
+    if eff != RunnerMode.Search { return true }
+    if s.query.trim().len() > 0u64 { return true }
+    s.browse
+}
+
+pub fn build_pinned_results(apps: Vec<DesktopApp>, pins: Vec<str>) -> Vec<RunnerItem> {
+    let out: Vec<RunnerItem> = []
+    for pi in 0u64..pins.len() {
+        for ai in 0u64..apps.len() {
+            let a = apps[ai]
+            if app_pin_index(pins, a.id, a.name) != pi.to_i64() { continue }
+            out.push(RunnerItem {
+                kind: "app",
+                id: a.id.clone(),
+                name: a.name.clone(),
+                subtitle: "",
+                icon: fallback_app_glyph(a.id, a.name, a.terminal),
+                icon_name: a.icon.clone(),
+                icon_png: "",
+                exec_cmd: a.exec_cmd.clone(),
+                terminal: a.terminal,
+                pinned: true,
+                score: 1500 - pi.to_i64(),
+            })
+            break
+        }
+    }
+    out
+}
+
+pub fn visible_list_rows(_rows: u16) -> u64 {
+    10u64
+}
+
+pub fn emoji_grid_cols() -> u64 {
+    8u64
 }
 
 pub fn active_list_len(s: RunnerState) -> u64 {
@@ -450,6 +505,7 @@ pub fn active_list_len(s: RunnerState) -> u64 {
         .Search => s.results.len(),
         .Clipboard => s.clip_idxs.len(),
         .Emoji => s.emoji_idxs.len(),
+        .Files => s.file_idxs.len(),
     }
 }
 
@@ -457,7 +513,12 @@ pub fn recompute_state(mut s: RunnerState) {
     let (eff, flt) = effective_mode_and_filter(s)
     match eff {
         .Search => {
-            s.results = build_search_results(s.query, s.apps, s.paths.home, s.runs_map, s.pins)
+            if s.browse && s.query.trim().len() == 0u64 {
+                s.results = build_pinned_results(s.apps, s.pins)
+            } else {
+                s.results = build_search_results(s.query, s.apps, s.paths.home, s.runs_map, s.pins)
+                mix_file_hits(mut s.results, s.files, s.query)
+            }
             s.preview_path = ""
         },
         .Clipboard => {
@@ -465,6 +526,9 @@ pub fn recompute_state(mut s: RunnerState) {
         },
         .Emoji => {
             s.emoji_idxs = filter_emoji_indices(s.emoji_items, flt, 4096u64)
+        },
+        .Files => {
+            s.file_idxs = filter_file_indices(s.files, flt)
         },
     }
     let n = active_list_len(s)
@@ -485,10 +549,13 @@ pub fn recompute_state(mut s: RunnerState) {
         .Emoji => {
             s.preview_path = ""
         },
+        .Files => {
+            s.preview_path = ""
+        },
     }
 }
 
-pub fn empty_state(move pal: evotui.TuiPalette) -> RunnerState {
+pub fn empty_state() -> RunnerState {
     RunnerState {
         paths: config.Paths {
             home: "",
@@ -498,7 +565,8 @@ pub fn empty_state(move pal: evotui.TuiPalette) -> RunnerState {
             cache_dir: "",
             theme_dir: "",
         },
-        pal,
+        open: false,
+        rev: 0u64,
         mode: RunnerMode.Search,
         query: "",
         apps: [],
@@ -512,9 +580,12 @@ pub fn empty_state(move pal: evotui.TuiPalette) -> RunnerState {
         emoji_items: [],
         emoji_idxs: [],
         emoji_loaded: false,
+        files: [],
+        file_idxs: [],
+        files_loaded: false,
         sel: 0u64,
         scroll: 0u64,
         preview_path: "",
-        kitty_ok: false,
+        browse: false,
     }
 }

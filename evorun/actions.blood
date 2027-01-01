@@ -1,6 +1,13 @@
 namespace evorun
 
-// Actions & UI state transitions for evorun.
+// Actions & UI state transitions for the runner library.
+
+@derive(Copy, Eq)
+pub enum RunnerAct {
+    Idle
+    Redraw
+    Quit
+}
 
 priv fn split_shell_argv(cmd: str) -> Vec<str> {
     let out: Vec<str> = []
@@ -68,23 +75,24 @@ priv fn clamp_scroll(mut s: RunnerState, vis: u64) {
     }
 }
 
-pub fn apply_ui_msg(mut s: RunnerState, move msg: Msg, rows: u16) -> tui.Action {
+pub fn apply_ui_msg(mut s: RunnerState, move msg: Msg, rows: u16) -> RunnerAct {
     let vis = visible_list_rows(rows)
     match msg {
         Msg.CycleMode => {
             if s.mode == RunnerMode.Search {
-                return tui.Action.None
+                return RunnerAct.Idle
             }
             s.mode = match s.mode {
                 .Clipboard => RunnerMode.Emoji,
-                .Emoji => RunnerMode.Clipboard,
+                .Emoji => RunnerMode.Files,
+                .Files => RunnerMode.Clipboard,
                 .Search => RunnerMode.Search,
             }
             s.query = ""
             s.sel = 0u64
             s.scroll = 0u64
             recompute_state(mut s)
-            tui.Action.Redraw
+            RunnerAct.Redraw
         },
         Msg.SetMode { mode } => {
             s.mode = mode
@@ -92,24 +100,24 @@ pub fn apply_ui_msg(mut s: RunnerState, move msg: Msg, rows: u16) -> tui.Action 
             s.sel = 0u64
             s.scroll = 0u64
             recompute_state(mut s)
-            tui.Action.Redraw
+            RunnerAct.Redraw
         },
         Msg.SelectRow { idx } => {
             let n = active_list_len(s)
-            if n == 0u64 { return tui.Action.None }
+            if n == 0u64 { return RunnerAct.Idle }
             let clamped = if idx >= n { n - 1u64 } else { idx }
             if s.sel != clamped {
                 s.sel = clamped
                 clamp_scroll(mut s, vis)
                 recompute_state(mut s)
-                tui.Action.Redraw
+                RunnerAct.Redraw
             } else {
-                tui.Action.None
+                RunnerAct.Idle
             }
         },
         Msg.StepRow { delta } => {
             let n = active_list_len(s)
-            if n == 0u64 { return tui.Action.None }
+            if n == 0u64 { return RunnerAct.Idle }
             let next_i = s.sel.to_i64() + delta.to_i64()
             let clamped: u64 = if next_i < 0 {
                 n - 1u64
@@ -121,11 +129,11 @@ pub fn apply_ui_msg(mut s: RunnerState, move msg: Msg, rows: u16) -> tui.Action 
             s.sel = clamped
             clamp_scroll(mut s, vis)
             recompute_state(mut s)
-            tui.Action.Redraw
+            RunnerAct.Redraw
         },
         Msg.ScrollBy { delta } => {
             let n = active_list_len(s)
-            if n == 0u64 { return tui.Action.None }
+            if n == 0u64 { return RunnerAct.Idle }
             let next_i = s.sel.to_i64() + delta.to_i64()
             let clamped: u64 = if next_i <= 0 {
                 0u64
@@ -138,23 +146,23 @@ pub fn apply_ui_msg(mut s: RunnerState, move msg: Msg, rows: u16) -> tui.Action 
                 s.sel = clamped
                 clamp_scroll(mut s, vis)
                 recompute_state(mut s)
-                tui.Action.Redraw
+                RunnerAct.Redraw
             } else {
-                tui.Action.None
+                RunnerAct.Idle
             }
         },
-        Msg.Quit => tui.Action.Quit,
-        _ => tui.Action.None,
+        Msg.Quit => RunnerAct.Quit,
+        _ => RunnerAct.Idle,
     }
 }
 
-priv fn dispatch_builtin_cmd(mut s: RunnerState, cmd_id: str) -> tui.Action needs { std.sys.Process } {
+priv fn dispatch_builtin_cmd(mut s: RunnerState, cmd_id: str) -> RunnerAct needs { std.sys.Process } {
     let home = s.paths.home
     let evo = "${home}/.local/bin/evo"
     let lib = "${home}/.local/lib/evoshell/bin"
     if cmd_id == "cmd_themes" {
         proc.spawn_detached(evo, ["ipc", "shell", "toggle", "themes"])
-        return tui.Action.Quit
+        return RunnerAct.Quit
     }
     if cmd_id == "cmd_player" { proc.spawn_detached("${lib}/evoplayer", ["open"]) }
     else if cmd_id == "cmd_dash" { proc.spawn_detached("${home}/.local/bin/evodash", ["--work", "--launch", "open"]) }
@@ -165,20 +173,37 @@ priv fn dispatch_builtin_cmd(mut s: RunnerState, cmd_id: str) -> tui.Action need
     else if cmd_id == "cmd_emoji" {
         return apply_ui_msg(mut s, Msg.SetMode { mode: RunnerMode.Emoji }, 20u16)
     }
+    else if cmd_id == "cmd_files" {
+        return apply_ui_msg(mut s, Msg.SetMode { mode: RunnerMode.Files }, 20u16)
+    }
     else if cmd_id == "cmd_snap" { proc.spawn_detached("${home}/.local/bin/evosnap", []) }
     else if cmd_id == "cmd_lock" { proc.spawn_detached(evo, ["system", "lock"]) }
     else if cmd_id == "cmd_restart" { proc.spawn_detached(evo, ["system", "restart"]) }
     else if cmd_id == "cmd_reboot" { proc.spawn_detached(evo, ["system", "reboot"]) }
     else if cmd_id == "cmd_off" { proc.spawn_detached(evo, ["system", "shutdown"]) }
-    tui.Action.Quit
+    RunnerAct.Quit
 }
 
-pub fn activate_selected(mut s: RunnerState) -> tui.Action needs { std.sys.Fs, std.sys.Process } {
+priv fn selected_file_item(s: RunnerState) -> Option<RunnerItem> {
+    let (eff, _) = effective_mode_and_filter(s)
+    if eff == RunnerMode.Files {
+        if s.sel >= s.file_idxs.len() { return .None }
+        let idx = s.file_idxs[s.sel]
+        if idx >= s.files.len() { return .None }
+        return .Some(file_item_row(s.files[idx], 0))
+    }
+    if s.sel >= s.results.len() { return .None }
+    let it = s.results[s.sel]
+    if it.kind == "file" || it.kind == "dir" { return .Some(it.clone()) }
+    .None
+}
+
+pub fn activate_selected(mut s: RunnerState) -> RunnerAct needs { std.sys.Fs, std.sys.Process } {
     let (eff, _) = effective_mode_and_filter(s)
     let home = s.paths.home
     match eff {
         .Clipboard => {
-            if s.sel >= s.clip_idxs.len() { return tui.Action.None }
+            if s.sel >= s.clip_idxs.len() { return RunnerAct.Idle }
             let it = s.clip_items[s.clip_idxs[s.sel]]
             let _ = try {
                 let _ = proc.capture_output("${home}/.local/bin/evo", ["clip", "select", it.id.clone()], 256u64, 2_000_000_000u64)?
@@ -186,10 +211,10 @@ pub fn activate_selected(mut s: RunnerState) -> tui.Action needs { std.sys.Fs, s
             } catch {
                 std.sys.IoError { .. } => false,
             }
-            return tui.Action.Quit
+            return RunnerAct.Quit
         },
         .Emoji => {
-            if s.sel >= s.emoji_idxs.len() { return tui.Action.None }
+            if s.sel >= s.emoji_idxs.len() { return RunnerAct.Idle }
             let em = s.emoji_items[s.emoji_idxs[s.sel]]
             let _ = try {
                 let _ = proc.capture_output("${home}/.local/bin/evo", ["clip", "copy", "-n", "--", em.glyph.clone()], 256u64, 2_000_000_000u64)?
@@ -198,21 +223,36 @@ pub fn activate_selected(mut s: RunnerState) -> tui.Action needs { std.sys.Fs, s
                 std.sys.IoError { .. } => false,
             }
             save_emoji_recent(s.paths.state_dir, em.glyph)
-            return tui.Action.Quit
+            return RunnerAct.Quit
+        },
+        .Files => {
+            if selected_file_item(s) is .Some(it) {
+                if it.kind == "dir" {
+                    proc.spawn_detached("/usr/bin/ghostty", ["--gtk-single-instance=false", "--title=Yazi", "-e", "yazi", it.exec_cmd.clone()])
+                } else {
+                    proc.spawn_detached("/usr/bin/xdg-open", [it.exec_cmd.clone()])
+                }
+                return RunnerAct.Quit
+            }
+            RunnerAct.Idle
         },
         .Search => {
-            if s.sel >= s.results.len() { return tui.Action.None }
+            if s.sel >= s.results.len() { return RunnerAct.Idle }
             let it = s.results[s.sel].clone()
             if it.kind == "cmd" {
                 return dispatch_builtin_cmd(mut s, it.id)
             }
             if it.kind == "math" {
                 proc.spawn_detached("${home}/.local/bin/evo", ["clip", "copy", "-n", "--", it.exec_cmd.clone()])
-                return tui.Action.Quit
+                return RunnerAct.Quit
             }
-            if it.kind == "place" {
+            if it.kind == "place" || it.kind == "dir" {
                 proc.spawn_detached("/usr/bin/ghostty", ["--gtk-single-instance=false", "--title=Yazi", "-e", "yazi", it.exec_cmd.clone()])
-                return tui.Action.Quit
+                return RunnerAct.Quit
+            }
+            if it.kind == "file" {
+                proc.spawn_detached("/usr/bin/xdg-open", [it.exec_cmd.clone()])
+                return RunnerAct.Quit
             }
             if it.kind == "app" {
                 record_app_run(mut s, it.id)
@@ -228,18 +268,18 @@ pub fn activate_selected(mut s: RunnerState) -> tui.Action needs { std.sys.Fs, s
                         proc.spawn_detached(argv[0u64], tail)
                     }
                 }
-                return tui.Action.Quit
+                return RunnerAct.Quit
             }
-            tui.Action.Quit
+            RunnerAct.Quit
         },
     }
 }
 
-pub fn toggle_pin_selected(mut s: RunnerState) -> tui.Action needs { std.sys.Fs } {
+pub fn toggle_pin_selected(mut s: RunnerState) -> RunnerAct needs { std.sys.Fs } {
     let (eff, _) = effective_mode_and_filter(s)
-    if eff != RunnerMode.Search || s.sel >= s.results.len() { return tui.Action.None }
+    if eff != RunnerMode.Search || s.sel >= s.results.len() { return RunnerAct.Idle }
     let it = s.results[s.sel]
-    if it.kind != "app" { return tui.Action.None }
+    if it.kind != "app" { return RunnerAct.Idle }
     let id_lo = ascii_lower(it.id)
     let nm_lo = ascii_lower(it.name)
     let next: Vec<str> = []
@@ -256,7 +296,7 @@ pub fn toggle_pin_selected(mut s: RunnerState) -> tui.Action needs { std.sys.Fs 
     s.pins = next
     save_pins(s.paths.config_dir, s.pins)
     recompute_state(mut s)
-    tui.Action.Redraw
+    RunnerAct.Redraw
 }
 
 pub fn reorder_pin_selected(mut s: RunnerState, delta: i32, rows: u16) -> bool {
@@ -286,10 +326,64 @@ pub fn reorder_pin_selected(mut s: RunnerState, delta: i32, rows: u16) -> bool {
     true
 }
 
-pub fn move_pin_selected(mut s: RunnerState, delta: i32, rows: u16) -> tui.Action needs { std.sys.Fs } {
+pub fn move_pin_selected(mut s: RunnerState, delta: i32, rows: u16) -> RunnerAct needs { std.sys.Fs } {
     if !reorder_pin_selected(mut s, delta, rows) {
-        return tui.Action.None
+        return RunnerAct.Idle
     }
     save_pins(s.paths.config_dir, s.pins)
-    tui.Action.Redraw
+    RunnerAct.Redraw
+}
+
+pub fn delete_clip_selected(mut s: RunnerState) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let (eff, _) = effective_mode_and_filter(s)
+    if eff != RunnerMode.Clipboard || s.sel >= s.clip_idxs.len() { return false }
+    let id = s.clip_items[s.clip_idxs[s.sel]].id.clone()
+    let _ = try {
+        let _ = proc.capture_output("${s.paths.home}/.local/bin/evo", ["clip", "delete", id], 256u64, 2_000_000_000u64)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    s.clip_items = load_clip_items(s.paths.state_dir)
+    s.clip_loaded = true
+    recompute_state(mut s)
+    true
+}
+
+pub fn clear_clip_all(mut s: RunnerState) -> bool needs { std.sys.Process } {
+    let (eff, _) = effective_mode_and_filter(s)
+    if eff != RunnerMode.Clipboard || s.clip_items.len() == 0u64 { return false }
+    let _ = try {
+        let _ = proc.capture_output("${s.paths.home}/.local/bin/evo", ["clip", "clear"], 256u64, 2_000_000_000u64)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    s.clip_items = []
+    s.clip_loaded = true
+    recompute_state(mut s)
+    true
+}
+
+pub fn ensure_mode_data(mut s: RunnerState) needs { std.sys.Fs } {
+    if !s.apps_loaded {
+        s.apps = load_desktop_apps(s.paths.home)
+        s.pins = load_pins(s.paths.config_dir, s.paths.evoshell_root)
+        s.runs_map = parse_runs_map(read_text_opt("${s.paths.state_dir}/runner-runs.json") ?? "")
+        s.apps_loaded = true
+    }
+    if !s.files_loaded {
+        s.files = load_file_index(s.paths.home)
+        s.files_loaded = true
+    }
+    let (eff, _) = effective_mode_and_filter(s)
+    if eff == RunnerMode.Clipboard && !s.clip_loaded {
+        s.clip_items = load_clip_items(s.paths.state_dir)
+        s.clip_loaded = true
+    } else if eff == RunnerMode.Emoji && !s.emoji_loaded {
+        s.emoji_items = load_emoji_items(s.paths.evoshell_root, s.paths.state_dir)
+        s.emoji_loaded = true
+    }
+    recompute_state(mut s)
+    ensure_selected_clip_body(mut s)
 }

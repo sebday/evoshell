@@ -1,0 +1,293 @@
+namespace overlays
+
+// Pure GPU view for the Super+D runner: collapsed search box, then pinned apps / results / clipboard / emoji / files.
+
+pub const RUNNER_W: f32 = 560.0
+pub const RUNNER_CLIP_W: f32 = 720.0
+pub const RUNNER_SEARCH_H: f32 = 78.0
+pub const RUNNER_ROW_H: f32 = 32.0
+pub const RUNNER_LIST_CHROME: f32 = 64.0
+
+priv fn runner_mode_title(mode: evorun.RunnerMode) -> str {
+    match mode {
+        .Search => "Search",
+        .Clipboard => "Clipboard",
+        .Emoji => "Emoji",
+        .Files => "Files",
+    }
+}
+
+priv fn runner_mode_hue(mode: evorun.RunnerMode, p: theme.Palette) -> ui.Color {
+    match mode {
+        .Search => p.accent,
+        .Clipboard => p.blue,
+        .Emoji => p.yellow,
+        .Files => p.cyan,
+    }
+}
+
+priv fn runner_placeholder(mode: evorun.RunnerMode) -> str {
+    match mode {
+        .Search => "Search apps, files, or maths…",
+        .Clipboard => "Search clipboard…",
+        .Emoji => "Search emoji…",
+        .Files => "Search files…",
+    }
+}
+
+priv fn runner_tex(s: OverlayUiState, path: str) -> Option<ui.ImageId> {
+    if path.len() == 0u64 { return .None }
+    match s.runner_tex.get_view_str(path) {
+        .Some(id_v) => .Some(id_v.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn runner_panel_size(s: OverlayUiState) -> (f32, f32) {
+    let r = s.runner
+    if !evorun.runner_is_expanded(r) {
+        return (RUNNER_W, RUNNER_SEARCH_H)
+    }
+    let (eff, _) = evorun.effective_mode_and_filter(r)
+    match eff {
+        .Clipboard => (RUNNER_CLIP_W, 420.0),
+        .Emoji => (RUNNER_W, 400.0),
+        .Files | .Search => {
+            let n = evorun.active_list_len(r)
+            let vis = if n == 0u64 { 1u64 } else if n > 10u64 { 10u64 } else { n }
+            (RUNNER_W, RUNNER_SEARCH_H + theme.CARD_GAP + RUNNER_LIST_CHROME + vis.to_f32() * RUNNER_ROW_H)
+        },
+    }
+}
+
+pub fn draw_runner_scrim(s: OverlayUiState, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.with_alpha(s.pal.bg, 0.0)) })
+    v.rect("runner_scrim_root", ui.Box { style: st, w: .Fill, h: .Fill })
+}
+
+priv fn draw_runner_search(s: OverlayUiState, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let r = s.runner
+    let (eff, _) = evorun.effective_mode_and_filter(r)
+    let hue = runner_mode_hue(eff, p)
+    let fs = theme.open_fieldset_hue(mut v, "rn_search", theme.SPACE_XS, .Hug, hue, true, p)
+    v.row("rn_q", ui.Box { w: .Fill, h: .Fixed(28.0), gap: theme.SPACE_SM, align: .Center }) { mut v =>
+        let icon = match eff {
+            .Search => "",
+            .Clipboard => "󰅍",
+            .Emoji => "󰞅",
+            .Files => "󰉋",
+        }
+        v.text("ic", icon, v.style(theme.icon_style(hue, theme.ICON_SM)))
+        if r.query.len() > 0u64 {
+            v.text("q", theme.truncate_utf8(r.query, 48u64), v.style(theme.text_style(p.fg, theme.TYPE_TERM, true)))
+            v.text("c", "▏", v.style(theme.text_style(hue, theme.TYPE_TERM, true)))
+        } else {
+            v.text("ph", runner_placeholder(eff), v.style(theme.muted_style(p, theme.TYPE_TERM)))
+        }
+    }
+    theme.close_fieldset_tui(mut v, move fs, "", runner_mode_title(eff), "", hue, true, p)
+}
+
+priv fn draw_result_row(s: OverlayUiState, mut v: ui.View<Msg>, it: evorun.RunnerItem, idx: u64, selected: bool) {
+    let p = s.pal
+    let r_st = v.style(theme.selectable_row_style(p, p.bg, selected))
+    v.row("rn_r_${idx}", ui.Box { style: r_st, w: .Fill, h: .Fixed(RUNNER_ROW_H), gap: theme.SPACE_MD, align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.on_click(Msg.RunnerActivate { idx })
+        v.row("rn_rl", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_MD, align: .Center }) { mut v =>
+            match runner_tex(s, it.icon_png) {
+                .Some(img) => { v.image("im", ui.Size { w: 18.0, h: 18.0 }, img) },
+                .None => {
+                    let ic_col = if it.kind == "math" { p.green } else if it.kind == "place" || it.kind == "dir" { p.cyan } else { p.muted }
+                    v.text("ic", it.icon, v.style(theme.icon_style(ic_col, theme.ICON_SM)))
+                },
+            }
+            v.text("nm", theme.truncate_utf8(it.name, 36u64), v.style(theme.text_style(p.fg, theme.TYPE_TERM, selected)))
+        }
+        if it.pinned || it.subtitle.len() > 0u64 {
+            v.row("rn_rr", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_SM, align: .Center }) { mut v =>
+                if it.pinned {
+                    v.text("pn", "󰐃", v.style(theme.icon_style(p.accent, theme.ICON_SM)))
+                }
+                if it.subtitle.len() > 0u64 {
+                    v.text("sb", theme.truncate_utf8(it.subtitle, 22u64), v.style(theme.muted_style(p, theme.TYPE_TERM)))
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_search_results(s: OverlayUiState, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let r = s.runner
+    let hue = p.blue
+    let fs = theme.open_fieldset_hue(mut v, "rn_list", theme.SPACE_XXS, .Fill, hue, false, p)
+    let pins_only = r.browse && r.query.trim().len() == 0u64
+    if r.results.len() == 0u64 {
+        let empty = if pins_only { "No pinned apps" } else { "No matching results" }
+        v.col("rn_empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.text("t", empty, v.style(theme.muted_style(p, theme.TYPE_TERM)))
+        }
+    } else {
+        let vis = evorun.visible_list_rows(16u16)
+        let end = if r.scroll + vis < r.results.len() { r.scroll + vis } else { r.results.len() }
+        for i in r.scroll..end {
+            draw_result_row(s, mut v, r.results[i], i, i == r.sel)
+        }
+    }
+    let meta = if r.results.len() > 0u64 { "${r.results.len()}" } else { "" }
+    let title = if pins_only { "Pinned" } else { "Results" }
+    theme.close_fieldset_tui(mut v, move fs, "", title, meta, hue, false, p)
+}
+
+priv fn draw_file_results(s: OverlayUiState, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let r = s.runner
+    let hue = p.cyan
+    let fs = theme.open_fieldset_hue(mut v, "rn_files", theme.SPACE_XXS, .Fill, hue, true, p)
+    if r.file_idxs.len() == 0u64 {
+        v.col("rn_fempty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.text("t", "No matching files", v.style(theme.muted_style(p, theme.TYPE_TERM)))
+        }
+    } else {
+        let vis = evorun.visible_list_rows(16u16)
+        let end = if r.scroll + vis < r.file_idxs.len() { r.scroll + vis } else { r.file_idxs.len() }
+        for i in r.scroll..end {
+            let idx = r.file_idxs[i]
+            if idx < r.files.len() {
+                draw_result_row(s, mut v, evorun.file_item_row(r.files[idx], 0), i, i == r.sel)
+            }
+        }
+    }
+    let meta = if r.file_idxs.len() > 0u64 { "${r.file_idxs.len()}" } else { "" }
+    theme.close_fieldset_tui(mut v, move fs, "", "Files", meta, hue, true, p)
+}
+
+priv fn draw_clipboard(s: OverlayUiState, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let r = s.runner
+    v.row("rn_clip", ui.Box { w: .Fill, h: .Fill, gap: theme.CARD_GAP }) { mut v =>
+        let fs = theme.open_fieldset_hue(mut v, "rn_hist", theme.SPACE_XXS, .Fill, p.blue, true, p)
+        if r.clip_idxs.len() == 0u64 {
+            v.col("rn_cempty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.text("t", "No clipboard entries", v.style(theme.muted_style(p, theme.TYPE_TERM)))
+            }
+        } else {
+            let vis = evorun.visible_list_rows(16u16)
+            let end = if r.scroll + vis < r.clip_idxs.len() { r.scroll + vis } else { r.clip_idxs.len() }
+            for i in r.scroll..end {
+                let it = r.clip_items[r.clip_idxs[i]]
+                let selected = i == r.sel
+                let r_st = v.style(theme.selectable_row_style(p, p.bg, selected))
+                v.row("rn_c_${i}", ui.Box { style: r_st, w: .Fill, h: .Fixed(RUNNER_ROW_H), gap: theme.SPACE_SM, align: .Center }) { mut v =>
+                    v.on_click(Msg.RunnerActivate { idx: i })
+                    let ic = if it.is_image { "󰋩" } else { "󰅍" }
+                    let ic_col = if selected { p.accent } else if it.is_image { p.cyan } else { p.muted }
+                    v.text("ic", ic, v.style(theme.icon_style(ic_col, theme.ICON_SM)))
+                    v.text("lb", theme.truncate_utf8(it.preview, 22u64), v.style(theme.text_style(p.fg, theme.TYPE_TERM, selected)))
+                }
+            }
+        }
+        theme.close_fieldset_tui(mut v, move fs, "", "History", "", p.blue, true, p)
+
+        let ps = theme.open_fieldset_hue(mut v, "rn_prev", theme.SPACE_XS, .Fill, p.cyan, false, p)
+        if r.clip_idxs.len() == 0u64 || r.sel >= r.clip_idxs.len() {
+            v.col("rn_pempty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.text("t", "Nothing selected", v.style(theme.muted_style(p, theme.TYPE_TERM)))
+            }
+        } else {
+            let it = r.clip_items[r.clip_idxs[r.sel]]
+            if it.is_image {
+                match runner_tex(s, it.image_path) {
+                    .Some(img) => {
+                        v.col("rn_imgw", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                            v.image("im", ui.Size { w: 280.0, h: 180.0 }, img)
+                        }
+                    },
+                    .None => {
+                        v.col("rn_ilab", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                            v.text("t", it.preview, v.style(theme.muted_style(p, theme.TYPE_TERM)))
+                        }
+                    },
+                }
+            } else {
+                let lines = evorun.wrap_preview_lines(it.raw_text, 36u64, 10u64)
+                if lines.len() == 0u64 {
+                    v.text("t", theme.truncate_utf8(it.preview, 36u64), v.style(theme.text_style(p.fg, theme.TYPE_TERM, false)))
+                } else {
+                    for li in 0u64..lines.len() {
+                        let col = if li == 0u64 { p.fg } else { p.muted }
+                        v.text("ln_${li}", lines[li], v.style(theme.text_style(col, theme.TYPE_TERM, false)))
+                    }
+                }
+            }
+        }
+        theme.close_fieldset_tui(mut v, move ps, "", "Preview", "", p.cyan, false, p)
+    }
+}
+
+priv fn draw_emoji(s: OverlayUiState, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let r = s.runner
+    let hue = p.yellow
+    let fs = theme.open_fieldset_hue(mut v, "rn_emoji", theme.SPACE_XS, .Fill, hue, true, p)
+    if r.emoji_idxs.len() == 0u64 {
+        v.col("rn_eempty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.text("t", "No matching emoji", v.style(theme.muted_style(p, theme.TYPE_TERM)))
+        }
+    } else {
+        let gcols = evorun.emoji_grid_cols()
+        let vis_rows = 6u64
+        let start = (r.scroll / gcols) * gcols
+        let cap = vis_rows * gcols
+        let end = if start + cap < r.emoji_idxs.len() { start + cap } else { r.emoji_idxs.len() }
+        let row_i = 0u64
+        let i = start
+        while i < end {
+            v.row("rn_er_${row_i}", ui.Box { w: .Fill, h: .Fixed(40.0), gap: theme.SPACE_XS, align: .Center }) { mut v =>
+                for c in 0u64..gcols {
+                    let idx = i + c
+                    if idx >= end {
+                        v.col("rn_esp_${idx}", ui.Box { w: .Fill, h: .Fixed(36.0) }) { _ => {} }
+                        continue
+                    }
+                    let em = r.emoji_items[r.emoji_idxs[idx]]
+                    let selected = idx == r.sel
+                    let st = v.style(theme.selectable_row_style(p, p.bg, selected))
+                    v.col("rn_e_${idx}", ui.Box { style: st, w: .Fill, h: .Fixed(36.0), align: .Center, justify: .Center }) { mut v =>
+                        v.on_click(Msg.RunnerActivate { idx })
+                        v.text("g", em.glyph, v.style(theme.text_style(p.fg, theme.TYPE_KPI_SM, selected)))
+                    }
+                }
+            }
+            i += gcols
+            row_i += 1u64
+        }
+        if r.sel < r.emoji_idxs.len() {
+            let em = r.emoji_items[r.emoji_idxs[r.sel]]
+            v.text("en", theme.truncate_utf8(em.name, 40u64), v.style(theme.muted_style(p, theme.TYPE_TERM)))
+        }
+    }
+    theme.close_fieldset_tui(mut v, move fs, "", "Emoji", "", hue, true, p)
+}
+
+pub fn draw_runner(s: OverlayUiState, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let root_st = v.style(ui.Style {
+        pad: ui.Insets.all(theme.SPACE_XS),
+        bg: .Some(p.bg),
+        clip_children: true,
+    })
+    v.col("runner_root", ui.Box { style: root_st, w: .Fill, h: .Fill, gap: theme.CARD_GAP }) { mut v =>
+        draw_runner_search(s, mut v)
+        if evorun.runner_is_expanded(s.runner) {
+            let (eff, _) = evorun.effective_mode_and_filter(s.runner)
+            match eff {
+                .Search => draw_search_results(s, mut v),
+                .Clipboard => draw_clipboard(s, mut v),
+                .Emoji => draw_emoji(s, mut v),
+                .Files => draw_file_results(s, mut v),
+            }
+        }
+    }
+}

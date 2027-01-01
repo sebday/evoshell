@@ -2,7 +2,7 @@
 
 Native Blood (`0.0.29`) Hyprland desktop shell, TUIs, C bridges, themes, and Arch dotfiles. Zero Quickshell. Per-host overrides live in gitignored `hosts/`; secrets live in `pass` (`evoshell/`).
 
-> **UI changes:** Read [docs/HIG.md](docs/HIG.md) before modifying any UI (`bar/`, `overlays/`, `lock/`, `theme/`, `evotui/`, `evopanel/`, `evorun/`, `evodash/`, `evoplayer/`, `evotop/tui/`). Use canonical tokens/primitives, fit panels to content, avoid full-row background fills, decorative leading arrows, and redundant footer help lines.
+> **UI changes:** Read [docs/HIG.md](docs/HIG.md) before modifying any UI (`bar/`, `overlays/`, `lock/`, `theme/`, `evotui/`, `evopanel/`, `evodash/`, `evoplayer/`, `evotop/tui/`). Use canonical tokens/primitives, fit panels to content, avoid full-row background fills, decorative leading arrows, and redundant footer help lines.
 
 ## Manifesto
 
@@ -18,7 +18,7 @@ EvoShell is a personal desktop shell, not a general-purpose product. It is built
 ## Workspace
 
 - **Shared libs**: `theme/` (GPU tokens/primitives), `evotui/` (TUI palette/fieldset/widgets), `config/` (`host.json` + paths/util), `feeds/` (shared calendar, weather, radar parsers), `wl_proto/` (shared Wayland capture protocols), `ipc/`, `proc/`, `sys/`
-- **Unified GPU daemon (`evod` -> `.build/evod`)**: `evod/` combines `bar/` (split into `layout_seb.blood` & `layout_elena.blood`), `overlays/` (OSD, notifications, wallpaper, live multi-monitor wipe, push state bus), and `evosnap/` (via `evosnap` symlink or `evod snap`)
+- **Unified GPU daemon (`evod` -> `.build/evod`)**: `evod/` combines `bar/` (split into `layout_seb.blood` & `layout_elena.blood`), `overlays/` (OSD, notifications, wallpaper, Super+D runner, live multi-monitor wipe, push state bus), and `evosnap/` (via `evosnap` symlink or `evod snap`)
 - **Isolated lockscreen (`evolock` -> `.build/evolock`)**: `lock/`
 - **Unified C bridge (`evo-dbus-bridge` -> `.build/evo-dbus-bridge`)**: `bridges/` (single process running notify, polkit, tray, clip, and idle bridges)
 - **Unified CLI, TUIs & daemons (`evo` -> `.build/evo`)**: `evo/` multi-call binary (zero wgpu/Vulkan deps) routing `evoctl/`, `evodash/`, `evopanel/`, `evorun/`, `evoplayer/` (TUI), `player/` (music daemon/CLI/MPRIS), `evotop/`, `evotheme/`, `evocollect/`, `evosec/`, `evosync/` (Google Drive sync), and `evotorrent/` (BitTorrent) via both `evo <subcmd>` and `argv[0]` symlinks
@@ -50,7 +50,7 @@ blood build --release --lto thin lock.main -o .build/evolock.tmp && mv -f .build
 
 Runtime CLI:
 ```bash
-evo ipc shell ping|status|reloadConfig|theme next|prev|wallpaper next|prev|screenshot <path.png> [bar|osd|notify]|summon|hide|toggle <panel> [json]
+evo ipc shell ping|status|reloadConfig|theme next|prev|wallpaper next|prev|screenshot <path.png> [bar|osd|notify|themes|runner]|summon|hide|toggle <panel> [json]
 evo notify send -a <app> [-u low|normal|critical] [-t ms] "Headline" "Body"
 evo clip ping|copy [-n] [-t MIME] [text]|paste|list [N]|select <id>|preview <id>|delete <id>|clear
 evo system restart
@@ -60,7 +60,7 @@ evo system restart
 
 - **`unset BLOOD_CC` before `--lto thin`**: Blood `0.0.29` rejects `--lto thin` if `BLOOD_CC` doesn't match `clang*`. Never leave `.blood/` directories in repos.
 - **Purity, size & test gates**: `config/purity_tests.blood` enforces `<= 800` lines/file, auto-discovered pure views, and domain-named files (no numbered `*_2.blood` / `*_2_tests.blood` chops). Split files by feature/responsibility; test files end with `_tests.blood` (e.g. `layout_tests.blood`). Use `std.r#test.TempDir` instead of hardcoded `/tmp/...` paths in tests. Keep `blood lint` (`lexicon: true`) and `blood lint --dead` at `0` findings.
-- **Screenshots (zero `grim`)**: GPU windows via `evo ipc shell screenshot /tmp/shot.png [bar|osd|notify]`; full monitor via `evosnap -f -s -o /tmp/screen.png` (`-m <monitor>`).
+- **Screenshots (zero `grim`)**: GPU windows via `evo ipc shell screenshot /tmp/shot.png [bar|osd|notify|themes|runner]`; full monitor via `evosnap -f -s -o /tmp/screen.png` (`-m <monitor>`).
 - **Native notify & clip**: Always use `evo notify send` and `evo clip` (never `notify-send`, `wl-copy`, `wl-paste --watch`, or `cliphist`).
 - **Systemd symlinked units**: Never run `systemctl --user reenable` on symlinked units (it deletes the symlink). Remove stale `wants/` links manually, then `daemon-reload` + `enable`. Graphical units belong in `WantedBy=graphical-session.target`.
 - **Git & GitHub**: Single `evoshell` monorepo on branch `blood` (not `main`). Never push without user confirmation. For `gh`, pass `GH_TOKEN="$(pass show evoshell/github/gh-token | head -n 1)"` (never print it) and use SSH remotes (`git@github.com:sebday/...`).

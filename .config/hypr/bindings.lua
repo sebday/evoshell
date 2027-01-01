@@ -3,7 +3,6 @@
 local home = os.getenv("HOME") or ""
 local evo = home .. "/.local/bin/evo"
 local evopanel = home .. "/.local/bin/evopanel"
-local evorun = home .. "/.local/bin/evorun"
 local evodash = home .. "/.local/bin/evodash"
 local evoplayer = home .. "/.local/bin/evoplayer"
 local evotop = home .. "/.local/bin/evotop"
@@ -84,8 +83,8 @@ if window_mode then
 	bindd("SUPER + Escape", "Power", hl.dsp.exec_cmd(evopanel .. " toggle power"))
 	bindd("SUPER + L", "Lock Screen", hl.dsp.exec_cmd(evo .. " system lock"))
 	bindd("SUPER + F5", "Restart evoshell", hl.dsp.exec_cmd(evo .. " system restart"))
-	bindd("SUPER + V", "Clipboard", hl.dsp.exec_cmd(evorun .. " --launch toggle --view clipboard"))
 	bindd("SUPER + Home", "Theme picker", hl.dsp.exec_cmd(shell_ipc .. " shell toggle themes"))
+	bindd("SUPER + V", "Clipboard", hl.dsp.exec_cmd(shell_ipc .. " shell toggle clipboard"))
 
 	bindd("SUPER + SHIFT + S", "Screenshot", hl.dsp.exec_cmd("evosnap"))
 
@@ -138,8 +137,8 @@ bindd("SUPER + Home", "Theme picker", hl.dsp.exec_cmd(shell_ipc .. " shell toggl
 bindd("SUPER + L", "Lock Screen", hl.dsp.exec_cmd(evo .. " system lock"))
 bindd("SUPER + F5", "Restart evoshell", hl.dsp.exec_cmd(evo .. " system restart"))
 bindd("SUPER + I", "Colour Picker", hl.dsp.exec_cmd("hyprpicker -al"))
-bindd("SUPER + V", "Clipboard", hl.dsp.exec_cmd(evorun .. " --launch toggle --view clipboard"))
-bindd("SUPER + D", "Runner", hl.dsp.exec_cmd(evorun .. " --launch toggle"))
+bindd("SUPER + D", "Runner", hl.dsp.exec_cmd(shell_ipc .. " shell toggle runner"))
+bindd("SUPER + V", "Clipboard", hl.dsp.exec_cmd(shell_ipc .. " shell toggle clipboard"))
 bindd("SUPER + ALT + D", "Home Dashboard", hl.dsp.exec_cmd(evodash .. " --home --launch toggle"))
 bindd("SUPER + ALT + W", "Work Dashboard", hl.dsp.exec_cmd(evodash .. " --work --launch toggle"))
 bindd("SUPER + ALT + P", "Evoplayer", hl.dsp.exec_cmd(evoplayer .. " --launch toggle"))

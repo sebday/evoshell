@@ -149,6 +149,8 @@ pub fn run_overlays() -> u8 needs {
             wallpaper_rev: 1u64,
             polkit: PolkitPromptState.empty(),
             themes: ThemePickerState.empty(),
+            runner: evorun.empty_state(),
+            runner_tex: Map.new<str, ui.ImageId>(),
             mon_name: "DP-1",
             mon_w: 2560,
             mon_h: 1440,
@@ -185,6 +187,7 @@ pub fn run_overlays() -> u8 needs {
         let theme_open_mon = ""
         let last_theme_rev: u64 = 0u64
         let wipe_ctrl = ThemeWipeCtrl {}
+        let runner_wins = runner_wins_closed()
 
         let poll_evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(16u64)
 
@@ -194,6 +197,8 @@ pub fn run_overlays() -> u8 needs {
             cancel_polkit_if_active(mut s, home)
             if theme_open && theme_win.is_open() { theme_win.close() }
             if theme_scrim.is_open() { theme_scrim.close() }
+            if runner_wins.open && runner_wins.win.is_open() { runner_wins.win.close() }
+            if runner_wins.scrim.is_open() { runner_wins.scrim.close() }
             if toast_open && toast_win.is_open() { toast_win.close() }
             if wp_ok { WpHost.close() }
             let _ = try { std.sys.Signals.close(move sig_watcher)?; true } catch { std.sys.IoError { .. } => false }
@@ -206,7 +211,7 @@ pub fn run_overlays() -> u8 needs {
         while !s.quit {
             let now_ns = std.sys.Clock.now()
 
-            handle_ipc_clients(listen_fd, mut s, mut wipe_ctrl, dirs, now_ns, toast_win, theme_win, toast_open_w, toast_open_h, theme_open_w, theme_open_h)
+            handle_ipc_clients(listen_fd, mut s, mut wipe_ctrl, dirs, now_ns, toast_win, theme_win, runner_wins.win, toast_open_w, toast_open_h, theme_open_w, theme_open_h, runner_wins.w, runner_wins.h)
 
             if s.ctrl.osd_visible && s.osd.deadline_ns > 0u64 && now_ns >= s.osd.deadline_ns {
                 let _ = s.ctrl.hide_osd()
@@ -401,9 +406,14 @@ pub fn run_overlays() -> u8 needs {
                 }
             }
 
+            reconcile_runner(mut runner_wins, mut s, mut wl_out_cache, mut notif_evs)
+            if runner_wins.open && !s.runner.open {
+                continue
+            }
+
             let wipe_active = tick_theme_wipe(mut wipe_ctrl, now_ns)
 
-            let wait_opt: Option<u64> = match compute_idle_wait_ms(now_ns, toast_open && s.ctrl.osd_visible, s.osd.deadline_ns, toast_open && s.notifs.items.len() > 0u64, s.notifs, theme_open, wipe_active) {
+            let wait_opt: Option<u64> = match compute_idle_wait_ms(now_ns, toast_open && s.ctrl.osd_visible, s.osd.deadline_ns, toast_open && s.notifs.items.len() > 0u64, s.notifs, theme_open || runner_wins.open, wipe_active) {
                 .Some(ms) => .Some(ms * 1_000_000u64),
                 .None => .None,
             }

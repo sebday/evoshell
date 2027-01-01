@@ -1,0 +1,590 @@
+namespace overlays
+
+// Window, keyboard, untinted colour icon upload, and launch host for the Super+D runner overlay.
+
+priv struct RunnerWins {
+    win: ui.Window,
+    scene: ui.Scene<Msg>,
+    scrim: ui.Window,
+    scrim_scene: ui.Scene<Msg>,
+    open: bool,
+    scrim_painted: bool,
+    w: f32,
+    h: f32,
+    mon: str,
+    last_rev: u64,
+}
+
+priv fn runner_wins_closed() -> RunnerWins {
+    RunnerWins {
+        win: ui.Window.headless(.Dark),
+        scene: ui.Scene.open<Msg>(512u64, RUNNER_W, RUNNER_SEARCH_H),
+        scrim: ui.Window.headless(.Dark),
+        scrim_scene: ui.Scene.open<Msg>(16u64, 1920.0, 1080.0),
+        open: false,
+        scrim_painted: false,
+        w: 0.0,
+        h: 0.0,
+        mon: "",
+        last_rev: 0u64,
+    }
+}
+
+priv fn bump_runner(mut s: OverlayUiState) {
+    s.runner.rev = s.runner.rev.wrapping_add(1u64)
+    if s.runner.rev == 0u64 { s.runner.rev = 1u64 }
+}
+
+priv fn apply_runner_payload(mut s: OverlayUiState, payload: str) {
+    let lo = evorun.ascii_lower(payload.trim())
+    s.runner.mode = evorun.RunnerMode.Search
+    s.runner.query = ""
+    s.runner.browse = false
+    if lo == "clipboard" || lo == "clip" {
+        s.runner.mode = evorun.RunnerMode.Clipboard
+    } else if lo == "emoji" || lo == "emojis" {
+        s.runner.mode = evorun.RunnerMode.Emoji
+    } else if lo == "files" || lo == "file" {
+        s.runner.mode = evorun.RunnerMode.Files
+    } else if payload.trim().len() > 0u64 {
+        s.runner.query = payload.trim()
+    }
+    s.runner.sel = 0u64
+    s.runner.scroll = 0u64
+}
+
+priv fn open_runner_state(mut s: OverlayUiState, dirs: OverlayDirs, payload: str) needs { std.sys.Fs } {
+    close_theme_picker_state(mut s)
+    s.runner.paths = config.Paths {
+        home: dirs.home.clone(),
+        evoshell_root: dirs.evoshell_root.clone(),
+        config_dir: dirs.config_dir.clone(),
+        state_dir: dirs.state_dir.clone(),
+        cache_dir: "",
+        theme_dir: dirs.theme_dir.clone(),
+    }
+    s.runner.open = true
+    s.runner.clip_loaded = false
+    s.runner.emoji_loaded = false
+    apply_runner_payload(mut s, payload)
+    evorun.ensure_mode_data(mut s.runner)
+    bump_runner(mut s)
+}
+
+priv fn close_runner_state(mut s: OverlayUiState) {
+    if s.runner.open {
+        s.runner.open = false
+        s.runner.query = ""
+        s.runner.mode = evorun.RunnerMode.Search
+        s.runner.browse = false
+        s.runner_tex.clear()
+        bump_runner(mut s)
+    }
+}
+
+priv fn runner_icon_exists(path: str) -> bool needs { std.sys.Fs } {
+    path.len() > 0u64 && (std.sys.Fs.exists(path) ?? false)
+}
+
+priv fn runner_icon_png(home: str, icon_name: str) -> str needs { std.sys.Fs } {
+    let nm = icon_name.trim_view()
+    if nm.len() == 0u64 { return "" }
+    if nm.starts_with("/") {
+        let lo = evorun.ascii_lower(nm)
+        if (lo.ends_with(".png") || lo.ends_with(".jpg") || lo.ends_with(".jpeg") || lo.ends_with(".webp")) && runner_icon_exists(nm) {
+            return nm.to_owned()
+        }
+        return ""
+    }
+    let roots: Vec<str> = [
+        "${home}/.local/share/icons/hicolor",
+        "/usr/share/icons/hicolor",
+        "/var/lib/flatpak/exports/share/icons/hicolor",
+        "${home}/.local/share/flatpak/exports/share/icons/hicolor",
+    ]
+    let sizes: Vec<str> = ["48x48", "64x64", "32x32", "128x128", "256x256", "192x192", "512x512"]
+    for ri in 0u64..roots.len() {
+        for si in 0u64..sizes.len() {
+            let p = "${roots[ri]}/${sizes[si]}/apps/${nm}.png"
+            if runner_icon_exists(p) { return p }
+        }
+    }
+    let px1 = "/usr/share/pixmaps/${nm}.png"
+    if runner_icon_exists(px1) { return px1 }
+    let px2 = "${home}/.local/share/pixmaps/${nm}.png"
+    if runner_icon_exists(px2) { return px2 }
+    let dock = "${home}/.cache/evo-icons/dock/${nm}.png"
+    if runner_icon_exists(dock) { return dock }
+    let legacy: Vec<str> = ["48x48", "32x32", "22x22"]
+    for si in 0u64..legacy.len() {
+        let p = "/usr/share/icons/AdwaitaLegacy/${legacy[si]}/legacy/${nm}.png"
+        if runner_icon_exists(p) { return p }
+    }
+    ""
+}
+
+priv fn resolve_runner_icons(mut s: OverlayUiState) needs { std.sys.Fs } {
+    let home = s.runner.paths.home
+    for i in 0u64..s.runner.results.len() {
+        if s.runner.results[i].kind == "app" && s.runner.results[i].icon_png.len() == 0u64 {
+            s.runner.results[i].icon_png = runner_icon_png(home, s.runner.results[i].icon_name)
+        }
+    }
+}
+
+priv fn decode_runner_rgba(bytes: [u8], size_px: u32) -> Option<Vec<u8>> {
+    if bytes.len() == 0u64 || size_px == 0u32 { return .None }
+    let img_opt: Option<image.Image> = try {
+        .Some(image.decode(bytes, image.Caps.default())?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
+    }
+    let img = match move img_opt { .Some(im) => move im, .None => return .None }
+    if img.w == 0u32 || img.h == 0u32 { return .None }
+    if img.w == size_px && img.h == size_px {
+        return .Some(img.pixels)
+    }
+    let resized_opt: Option<image.Image> = try {
+        .Some(image.resize(img, size_px, size_px)?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
+    }
+    match move resized_opt {
+        .Some(r) => .Some(r.pixels),
+        .None => .None,
+    }
+}
+
+priv fn upload_runner_path(mut win: ui.Window, mut s: OverlayUiState, path: str, size_px: u32) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    if path.len() == 0u64 || s.runner_tex.contains_str(path) { return false }
+    let raw: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return false }
+    match decode_runner_rgba(raw.view_of(), size_px) {
+        .Some(px) => {
+            let tid = win.upload_image(px.view_of(), size_px.to_u64(), size_px.to_u64())
+            s.runner_tex.insert(path.clone(), tid)
+            true
+        },
+        .None => false,
+    }
+}
+
+priv fn sync_runner_textures(mut win: ui.Window, mut s: OverlayUiState) needs { ui.WindowHost, std.sys.Fs } {
+    if !win.is_open() || !s.runner.open { return }
+    resolve_runner_icons(mut s)
+    let changed = false
+    let uploaded: u64 = 0u64
+    for i in 0u64..s.runner.results.len() {
+        if uploaded >= 12u64 { break }
+        let p = s.runner.results[i].icon_png.clone()
+        if p.len() > 0u64 && upload_runner_path(mut win, mut s, p, 32u32) {
+            uploaded += 1u64
+            changed = true
+        }
+    }
+    if s.runner.preview_path.len() > 0u64 {
+        if upload_runner_path(mut win, mut s, s.runner.preview_path.clone(), 280u32) {
+            changed = true
+        }
+    }
+    if changed { bump_runner(mut s) }
+}
+
+priv fn open_runner_scrim_window(mw: f32, mh: f32, out_idx: Option<u32>) -> ui.Window needs { ui.WindowHost, ui.WaylandHost } {
+    let opts = ui.WaylandOptions {
+        layer: .Some(.Top),
+        top: .Some(0),
+        bottom: .Some(0),
+        left: .Some(0),
+        right: .Some(0),
+        exclusive_zone: -1,
+        keyboard: .None,
+        output: out_idx,
+    }
+    ui.Window.open_layer(mw, mh, "evo-runner-scrim", .Dark, .OverlayHud { ignores_mouse: false }, opts)
+}
+
+priv fn open_runner_window(w: f32, h: f32, out_idx: Option<u32>) -> ui.Window needs { ui.WindowHost, ui.WaylandHost, std.sys.Env, std.sys.Fs } {
+    let opts = ui.WaylandOptions {
+        layer: .Some(.Overlay),
+        top: .None,
+        bottom: .None,
+        left: .None,
+        right: .None,
+        exclusive_zone: -1,
+        keyboard: .Exclusive,
+        output: out_idx,
+    }
+    let win = ui.Window.open_layer(w, h, "evo-runner", .Dark, .FloatingPanel { focus: ui.PanelFocus.Activating }, opts)
+    if win.is_open() {
+        theme.register_window_fonts(mut win)
+    }
+    win
+}
+
+priv fn close_runner_windows(mut rw: RunnerWins) needs { ui.WindowHost } {
+    if rw.win.is_open() { rw.win.close() }
+    if rw.scrim.is_open() { rw.scrim.close() }
+    rw.open = false
+    rw.scrim_painted = false
+    rw.w = 0.0
+    rw.h = 0.0
+    rw.mon = ""
+    rw.last_rev = 0u64
+}
+
+priv fn push_codepoint_runner(mut s: str, cp: u32) {
+    let b = std.bytes.Bytes.new()
+    if cp < 0x80u32 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        b.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        b.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        b.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+    s.push(std.bytes.Bytes.into_str_lossy(move b))
+}
+
+priv fn runner_after_query(mut s: OverlayUiState) needs { std.sys.Fs } {
+    s.runner.sel = 0u64
+    s.runner.scroll = 0u64
+    evorun.ensure_mode_data(mut s.runner)
+    bump_runner(mut s)
+}
+
+priv fn runner_escape(mut s: OverlayUiState) needs { std.sys.Fs } {
+    if s.runner.query.len() > 0u64 {
+        s.runner.query = ""
+        runner_after_query(mut s)
+        return
+    }
+    let (eff, _) = evorun.effective_mode_and_filter(s.runner)
+    if eff != evorun.RunnerMode.Search || s.runner.mode != evorun.RunnerMode.Search {
+        s.runner.mode = evorun.RunnerMode.Search
+        s.runner.browse = false
+        runner_after_query(mut s)
+        return
+    }
+    if s.runner.browse {
+        s.runner.browse = false
+        s.runner.sel = 0u64
+        s.runner.scroll = 0u64
+        runner_after_query(mut s)
+        return
+    }
+    close_runner_state(mut s)
+}
+
+priv fn runner_browse_or_step(mut s: OverlayUiState, delta: i32) needs { std.sys.Fs } {
+    if !evorun.runner_is_expanded(s.runner) {
+        s.runner.browse = true
+        s.runner.sel = 0u64
+        s.runner.scroll = 0u64
+        evorun.ensure_mode_data(mut s.runner)
+        bump_runner(mut s)
+        return
+    }
+    let _ = evorun.apply_ui_msg(mut s.runner, evorun.Msg.StepRow { delta }, 16u16)
+    evorun.ensure_selected_clip_body(mut s.runner)
+    bump_runner(mut s)
+}
+
+priv fn runner_activate(mut s: OverlayUiState) needs { std.sys.Fs, std.sys.Process } {
+    let act = evorun.activate_selected(mut s.runner)
+    match act {
+        .Quit => { close_runner_state(mut s) },
+        .Redraw => {
+            evorun.ensure_mode_data(mut s.runner)
+            bump_runner(mut s)
+        },
+        .Idle => {},
+    }
+}
+
+priv fn apply_runner_msg(mut s: OverlayUiState, msg: Msg) needs { std.sys.Fs, std.sys.Process } {
+    match msg {
+        Msg.RunnerSelect { idx } => {
+            let _ = evorun.apply_ui_msg(mut s.runner, evorun.Msg.SelectRow { idx }, 16u16)
+            evorun.ensure_selected_clip_body(mut s.runner)
+            bump_runner(mut s)
+        },
+        Msg.RunnerActivate { idx } => {
+            let _ = evorun.apply_ui_msg(mut s.runner, evorun.Msg.SelectRow { idx }, 16u16)
+            runner_activate(mut s)
+        },
+        _ => {},
+    }
+}
+
+priv fn pump_runner_scrim(mut scrim: ui.Window, mut s: OverlayUiState, mut evs: Vec<ui.engine.HostEvent>) needs { ui.WindowHost } {
+    if !scrim.is_open() { return }
+    let n = scrim.poll(0u64, mut evs)
+    for i in 0u64..n {
+        let k = evs[i].kind
+        if k == ui.engine.EV_DOWN || k == ui.engine.EV_MENU || k == ui.engine.EV_QUIT {
+            close_runner_state(mut s)
+            return
+        }
+    }
+}
+
+priv fn pump_runner(
+    mut win: ui.Window,
+    mut sc: ui.Scene<Msg>,
+    mut s: OverlayUiState,
+    mut evs: Vec<ui.engine.HostEvent>,
+) needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    if !win.is_open() { return }
+    let n = win.poll(0u64, mut evs)
+    for i in 0u64..n {
+        let ev = evs[i]
+        if ev.kind == ui.engine.EV_QUIT {
+            close_runner_state(mut s)
+            return
+        }
+        if is_notif_right_down(ev) {
+            close_runner_state(mut s)
+            return
+        }
+        if ev.kind == ui.engine.EV_SCROLL {
+            match ev.input(0.0, 0.0) {
+                .Some(ui.Input.Wheel { dy, .. }) => {
+                    let (eff, _) = evorun.effective_mode_and_filter(s.runner)
+                    let step = if eff == evorun.RunnerMode.Emoji { evorun.emoji_grid_cols().to_i32() } else { 1i32 }
+                    if dy > 0.0 {
+                        let _ = evorun.apply_ui_msg(mut s.runner, evorun.Msg.ScrollBy { delta: step }, 16u16)
+                        bump_runner(mut s)
+                        continue
+                    } else if dy < 0.0 {
+                        let _ = evorun.apply_ui_msg(mut s.runner, evorun.Msg.ScrollBy { delta: -step }, 16u16)
+                        bump_runner(mut s)
+                        continue
+                    }
+                },
+                _ => {},
+            }
+        }
+        if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_COMMIT || ev.kind == ui.engine.EV_TEXT {
+            match win.event_input(ev, 0.0, 0.0) {
+                .Some(inp) => match inp {
+                    ui.Input.Commit { text, .. } => {
+                        if text.len() > 0u64 {
+                            s.runner.query.push(text)
+                            runner_after_query(mut s)
+                        }
+                        continue
+                    },
+                    ui.Input.Key { key, mods } => match key {
+                        ui.KeyIn.Escape => {
+                            runner_escape(mut s)
+                            if !s.runner.open { return }
+                            continue
+                        },
+                        ui.KeyIn.Enter => {
+                            runner_activate(mut s)
+                            if !s.runner.open { return }
+                            continue
+                        },
+                        ui.KeyIn.Backspace => {
+                            if s.runner.query.len() > 0u64 {
+                                s.runner.query = evorun.pop_last_utf8_char(s.runner.query)
+                                runner_after_query(mut s)
+                            }
+                            continue
+                        },
+                        ui.KeyIn.Delete => {
+                            if evorun.delete_clip_selected(mut s.runner) { bump_runner(mut s) }
+                            continue
+                        },
+                        ui.KeyIn.Up => {
+                            if !evorun.runner_is_expanded(s.runner) {
+                                runner_browse_or_step(mut s, -1i32)
+                                continue
+                            }
+                            let (eff, _) = evorun.effective_mode_and_filter(s.runner)
+                            if mods.ctrl {
+                                let _ = evorun.move_pin_selected(mut s.runner, -1i32, 16u16)
+                            } else {
+                                let step = if eff == evorun.RunnerMode.Emoji { -evorun.emoji_grid_cols().to_i32() } else { -1i32 }
+                                let _ = evorun.apply_ui_msg(mut s.runner, evorun.Msg.StepRow { delta: step }, 16u16)
+                            }
+                            evorun.ensure_selected_clip_body(mut s.runner)
+                            bump_runner(mut s)
+                            continue
+                        },
+                        ui.KeyIn.Down => {
+                            if !evorun.runner_is_expanded(s.runner) {
+                                runner_browse_or_step(mut s, 1i32)
+                                continue
+                            }
+                            let (eff, _) = evorun.effective_mode_and_filter(s.runner)
+                            if mods.ctrl {
+                                let _ = evorun.move_pin_selected(mut s.runner, 1i32, 16u16)
+                            } else {
+                                let step = if eff == evorun.RunnerMode.Emoji { evorun.emoji_grid_cols().to_i32() } else { 1i32 }
+                                let _ = evorun.apply_ui_msg(mut s.runner, evorun.Msg.StepRow { delta: step }, 16u16)
+                            }
+                            evorun.ensure_selected_clip_body(mut s.runner)
+                            bump_runner(mut s)
+                            continue
+                        },
+                        ui.KeyIn.Left => {
+                            let (eff, _) = evorun.effective_mode_and_filter(s.runner)
+                            if eff == evorun.RunnerMode.Emoji {
+                                let _ = evorun.apply_ui_msg(mut s.runner, evorun.Msg.StepRow { delta: -1i32 }, 16u16)
+                                bump_runner(mut s)
+                            }
+                            continue
+                        },
+                        ui.KeyIn.Right => {
+                            let (eff, _) = evorun.effective_mode_and_filter(s.runner)
+                            if eff == evorun.RunnerMode.Emoji {
+                                let _ = evorun.apply_ui_msg(mut s.runner, evorun.Msg.StepRow { delta: 1i32 }, 16u16)
+                                bump_runner(mut s)
+                            }
+                            continue
+                        },
+                        ui.KeyIn.Tab => {
+                            if s.runner.mode != evorun.RunnerMode.Search {
+                                let _ = evorun.apply_ui_msg(mut s.runner, evorun.Msg.CycleMode, 16u16)
+                                evorun.ensure_mode_data(mut s.runner)
+                                bump_runner(mut s)
+                            }
+                            continue
+                        },
+                        ui.KeyIn.Space => {
+                            if !mods.ctrl && !mods.cmd && !mods.opt {
+                                s.runner.query.push(" ")
+                                runner_after_query(mut s)
+                            }
+                            continue
+                        },
+                        ui.KeyIn.Char { ch } => {
+                            if mods.ctrl && (ch == 99u32 || ch == 67u32) {
+                                close_runner_state(mut s)
+                                return
+                            }
+                            if mods.ctrl && (ch == 117u32 || ch == 85u32) {
+                                if s.runner.query.len() > 0u64 {
+                                    s.runner.query = ""
+                                    runner_after_query(mut s)
+                                }
+                                continue
+                            }
+                            if mods.ctrl && (ch == 106u32 || ch == 110u32) {
+                                runner_browse_or_step(mut s, 1i32)
+                                continue
+                            }
+                            if mods.ctrl && (ch == 107u32 || ch == 112u32) {
+                                runner_browse_or_step(mut s, -1i32)
+                                continue
+                            }
+                            if mods.opt && !mods.ctrl && !mods.cmd && (ch == 112u32 || ch == 80u32) {
+                                if evorun.toggle_pin_selected(mut s.runner) is evorun.RunnerAct.Redraw {
+                                    bump_runner(mut s)
+                                }
+                                continue
+                            }
+                            if mods.opt && !mods.ctrl && !mods.cmd && (ch == 100u32 || ch == 68u32) {
+                                if evorun.delete_clip_selected(mut s.runner) { bump_runner(mut s) }
+                                continue
+                            }
+                            if mods.opt && !mods.ctrl && !mods.cmd && (ch == 120u32 || ch == 88u32) {
+                                if evorun.clear_clip_all(mut s.runner) { bump_runner(mut s) }
+                                continue
+                            }
+                            if !mods.ctrl && !mods.cmd && !mods.opt && ch >= 32u32 && ch < 0x110000u32 {
+                                push_codepoint_runner(mut s.runner.query, ch)
+                                runner_after_query(mut s)
+                            }
+                            continue
+                        },
+                        _ => {},
+                    },
+                    _ => {},
+                },
+                .None => {},
+            }
+        }
+        let _ = ui.engine.dispatch_host_event_with(ev, mut sc, mut s, { st, mut v =>
+            draw_runner(st, mut v)
+        }, { mut st, move msg, move cmds =>
+            st.pending_msgs.push(move msg)
+            move cmds
+        })
+    }
+    if s.pending_msgs.len() > 0u64 {
+        let qm = move s.pending_msgs
+        s.pending_msgs = []
+        for m in qm {
+            apply_runner_msg(mut s, m)
+        }
+    }
+}
+
+priv fn reconcile_runner(
+    mut rw: RunnerWins,
+    mut s: OverlayUiState,
+    mut wl_out_cache: Map<str, i32>,
+    mut evs: Vec<ui.engine.HostEvent>,
+) needs { ui.WindowHost, ui.WaylandHost, sys.Host, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let want = !s.ctrl.locked && s.runner.open
+    if !want && rw.open {
+        close_runner_windows(mut rw)
+        return
+    }
+    if !want { return }
+    let (pw, ph) = runner_panel_size(s)
+    let need_reopen = !rw.open || rw.mon != s.mon_name
+    if need_reopen {
+        if rw.open { close_runner_windows(mut rw) }
+        let p_out = cached_wl_output_index(mut wl_out_cache, s.mon_name)
+        let smw = if s.mon_w > 0 { s.mon_w.to_f32() } else { 1920.0 }
+        let smh = if s.mon_h > 0 { s.mon_h.to_f32() } else { 1080.0 }
+        rw.scrim = open_runner_scrim_window(smw, smh, p_out)
+        rw.scrim_scene = ui.Scene.open<Msg>(16u64, smw, smh)
+        rw.scrim_painted = false
+        rw.win = open_runner_window(pw, ph, p_out)
+        rw.scene = ui.Scene.open<Msg>(1024u64, pw, ph)
+        rw.open = rw.win.is_open()
+        rw.w = pw
+        rw.h = ph
+        rw.mon = s.mon_name.clone()
+        rw.last_rev = 0u64
+        s.runner_tex.clear()
+    } else if rw.open && rw.win.is_open() && (pw != rw.w || ph != rw.h) {
+        rw.win.set_logical_size(pw.to_u32(), ph.to_u32())
+        rw.scene = ui.Scene.open<Msg>(1024u64, pw, ph)
+        rw.w = pw
+        rw.h = ph
+        rw.last_rev = 0u64
+    }
+    if rw.scrim.is_open() && !rw.scrim_painted {
+        rw.scrim_scene.invalidate()
+        let sk = rw.scrim_scene.step_host_with(s, mut rw.scrim, draw_runner_scrim)
+        if !(sk is ui.engine.FrameKind.Idle) {
+            let _ = ui.Window.present(mut rw.scrim, mut rw.scrim_scene, sk, false)
+            rw.scrim_painted = true
+        }
+    }
+    if rw.open && rw.win.is_open() {
+        sync_runner_textures(mut rw.win, mut s)
+        if rw.last_rev != s.runner.rev {
+            rw.last_rev = s.runner.rev
+            rw.scene.invalidate()
+        }
+        let pk = rw.scene.step_host_with(s, mut rw.win, draw_runner)
+        if !(pk is ui.engine.FrameKind.Idle) {
+            let _ = ui.Window.present(mut rw.win, mut rw.scene, pk, false)
+        }
+        pump_runner_scrim(mut rw.scrim, mut s, mut evs)
+        pump_runner(mut rw.win, mut rw.scene, mut s, mut evs)
+    }
+}

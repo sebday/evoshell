@@ -1,0 +1,150 @@
+namespace evorun
+
+// Local file index for the runner: walk a handful of home roots and rank hits.
+
+priv const FILE_INDEX_CAP: u64 = 3000u64
+priv const FILE_ROOT_CAP: u64 = 800u64
+priv const FILE_WALK_DEPTH: u64 = 12u64
+priv const FILE_MIX_CAP: u64 = 8u64
+
+priv struct WalkDir {
+    path: str,
+    depth: u64,
+}
+
+priv fn skip_index_name(nm: str) -> bool {
+    if nm.len() == 0u64 { return true }
+    if nm.byte(0u64) == 46u8 { return true }
+    nm == "node_modules" || nm == "target" || nm == "vendor"
+}
+
+priv fn rel_from_home(path: str, home: str) -> str {
+    if home.len() > 0u64 && path.starts_with(home) {
+        if path.len() == home.len() { return "~" }
+        if path.len() > home.len() && path.byte(home.len()) == 47u8 {
+            let rest: view str = path[(home.len())..path.len()]
+            return "~${rest}"
+        }
+    }
+    path.clone()
+}
+
+priv fn walk_index_root(root: str, home: str, mut out: Vec<FileItem>) needs { std.sys.Fs } {
+    let start_len = out.len()
+    let q: Vec<WalkDir> = []
+    q.push(WalkDir { path: root.clone(), depth: 0u64 })
+    let qi = 0u64
+    while qi < q.len() && out.len() < FILE_INDEX_CAP && (out.len() - start_len) < FILE_ROOT_CAP {
+        let cur_path = q[qi].path.clone()
+        let cur_depth = q[qi].depth
+        qi += 1u64
+        if cur_depth > FILE_WALK_DEPTH { continue }
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(cur_path) catch { std.sys.IoError { .. } => continue }
+        for i in 0u64..entries.len() {
+            if out.len() >= FILE_INDEX_CAP || (out.len() - start_len) >= FILE_ROOT_CAP { return }
+            let nm = entries[i].name
+            if skip_index_name(nm) { continue }
+            let path = "${cur_path}/${nm}"
+            let is_dir = entries[i].kind is std.sys.FileKind.Dir
+            out.push(FileItem {
+                path: path.clone(),
+                name: nm.clone(),
+                rel: rel_from_home(path, home),
+                is_dir,
+            })
+            if is_dir && cur_depth < FILE_WALK_DEPTH {
+                q.push(WalkDir { path, depth: cur_depth + 1u64 })
+            }
+        }
+    }
+}
+
+pub fn load_file_index(home: str) -> Vec<FileItem> needs { std.sys.Fs } {
+    let out: Vec<FileItem> = []
+    if home.len() == 0u64 { return out }
+    let roots: Vec<str> = ["Downloads", "Projects", "Work", "GoogleWork", "Documents", "Pictures"]
+    for i in 0u64..roots.len() {
+        if out.len() >= FILE_INDEX_CAP { break }
+        let root = "${home}/${roots[i]}"
+        if !(std.sys.Fs.exists(root) ?? false) { continue }
+        walk_index_root(root, home, mut out)
+    }
+    out
+}
+
+priv fn file_score(it: FileItem, q: str) -> i64 {
+    if q.len() == 0u64 { return 1 }
+    let n = ascii_lower(it.name)
+    let r = ascii_lower(it.rel)
+    if n == q { return 1000 }
+    if n.starts_with(q) { return 700 }
+    if n.contains(q) { return 400 }
+    if r.contains(q) { return 200 }
+    0
+}
+
+pub fn file_item_row(it: FileItem, score: i64) -> RunnerItem {
+    RunnerItem {
+        kind: if it.is_dir { "dir" } else { "file" },
+        id: it.path.clone(),
+        name: it.name.clone(),
+        subtitle: it.rel.clone(),
+        icon: if it.is_dir { "󰉋" } else { "󰈔" },
+        icon_name: "",
+        icon_png: "",
+        exec_cmd: it.path.clone(),
+        terminal: false,
+        pinned: false,
+        score,
+    }
+}
+
+pub fn filter_file_indices(items: Vec<FileItem>, query: str) -> Vec<u64> {
+    let q = ascii_lower(query.trim())
+    let scored: Vec<RunnerItem> = []
+    for i in 0u64..items.len() {
+        let sc = file_score(items[i], q)
+        if sc > 0 {
+            scored.push(RunnerItem {
+                kind: "file",
+                id: "${i}",
+                name: items[i].name.clone(),
+                subtitle: "",
+                icon: "",
+                icon_name: "",
+                icon_png: "",
+                exec_cmd: "",
+                terminal: false,
+                pinned: false,
+                score: sc,
+            })
+        }
+    }
+    scored.sort_by_key { it => 1000000 - it.score }
+    let out: Vec<u64> = []
+    let cap = if scored.len() < 32u64 { scored.len() } else { 32u64 }
+    for i in 0u64..cap {
+        let idx = try { std.num.parse_u64(scored[i].id)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+        out.push(idx)
+    }
+    out
+}
+
+pub fn mix_file_hits(mut results: Vec<RunnerItem>, files: Vec<FileItem>, query: str) {
+    let q = ascii_lower(query.trim())
+    if q.len() < 2u64 || files.len() == 0u64 { return }
+    let hits: Vec<RunnerItem> = []
+    for i in 0u64..files.len() {
+        let sc = file_score(files[i], q)
+        if sc <= 0 { continue }
+        let capped: i64 = if sc > 90 { 90 } else { sc }
+        hits.push(file_item_row(files[i], capped))
+    }
+    hits.sort_by_key { it => 1000000 - it.score }
+    let n = if hits.len() < FILE_MIX_CAP { hits.len() } else { FILE_MIX_CAP }
+    for i in 0u64..n {
+        results.push(hits[i].clone())
+    }
+    results.sort_by_key { it => 1000000 - it.score }
+    if results.len() > 32u64 { results.truncate(32u64) }
+}
