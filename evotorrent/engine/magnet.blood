@@ -56,31 +56,112 @@ priv fn parse_metadata_piece(ext_id: u8, payload: [u8], num_pieces: i64) -> Opti
     .None
 }
 
-priv fn fetch_magnet_metadata(mag: evotorrent_core.MagnetLink, peer_id: [u8]) -> Vec<u8>
+pub fn fallback_public_trackers() -> Vec<str> {
+    [
+        "udp://tracker.opentrackr.org:1337/announce",
+        "udp://open.stealth.si:80/announce",
+        "udp://tracker.torrent.eu.org:451/announce",
+        "udp://open.demonii.com:1337/announce",
+        "udp://tracker.moeking.me:6969/announce",
+        "udp://explodie.org:6969/announce",
+        "https://tracker.tamersunion.org:443/announce",
+    ]
+}
+
+pub fn merge_magnet_trackers(trackers: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..trackers.len() {
+        let t = trackers[i]
+        if t.len() > 0u64 && !tracker_vec_has(out, t) {
+            out.push(t.clone())
+        }
+    }
+    let fallbacks = fallback_public_trackers()
+    for i in 0u64..fallbacks.len() {
+        let t = fallbacks[i]
+        if !tracker_vec_has(out, t) {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+priv fn tracker_vec_has(items: Vec<str>, needle: str) -> bool {
+    for i in 0u64..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+pub fn dedup_peers(peers: Vec<PeerAddr>) -> Vec<PeerAddr> {
+    let out: Vec<PeerAddr> = []
+    for i in 0u64..peers.len() {
+        let p = peers[i]
+        if p.port == 0u16 || p.host.is_empty() { continue }
+        let seen = false
+        for j in 0u64..out.len() {
+            if out[j].port == p.port && out[j].host == p.host {
+                seen = true
+                break
+            }
+        }
+        if !seen {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+priv fn try_fetch_metadata_via_trackers(
+    info_hash: Vec<u8>,
+    peer_id: [u8],
+    announce_trackers: Vec<str>,
+    embed_trackers: Vec<str>,
+) -> Option<Vec<u8>>
     needs { http.Client, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random }
-    fails { evotorrent_core.TorrentError }
 {
+    if announce_trackers.len() == 0u64 { return .None }
     let job = TrackerJob {
         torrent_id: 0,
-        info_hash: mag.info_hash.clone(),
+        info_hash: info_hash.clone(),
         peer_id: evotorrent_core.bytes_to_vec(peer_id),
-        announce_list: mag.trackers.clone(),
+        announce_list: announce_trackers.clone(),
         tracker_cursor: 0,
         uploaded: 0,
         downloaded: 0,
         left: 16_384,
         event: "started",
         max_trackers: 8u64,
-        max_ms: 12_000,
+        max_ms: 10_000,
     }
     let done = run_tracker_job(job)
-    let peers = done.reply.peers
-    for i in 0u64..peers.len() {
-        if peers[i].port == 0u16 { continue }
-        match try fetch_metadata_from_peer(peers[i].host, peers[i].port, mag.info_hash.view_of(), peer_id, mag.trackers) {
-            .Ok(raw) => return raw.clone(),
+    let peers = dedup_peers(done.reply.peers)
+    let cap = if peers.len() > 24u64 { 24u64 } else { peers.len() }
+    for i in 0u64..cap {
+        match try fetch_metadata_from_peer(peers[i].host, peers[i].port, info_hash.view_of(), peer_id, embed_trackers) {
+            .Ok(raw) => return .Some(raw.clone()),
             .Err(evotorrent_core.TorrentError.Failed { .. }) => {},
         }
+    }
+    .None
+}
+
+priv fn fetch_magnet_metadata(mag: evotorrent_core.MagnetLink, peer_id: [u8]) -> Vec<u8>
+    needs { http.Client, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { evotorrent_core.TorrentError }
+{
+    // 1. Try magnet's own trackers first (preserves private passkey magnets without leaking).
+    if mag.trackers.len() > 0u64 {
+        match try_fetch_metadata_via_trackers(mag.info_hash.clone(), peer_id, mag.trackers.clone(), mag.trackers.clone()) {
+            .Some(raw) => return raw,
+            .None => {},
+        }
+    }
+    // 2. Fallback to public UDP/HTTP trackers for trackerless magnets or dead magnet trackers.
+    let merged = merge_magnet_trackers(mag.trackers.clone())
+    match try_fetch_metadata_via_trackers(mag.info_hash.clone(), peer_id, fallback_public_trackers(), merged) {
+        .Some(raw) => return raw,
+        .None => {},
     }
     fail evotorrent_core.TorrentError.Failed { message: "could not fetch magnet metadata" }
 }

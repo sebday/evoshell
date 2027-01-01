@@ -72,11 +72,19 @@ pub fn Engine.flush_session(mut e: Engine, force: bool) needs { std.sys.Clock, s
     }
 }
 
+priv fn is_seeding_active(t: LiveTorrent) -> bool {
+    !t.paused && is_complete(t) && t.seed
+}
+
+priv fn is_torrent_runnable(t: LiveTorrent) -> bool {
+    !t.paused && (!is_complete(t) || t.seed)
+}
+
 priv fn prune_completed(mut e: Engine) needs { std.sys.Env, std.sys.Fs } {
     let keep: Vec<LiveTorrent> = []
     let closed_any = false
     for t in e.session.torrents {
-        if is_complete(t) {
+        if is_complete(t) && !t.seed {
             mark_swarms_dead_for(mut e, t.id.to_u64())
             if t.last_announce_ms > 0 {
                 e.pending_stopped.push(TrackerJob.new(t, e.session.peer_id.view_of(), "stopped", 2u64, 2_000))
@@ -273,8 +281,10 @@ pub fn Engine.snapshot(e: Engine) -> evotorrent_core.StatusSnapshot {
 priv fn torrent_item(t: LiveTorrent, queue_size: i64) -> evotorrent_core.TorrentItem {
     let left = left_bytes(t)
     let pct = if t.meta.total_size <= 0 { 0.0 } else { have_bytes(t).to_f64() / t.meta.total_size.to_f64() }
-    let status = if t.paused || is_complete(t) {
+    let status = if t.paused {
         evotorrent_core.TorrentStatus.Stopped
+    } else if is_complete(t) {
+        if t.seed { evotorrent_core.TorrentStatus.Seeding } else { evotorrent_core.TorrentStatus.Stopped }
     } else if t.queue_pos >= queue_size {
         evotorrent_core.TorrentStatus.DownloadWait
     } else {
@@ -297,16 +307,20 @@ priv fn torrent_item(t: LiveTorrent, queue_size: i64) -> evotorrent_core.Torrent
         leechers: t.leechers,
         download_dir: t.download_dir.clone(),
         error_string: t.error.clone(),
+        seed: t.seed,
     }
 }
 
 pub fn Engine.needs_incoming_peers(e: Engine) -> bool {
     let active: i64 = 0
     for i in 0u64..e.session.torrents.len() {
-        if e.session.torrents[i].paused || is_complete(e.session.torrents[i]) { continue }
-        if active >= e.session.queue_size { break }
-        active += 1
-        if swarm_count_for(e, e.session.torrents[i].id.to_u64()) < MAX_PEERS_PER_TORRENT {
+        let t = e.session.torrents[i]
+        if !is_torrent_runnable(t) { continue }
+        if !is_seeding_active(t) {
+            if active >= e.session.queue_size { continue }
+            active += 1
+        }
+        if swarm_count_for(e, t.id.to_u64()) < MAX_PEERS_PER_TORRENT {
             return true
         }
     }
@@ -316,7 +330,7 @@ pub fn Engine.needs_incoming_peers(e: Engine) -> bool {
 pub fn Engine.has_active_work(e: Engine) -> bool {
     if e.session_dirty || e.pending_stopped.len() > 0u64 || e.swarms.len() > 0u64 { return true }
     for t in e.session.torrents {
-        if !t.paused && !is_complete(t) { return true }
+        if is_torrent_runnable(t) { return true }
         if t.announce_in_flight || t.webseed_in_flight { return true }
     }
     false
@@ -420,11 +434,14 @@ priv fn service_incoming_hs(mut e: Engine, si: u64) needs { std.os.Libc, std.sys
     let matched_ti: i64 = -1
     let active: i64 = 0
     for i in 0u64..e.session.torrents.len() {
-        if e.session.torrents[i].paused || is_complete(e.session.torrents[i]) { continue }
-        if active >= e.session.queue_size { break }
-        active += 1
-        if evotorrent_core.bytes_eq(e.session.torrents[i].meta.info_hash.view_of(), info_hash.view_of()) {
-            if swarm_count_for(e, e.session.torrents[i].id.to_u64()) < MAX_PEERS_PER_TORRENT {
+        let t = e.session.torrents[i]
+        if !is_torrent_runnable(t) { continue }
+        if !is_seeding_active(t) {
+            if active >= e.session.queue_size { continue }
+            active += 1
+        }
+        if evotorrent_core.bytes_eq(t.meta.info_hash.view_of(), info_hash.view_of()) {
+            if swarm_count_for(e, t.id.to_u64()) < MAX_PEERS_PER_TORRENT {
                 matched_ti = i.to_i64()
             }
             break
@@ -451,7 +468,7 @@ priv fn service_swarm_at(mut e: Engine, si: u64, is_writable: bool) -> bool need
         return false
     }
     let ti = ti_i64.to_u64()
-    if e.session.torrents[ti].paused || is_complete(e.session.torrents[ti]) {
+    if !is_torrent_runnable(e.session.torrents[ti]) {
         swarm_mark_dead(mut e.swarms[si])
         return false
     }
@@ -530,7 +547,7 @@ pub fn Engine.apply_tracker_done(mut e: Engine, done: TrackerDone) needs { std.s
     } else if !tracker_err {
         e.session.torrents[i].error = ""
     }
-    if !e.session.torrents[i].paused && !is_complete(e.session.torrents[i]) && e.session.torrents[i].queue_pos < e.session.queue_size {
+    if is_torrent_runnable(e.session.torrents[i]) && (is_seeding_active(e.session.torrents[i]) || e.session.torrents[i].queue_pos < e.session.queue_size) {
         connect_more_peers(mut e, i, 6u64)
     }
 }
@@ -581,23 +598,28 @@ pub fn Engine.tick_housekeeping(mut e: Engine) -> (Vec<TrackerJob>, Vec<WebseedJ
     let active: i64 = 0
     for i in 0u64..e.session.torrents.len() {
         let tid = e.session.torrents[i].id.to_u64()
-        if e.session.torrents[i].paused || is_complete(e.session.torrents[i]) {
+        let seeding = is_seeding_active(e.session.torrents[i])
+        if !is_torrent_runnable(e.session.torrents[i]) {
             e.session.torrents[i].down_bps = 0
             e.session.torrents[i].up_bps = 0
             e.session.torrents[i].window_bytes = 0
+            e.session.torrents[i].up_window_bytes = 0
             e.session.torrents[i].peers = 0
             mark_swarms_dead_for(mut e, tid)
             continue
         }
-        if active >= e.session.queue_size {
-            e.session.torrents[i].down_bps = 0
-            e.session.torrents[i].up_bps = 0
-            e.session.torrents[i].window_bytes = 0
-            e.session.torrents[i].peers = 0
-            mark_swarms_dead_for(mut e, tid)
-            continue
+        if !seeding {
+            if active >= e.session.queue_size {
+                e.session.torrents[i].down_bps = 0
+                e.session.torrents[i].up_bps = 0
+                e.session.torrents[i].window_bytes = 0
+                e.session.torrents[i].up_window_bytes = 0
+                e.session.torrents[i].peers = 0
+                mark_swarms_dead_for(mut e, tid)
+                continue
+            }
+            active += 1
         }
-        active += 1
         let rate_dt = if e.session.torrents[i].rate_ms > 0 { now - e.session.torrents[i].rate_ms } else { RATE_WINDOW_MS }
         if e.session.torrents[i].rate_ms == 0 || rate_dt >= RATE_WINDOW_MS {
             let inst = if rate_dt > 0 { e.session.torrents[i].window_bytes * 1000 / rate_dt } else { 0 }
@@ -607,7 +629,15 @@ pub fn Engine.tick_housekeeping(mut e: Engine) -> (Vec<TrackerJob>, Vec<WebseedJ
             } else {
                 (prev * 2 + inst * 3) / 5
             }
+            let up_inst = if rate_dt > 0 { e.session.torrents[i].up_window_bytes * 1000 / rate_dt } else { 0 }
+            let up_prev = e.session.torrents[i].up_bps
+            e.session.torrents[i].up_bps = if up_prev == 0 || up_inst == 0 {
+                if up_inst == 0 && rate_dt >= 1_500 { 0 } else if up_prev == 0 { up_inst } else { up_prev / 2 }
+            } else {
+                (up_prev * 2 + up_inst * 3) / 5
+            }
             e.session.torrents[i].window_bytes = 0
+            e.session.torrents[i].up_window_bytes = 0
             e.session.torrents[i].rate_ms = now
         }
         let connected = active_peer_count_for(e, tid)
@@ -630,7 +660,7 @@ pub fn Engine.tick_housekeeping(mut e: Engine) -> (Vec<TrackerJob>, Vec<WebseedJ
         connect_more_peers(mut e, i, 6u64)
 
         let peer_idle = connected == 0 || (e.session.torrents[i].last_peer_data_ms == 0 || now - e.session.torrents[i].last_peer_data_ms > 2_000)
-        if !e.session.torrents[i].webseed_in_flight && e.session.torrents[i].meta.webseeds.len() > 0u64 && peer_idle && now >= e.session.torrents[i].webseed_backoff_ms {
+        if !seeding && !e.session.torrents[i].webseed_in_flight && e.session.torrents[i].meta.webseeds.len() > 0u64 && peer_idle && now >= e.session.torrents[i].webseed_backoff_ms {
             let busy = busy_pieces_for(e, tid, -1)
             match build_webseed_job(e.session.torrents[i], busy.view_of()) {
                 .Some(job) => {

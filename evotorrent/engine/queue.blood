@@ -9,7 +9,7 @@ pub fn Engine.find_hash(e: Engine, info_hash: [u8]) -> Option<i64> {
     .None
 }
 
-pub fn Engine.add_metainfo(mut e: Engine, raw: [u8], dir: Option<str>, paused: bool) -> evotorrent_core.AddedTorrent
+pub fn Engine.add_metainfo(mut e: Engine, raw: [u8], dir: Option<str>, paused: bool, seed: bool = false) -> evotorrent_core.AddedTorrent
     needs { std.sys.Env, std.sys.Fs }
     fails { evotorrent_core.TorrentError }
 {
@@ -29,6 +29,7 @@ pub fn Engine.add_metainfo(mut e: Engine, raw: [u8], dir: Option<str>, paused: b
         meta: meta,
         download_dir: download_dir,
         paused: paused,
+        seed: seed,
         queue_pos: e.session.torrents.len().to_i64(),
         have: empty_bits(pieces),
         have_count: 0,
@@ -45,7 +46,7 @@ pub fn Engine.add_metainfo(mut e: Engine, raw: [u8], dir: Option<str>, paused: b
     }
     if any_torrent_file_exists(live) {
         recheck_torrent(mut live)
-        if is_complete(live) {
+        if is_complete(live) && !seed {
             return evotorrent_core.AddedTorrent { id: 0, name: live.meta.name.clone(), duplicate: false }
         }
     }
@@ -72,7 +73,7 @@ pub fn Engine.has_info_hash(e: Engine, hash: [u8]) -> Option<i64> {
     e.find_hash(hash)
 }
 
-pub fn Engine.add_target(mut e: Engine, target: str, dir: Option<str>, paused: bool) -> evotorrent_core.AddedTorrent
+pub fn Engine.add_target(mut e: Engine, target: str, dir: Option<str>, paused: bool, seed: bool = false) -> evotorrent_core.AddedTorrent
     needs { http.Client, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random }
     fails { evotorrent_core.TorrentError }
 {
@@ -82,13 +83,13 @@ pub fn Engine.add_target(mut e: Engine, target: str, dir: Option<str>, paused: b
             return evotorrent_core.AddedTorrent { id: id, name: mag.name.clone(), duplicate: true }
         }
         let raw = fetch_magnet_metadata(mag, e.session.peer_id.view_of())?
-        return e.add_metainfo(raw.view_of(), dir, paused)?
+        return e.add_metainfo(raw.view_of(), dir, paused, seed)?
     }
     if target.starts_with("http://") || target.starts_with("https://") {
         let raw = fetch_remote_target_metainfo(target, e.session.peer_id.view_of())?
-        return e.add_metainfo(raw.view_of(), dir, paused)?
+        return e.add_metainfo(raw.view_of(), dir, paused, seed)?
     }
-    e.add_metainfo(read_file(target).view_of(), dir, paused)?
+    e.add_metainfo(read_file(target).view_of(), dir, paused, seed)?
 }
 
 pub fn Engine.pause(mut e: Engine, id: Option<i64>) needs { std.sys.Env, std.sys.Fs } fails { evotorrent_core.TorrentError } {
@@ -97,6 +98,33 @@ pub fn Engine.pause(mut e: Engine, id: Option<i64>) needs { std.sys.Env, std.sys
 
 pub fn Engine.resume(mut e: Engine, id: Option<i64>) needs { std.sys.Env, std.sys.Fs } fails { evotorrent_core.TorrentError } {
     set_paused(mut e, id, false)?
+}
+
+pub fn Engine.set_seed(mut e: Engine, id: i64, enabled: Option<bool>) -> bool needs { std.sys.Env, std.sys.Fs } fails { evotorrent_core.TorrentError } {
+    let matched = false
+    let next_seed = false
+    for i in 0u64..e.session.torrents.len() {
+        if e.session.torrents[i].id == id {
+            matched = true
+            next_seed = match enabled {
+                .Some(v) => v,
+                .None => !e.session.torrents[i].seed,
+            }
+            e.session.torrents[i].seed = next_seed
+            if !next_seed {
+                e.session.torrents[i].up_bps = 0
+                e.session.torrents[i].up_window_bytes = 0
+            }
+            break
+        }
+    }
+    if !matched {
+        fail evotorrent_core.TorrentError.Failed { message: "torrent #${id} not found" }
+    }
+    prune_completed(mut e)
+    recompute_queue(mut e)
+    save_session_now(mut e)?
+    next_seed
 }
 
 priv fn set_paused(mut e: Engine, id: Option<i64>, paused: bool) needs { std.sys.Env, std.sys.Fs } fails { evotorrent_core.TorrentError } {

@@ -54,6 +54,7 @@ priv struct PendingAddWork {
     target: str,
     dir: Option<str>,
     paused: bool,
+    seed: bool,
     peer_id: Vec<u8>,
     conn_raw: i32,
 }
@@ -62,6 +63,7 @@ priv struct PendingAddReq {
     target: str,
     dir: Option<str>,
     paused: bool,
+    seed: bool,
 }
 
 priv struct PendingAddDone {
@@ -69,6 +71,7 @@ priv struct PendingAddDone {
     target: str,
     dir: Option<str>,
     paused: bool,
+    seed: bool,
     raw: Option<Vec<u8>>,
     err: str,
     conn_raw: i32,
@@ -143,24 +146,24 @@ priv fn dispatch_ipc(
     let async_add: Option<PendingAddReq> = .None
     let action_res: Result<(), evotorrent_core.TorrentError> = match cmd {
         .Status => .Ok(()),
-        .Add { target, dir, paused } => {
+        .Add { target, dir, paused, seed } => {
             if is_remote_target(target) {
                 if target.starts_with("magnet:") || target.starts_with("MAGNET:") {
                     match try evotorrent_core.parse_magnet(target) {
                         .Ok(mag) => {
                             if engine.has_info_hash(mag.info_hash.view_of()) is .None {
-                                async_add = .Some(PendingAddReq { target: target.clone(), dir: dir.clone(), paused })
+                                async_add = .Some(PendingAddReq { target: target.clone(), dir: dir.clone(), paused, seed })
                             }
                             .Ok(())
                         },
                         .Err(e) => .Err(e),
                     }
                 } else {
-                    async_add = .Some(PendingAddReq { target: target.clone(), dir: dir.clone(), paused })
+                    async_add = .Some(PendingAddReq { target: target.clone(), dir: dir.clone(), paused, seed })
                     .Ok(())
                 }
             } else {
-                match try engine.add_target(target, dir, paused) {
+                match try engine.add_target(target, dir, paused, seed) {
                     .Ok(_) => .Ok(()),
                     .Err(e) => .Err(e),
                 }
@@ -168,6 +171,10 @@ priv fn dispatch_ipc(
         },
         .Pause { id } => try engine.pause(id),
         .Resume { id } => try engine.resume(id),
+        .Seed { id, enabled } => match try engine.set_seed(id, enabled) {
+            .Ok(_) => .Ok(()),
+            .Err(e) => .Err(e),
+        },
         .QueueTop { id } => try engine.queue_move(id, "top"),
         .QueueUp { id } => try engine.queue_move(id, "up"),
         .QueueDown { id } => try engine.queue_move(id, "down"),
@@ -391,7 +398,7 @@ pub fn run_serve(mut engine: evotorrent_engine.Engine)
         .Err(e) => std.sys.Stdio.eprintln("evotorrent: cache write failed: ${e.text()}"),
     }
     let snap_cache = snap_cache_new(init_json, init_written)
-    let has_active = init_snap.active_count > 0 || init_snap.queued_count > 0
+    let has_active = init_snap.active_count > 0 || init_snap.queued_count > 0 || init_snap.seeding_count > 0
     let snap_shared = std.sync.Shared.new_mutex(init_json)
     let stop_shared = std.sync.Shared.new_mutex(false)
 
@@ -427,9 +434,9 @@ pub fn run_serve(mut engine: evotorrent_engine.Engine)
                     }
                     let res = try {
                         let bytes = evotorrent_engine.fetch_remote_target_metainfo(work.target, work.peer_id.view_of())?
-                        PendingAddDone { pending_id: work.pending_id, target: work.target, dir: work.dir, paused: work.paused, raw: .Some(move bytes), err: "", conn_raw: work.conn_raw }
+                        PendingAddDone { pending_id: work.pending_id, target: work.target, dir: work.dir, paused: work.paused, seed: work.seed, raw: .Some(move bytes), err: "", conn_raw: work.conn_raw }
                     } catch {
-                        evotorrent_core.TorrentError.Failed { message } => PendingAddDone { pending_id: work.pending_id, target: work.target, dir: work.dir, paused: work.paused, raw: .None, err: message, conn_raw: work.conn_raw },
+                        evotorrent_core.TorrentError.Failed { message } => PendingAddDone { pending_id: work.pending_id, target: work.target, dir: work.dir, paused: work.paused, seed: work.seed, raw: .None, err: message, conn_raw: work.conn_raw },
                     }
                     if add_ch.send(move res) is .Err(_) {
                         send_and_close_reply(work.conn_raw, json_err_reply("daemon shutting down"))
@@ -502,6 +509,7 @@ pub fn run_serve(mut engine: evotorrent_engine.Engine)
                                     target: req.target,
                                     dir: req.dir,
                                     paused: req.paused,
+                                    seed: req.seed,
                                     peer_id: engine.peer_id_bytes(),
                                     conn_raw: msg.conn_raw,
                                 }
@@ -538,7 +546,7 @@ pub fn run_serve(mut engine: evotorrent_engine.Engine)
                             engine.finish_pending_add(done.pending_id)
                             match done.raw {
                                 .Some(bytes) => {
-                                    match try engine.add_metainfo(bytes.view_of(), done.dir, done.paused) {
+                                    match try engine.add_metainfo(bytes.view_of(), done.dir, done.paused, done.seed) {
                                         .Ok(_) => {
                                             let snap = engine.snapshot()
                                             let reply = evotorrent_core.snapshot_to_json(snap)
@@ -594,7 +602,7 @@ pub fn run_serve(mut engine: evotorrent_engine.Engine)
             if got_bg {
                 let prev_active = has_active
                 let snap = engine.snapshot()
-                has_active = sync_snapshot_throttled(mut snap_cache, snap, cache_path, snap_shared, prev_active != (snap.active_count > 0 || snap.queued_count > 0))
+                has_active = sync_snapshot_throttled(mut snap_cache, snap, cache_path, snap_shared, prev_active != (snap.active_count > 0 || snap.queued_count > 0 || snap.seeding_count > 0))
             }
 
             let now = evotorrent_engine.now_ms()
@@ -615,7 +623,7 @@ pub fn run_serve(mut engine: evotorrent_engine.Engine)
                     }
                 }
                 let snap = engine.snapshot()
-                let next_active = snap.active_count > 0 || snap.queued_count > 0
+                let next_active = snap.active_count > 0 || snap.queued_count > 0 || snap.seeding_count > 0
                 has_active = sync_snapshot_throttled(mut snap_cache, snap, cache_path, snap_shared, prev_active != next_active)
                 next_tick_ms = evotorrent_engine.now_ms() + ACTIVE_TICK_MS
             }
@@ -674,7 +682,7 @@ pub fn run_serve(mut engine: evotorrent_engine.Engine)
             if peer_changed {
                 let prev_active = has_active
                 let snap = engine.snapshot()
-                let next_active = snap.active_count > 0 || snap.queued_count > 0
+                let next_active = snap.active_count > 0 || snap.queued_count > 0 || snap.seeding_count > 0
                 has_active = sync_snapshot_throttled(mut snap_cache, snap, cache_path, snap_shared, prev_active != next_active)
             }
         }

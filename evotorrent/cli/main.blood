@@ -58,8 +58,11 @@ priv fn print_usage() needs { std.sys.Stdio } {
     print_out("    --tv                                  Save to ~/Videos/TV")
     print_out("    --dir PATH                            Save to custom directory")
     print_out("    --paused                              Add in paused state")
+    print_out("    --seed                                Continue seeding after download finishes")
+    print_out("    --notify                              Send desktop notifications on status/error")
     print_out("  evotorrent pause [id|all]               Pause one torrent or all")
     print_out("  evotorrent resume [id|all]              Resume one torrent or all")
+    print_out("  evotorrent seed <id> [on|off]           Toggle or set continue-seeding after download")
     print_out("  evotorrent top|up|down <id>             Reorder download queue")
     print_out("  evotorrent rm <id> [--delete-data]      Remove torrent (optionally delete files)")
     print_out("  evotorrent limit <1..16>                Set concurrent download queue size")
@@ -92,6 +95,63 @@ priv fn ipc_cmd(line: str) -> str
     check_ipc_ok(raw)?
 }
 
+priv fn send_desktop_notify(urgency: str, headline: str, body: str, click_exec: str) needs { std.sys.Env, std.sys.Process } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? "."
+    let cmd = std.sys.command("${home}/.local/bin/evo")
+    std.sys.arg(mut cmd, "notify")
+    std.sys.arg(mut cmd, "send")
+    std.sys.arg(mut cmd, "-a")
+    std.sys.arg(mut cmd, "EvoTorrent")
+    std.sys.arg(mut cmd, "-u")
+    std.sys.arg(mut cmd, urgency)
+    if click_exec.len() > 0u64 {
+        std.sys.arg(mut cmd, "--exec")
+        std.sys.arg(mut cmd, click_exec)
+    }
+    std.sys.arg(mut cmd, headline)
+    if body.len() > 0u64 {
+        std.sys.arg(mut cmd, body)
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    match move try std.sys.spawn_io(cmd, opts) {
+        .Ok(child) => {
+            match move std.sys.IoChild.detach(move child) {
+                .Ok(_) => {},
+                .Err(de) => {
+                    let std.sys.IoDetachError { child: ch2, error: _ } = move de
+                    std.sys.IoChild.abort(move ch2)
+                },
+            }
+        },
+        .Err(std.sys.IoError { .. }) => {},
+    }
+}
+
+priv fn latest_torrent_name(raw: str, fallback: str) -> str {
+    match try snapshot_from_status_json(raw) {
+        .Ok(snap) => {
+            let best_id: i64 = -1
+            let best_name = ""
+            for t in snap.torrents {
+                if t.id > best_id && t.name.len() > 0u64 {
+                    best_id = t.id
+                    best_name = t.name.clone()
+                }
+            }
+            if best_name.len() > 0u64 { return best_name }
+        },
+        .Err(_) => {},
+    }
+    fallback.clone()
+}
+
 priv fn run_cli(args: Vec<str>) -> u8
     needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Unix, std.sys.Stdio, std.tasks.Tasks }
     fails { evotorrent_core.TorrentError }
@@ -112,20 +172,38 @@ priv fn run_cli(args: Vec<str>) -> u8
             }
             0u8
         },
-        .Add { target, preset, paused } => {
+        .Add { target, preset, paused, notify, seed } => {
             let dir = resolve_preset_dir(preset)
             let local_target = resolve_add_target(target)
             let obj = std.json.object()
             obj.push("cmd", std.json.Value.Str { value: "add" })
-            obj.push("target", std.json.Value.Str { value: local_target })
+            obj.push("target", std.json.Value.Str { value: local_target.clone() })
             match dir {
                 .Some(d) => obj.push("dir", std.json.Value.Str { value: d }),
                 .None => {},
             }
             if paused { obj.push("paused", std.json.Value.Bool { value: true }) }
-            let raw = ipc_cmd(std.json.Value.encode(obj.finish()))?
-            print_out(raw)
-            0u8
+            if seed { obj.push("seed", std.json.Value.Bool { value: true }) }
+            if notify && is_remote_target(local_target) {
+                send_desktop_notify("low", "Fetching torrent metadata…", pending_display_name(local_target), "evo ipc shell toggle network")
+            }
+            match try ipc_cmd(std.json.Value.encode(obj.finish())) {
+                .Ok(raw) => {
+                    if notify {
+                        let name = latest_torrent_name(raw, pending_display_name(local_target))
+                        send_desktop_notify("normal", "Torrent queued", name, "evo ipc shell toggle network")
+                    }
+                    print_out(raw)
+                    0u8
+                },
+                .Err(e) => {
+                    let msg = e.text()
+                    if notify {
+                        send_desktop_notify("critical", "EvoTorrent failed", msg, "evo ipc shell toggle network")
+                    }
+                    fail evotorrent_core.TorrentError.Failed { message: msg }
+                },
+            }
         },
         .Pause { id } => {
             let line = match id {
@@ -143,6 +221,16 @@ priv fn run_cli(args: Vec<str>) -> u8
             }
             let _ = ipc_cmd(line)?
             print_out("resumed")
+            0u8
+        },
+        .Seed { id, enabled } => {
+            let line = match enabled {
+                .Some(true) => "{\"cmd\":\"seed\",\"id\":${id},\"enabled\":true}",
+                .Some(false) => "{\"cmd\":\"seed\",\"id\":${id},\"enabled\":false}",
+                .None => "{\"cmd\":\"seed\",\"id\":${id}}",
+            }
+            let _ = ipc_cmd(line)?
+            print_out("updated seed for #${id}")
             0u8
         },
         .QueueTop { id } => {

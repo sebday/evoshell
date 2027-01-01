@@ -428,3 +428,65 @@ test "startup trusts matching persisted have files, rechecks missing/truncated f
         }
     }
 }
+
+test "trackerless magnet fallback trackers merge without duplicates and dedup_peers filters invalid entries" {
+    let empty: Vec<str> = []
+    let merged_empty = merge_magnet_trackers(empty)
+    assert merged_empty.len() == fallback_public_trackers().len()
+    assert merged_empty[0] == "udp://tracker.opentrackr.org:1337/announce"
+
+    let custom: Vec<str> = ["udp://custom.example:6969/announce", "udp://tracker.opentrackr.org:1337/announce"]
+    let merged = merge_magnet_trackers(custom)
+    assert merged[0] == "udp://custom.example:6969/announce"
+    assert merged.len() == fallback_public_trackers().len() + 1u64
+
+    let raw_peers: Vec<PeerAddr> = [
+        PeerAddr { host: "1.2.3.4", port: 6881u16 },
+        PeerAddr { host: "1.2.3.4", port: 6881u16 },
+        PeerAddr { host: "err text", port: 0u16 },
+        PeerAddr { host: "", port: 6881u16 },
+        PeerAddr { host: "5.6.7.8", port: 51413u16 },
+    ]
+    let clean = dedup_peers(raw_peers)
+    assert clean.len() == 2u64
+    assert clean[0].host == "1.2.3.4"
+    assert clean[1].host == "5.6.7.8"
+}
+
+test "seed flag keeps completed torrent seeding and toggling it off closes it immediately" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.MemFs } {
+            std.sys.Env.Test.set("EVOTORRENT_STATE", "/tmp/evotorrent-test-seed")
+            let t_close = dummy_torrent(1, true)
+            let t_seed = dummy_torrent(2, true)
+            t_seed.seed = true
+            let sess = Session {
+                queue_size: 2,
+                next_id: 3,
+                peer_id: [],
+                download_dir: "/tmp",
+                torrents: [t_close, t_seed],
+            }
+            let eng = Engine {
+                session: sess,
+                listen_raw: -1,
+                swarms: [],
+                last_tick_ms: 0,
+            }
+            // Default seed=false torrent #1 is pruned, seed=true torrent #2 stays seeding
+            prune_completed(mut eng)
+            assert eng.session.torrents.len() == 1u64
+            assert eng.session.torrents[0].id == 2
+            let snap = eng.snapshot()
+            assert snap.seeding_count == 1
+            assert snap.torrents[0].status == evotorrent_core.TorrentStatus.Seeding
+            assert snap.torrents[0].seed
+            assert eng.has_active_work()
+
+            // Toggling seed off on a completed torrent immediately closes & removes it
+            let next = eng.set_seed(2, .None)?
+            assert !next
+            assert eng.session.torrents.len() == 0u64
+        }
+    }
+}

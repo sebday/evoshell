@@ -12,6 +12,13 @@ pub const PEER_STATE_HANDSHAKING: u8 = 2u8
 pub const PEER_STATE_INCOMING_HS: u8 = 3u8
 pub const PEER_STATE_ACTIVE: u8 = 4u8
 
+@derive(Copy)
+priv struct UploadReq {
+    index: i64,
+    begin: i64,
+    req_len: i64,
+}
+
 pub struct Swarm {
     pub raw: i32,
     pub token: u64,
@@ -22,6 +29,10 @@ pub struct Swarm {
     pub inbox: std.bytes.Bytes,
     pub inbox_off: u64,
     pub unchoked: bool,
+    pub peer_interested: bool = false,
+    pub am_unchoked: bool = false,
+    pub want_unchoke: bool = false,
+    pub upload_reqs: Vec<UploadReq> = [],
     pub have_all: bool,
     pub peer_have: Vec<u8>,
     pub allowed: Vec<i64>,
@@ -62,6 +73,10 @@ pub fn swarm_mark_dead(mut s: Swarm) {
     s.dead = true
     s.state = PEER_STATE_DEAD
     s.unchoked = false
+    s.peer_interested = false
+    s.am_unchoked = false
+    s.want_unchoke = false
+    s.upload_reqs = []
     s.pieces = []
     s.inflight = []
     s.last_req_ms = 0
@@ -78,6 +93,10 @@ pub fn swarm_close(mut s: Swarm) needs { std.os.Libc, std.sys.Net } {
     s.inbox.clear()
     s.inbox_off = 0u64
     s.unchoked = false
+    s.peer_interested = false
+    s.am_unchoked = false
+    s.want_unchoke = false
+    s.upload_reqs = []
     s.have_all = false
     s.peer_have = []
     s.allowed = []
@@ -316,6 +335,56 @@ priv fn swarm_piece(mut s: Swarm, mut t: LiveTorrent, body: [u8]) -> (i64, bool)
     apply_piece_block(mut s.pieces, mut s.inflight, mut t, index, begin, body, 9u64, block_len)
 }
 
+priv fn swarm_flush_uploads(mut s: Swarm, mut t: LiveTorrent)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net }
+{
+    if s.raw < 0 || s.dead {
+        s.want_unchoke = false
+        s.upload_reqs = []
+        return
+    }
+    if s.want_unchoke {
+        s.want_unchoke = false
+        if t.seed && !s.am_unchoked {
+            let fd = std.os.from_raw(s.raw)
+            let ok = match try send_unchoke(fd) {
+                .Ok(()) => true,
+                .Err(evotorrent_core.TorrentError.Failed { .. }) => false,
+            }
+            s.raw = std.os.into_raw(move fd)
+            if ok { s.am_unchoked = true } else { swarm_mark_dead(mut s); return }
+        }
+    }
+    if s.upload_reqs.len() == 0u64 { return }
+    let reqs = s.upload_reqs.clone()
+    s.upload_reqs = []
+    if !t.seed { return }
+    let pieces = evotorrent_core.piece_count(t.meta)
+    for ri in 0u64..reqs.len() {
+        if s.raw < 0 || s.dead { break }
+        let r = reqs[ri]
+        if r.index < 0 || r.index >= pieces || !bit_get(t.have.view_of(), r.index) { continue }
+        let psz = evotorrent_core.piece_size(t.meta, r.index)
+        if r.begin < 0 || r.req_len <= 0 || r.req_len > 65_536 || r.begin + r.req_len > psz { continue }
+        let data = match try read_torrent_bytes(t, r.index * t.meta.piece_length + r.begin, r.req_len) {
+            .Ok(b) => b,
+            .Err(evotorrent_core.TorrentError.Failed { .. }) => continue,
+        }
+        let fd = std.os.from_raw(s.raw)
+        let sent_ok = match try send_piece_block(fd, r.index, r.begin, data.view_of()) {
+            .Ok(()) => true,
+            .Err(evotorrent_core.TorrentError.Failed { .. }) => false,
+        }
+        s.raw = std.os.into_raw(move fd)
+        if !sent_ok {
+            swarm_mark_dead(mut s)
+            break
+        }
+        t.uploaded += r.req_len
+        t.up_window_bytes += r.req_len
+    }
+}
+
 priv fn swarm_handle(mut s: Swarm, mut t: LiveTorrent, body: [u8]) -> (i64, bool) needs { std.sys.Fs } {
     if body.len() == 0u64 { return (0, false) }
     let pieces = evotorrent_core.piece_count(t.meta)
@@ -326,6 +395,23 @@ priv fn swarm_handle(mut s: Swarm, mut t: LiveTorrent, body: [u8]) -> (i64, bool
         s.last_req_ms = 0
     }
     if id == 1u8 { s.unchoked = true }
+    if id == 2u8 {
+        s.peer_interested = true
+        if t.seed && !s.am_unchoked {
+            s.want_unchoke = true
+        }
+    }
+    if id == 3u8 { s.peer_interested = false }
+    if id == 6u8 && body.len() >= 13u64 {
+        if t.seed && s.upload_reqs.len() < 16u64 {
+            s.upload_reqs.push(UploadReq {
+                index: read_i32(body, 1u64),
+                begin: read_i32(body, 5u64),
+                req_len: read_i32(body, 9u64),
+            })
+        }
+        return (0, false)
+    }
     if id == 14u8 {
         s.have_all = true
         s.peer_have = fill_have_all(pieces)
@@ -381,7 +467,7 @@ priv fn swarm_handle(mut s: Swarm, mut t: LiveTorrent, body: [u8]) -> (i64, bool
     if id == 7u8 { swarm_piece(mut s, mut t, body) } else { (0, false) }
 }
 
-priv fn swarm_send_post_handshake(fd: std.os.Fd, have: [u8]) -> bool needs { std.sys.Net } {
+priv fn swarm_send_post_handshake(fd: std.os.Fd, have: [u8], seeding: bool) -> bool needs { std.sys.Net } {
     match try send_ext_hello(fd) {
         .Ok(()) => {},
         .Err(evotorrent_core.TorrentError.Failed { .. }) => return false,
@@ -390,9 +476,16 @@ priv fn swarm_send_post_handshake(fd: std.os.Fd, have: [u8]) -> bool needs { std
         .Ok(()) => {},
         .Err(evotorrent_core.TorrentError.Failed { .. }) => return false,
     }
-    match try send_interested(fd) {
-        .Ok(()) => true,
-        .Err(evotorrent_core.TorrentError.Failed { .. }) => false,
+    if seeding {
+        match try send_unchoke(fd) {
+            .Ok(()) => true,
+            .Err(evotorrent_core.TorrentError.Failed { .. }) => false,
+        }
+    } else {
+        match try send_interested(fd) {
+            .Ok(()) => true,
+            .Err(evotorrent_core.TorrentError.Failed { .. }) => false,
+        }
     }
 }
 
@@ -510,9 +603,10 @@ pub fn swarm_finish_connect(mut s: Swarm, t: LiveTorrent, peer_id: [u8]) -> bool
 
 pub fn swarm_complete_incoming(mut s: Swarm, t: LiveTorrent, peer_id: [u8], torrent: u64) -> bool needs { std.os.Libc, std.sys.Clock, std.sys.Net } {
     if s.raw < 0 || s.dead || s.state != PEER_STATE_INCOMING_HS { return false }
+    let seeding = is_complete(t) && t.seed
     let fd = std.os.from_raw(s.raw)
     let ok = match try send_all(fd, handshake_bytes(t.meta.info_hash.view_of(), peer_id).view_of()) {
-        .Ok(()) => swarm_send_post_handshake(fd, t.have.view_of()),
+        .Ok(()) => swarm_send_post_handshake(fd, t.have.view_of(), seeding),
         .Err(evotorrent_core.TorrentError.Failed { .. }) => false,
     }
     s.raw = std.os.into_raw(move fd)
@@ -520,6 +614,7 @@ pub fn swarm_complete_incoming(mut s: Swarm, t: LiveTorrent, peer_id: [u8], torr
         swarm_mark_dead(mut s)
         return false
     }
+    if seeding { s.am_unchoked = true }
     s.torrent = torrent
     s.peer_have = empty_bits(evotorrent_core.piece_count(t.meta))
     s.inbox_off += 68u64
@@ -537,13 +632,15 @@ priv fn swarm_step_handshake(mut s: Swarm, mut t: LiveTorrent) -> bool needs { s
         swarm_mark_dead(mut s)
         return false
     }
+    let seeding = is_complete(t) && t.seed
     let fd = std.os.from_raw(s.raw)
-    let ok = swarm_send_post_handshake(fd, t.have.view_of())
+    let ok = swarm_send_post_handshake(fd, t.have.view_of(), seeding)
     s.raw = std.os.into_raw(move fd)
     if !ok {
         swarm_mark_dead(mut s)
         return false
     }
+    if seeding { s.am_unchoked = true }
     s.inbox_off += 68u64
     compact_inbox(mut s)
     s.state = PEER_STATE_ACTIVE
@@ -618,7 +715,17 @@ pub fn swarm_service(mut s: Swarm, mut t: LiveTorrent, busy: [i64]) -> (i64, boo
     }
     compact_inbox(mut s)
     if !s.dead {
+        swarm_flush_uploads(mut s, mut t)
+    }
+    if !s.dead {
         let now = now_ms()
+        if is_complete(t) && t.seed {
+            let pieces = evotorrent_core.piece_count(t.meta)
+            if s.have_all || (pieces > 0 && bit_count(s.peer_have.view_of(), pieces) >= pieces) {
+                swarm_mark_dead(mut s)
+            }
+            return (got, saved_piece)
+        }
         if check_request_stall(mut s, now) {
             swarm_mark_dead(mut s)
             return (got, saved_piece)
