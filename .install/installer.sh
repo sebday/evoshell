@@ -186,7 +186,7 @@ install_hypr_bin() {
 install_blood_toolchain() {
     local ver arch asset url sums_url root tc_dir tmp
     ver="$(sed -n 's/^[[:space:]]*toolchain:[[:space:]]*"\([^"]*\)".*/\1/p' "${EVOSHELL_ROOT}/workspace.blood" | head -n 1)"
-    ver="${ver:-0.0.29}"
+    ver="${ver:-0.0.30}"
     case "$(uname -m)" in
         x86_64)  arch="linux-x86_64" ;;
         aarch64) arch="linux-arm64" ;;
