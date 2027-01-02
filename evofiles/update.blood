@@ -122,10 +122,22 @@ priv fn find_idx_by_path(entries: Vec<FileEntry>, path: str) -> Option<u64> {
     .None
 }
 
-priv fn clamp_scroll_for_sel(mut p: PaneState, total: u64, page: u64) {
+priv fn clamp_scroll_for_sel(mut p: PaneState, total: u64, page: u64, grid_cols: u64) {
     if total == 0u64 { p.selected = 0u64; p.scroll = 0u64; return }
     if p.selected >= total { p.selected = total - 1u64 }
     let cap = if page == 0u64 { 1u64 } else { page }
+    if grid_cols > 0u64 {
+        let vis_rows = if cap >= grid_cols { cap / grid_cols } else { 1u64 }
+        let total_rows = (total + grid_cols - 1u64) / grid_cols
+        let max_start_row = if total_rows > vis_rows { total_rows - vis_rows } else { 0u64 }
+        let sel_row = p.selected / grid_cols
+        let start_row = p.scroll / grid_cols
+        if sel_row < start_row { start_row = sel_row }
+        else if sel_row >= start_row + vis_rows { start_row = sel_row + 1u64 - vis_rows }
+        if start_row > max_start_row { start_row = max_start_row }
+        p.scroll = start_row * grid_cols
+        return
+    }
     if p.selected < p.scroll { p.scroll = p.selected }
     else if p.selected >= p.scroll + cap { p.scroll = p.selected + 1u64 - cap }
     if total > cap && p.scroll > total - cap { p.scroll = total - cap }
@@ -200,7 +212,7 @@ priv fn load_dir_into_pane(
     if select_path.len() > 0u64 {
         if find_idx_by_path(p.entries, select_path) is .Some(idx) {
             p.selected = idx
-            clamp_scroll_for_sel(mut p, p.entries.len(), 18u64)
+            clamp_scroll_for_sel(mut p, p.entries.len(), 18u64, 0u64)
         }
     }
 }
@@ -309,17 +321,28 @@ pub fn cycle_focus_pane(mut s: State) needs { FileHost } {
     bump_rev(mut s)
 }
 
-priv fn step_pane_sel(mut p: PaneState, delta: i64, page: u64) {
+priv fn step_pane_sel(mut p: PaneState, delta: i64, page: u64, grid_cols: u64) {
     let vis = visible_entries(p)
     if vis.len() == 0u64 { return }
     p.selected = step_u64_clamped(p.selected, delta, vis.len())
-    clamp_scroll_for_sel(mut p, vis.len(), page)
+    clamp_scroll_for_sel(mut p, vis.len(), page, grid_cols)
 }
 
-priv fn scroll_pane_by(mut p: PaneState, delta: i64, page: u64) {
+priv fn scroll_pane_by(mut p: PaneState, delta: i64, page: u64, grid_cols: u64) {
     let vis = visible_entries(p)
-    if vis.len() <= page { p.scroll = 0u64; return }
-    let max_s = vis.len() - page
+    let cap = if page == 0u64 { 1u64 } else { page }
+    if grid_cols > 0u64 {
+        let vis_rows = if cap >= grid_cols { cap / grid_cols } else { 1u64 }
+        let total_rows = (vis.len() + grid_cols - 1u64) / grid_cols
+        if total_rows <= vis_rows { p.scroll = 0u64; return }
+        let max_s = (total_rows - vis_rows) * grid_cols
+        let cur_aligned = (p.scroll / grid_cols) * grid_cols
+        let next = cur_aligned.to_i64() + delta
+        p.scroll = if next < 0 { 0u64 } else if next > max_s.to_i64() { max_s } else { (next.to_u64() / grid_cols) * grid_cols }
+        return
+    }
+    if vis.len() <= cap { p.scroll = 0u64; return }
+    let max_s = vis.len() - cap
     let next = p.scroll.to_i64() + delta
     p.scroll = if next < 0 { 0u64 } else if next > max_s.to_i64() { max_s } else { next.to_u64() }
 }
@@ -478,6 +501,7 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { FileHost } {
             }
             if next != s.grid_thumb_px {
                 s.grid_thumb_px = next
+                if s.view_mode == .Grid { s.thumbs_dirty = true }
                 set_status(mut s, "Grid size ${next}px", false)
             }
         },
@@ -530,7 +554,9 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { FileHost } {
             }
         },
         Msg.QuickLookStep { delta } => {
-            step_pane_sel(mut s.primary, delta, 18u64)
+            let cap = if s.page_cap > 0u64 { s.page_cap } else { 18u64 }
+            let gc = if s.view_mode == .Grid { s.grid_cols } else { 0u64 }
+            step_pane_sel(mut s.primary, delta, cap, gc)
             refresh_preview(mut s, true); s.preview.scroll = 0u64
         },
         Msg.QuickLookScroll { delta } => {
@@ -608,13 +634,20 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { FileHost } {
             s.modal = .Closed
         },
         Msg.ScrollPane { delta } => {
-            scroll_pane_by(mut s.primary, delta, 16u64)
+            let cap = if s.page_cap > 0u64 { s.page_cap } else { 16u64 }
+            let gc = if s.view_mode == .Grid { s.grid_cols } else { 0u64 }
+            scroll_pane_by(mut s.primary, delta, cap, gc)
+            if s.view_mode == .Grid { s.thumbs_dirty = true }
         },
         Msg.StepSelection { delta } => {
             if s.focus == .Sidebar {
                 if s.places.len() > 0u64 { s.sidebar_sel = step_u64_clamped(s.sidebar_sel, delta, s.places.len()) }
             } else {
-                step_pane_sel(mut s.primary, delta, 18u64); refresh_preview(mut s, false)
+                let cap = if s.page_cap > 0u64 { s.page_cap } else { 18u64 }
+                let gc = if s.view_mode == .Grid { s.grid_cols } else { 0u64 }
+                step_pane_sel(mut s.primary, delta, cap, gc)
+                if s.view_mode == .Grid { s.thumbs_dirty = true }
+                refresh_preview(mut s, false)
             }
         },
         Msg.Refresh => {
