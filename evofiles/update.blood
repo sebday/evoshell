@@ -45,8 +45,6 @@ pub fn sort_label(sb: SortBy, desc: bool) -> str {
     }
 }
 
-priv const TREE_MAX_DEPTH: u64 = 6u64
-
 pub fn visible_entries(p: PaneState) -> Vec<FileEntry> {
     if p.search_mode { return p.search_results.clone() }
     let q = ascii_lower(p.filter_text.trim())
@@ -56,47 +54,6 @@ pub fn visible_entries(p: PaneState) -> Vec<FileEntry> {
         if ascii_lower(p.entries[i].name).contains(q) {
             out.push(p.entries[i].clone())
         }
-    }
-    out
-}
-
-priv fn append_tree_rows(
-    p: PaneState,
-    entries: Vec<FileEntry>,
-    depth: u64,
-    allow_expand: bool,
-    mut out: Vec<TreeRow>,
-) {
-    for i in 0u64..entries.len() {
-        let e = entries[i].clone()
-        let is_exp = allow_expand && e.is_dir && depth < TREE_MAX_DEPTH && p.expanded_dirs.contains_str(e.path)
-        out.push(TreeRow { entry: e.clone(), depth, expanded: is_exp })
-        if is_exp {
-            if p.expanded_cache.get_view_str(e.path) is .Some(kids_v) {
-                let kids: Vec<FileEntry> = []
-                for k in 0u64..kids_v.len() {
-                    kids.push(kids_v[k].clone())
-                }
-                append_tree_rows(p, kids, depth + 1u64, allow_expand, mut out)
-            }
-        }
-    }
-}
-
-pub fn visible_tree_rows(p: PaneState) -> Vec<TreeRow> {
-    let base = visible_entries(p)
-    let allow_expand = !p.in_trash && !p.search_mode && p.filter_text.len() == 0u64
-    let out: Vec<TreeRow> = []
-    append_tree_rows(p, base, 0u64, allow_expand, mut out)
-    out
-}
-
-pub fn pane_display_entries(p: PaneState, mode: ViewMode) -> Vec<FileEntry> {
-    if mode == .Grid { return visible_entries(p) }
-    let rows = visible_tree_rows(p)
-    let out: Vec<FileEntry> = []
-    for i in 0u64..rows.len() {
-        out.push(rows[i].entry.clone())
     }
     out
 }
@@ -119,20 +76,20 @@ pub fn active_pane_state(s: State) -> PaneState {
     s.primary.clone()
 }
 
-pub fn selected_entry_in_pane(p: PaneState, mode: ViewMode) -> Option<FileEntry> {
-    let vis = pane_display_entries(p, mode)
+pub fn selected_entry_in_pane(p: PaneState) -> Option<FileEntry> {
+    let vis = visible_entries(p)
     if vis.len() == 0u64 { return .None }
     let idx = if p.selected < vis.len() { p.selected } else { vis.len() - 1u64 }
     .Some(vis[idx].clone())
 }
 
 pub fn selected_entry(s: State) -> Option<FileEntry> {
-    selected_entry_in_pane(active_pane_state(s), s.view_mode)
+    selected_entry_in_pane(active_pane_state(s))
 }
 
 pub fn selected_entries_for_op(s: State) -> Vec<FileEntry> {
     let p = active_pane_state(s)
-    let vis = pane_display_entries(p, s.view_mode)
+    let vis = visible_entries(p)
     let out: Vec<FileEntry> = []
     if p.multi_sel.len() > 0u64 {
         for i in 0u64..vis.len() {
@@ -140,13 +97,13 @@ pub fn selected_entries_for_op(s: State) -> Vec<FileEntry> {
         }
     }
     if out.len() > 0u64 { return out }
-    if selected_entry_in_pane(p, s.view_mode) is .Some(e) { out.push(e) }
+    if selected_entry_in_pane(p) is .Some(e) { out.push(e) }
     out
 }
 
 pub fn find_entry_by_path(s: State, path: str) -> Option<FileEntry> {
     if path.len() == 0u64 { return .None }
-    let vis = pane_display_entries(active_pane_state(s), s.view_mode)
+    let vis = visible_entries(active_pane_state(s))
     for i in 0u64..vis.len() {
         if vis[i].path == path { return .Some(vis[i].clone()) }
     }
@@ -228,8 +185,6 @@ priv fn load_dir_into_pane(
     p.filter_text = ""
     p.search_mode = false
     p.search_results = []
-    p.expanded_dirs = Set.new<str>()
-    p.expanded_cache = Map.new<str, Vec<FileEntry>>()
     p.scroll = 0u64
     p.selected = 0u64
     if p.in_trash {
@@ -252,7 +207,7 @@ priv fn load_dir_into_pane(
 
 priv fn reload_pane_keep_sel(mut s: State) needs { FileHost } {
     let opts = list_opts_of(s)
-    let keep = match selected_entry_in_pane(s.primary, s.view_mode) { .Some(e) => e.path.clone(), .None => "" }
+    let keep = match selected_entry_in_pane(s.primary) { .Some(e) => e.path.clone(), .None => "" }
     let cur = s.primary.dir.clone()
     load_dir_into_pane(mut s.primary, cur, s.paths.home, opts, NavFlags { push_back: false, clear_fwd: false }, keep)
     s.thumbs_dirty = true
@@ -354,23 +309,23 @@ pub fn cycle_focus_pane(mut s: State) needs { FileHost } {
     bump_rev(mut s)
 }
 
-priv fn step_pane_sel(mut p: PaneState, mode: ViewMode, delta: i64, page: u64) {
-    let vis = pane_display_entries(p, mode)
+priv fn step_pane_sel(mut p: PaneState, delta: i64, page: u64) {
+    let vis = visible_entries(p)
     if vis.len() == 0u64 { return }
     p.selected = step_u64_clamped(p.selected, delta, vis.len())
     clamp_scroll_for_sel(mut p, vis.len(), page)
 }
 
-priv fn scroll_pane_by(mut p: PaneState, mode: ViewMode, delta: i64, page: u64) {
-    let vis = pane_display_entries(p, mode)
+priv fn scroll_pane_by(mut p: PaneState, delta: i64, page: u64) {
+    let vis = visible_entries(p)
     if vis.len() <= page { p.scroll = 0u64; return }
     let max_s = vis.len() - page
     let next = p.scroll.to_i64() + delta
     p.scroll = if next < 0 { 0u64 } else if next > max_s.to_i64() { max_s } else { next.to_u64() }
 }
 
-priv fn select_in_pane(mut p: PaneState, mode: ViewMode, idx: u64, toggle_multi: bool) {
-    let vis = pane_display_entries(p, mode)
+priv fn select_in_pane(mut p: PaneState, idx: u64, toggle_multi: bool) {
+    let vis = visible_entries(p)
     if idx >= vis.len() { return }
     p.selected = idx
     let path = vis[idx].path.clone()
@@ -384,8 +339,8 @@ priv fn select_in_pane(mut p: PaneState, mode: ViewMode, idx: u64, toggle_multi:
 
 priv fn apply_open_row(mut s: State, idx: u64) needs { FileHost } {
     s.focus = .Primary
-    select_in_pane(mut s.primary, s.view_mode, idx, false)
-    if selected_entry_in_pane(s.primary, s.view_mode) is .Some(e) {
+    select_in_pane(mut s.primary, idx, false)
+    if selected_entry_in_pane(s.primary) is .Some(e) {
         if s.primary.in_trash {
             s.modal = .QuickLook
             refresh_preview(mut s, true)
@@ -395,33 +350,6 @@ priv fn apply_open_row(mut s: State, idx: u64) needs { FileHost } {
             FileHost.op_open(e.path)
         }
     }
-}
-
-priv fn apply_toggle_tree_dir(mut s: State, path: str) needs { FileHost } {
-    if path.len() == 0u64 || s.primary.in_trash || s.primary.search_mode || s.primary.filter_text.len() > 0u64 {
-        return
-    }
-    s.focus = .Primary
-    let keep = match selected_entry(s) { .Some(e) => e.path.clone(), .None => "" }
-    if s.primary.expanded_dirs.contains_str(path) {
-        let _ = s.primary.expanded_dirs.remove(path)
-    } else {
-        let (kids, err) = FileHost.list_dir(path, list_opts_of(s))
-        if err.len() > 0u64 {
-            set_status(mut s, err, true)
-            return
-        }
-        s.primary.expanded_cache.insert(path.clone(), kids)
-        let _ = s.primary.expanded_dirs.insert(path.clone())
-    }
-    let vis = pane_display_entries(s.primary, s.view_mode)
-    if keep.len() > 0u64 && find_idx_by_path(vis, keep) is .Some(idx) {
-        s.primary.selected = idx
-    } else if find_idx_by_path(vis, path) is .Some(idx) {
-        s.primary.selected = idx
-    }
-    clamp_scroll_for_sel(mut s.primary, vis.len(), 18u64)
-    refresh_preview(mut s, false)
 }
 
 priv fn pop_str_opt(mut v: Vec<str>) -> Option<str> {
@@ -531,19 +459,12 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { FileHost } {
         Msg.GoForward => apply_history(mut s, true),
         Msg.SelectRow { idx, toggle_multi } => {
             s.focus = .Primary
-            select_in_pane(mut s.primary, s.view_mode, idx, toggle_multi)
+            select_in_pane(mut s.primary, idx, toggle_multi)
             refresh_preview(mut s, false)
         },
         Msg.OpenRow { idx } => apply_open_row(mut s, idx),
-        Msg.ToggleTreeDir { path } => apply_toggle_tree_dir(mut s, path),
         Msg.SetViewMode { mode } => {
-            let keep = match selected_entry(s) { .Some(e) => e.path.clone(), .None => "" }
             s.view_mode = mode
-            let vis = pane_display_entries(s.primary, s.view_mode)
-            if keep.len() > 0u64 && find_idx_by_path(vis, keep) is .Some(idx) {
-                s.primary.selected = idx
-            }
-            clamp_scroll_for_sel(mut s.primary, vis.len(), 18u64)
             if mode == .Grid { s.thumbs_dirty = true }
         },
         Msg.StepGridZoom { delta } => {
@@ -606,7 +527,7 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { FileHost } {
             }
         },
         Msg.QuickLookStep { delta } => {
-            step_pane_sel(mut s.primary, s.view_mode, delta, 18u64)
+            step_pane_sel(mut s.primary, delta, 18u64)
             refresh_preview(mut s, true); s.preview.scroll = 0u64
         },
         Msg.QuickLookScroll { delta } => {
@@ -652,7 +573,7 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { FileHost } {
         },
         Msg.OpenContextMenu { path } => {
             s.ctx_path = path.clone()
-            if find_idx_by_path(pane_display_entries(s.primary, s.view_mode), path) is .Some(idx) {
+            if find_idx_by_path(visible_entries(s.primary), path) is .Some(idx) {
                 s.primary.selected = idx
                 refresh_preview(mut s, false)
             }
@@ -684,13 +605,13 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { FileHost } {
             s.modal = .Closed
         },
         Msg.ScrollPane { delta } => {
-            scroll_pane_by(mut s.primary, s.view_mode, delta, 16u64)
+            scroll_pane_by(mut s.primary, delta, 16u64)
         },
         Msg.StepSelection { delta } => {
             if s.focus == .Sidebar {
                 if s.places.len() > 0u64 { s.sidebar_sel = step_u64_clamped(s.sidebar_sel, delta, s.places.len()) }
             } else {
-                step_pane_sel(mut s.primary, s.view_mode, delta, 18u64); refresh_preview(mut s, false)
+                step_pane_sel(mut s.primary, delta, 18u64); refresh_preview(mut s, false)
             }
         },
         Msg.Refresh => {
