@@ -181,7 +181,8 @@ priv fn load_dir_into_pane(
     nav: NavFlags,
     select_path: str,
 ) needs { FileHost } {
-    let target = if dir.len() > 0u64 { dir } else { home.clone() }
+    let raw_target = if dir.len() > 0u64 { dir } else { home.clone() }
+    let target = if raw_target == "trash://" { raw_target } else { trim_trailing_slashes(raw_target) }
     if nav.push_back && p.dir.len() > 0u64 && p.dir != target {
         p.back_stack.push(p.dir.clone())
         if p.back_stack.len() > 64u64 {
@@ -217,12 +218,16 @@ priv fn load_dir_into_pane(
     }
 }
 
-priv fn reload_pane_keep_sel(mut s: State) needs { FileHost } {
+priv fn reload_pane_select(mut s: State, select_path: str) needs { FileHost } {
     let opts = list_opts_of(s)
-    let keep = match selected_entry_in_pane(s.primary) { .Some(e) => e.path.clone(), .None => "" }
     let cur = s.primary.dir.clone()
-    load_dir_into_pane(mut s.primary, cur, s.paths.home, opts, NavFlags { push_back: false, clear_fwd: false }, keep)
+    load_dir_into_pane(mut s.primary, cur, s.paths.home, opts, NavFlags { push_back: false, clear_fwd: false }, select_path)
     s.thumbs_dirty = true
+}
+
+priv fn reload_pane_keep_sel(mut s: State) needs { FileHost } {
+    let keep = match selected_entry_in_pane(s.primary) { .Some(e) => e.path.clone(), .None => "" }
+    reload_pane_select(mut s, keep)
 }
 
 pub fn init_state(paths: config.Paths, start_dir: str) -> State needs { FileHost } {
@@ -370,6 +375,7 @@ priv fn apply_open_row(mut s: State, idx: u64) needs { FileHost } {
         } else if e.is_dir {
             navigate_pane(mut s, e.path, NavFlags {}, "")
         } else {
+            s.modal = .Closed
             FileHost.op_open(e.path)
         }
     }
@@ -560,8 +566,9 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { FileHost } {
         },
         Msg.OpenFilter { recursive } => {
             s.modal = .Closed; s.focus = .FilterBar
-            s.primary.search_mode = recursive
-            if !recursive { s.primary.search_results = [] }
+            let use_rec = recursive && !s.primary.in_trash
+            s.primary.search_mode = use_rec
+            if !use_rec { s.primary.search_results = [] }
         },
         Msg.ClearFilter => {
             clear_pane_filter(mut s.primary)
@@ -594,13 +601,15 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { FileHost } {
         },
         Msg.SubmitRename => {
             let next_name = s.modal_input.trim()
-            if next_name.len() == 0u64 || next_name.contains("/") { s.modal_err = "Invalid file name" }
+            let v_err = validate_entry_name(next_name)
+            if v_err.len() > 0u64 { s.modal_err = v_err }
             else {
                 let err = FileHost.op_rename(s.ctx_path, next_name)
                 if err.len() > 0u64 { s.modal_err = err }
                 else {
+                    let next_path = join_path(parent_dir(s.ctx_path), next_name)
                     s.modal = .Closed; s.modal_err = ""
-                    reload_pane_keep_sel(mut s); refresh_preview(mut s, true)
+                    reload_pane_select(mut s, next_path); refresh_preview(mut s, true)
                     set_status(mut s, "Renamed to ${next_name}", false)
                 }
             }
@@ -610,13 +619,15 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { FileHost } {
         },
         Msg.SubmitNewFolder => {
             let name = s.modal_input.trim()
-            if name.len() == 0u64 || name.contains("/") { s.modal_err = "Invalid folder name" }
+            let v_err = validate_entry_name(name)
+            if v_err.len() > 0u64 { s.modal_err = v_err }
             else {
                 let err = FileHost.op_mkdir(s.primary.dir, name)
                 if err.len() > 0u64 { s.modal_err = err }
                 else {
+                    let next_path = join_path(s.primary.dir, name)
                     s.modal = .Closed; s.modal_err = ""
-                    reload_pane_keep_sel(mut s)
+                    reload_pane_select(mut s, next_path)
                     set_status(mut s, "Created ${name}", false)
                 }
             }
