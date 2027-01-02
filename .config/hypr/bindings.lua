@@ -24,6 +24,24 @@ local function install_super_mouse_binds()
 	bindd("SUPER + mouse:273", "Resize window with mouse", hl.dsp.window.resize(), { mouse = true })
 end
 
+-- Mouse back/forward side buttons: always passed through (Brave etc. keep native nav), and
+-- EvoFiles additionally gets Alt+Left/Right since Blood's Wayland backend only reports the left button.
+local function is_evofiles(win)
+	if not win then
+		return false
+	end
+	local cls = (win.class or win.initial_class or ""):lower()
+	return cls == "evofiles" or (win.title or ""):sub(1, 8) == "EvoFiles"
+end
+for button, key in pairs({ ["mouse:275"] = "Left", ["mouse:276"] = "Right" }) do
+	bindd(button, "EvoFiles directory " .. (key == "Left" and "back" or "forward"), function()
+		local win = hl.get_active_window()
+		if is_evofiles(win) then
+			hl.dispatch(hl.dsp.send_shortcut({ mods = "ALT", key = key, window = win }))
+		end
+	end, { non_consuming = true })
+end
+
 -- Hardware, media, and screenshot keys shared by both window and tiling modes.
 bindd("XF86AudioRaiseVolume", "Volume up", hl.dsp.exec_cmd(shell_ipc .. " evo.sys.media.audio stepUp"), { locked = true, repeating = true })
 bindd("XF86AudioLowerVolume", "Volume down", hl.dsp.exec_cmd(shell_ipc .. " evo.sys.media.audio stepDown"), { locked = true, repeating = true })
