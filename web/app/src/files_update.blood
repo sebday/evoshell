@@ -1,0 +1,192 @@
+namespace evoshell_web
+
+// State mutations & actions for the interactive `evofiles` window demo.
+
+pub enum FilesMsg {
+    OpenApp
+    Navigate(str)
+    GoBack
+    GoForward
+    GoUp
+    ToggleViewMode
+    CycleSort
+    ToggleHidden
+    ClickEntry(str, bool)
+    OpenCtx(str, i32, i32)
+    CloseModal
+    OpenQuickLook(str)
+    StepQuickLook(i32)
+    NewFolder
+    CopyPath(str)
+    ClipSet(u8, str)
+    PasteHere
+    MoveToTrash(str)
+    RestoreTrash
+    EmptyTrash
+}
+
+priv fn push_dir_history(mut fs: FilesState, next_dir: str) {
+    if fs.dir == next_dir { return }
+    fs.back_stack.push(fs.dir.clone())
+    fs.fwd_stack = []
+    fs.dir = next_dir.clone()
+    fs.selected_path = ""
+    fs.modal = FMOD_NONE
+}
+
+pub fn on_files_msg(mut s: State, move fmsg: FilesMsg) {
+    match fmsg {
+        .OpenApp => {
+            s.workspace = 4u8
+            s.overlay = OV_NONE
+            s.active_popout = POP_NONE
+            s.files.modal = FMOD_NONE
+        },
+        .Navigate(dir) => {
+            push_dir_history(mut s.files, dir)
+        },
+        .GoBack => {
+            let n = s.files.back_stack.len()
+            if n > 0u64 {
+                let prev = s.files.back_stack[n - 1u64].clone()
+                let trimmed: Vec<str> = []
+                for i in 0u64..(n - 1u64) { trimmed.push(s.files.back_stack[i].clone()) }
+                s.files.back_stack = trimmed
+                s.files.fwd_stack.push(s.files.dir.clone())
+                s.files.dir = prev
+                s.files.modal = FMOD_NONE
+            }
+        },
+        .GoForward => {
+            let n = s.files.fwd_stack.len()
+            if n > 0u64 {
+                let next = s.files.fwd_stack[n - 1u64].clone()
+                let trimmed: Vec<str> = []
+                for i in 0u64..(n - 1u64) { trimmed.push(s.files.fwd_stack[i].clone()) }
+                s.files.fwd_stack = trimmed
+                s.files.back_stack.push(s.files.dir.clone())
+                s.files.dir = next
+                s.files.modal = FMOD_NONE
+            }
+        },
+        .GoUp => {
+            let parent = path_parent(s.files.dir)
+            push_dir_history(mut s.files, parent)
+        },
+        .ToggleViewMode => {
+            s.files.grid_mode = !s.files.grid_mode
+            s.files.modal = FMOD_NONE
+        },
+        .CycleSort => {
+            s.files.sort_by = (s.files.sort_by + 1u8) % 3u8
+        },
+        .ToggleHidden => {
+            s.files.show_hidden = !s.files.show_hidden
+        },
+        .ClickEntry(path, is_dir) => {
+            s.files.selected_path = path.clone()
+            s.files.modal = FMOD_NONE
+            if is_dir {
+                push_dir_history(mut s.files, path)
+            } else {
+                s.files.ql_path = path
+                s.files.modal = FMOD_QUICKLOOK
+            }
+        },
+        .OpenCtx(path, x, y) => {
+            s.files.selected_path = path.clone()
+            s.files.ctx_path = path
+            s.files.ctx_x = x
+            s.files.ctx_y = y
+            s.files.modal = FMOD_CTX
+        },
+        .CloseModal => {
+            s.files.modal = FMOD_NONE
+        },
+        .OpenQuickLook(path) => {
+            if path.len() > 0u64 {
+                s.files.ql_path = path.clone()
+                s.files.selected_path = path
+                s.files.modal = FMOD_QUICKLOOK
+            } else {
+                let vis = list_visible_files(s.files)
+                if vis.len() > 0u64 {
+                    s.files.ql_path = vis[0u64].path.clone()
+                    s.files.selected_path = vis[0u64].path.clone()
+                    s.files.modal = FMOD_QUICKLOOK
+                }
+            }
+        },
+        .StepQuickLook(delta) => {
+            let vis = list_visible_files(s.files)
+            if vis.len() == 0u64 { return }
+            let cur: i64 = 0
+            for i in 0u64..vis.len() {
+                if vis[i].path == s.files.ql_path {
+                    cur = i.to_i64()
+                    break
+                }
+            }
+            let len = vis.len().to_i64()
+            let next = ((cur + delta.to_i64()) % len + len) % len
+            s.files.ql_path = vis[next.to_u64()].path.clone()
+            s.files.selected_path = s.files.ql_path.clone()
+        },
+        .NewFolder => {
+            let seq = s.files.folder_seq
+            s.files.folder_seq += 1u32
+            let nm = "untitled-${seq}"
+            let full = "${s.files.dir}/${nm}"
+            s.files.created_dirs.push(full)
+            s.files.modal = FMOD_NONE
+            s.toast = "Created folder ${nm}"
+            s.toast_ttl = 3u8
+        },
+        .CopyPath(path) => {
+            s.files.modal = FMOD_NONE
+            s.toast = "Copied path ${path}"
+            s.toast_ttl = 3u8
+        },
+        .ClipSet(op, path) => {
+            s.files.clip_op = op
+            s.files.clip_name = path_basename(path)
+            s.files.modal = FMOD_NONE
+            let verb = if op == 2u8 { "Cut" } else { "Copied" }
+            s.toast = "${verb} ${s.files.clip_name}"
+            s.toast_ttl = 3u8
+        },
+        .PasteHere => {
+            s.files.modal = FMOD_NONE
+            if s.files.clip_name.len() > 0u64 {
+                let nm = "${s.files.clip_name}-copy"
+                s.files.created_dirs.push("${s.files.dir}/${nm}")
+                s.toast = "Pasted ${nm} into ${path_basename(s.files.dir)}"
+                s.toast_ttl = 3u8
+                if s.files.clip_op == 2u8 {
+                    s.files.clip_op = 0u8
+                    s.files.clip_name = ""
+                }
+            }
+        },
+        .MoveToTrash(path) => {
+            s.files.trashed_paths.push(path.clone())
+            s.files.modal = FMOD_NONE
+            s.toast = "Moved ${path_basename(path)} to Trash"
+            s.toast_ttl = 3u8
+        },
+        .RestoreTrash => {
+            s.files.trashed_paths = []
+            s.files.trash_emptied = false
+            s.files.modal = FMOD_NONE
+            s.toast = "Restored Trash items"
+            s.toast_ttl = 3u8
+        },
+        .EmptyTrash => {
+            s.files.trashed_paths = []
+            s.files.trash_emptied = true
+            s.files.modal = FMOD_NONE
+            s.toast = "Trash emptied"
+            s.toast_ttl = 3u8
+        },
+    }
+}

@@ -1,0 +1,349 @@
+namespace evoshell_web
+
+// Native-style `evofiles` file manager window matching `evofiles/view.blood`,
+// `evofiles/view_panes.blood`, and `evofiles/view_modals.blood`.
+// Flat List view (zero tree arrows) + Grid view, single-click open, right-click
+// FieldsetBox context menu, and QuickLook preview modal.
+
+priv fn files_chip(key: str, label: str, tone_cls: str, active: bool, move fmsg: FilesMsg, mut v: web.View<Msg>) {
+    let base = if active { "ef-chip is-on" } else { "ef-chip" }
+    let cls = if tone_cls.len() > 0u64 { "${base} ${tone_cls}" } else { base }
+    v.button(key, "[${label}]", .Files(move fmsg), class: cls)
+}
+
+priv fn files_nav_btn(key: str, glyph: str, enabled: bool, move fmsg: FilesMsg, mut v: web.View<Msg>) {
+    let cls = if enabled { "ef-nav" } else { "ef-nav is-dis" }
+    v.button(key, glyph, .Files(move fmsg), class: cls, disabled: !enabled)
+}
+
+pub fn draw_evofiles_window(s: State, mut v: web.View<Msg>) {
+    let fs = s.files
+    let vis = list_visible_files(fs)
+    let in_trash = fs.dir == "trash://"
+
+    v.section(class: "evofiles-win", label: "evofiles") { v =>
+        // Top uni-bar: nav buttons + clickable breadcrumbs + view/sort/hidden toggles
+        v.div(class: "ef-topbar") { v =>
+            v.div(class: "ef-tb-left") { v =>
+                files_nav_btn("ef-bk", "←", fs.back_stack.len() > 0u64, .GoBack, mut v)
+                files_nav_btn("ef-fw", "→", fs.fwd_stack.len() > 0u64, .GoForward, mut v)
+                files_nav_btn("ef-up", "↑", fs.dir != "~", .GoUp, mut v)
+
+                v.div(class: "ef-crumbs") { v =>
+                    if in_trash {
+                        v.span(class: "is-urgent") { v => v.text("󰩹 ") }
+                        v.span(class: "epop-strong") { v => v.text("Trash") }
+                    } else {
+                        let segs = dir_breadcrumbs(fs.dir)
+                        for i in 0u64..segs.len() {
+                            let (lbl, spath) = segs[i]
+                            let is_last = i + 1u64 == segs.len()
+                            let bk = "ef-bc-${i}"
+                            let bcls = if is_last { "ef-crumb is-last" } else { "ef-crumb" }
+                            v.button(bk, lbl, .Files(.Navigate(spath.clone())), class: bcls)
+                            if !is_last {
+                                v.span(class: "epop-muted") { v => v.text("/") }
+                            }
+                        }
+                    }
+                }
+            }
+
+            v.div(class: "ef-tb-right") { v =>
+                if in_trash {
+                    files_chip("ef-res", "restore", "is-green", false, .RestoreTrash, mut v)
+                    files_chip("ef-emp", "empty", "is-urgent", false, .EmptyTrash, mut v)
+                }
+                files_chip("ef-vm", if fs.grid_mode { "grid" } else { "list" }, "is-accent", true, .ToggleViewMode, mut v)
+                files_chip("ef-hid", if fs.show_hidden { ".all" } else { ".hid" }, if fs.show_hidden { "is-amber" } else { "is-muted" }, fs.show_hidden, .ToggleHidden, mut v)
+            }
+        }
+
+        // Main two-pane body: borderless Places sidebar | 1px vertical divider | Files pane
+        v.div(class: "ef-body") { v =>
+            draw_places_pane(fs, mut v)
+            v.div(class: "ef-vdiv") { _ => }
+            draw_files_pane(fs, vis, mut v)
+        }
+
+        // Modals inside evofiles: Context Menu & QuickLook Preview
+        if fs.modal != FMOD_NONE {
+            v.div(class: if fs.modal == FMOD_CTX { "ef-scrim is-clear" } else { "ef-scrim" }) { v =>
+                v.on_click(.Files(.CloseModal))
+            }
+            if fs.modal == FMOD_CTX {
+                draw_files_ctx_menu(fs, vis, mut v)
+            } else if fs.modal == FMOD_QUICKLOOK {
+                draw_files_quicklook(fs, vis, mut v)
+            }
+        }
+    }
+}
+
+priv fn draw_places_pane(fs: FilesState, mut v: web.View<Msg>) {
+    let places = evofiles_places()
+    v.aside(class: "ef-sidebar") { v =>
+        {
+            v.div(class: "ef-places-list") { v =>
+                let last_sec: u8 = 99u8
+                for i in 0u64..places.len() {
+                    let pl = places[i]
+                    if pl.section != last_sec {
+                        if last_sec != 99u8 {
+                            v.div(class: "epop-div") { _ => }
+                        }
+                        last_sec = pl.section
+                    }
+                    let is_cur = fs.dir == pl.path
+                    let rcls = if is_cur { "ef-place is-cur" } else { "ef-place" }
+                    let ic_cls = if is_cur { "is-accent" } else if pl.is_trash { "is-urgent" } else if pl.is_remote { "is-cyan" } else { "is-blue" }
+                    let pk = "efp-${i}"
+                    v.el("button", key: pk, class: rcls) { v =>
+                        v.attr("type", "button")
+                        v.on_click(.Files(.Navigate(pl.path.clone())))
+                        v.span(class: "ef-place__l") { v =>
+                            v.span(class: ic_cls) { v => v.text(pl.glyph) }
+                            v.text(" ${pl.label}")
+                        }
+                        if pl.badge.len() > 0u64 {
+                            v.span(class: "epop-muted epop-sub") { v => v.text(pl.badge) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_files_pane(fs: FilesState, vis: Vec<VFile>, mut v: web.View<Msg>) {
+    v.div(class: "ef-center") { v =>
+        {
+            if vis.len() == 0u64 {
+                v.div(class: "ef-empty") { v =>
+                    v.text(if fs.dir == "trash://" { "Trash is empty" } else { "Empty folder" })
+                }
+            } else if fs.grid_mode {
+                draw_files_grid(fs, vis, mut v)
+            } else {
+                draw_files_list(fs, vis, mut v)
+            }
+        }
+    }
+}
+
+// Flat, clean List view — zero disclosure arrows (`▸`/`▾`), single-click opens directly.
+priv fn draw_files_list(fs: FilesState, vis: Vec<VFile>, mut v: web.View<Msg>) {
+    v.div(class: "ef-list-wrap") { v =>
+        // Header click cycles sort (name -> size -> date), active column highlighted
+        v.el("button", key: "ef-lhdr", class: "ef-list-hdr", title: "Sort") { v =>
+            v.attr("type", "button")
+            v.on_click(.Files(.CycleSort))
+            v.span(class: if fs.sort_by == 0u8 { "is-sort" } else { "" }) { v => v.text("Name") }
+            v.div(class: "ef-list-hdr__r") { v =>
+                v.span(class: if fs.sort_by == 1u8 { "ef-col-sz is-sort" } else { "ef-col-sz" }) { v => v.text("Size") }
+                v.span(class: if fs.sort_by == 2u8 { "ef-col-mt is-sort" } else { "ef-col-mt" }) { v => v.text("Modified") }
+            }
+        }
+        v.div(class: "epop-div") { _ => }
+        v.div(class: "ef-rows") { v =>
+            for i in 0u64..vis.len() {
+                let f = vis[i]
+                let is_sel = fs.selected_path == f.path
+                let rcls = if is_sel { "ef-row is-sel" } else { "ef-row" }
+                let rk = "efr-${i}"
+                let fpath = f.path.clone()
+                let fpath_ctx = f.path.clone()
+                let is_dir = f.kind == FK_DIR
+                let ic_cls = file_kind_cls(f.kind)
+                v.el("button", key: rk, class: rcls) { v =>
+                    v.attr("type", "button")
+                    v.attr("data-bw-no-ctx", "1")
+                    v.on_click(.Files(.ClickEntry(fpath.clone(), is_dir)))
+                    v.on(web.POINTER_DOWN, web.Listen {}) { ev =>
+                        if ev.button == 2u8 {
+                            .Some(.Files(.OpenCtx(fpath_ctx.clone(), ev.x.to_i32(), ev.y.to_i32())))
+                        } else { .None }
+                    }
+                    v.span(class: "ef-row__l") { v =>
+                        v.span(class: ic_cls) { v => v.text(file_glyph(f.kind)) }
+                        v.span(class: "ef-row__nm") { v => v.text(f.name) }
+                    }
+                    v.span(class: "ef-row__r") { v =>
+                        v.span(class: "ef-col-sz epop-muted") { v => v.text(f.size_str) }
+                        v.span(class: "ef-col-mt epop-muted") { v => v.text(f.mtime) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_files_grid(fs: FilesState, vis: Vec<VFile>, mut v: web.View<Msg>) {
+    v.div(class: "ef-grid") { v =>
+        for i in 0u64..vis.len() {
+            let f = vis[i]
+            let is_sel = fs.selected_path == f.path
+            let ccls = if is_sel { "ef-card is-sel" } else { "ef-card" }
+            let ck = "efc-${i}"
+            let fpath = f.path.clone()
+            let fpath_ctx = f.path.clone()
+            let is_dir = f.kind == FK_DIR
+            let ic_cls = "ef-card__glyph ${file_kind_cls(f.kind)}"
+            v.el("button", key: ck, class: ccls) { v =>
+                v.attr("type", "button")
+                v.attr("data-bw-no-ctx", "1")
+                v.on_click(.Files(.ClickEntry(fpath.clone(), is_dir)))
+                v.on(web.POINTER_DOWN, web.Listen {}) { ev =>
+                    if ev.button == 2u8 {
+                        .Some(.Files(.OpenCtx(fpath_ctx.clone(), ev.x.to_i32(), ev.y.to_i32())))
+                    } else { .None }
+                }
+                v.div(class: "ef-card__thumb") { v =>
+                    if f.img_url.len() > 0u64 {
+                        v.el("img", class: "ef-card__img") { v =>
+                            v.attr("src", f.img_url)
+                            v.attr("alt", f.name)
+                        }
+                    } else {
+                        v.span(class: ic_cls, decorative: true) { v => v.text(file_glyph(f.kind)) }
+                    }
+                }
+                v.span(class: "ef-card__nm") { v => v.text(f.name) }
+            }
+        }
+    }
+}
+
+priv fn find_vfile(vis: Vec<VFile>, path: str) -> Option<VFile> {
+    for i in 0u64..vis.len() {
+        if vis[i].path == path { return .Some(vis[i].clone()) }
+    }
+    .None
+}
+
+priv struct CtxItemSpec {
+    key: str
+    glyph: str
+    label: str
+    tone: str = ""
+}
+
+priv fn draw_ctx_item(spec: CtxItemSpec, move fmsg: FilesMsg, mut v: web.View<Msg>) {
+    v.el("button", key: spec.key, class: "epop-row") { v =>
+        v.attr("type", "button")
+        v.on_click(.Files(fmsg.clone()))
+        v.span(class: "epop-pwr-row") { v =>
+            v.span(class: spec.tone) { v => v.text(spec.glyph) }
+            v.text(" ${spec.label}")
+        }
+    }
+}
+
+priv fn draw_files_ctx_menu(fs: FilesState, vis: Vec<VFile>, mut v: web.View<Msg>) {
+    let in_trash = fs.dir == "trash://"
+    let target = find_vfile(vis, fs.ctx_path)
+    let title = match target {
+        .Some(f) => f.name.clone(),
+        .None => "Actions",
+    }
+    let is_dir = match target {
+        .Some(f) => f.kind == FK_DIR,
+        .None => false,
+    }
+    let pth = fs.ctx_path.clone()
+    let cx = if fs.ctx_x < 24i32 { 24i32 } else if fs.ctx_x > 1000i32 { 1000i32 } else { fs.ctx_x }
+    let cy = if fs.ctx_y < 60i32 { 60i32 } else if fs.ctx_y > 480i32 { 480i32 } else { fs.ctx_y }
+    let pos_style = "left:${cx}px;top:${cy}px;"
+
+    v.div(class: "evo-fs ef-ctx-menu") { v =>
+        v.attr("style", pos_style)
+        v.div(class: "evo-fs__frame") { v =>
+            v.div(class: "evo-fs__top") { v =>
+                v.span(class: "evo-fs__title") { v => v.text(title) }
+                v.div(class: "evo-fs__right") { v =>
+                    v.button("cx-cl", "×", .Files(.CloseModal), class: "evo-fs__close")
+                }
+            }
+            v.div(class: "epop-list") { v =>
+                if in_trash {
+                    draw_ctx_item(CtxItemSpec { key: "cx-res", glyph: "󰁯", label: "Restore", tone: "is-green" }, .RestoreTrash, mut v)
+                    draw_ctx_item(CtxItemSpec { key: "cx-emp", glyph: "󰩹", label: "Empty Trash", tone: "is-urgent" }, .EmptyTrash, mut v)
+                } else {
+                    draw_ctx_item(CtxItemSpec { key: "cx-op", glyph: "󰏌", label: "Open", tone: "is-accent" }, .ClickEntry(pth.clone(), is_dir), mut v)
+                    draw_ctx_item(CtxItemSpec { key: "cx-ql", glyph: "󰈈", label: "Quick Look", tone: "is-cyan" }, .OpenQuickLook(pth.clone()), mut v)
+                    draw_ctx_item(CtxItemSpec { key: "cx-nf", glyph: "󰝰", label: "New Folder", tone: "is-accent" }, .NewFolder, mut v)
+                    draw_ctx_item(CtxItemSpec { key: "cx-cp", glyph: "󰆏", label: "Copy" }, .ClipSet(1u8, pth.clone()), mut v)
+                    draw_ctx_item(CtxItemSpec { key: "cx-ct", glyph: "󰆐", label: "Cut", tone: "is-amber" }, .ClipSet(2u8, pth.clone()), mut v)
+                    if fs.clip_op != 0u8 && fs.clip_name.len() > 0u64 {
+                        draw_ctx_item(CtxItemSpec { key: "cx-ps", glyph: "󰆒", label: "Paste", tone: "is-cyan" }, .PasteHere, mut v)
+                    }
+                    draw_ctx_item(CtxItemSpec { key: "cx-pth", glyph: "󰅍", label: "Copy Path", tone: "is-muted" }, .CopyPath(pth.clone()), mut v)
+                    draw_ctx_item(CtxItemSpec { key: "cx-tr", glyph: "󰩹", label: "Move to Trash", tone: "is-urgent" }, .MoveToTrash(pth.clone()), mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_files_quicklook(fs: FilesState, vis: Vec<VFile>, mut v: web.View<Msg>) {
+    let target = find_vfile(vis, fs.ql_path)
+    let title = match target {
+        .Some(f) => f.name.clone(),
+        .None => "Quick Look",
+    }
+    let meta = match target {
+        .Some(f) => if f.kind == FK_DIR { "Folder" } else if f.img_url.len() > 0u64 { "2560×1440 · ${f.size_str}" } else { f.size_str.clone() },
+        .None => "",
+    }
+
+    v.div(class: "evo-fs ef-ql-modal") { v =>
+        v.div(class: "evo-fs__frame") { v =>
+            v.div(class: "evo-fs__top") { v =>
+                v.span(class: "evo-fs__title") { v => v.text(title) }
+                v.div(class: "evo-fs__right") { v =>
+                    if meta.len() > 0u64 {
+                        v.span(class: "evo-fs__meta") { v => v.text(meta) }
+                    }
+                    v.button("ql-cl-x", "×", .Files(.CloseModal), class: "evo-fs__close")
+                }
+            }
+            v.div(class: "evo-fs__body") { v =>
+                v.div(class: "ef-ql-body") { v =>
+                    match target {
+                        .Some(f) => {
+                            if f.img_url.len() > 0u64 {
+                                v.el("img", class: "ef-ql-img") { v =>
+                                    v.attr("src", f.img_url)
+                                    v.attr("alt", f.name)
+                                }
+                            } else if f.preview.len() > 0u64 {
+                                v.div(class: "ef-ql-code") { v =>
+                                    for li in 0u64..f.preview.len() {
+                                        v.div(class: "ef-ql-line") { v => v.text(f.preview[li]) }
+                                    }
+                                }
+                            } else {
+                                let gcls = "ef-ql-icon ${file_kind_cls(f.kind)}"
+                                v.div(class: "ef-ql-info") { v =>
+                                    v.span(class: gcls, decorative: true) { v => v.text(file_glyph(f.kind)) }
+                                    v.span(class: "epop-strong") { v => v.text(f.name) }
+                                    v.span(class: "epop-muted epop-sub") { v => v.text("${file_kind_label(f.kind)} · ${f.size_str} · ${f.mtime}") }
+                                }
+                            }
+                        },
+                        .None => {
+                            v.div(class: "ef-empty") { v => v.text("No preview available") }
+                        },
+                    }
+                }
+                v.div(class: "epop-hdr-row") { v =>
+                    v.div(class: "epop-acts") { v =>
+                        files_chip("ql-pr", "prev", "is-muted", false, .StepQuickLook(-1i32), mut v)
+                        files_chip("ql-nx", "next", "is-muted", false, .StepQuickLook(1i32), mut v)
+                    }
+                    files_chip("ql-cl", "close", "is-accent", false, .CloseModal, mut v)
+                }
+            }
+        }
+    }
+}

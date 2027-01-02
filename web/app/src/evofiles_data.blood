@@ -1,0 +1,513 @@
+namespace evoshell_web
+
+// Virtual filesystem, Places sidebar catalog, sorting, breadcrumbs, and QuickLook
+// previews for the interactive `evofiles` window demo.
+
+pub const FK_DIR: u8 = 0u8
+pub const FK_IMAGE: u8 = 1u8
+pub const FK_VIDEO: u8 = 2u8
+pub const FK_AUDIO: u8 = 3u8
+pub const FK_TEXT: u8 = 4u8
+pub const FK_ARCHIVE: u8 = 5u8
+pub const FK_PDF: u8 = 6u8
+pub const FK_EXEC: u8 = 7u8
+
+pub const FMOD_NONE: u8 = 0u8
+pub const FMOD_QUICKLOOK: u8 = 1u8
+pub const FMOD_CTX: u8 = 2u8
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct FilesState {
+    pub dir: str = "~/Projects/evoshell"
+    pub back_stack: Vec<str> = []
+    pub fwd_stack: Vec<str> = []
+    pub grid_mode: bool = false
+    pub sort_by: u8 = 0u8          // 0=name, 1=size, 2=date
+    pub show_hidden: bool = false
+    pub selected_path: str = ""
+    pub modal: u8 = 0u8            // FMOD_NONE, FMOD_QUICKLOOK, FMOD_CTX
+    pub ql_path: str = ""
+    pub ctx_path: str = ""
+    pub ctx_x: i32 = 360i32
+    pub ctx_y: i32 = 200i32
+    pub clip_op: u8 = 0u8          // 0=none, 1=copy, 2=cut
+    pub clip_name: str = ""
+    pub trashed_paths: Vec<str> = []
+    pub trash_emptied: bool = false
+    pub created_dirs: Vec<str> = []
+    pub folder_seq: u32 = 1u32
+}
+
+pub struct VPlace {
+    pub section: u8        // 0=Home, 1=Sync, 2=Remote
+    pub glyph: str
+    pub label: str
+    pub path: str
+    pub badge: str
+    pub is_trash: bool
+    pub is_remote: bool
+}
+
+pub struct VFile {
+    pub path: str
+    pub name: str
+    pub kind: u8
+    pub size: u64
+    pub size_str: str
+    pub mtime: str
+    pub mtime_ord: u32
+    pub hidden: bool
+    pub img_url: str
+    pub preview: Vec<str>
+}
+
+pub fn evofiles_places() -> Vec<VPlace> {
+    [
+        VPlace { section: 0u8, glyph: "󰋜", label: "Home", path: "~", badge: "", is_trash: false, is_remote: false },
+        VPlace { section: 0u8, glyph: "󰈙", label: "Documents", path: "~/Documents", badge: "", is_trash: false, is_remote: false },
+        VPlace { section: 0u8, glyph: "󰇚", label: "Downloads", path: "~/Downloads", badge: "", is_trash: false, is_remote: false },
+        VPlace { section: 0u8, glyph: "󰉏", label: "Pictures", path: "~/Pictures", badge: "", is_trash: false, is_remote: false },
+        VPlace { section: 0u8, glyph: "󰲋", label: "Projects", path: "~/Projects", badge: "", is_trash: false, is_remote: false },
+        VPlace { section: 0u8, glyph: "󰿎", label: "Videos", path: "~/Videos", badge: "", is_trash: false, is_remote: false },
+        VPlace { section: 0u8, glyph: "󰩹", label: "Trash", path: "trash://", badge: "", is_trash: true, is_remote: false },
+        VPlace { section: 1u8, glyph: "󰋼", label: "Home", path: "~/Sync/Home", badge: "ok", is_trash: false, is_remote: false },
+        VPlace { section: 1u8, glyph: "󰋼", label: "Work", path: "~/Sync/Work", badge: "ok", is_trash: false, is_remote: false },
+        VPlace { section: 2u8, glyph: "󰒍", label: "laptop", path: "remote://laptop", badge: "", is_trash: false, is_remote: true },
+        VPlace { section: 2u8, glyph: "󰒍", label: "pie", path: "remote://pie", badge: "", is_trash: false, is_remote: true },
+        VPlace { section: 2u8, glyph: "󰒍", label: "zotac", path: "remote://zotac", badge: "", is_trash: false, is_remote: true },
+    ]
+}
+
+pub fn file_glyph(kind: u8) -> str {
+    if kind == FK_DIR { "󰉋" }
+    else if kind == FK_IMAGE { "󰋩" }
+    else if kind == FK_VIDEO { "󰕧" }
+    else if kind == FK_AUDIO { "󰎆" }
+    else if kind == FK_ARCHIVE { "󰀼" }
+    else if kind == FK_PDF { "󰈦" }
+    else if kind == FK_EXEC { "󰆍" }
+    else { "󰈙" }
+}
+
+pub fn file_kind_cls(kind: u8) -> str {
+    if kind == FK_DIR { "is-blue" }
+    else if kind == FK_IMAGE { "is-magenta" }
+    else if kind == FK_VIDEO { "is-amber" }
+    else if kind == FK_AUDIO { "is-cyan" }
+    else if kind == FK_ARCHIVE { "is-amber" }
+    else if kind == FK_PDF { "is-urgent" }
+    else if kind == FK_EXEC { "is-green" }
+    else { "" }
+}
+
+pub fn file_kind_label(kind: u8) -> str {
+    if kind == FK_DIR { "Folder" }
+    else if kind == FK_IMAGE { "Image" }
+    else if kind == FK_VIDEO { "Video" }
+    else if kind == FK_AUDIO { "Audio" }
+    else if kind == FK_ARCHIVE { "Archive" }
+    else if kind == FK_PDF { "PDF" }
+    else if kind == FK_EXEC { "Executable" }
+    else { "Text" }
+}
+
+priv struct FileSeed {
+    dir: str
+    name: str
+    kind: u8
+    size: u64
+    size_str: str
+    mtime: str
+    mtime_ord: u32
+    hidden: bool = false
+    img_url: str = ""
+}
+
+priv fn mk_file(seed: FileSeed, move preview: Vec<str>) -> VFile {
+    let path = if seed.dir == "trash://" {
+        "trash://${seed.name}"
+    } else {
+        "${seed.dir}/${seed.name}"
+    }
+    VFile {
+        path,
+        name: seed.name.clone(),
+        kind: seed.kind,
+        size: seed.size,
+        size_str: seed.size_str.clone(),
+        mtime: seed.mtime.clone(),
+        mtime_ord: seed.mtime_ord,
+        hidden: seed.hidden,
+        img_url: seed.img_url.clone(),
+        preview: move preview,
+    }
+}
+
+priv fn raw_dir_entries(dir: str, trash_emptied: bool) -> Vec<VFile> {
+    if dir == "~" {
+        return [
+            mk_file(FileSeed { dir: dir.clone(), name: "Documents", kind: FK_DIR, size: 0u64, size_str: "—", mtime: "Jan 01", mtime_ord: 90u32 }, []),
+            mk_file(FileSeed { dir: dir.clone(), name: "Downloads", kind: FK_DIR, size: 0u64, size_str: "—", mtime: "Jan 01", mtime_ord: 89u32 }, []),
+            mk_file(FileSeed { dir: dir.clone(), name: "Pictures", kind: FK_DIR, size: 0u64, size_str: "—", mtime: "Jan 01", mtime_ord: 88u32 }, []),
+            mk_file(FileSeed { dir: dir.clone(), name: "Projects", kind: FK_DIR, size: 0u64, size_str: "—", mtime: "Jan 01", mtime_ord: 95u32 }, []),
+            mk_file(FileSeed { dir: dir.clone(), name: "Sync", kind: FK_DIR, size: 0u64, size_str: "—", mtime: "Jan 01", mtime_ord: 85u32 }, []),
+            mk_file(FileSeed { dir: dir.clone(), name: "Videos", kind: FK_DIR, size: 0u64, size_str: "—", mtime: "Dec 30", mtime_ord: 80u32 }, []),
+            mk_file(FileSeed { dir: dir.clone(), name: ".config", kind: FK_DIR, size: 0u64, size_str: "—", mtime: "Jan 01", mtime_ord: 86u32, hidden: true }, []),
+            mk_file(FileSeed { dir: dir.clone(), name: ".bashrc", kind: FK_TEXT, size: 1840u64, size_str: "1.8 KB", mtime: "Dec 21", mtime_ord: 50u32, hidden: true }, [
+                "# ~/.bashrc — seb@shed (Arch + Hyprland + Ghostty)",
+                "export PATH=\"$$HOME/.blood/bin:$$HOME/.local/bin:$$PATH\"",
+                "export EDITOR=nvim",
+                "alias ll='ls -la --color=auto'",
+                "eval \"$$(starship init bash)\"",
+            ]),
+        ]
+    }
+    if dir == "~/Projects" {
+        return [
+            mk_file(FileSeed { dir: dir.clone(), name: "evoshell", kind: FK_DIR, size: 0u64, size_str: "—", mtime: "Jan 01", mtime_ord: 99u32 }, []),
+            mk_file(FileSeed { dir: dir.clone(), name: "amiblood", kind: FK_DIR, size: 0u64, size_str: "—", mtime: "Jan 01", mtime_ord: 96u32 }, []),
+            mk_file(FileSeed { dir: dir.clone(), name: "bloodland", kind: FK_DIR, size: 0u64, size_str: "—", mtime: "Dec 31", mtime_ord: 92u32 }, []),
+            mk_file(FileSeed { dir: dir.clone(), name: "evosnap", kind: FK_DIR, size: 0u64, size_str: "—", mtime: "Dec 28", mtime_ord: 78u32 }, []),
+        ]
+    }
+    if dir == "~/Projects/evoshell" {
+        return [
+            mk_file(FileSeed { dir: dir.clone(), name: "bar", kind: FK_DIR, size: 0u64, size_str: "—", mtime: "Jan 01", mtime_ord: 99u32 }, []),
+            mk_file(FileSeed { dir: dir.clone(), name: "evofiles", kind: FK_DIR, size: 0u64, size_str: "—", mtime: "Jan 01", mtime_ord: 98u32 }, []),
+            mk_file(FileSeed { dir: dir.clone(), name: "overlays", kind: FK_DIR, size: 0u64, size_str: "—", mtime: "Jan 01", mtime_ord: 96u32 }, []),
+            mk_file(FileSeed { dir: dir.clone(), name: "theme", kind: FK_DIR, size: 0u64, size_str: "—", mtime: "Dec 30", mtime_ord: 84u32 }, []),
+            mk_file(FileSeed { dir: dir.clone(), name: "web", kind: FK_DIR, size: 0u64, size_str: "—", mtime: "Jan 01", mtime_ord: 97u32 }, []),
+            mk_file(FileSeed { dir: dir.clone(), name: "AGENTS.md", kind: FK_TEXT, size: 5420u64, size_str: "5.4 KB", mtime: "Jan 01", mtime_ord: 94u32 }, [
+                "# EvoShell — Native Blood Hyprland Desktop Shell",
+                "",
+                "Unified GPU daemon (`evod`): bar + 14 popouts + overlays + evosnap.",
+                "Unified CLI & TUIs (`evo`): evodash, evotop, evoplayer, evosync, evotorrent.",
+                "Native file manager (`evofiles`): GPU Places + flat List/Grid + QuickLook.",
+                "One compiled live theme.json palette everywhere.",
+            ]),
+            mk_file(FileSeed { dir: dir.clone(), name: "package.blood", kind: FK_TEXT, size: 2140u64, size_str: "2.1 KB", mtime: "Dec 31", mtime_ord: 88u32 }, [
+                "Workspace {",
+                "    name: \"evoshell\"",
+                "    members: [",
+                "        \"bar\", \"overlays\", \"evod\", \"evofiles\",",
+                "        \"evodash\", \"evoplayer\", \"evotop\", \"theme\", \"web/app\"",
+                "    ]",
+                "}",
+            ]),
+            mk_file(FileSeed { dir: dir.clone(), name: "verify-all", kind: FK_EXEC, size: 3910u64, size_str: "3.9 KB", mtime: "Dec 30", mtime_ord: 82u32 }, [
+                "#!/usr/bin/env bash",
+                "unset BLOOD_CC",
+                "blood check --all-errors && blood test && blood lint --dead",
+            ]),
+            mk_file(FileSeed { dir: dir.clone(), name: ".gitignore", kind: FK_TEXT, size: 412u64, size_str: "412 B", mtime: "Dec 20", mtime_ord: 40u32, hidden: true }, [
+                ".build/",
+                ".blood/",
+                "hosts/",
+                "web/dist/",
+            ]),
+        ]
+    }
+    if dir == "~/Projects/evoshell/bar" || dir == "~/Projects/evoshell/evofiles" || dir == "~/Projects/evoshell/overlays" || dir == "~/Projects/evoshell/theme" || dir == "~/Projects/evoshell/web" {
+        return [
+            mk_file(FileSeed { dir: dir.clone(), name: "main.blood", kind: FK_TEXT, size: 8420u64, size_str: "8.4 KB", mtime: "Jan 01", mtime_ord: 95u32 }, [
+                "// Native Blood Wayland surface & pure view module",
+                "pub fn main() {",
+                "    let pal = theme.load_live_palette()",
+                "    // Renders at 13pt TYPE_TERM with 0 dead space",
+                "}",
+            ]),
+            mk_file(FileSeed { dir: dir.clone(), name: "view.blood", kind: FK_TEXT, size: 12180u64, size_str: "12.2 KB", mtime: "Jan 01", mtime_ord: 94u32 }, [
+                "// Pure GPU view — zero FFI, zero host I/O",
+                "pub fn draw(s: State, mut v: ui.View<Msg>) {",
+                "    let fs = theme.open_fieldset_hue(mut v, \"root\", theme.CARD_GAP, .Fill, s.pal.accent, true, s.pal)",
+                "    theme.close_fieldset_tui_with_close(mut v, move fs, \"\", \"Panel\", \"\", s.pal.accent, true, s.pal, Msg.Close)",
+                "}",
+            ]),
+            mk_file(FileSeed { dir: dir.clone(), name: "verify_tests.blood", kind: FK_TEXT, size: 6150u64, size_str: "6.2 KB", mtime: "Dec 31", mtime_ord: 89u32 }, [
+                "test \"layout audit passes with zero overlap\" {",
+                "    let audit = ui.lint_layout_frame(frame)",
+                "    assert audit.ok()",
+                "}",
+            ]),
+        ]
+    }
+    if dir == "~/Projects/amiblood" || dir == "~/Projects/bloodland" || dir == "~/Projects/evosnap" {
+        return [
+            mk_file(FileSeed { dir: dir.clone(), name: "README.md", kind: FK_TEXT, size: 3240u64, size_str: "3.2 KB", mtime: "Jan 01", mtime_ord: 92u32 }, [
+                "# Native Blood Project",
+                "",
+                "Written in Blood 0.0.30 — compiled natively and to WebAssembly.",
+                "Zero external runtime dependencies.",
+            ]),
+            mk_file(FileSeed { dir: dir.clone(), name: "package.blood", kind: FK_TEXT, size: 920u64, size_str: "920 B", mtime: "Dec 30", mtime_ord: 80u32 }, [
+                "Package { name: \"core\", entry: \"main\" }",
+            ]),
+        ]
+    }
+    if dir == "~/Documents" {
+        return [
+            mk_file(FileSeed { dir: dir.clone(), name: "evoshell-hig.md", kind: FK_TEXT, size: 9840u64, size_str: "9.8 KB", mtime: "Jan 01", mtime_ord: 96u32 }, [
+                "# EvoShell Human Interface Guidelines",
+                "",
+                "1. Restraint over chrome — every border must earn its pixels.",
+                "2. Content-fitted geometry — zero dead vertical space.",
+                "3. One grammar across GPU surfaces and Ghostty TUIs.",
+            ]),
+            mk_file(FileSeed { dir: dir.clone(), name: "fleet-topology.md", kind: FK_TEXT, size: 2810u64, size_str: "2.8 KB", mtime: "Dec 29", mtime_ord: 82u32 }, [
+                "# Home Fleet",
+                "- shed   : Xeon E5-1620 v3 · RX 7600 8G · Arch + Hyprland",
+                "- laptop : Ryzen 7 7840U   · Windows Mode + EvoShell",
+                "- zotac  : Intel N100      · Media + Torrents + Sync",
+                "- pie    : BCM2712         · DNS + Secmon + Monitoring",
+            ]),
+            mk_file(FileSeed { dir: dir.clone(), name: "summary-2026.pdf", kind: FK_PDF, size: 428000u64, size_str: "428 KB", mtime: "Dec 27", mtime_ord: 70u32 }, []),
+        ]
+    }
+    if dir == "~/Downloads" {
+        return [
+            mk_file(FileSeed { dir: dir.clone(), name: "archlinux-2027.01.01-x86_64.iso", kind: FK_ARCHIVE, size: 1248000000u64, size_str: "1.2 GB", mtime: "Jan 01", mtime_ord: 98u32 }, []),
+            mk_file(FileSeed { dir: dir.clone(), name: "CaskaydiaMono-NerdFont.tar.xz", kind: FK_ARCHIVE, size: 38400000u64, size_str: "38.4 MB", mtime: "Dec 31", mtime_ord: 91u32 }, []),
+            mk_file(FileSeed { dir: dir.clone(), name: "blood-0.0.30-x86_64.pkg.tar.zst", kind: FK_ARCHIVE, size: 18900000u64, size_str: "18.9 MB", mtime: "Dec 30", mtime_ord: 86u32 }, []),
+            mk_file(FileSeed { dir: dir.clone(), name: "future-beats-vol1.flac", kind: FK_AUDIO, size: 482000000u64, size_str: "482 MB", mtime: "Dec 28", mtime_ord: 76u32 }, []),
+        ]
+    }
+    if dir == "~/Pictures" {
+        let out: Vec<VFile> = []
+        for t in 0u8..theme_count() {
+            let slug = theme_slug(t)
+            let fname = "${slug}.webp"
+            out.push(mk_file(FileSeed {
+                dir: dir.clone(),
+                name: fname,
+                kind: FK_IMAGE,
+                size: 640000u64 + t.to_u64() * 48000u64,
+                size_str: "${640u64 + t.to_u64() * 48u64} KB",
+                mtime: "Jan 01",
+                mtime_ord: 90u32 - t.to_u32(),
+                img_url: "/wallpapers/${slug}.webp",
+            }, []))
+        }
+        return out
+    }
+    if dir == "~/Videos" {
+        return [
+            mk_file(FileSeed { dir: dir.clone(), name: "Heat.1995.2160p.mkv", kind: FK_VIDEO, size: 18400000000u64, size_str: "18.4 GB", mtime: "Dec 29", mtime_ord: 88u32 }, []),
+            mk_file(FileSeed { dir: dir.clone(), name: "Blade.Runner.2049.mkv", kind: FK_VIDEO, size: 22100000000u64, size_str: "22.1 GB", mtime: "Dec 24", mtime_ord: 75u32 }, []),
+            mk_file(FileSeed { dir: dir.clone(), name: "Severance.S02E01.mkv", kind: FK_VIDEO, size: 4200000000u64, size_str: "4.2 GB", mtime: "Jan 01", mtime_ord: 95u32 }, []),
+            mk_file(FileSeed { dir: dir.clone(), name: "evoshell-capture.mp4", kind: FK_VIDEO, size: 84500000u64, size_str: "84.5 MB", mtime: "Jan 01", mtime_ord: 97u32 }, []),
+        ]
+    }
+    if dir == "~/Sync" {
+        return [
+            mk_file(FileSeed { dir: dir.clone(), name: "Home", kind: FK_DIR, size: 0u64, size_str: "—", mtime: "Jan 01", mtime_ord: 95u32 }, []),
+            mk_file(FileSeed { dir: dir.clone(), name: "Work", kind: FK_DIR, size: 0u64, size_str: "—", mtime: "Jan 01", mtime_ord: 94u32 }, []),
+        ]
+    }
+    if dir == "~/Sync/Home" {
+        return [
+            mk_file(FileSeed { dir: dir.clone(), name: "sync-status.json", kind: FK_TEXT, size: 512u64, size_str: "512 B", mtime: "Jan 01", mtime_ord: 98u32 }, [
+                "{",
+                "  \"account\": \"Home\",",
+                "  \"state\": \"ok\",",
+                "  \"synced_files\": 3194,",
+                "  \"used\": \"42.8 GB / 100 GB\"",
+                "}",
+            ]),
+            mk_file(FileSeed { dir: dir.clone(), name: "wallpapers-backup.tar.zst", kind: FK_ARCHIVE, size: 94200000u64, size_str: "94.2 MB", mtime: "Dec 30", mtime_ord: 84u32 }, []),
+            mk_file(FileSeed { dir: dir.clone(), name: "blood-theme-notes.md", kind: FK_TEXT, size: 1920u64, size_str: "1.9 KB", mtime: "Dec 28", mtime_ord: 78u32 }, [
+                "# Theme Notes",
+                "Accent #e01e3b on #0b0708 · WCAG AA >= 4.5:1 verified.",
+            ]),
+        ]
+    }
+    if dir == "~/Sync/Work" {
+        return [
+            mk_file(FileSeed { dir: dir.clone(), name: "monitor-config.toml", kind: FK_TEXT, size: 1480u64, size_str: "1.5 KB", mtime: "Jan 01", mtime_ord: 96u32 }, [
+                "[monitor]",
+                "url = \"https://monitor.day.technology\"",
+                "stores = [\"TGS\", \"IN\"]",
+                "cloudflare_zones = [\"day.technology\", \"sebday.dev\"]",
+            ]),
+            mk_file(FileSeed { dir: dir.clone(), name: "q4-metrics.pdf", kind: FK_PDF, size: 812000u64, size_str: "812 KB", mtime: "Dec 31", mtime_ord: 90u32 }, []),
+        ]
+    }
+    if dir == "remote://laptop" || dir == "remote://pie" || dir == "remote://zotac" {
+        return [
+            mk_file(FileSeed { dir: dir.clone(), name: "host.json", kind: FK_TEXT, size: 420u64, size_str: "420 B", mtime: "Jan 01", mtime_ord: 96u32 }, [
+                "{",
+                "  \"host\": \"${dir}\",",
+                "  \"transport\": \"sftp+tailscale\",",
+                "  \"status\": \"online\"",
+                "}",
+            ]),
+            mk_file(FileSeed { dir: dir.clone(), name: "deploy.log", kind: FK_TEXT, size: 6420u64, size_str: "6.4 KB", mtime: "Jan 01", mtime_ord: 94u32 }, [
+                "[ok] deployed evod, evo, evolock via scripts/evolaptop",
+                "[ok] systemctl --user restart evod.service",
+                "[ok] health ping 200 OK (1.2ms)",
+            ]),
+        ]
+    }
+    if dir == "trash://" {
+        if trash_emptied { return [] }
+        return [
+            mk_file(FileSeed { dir: dir.clone(), name: "quickshell-legacy.qml", kind: FK_TEXT, size: 4210u64, size_str: "4.2 KB", mtime: "Dec 18", mtime_ord: 30u32 }, [
+                "// Deleted forever — replaced by native Blood evod!",
+            ]),
+            mk_file(FileSeed { dir: dir.clone(), name: "old-bar-mock.webp", kind: FK_IMAGE, size: 280000u64, size_str: "280 KB", mtime: "Dec 15", mtime_ord: 25u32, img_url: "/wallpapers/darkula.webp" }, []),
+        ]
+    }
+    []
+}
+
+priv fn str_in_vec(xs: Vec<str>, target: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+priv fn str_less_ci(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        let ca = ascii_lower(a.byte(i))
+        let cb = ascii_lower(b.byte(i))
+        if ca != cb { return ca < cb }
+    }
+    a.len() < b.len()
+}
+
+priv fn entry_comes_before(a: VFile, b: VFile, sort_by: u8) -> bool {
+    let a_dir = a.kind == FK_DIR
+    let b_dir = b.kind == FK_DIR
+    if a_dir != b_dir { return a_dir }
+    if sort_by == 1u8 {
+        if a.size != b.size { return a.size > b.size }
+    } else if sort_by == 2u8 {
+        if a.mtime_ord != b.mtime_ord { return a.mtime_ord > b.mtime_ord }
+    }
+    str_less_ci(a.name, b.name)
+}
+
+pub fn list_visible_files(fs: FilesState) -> Vec<VFile> {
+    let raw = raw_dir_entries(fs.dir, fs.trash_emptied)
+    let out: Vec<VFile> = []
+
+    // Include user-created folders inside this directory
+    let prefix = "${fs.dir}/"
+    for ci in 0u64..fs.created_dirs.len() {
+        let cp = fs.created_dirs[ci]
+        if cp.starts_with(prefix) && !str_in_vec(fs.trashed_paths, cp) {
+            let rest: view str = cp[prefix.len()..cp.len()]
+            let nm = rest.to_owned()
+            if !nm.contains("/") {
+                out.push(VFile {
+                    path: cp.clone(),
+                    name: nm,
+                    kind: FK_DIR,
+                    size: 0u64,
+                    size_str: "—",
+                    mtime: "Just now",
+                    mtime_ord: 100u32,
+                    hidden: false,
+                    img_url: "",
+                    preview: [],
+                })
+            }
+        }
+    }
+
+    if fs.dir == "trash://" {
+        for i in 0u64..raw.len() {
+            out.push(raw[i].clone())
+        }
+        // Also surface any trashed items from session
+        for ti in 0u64..fs.trashed_paths.len() {
+            let tp = fs.trashed_paths[ti]
+            out.push(VFile {
+                path: tp.clone(),
+                name: path_basename(tp),
+                kind: FK_TEXT,
+                size: 1024u64,
+                size_str: "1.0 KB",
+                mtime: "Just now",
+                mtime_ord: 100u32,
+                hidden: false,
+                img_url: "",
+                preview: ["Moved to Trash from ${tp}"],
+            })
+        }
+    } else {
+        for i in 0u64..raw.len() {
+            let f = raw[i]
+            if f.hidden && !fs.show_hidden { continue }
+            if str_in_vec(fs.trashed_paths, f.path) { continue }
+            out.push(f.clone())
+        }
+    }
+
+    // Insertion sort (small lists, deterministic, zero extra allocs)
+    let n = out.len()
+    let i = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && entry_comes_before(out[j], out[j - 1u64], fs.sort_by) {
+            out.swap(j, j - 1u64)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn path_basename(path: str) -> str {
+    if path == "~" { return "Home" }
+    if path == "trash://" { return "Trash" }
+    let last_slash = 0u64
+    let found = false
+    for i in 0u64..path.len() {
+        if path.byte(i) == 47u8 {
+            last_slash = i
+            found = true
+        }
+    }
+    if found && last_slash + 1u64 < path.len() {
+        let v: view str = path[(last_slash + 1u64)..path.len()]
+        return v.to_owned()
+    }
+    path.clone()
+}
+
+pub fn path_parent(dir: str) -> str {
+    if dir == "~" || dir == "trash://" || dir.starts_with("remote://") { return "~" }
+    let last_slash = 0u64
+    let found = false
+    for i in 0u64..dir.len() {
+        if dir.byte(i) == 47u8 {
+            last_slash = i
+            found = true
+        }
+    }
+    if found && last_slash > 0u64 {
+        let v: view str = dir[0u64..last_slash]
+        return v.to_owned()
+    }
+    "~"
+}
+
+pub fn dir_breadcrumbs(dir: str) -> Vec<(str, str)> {
+    if dir == "trash://" { return [("Trash", "trash://")] }
+    if dir.starts_with("remote://") {
+        let host: view str = dir[9u64..dir.len()]
+        return [("Remote", "~"), (host.to_owned(), dir.clone())]
+    }
+    let parts = dir.split("/")
+    let out: Vec<(str, str)> = []
+    let acc = ""
+    for i in 0u64..parts.len() {
+        let seg = parts[i]
+        if seg.len() == 0u64 { continue }
+        acc = if acc.len() == 0u64 { seg.clone() } else { "${acc}/${seg}" }
+        out.push((seg.clone(), acc.clone()))
+    }
+    out
+}
