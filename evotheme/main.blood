@@ -235,7 +235,13 @@ pub fn queue_and_apply_theme(req: ThemeApplyReq, theme_dir: str, paths: config.P
     // Non-blocking acquire on worker lock: if another worker is switching, it picks up our pending target
     let tlk_opt = sys.FileLock.acquire(theme_lock_p, true)
     let .Some(tlk) = move tlk_opt else { return 0u8 }
-    defer tlk.release()
+    let tlk_holder: Option<sys.FileLock> = .Some(move tlk)
+    defer {
+        match move tlk_holder {
+            .Some(l) => l.release(),
+            .None => {},
+        }
+    }
 
     let next_path = std.sys.Env.var("NEXT_PATH") ?? "${theme_dir}/next"
     while true {
@@ -243,15 +249,26 @@ pub fn queue_and_apply_theme(req: ThemeApplyReq, theme_dir: str, paths: config.P
         let cur_mode = ""
         let cur_theme = ""
         let cur_wp = ""
+        let invalid_target = false
         if sys.FileLock.acquire(queue_lock_p, false) is .Some(q2) {
             let (s2, m2, t2, w2) = read_pending(pending_p, 0)
             cur_seq = s2
             cur_mode = m2
             cur_theme = t2
             cur_wp = w2
+            if cur_theme.len() == 0u64 || !sys.is_dir(sys.stat_meta("${theme_dir}/${cur_theme}", true)) {
+                invalid_target = true
+                match move tlk_holder {
+                    .Some(l) => l.release(),
+                    .None => {},
+                }
+                tlk_holder = .None
+            }
             q2.release()
+        } else {
+            invalid_target = true
         }
-        if cur_theme.len() == 0u64 || !sys.is_dir(sys.stat_meta("${theme_dir}/${cur_theme}", true)) {
+        if invalid_target {
             break
         }
         if cur_mode == "cycle" {
@@ -275,6 +292,11 @@ pub fn queue_and_apply_theme(req: ThemeApplyReq, theme_dir: str, paths: config.P
             let (end_seq, _, _, _) = read_pending(pending_p, 0)
             if end_seq == cur_seq {
                 let _ = try { std.sys.Fs.remove(pending_p)?; true } catch { std.sys.IoError { .. } => false }
+                match move tlk_holder {
+                    .Some(l) => l.release(),
+                    .None => {},
+                }
+                tlk_holder = .None
                 done_all = true
             }
             q4.release()
