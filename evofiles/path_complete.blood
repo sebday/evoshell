@@ -1,0 +1,115 @@
+namespace evofiles
+
+// ---- Pure Path-Bar Tab Completion Helpers ----
+
+/// Splits an expanded absolute path at its last `/` into `(dir, prefix)`.
+pub fn split_path_dir_prefix(expanded: str) -> (str, str) {
+    let n = expanded.len()
+    if n == 0u64 { return ("", "") }
+    let i = n
+    let found = false
+    let slash_pos: u64 = 0u64
+    while i > 0u64 {
+        i -= 1u64
+        if expanded.byte(i) == 47u8 {
+            slash_pos = i
+            found = true
+            break
+        }
+    }
+    if !found { return ("", expanded.clone()) }
+    let dir = if slash_pos == 0u64 {
+        "/"
+    } else {
+        let dv: view str = expanded[0u64..slash_pos]
+        dv.to_owned()
+    }
+    let pv: view str = expanded[slash_pos + 1u64..n]
+    (dir, pv.to_owned())
+}
+
+/// Computes the longest case-insensitive common prefix across `names` on UTF-8 boundaries,
+/// preserving the casing of `names[0]`.
+pub fn longest_common_prefix_ci(names: Vec<str>) -> str {
+    if names.len() == 0u64 { return "" }
+    let first = names[0u64]
+    let common_len = first.len()
+    for i in 1u64..names.len() {
+        let other = names[i]
+        let max_j = if other.len() < common_len { other.len() } else { common_len }
+        let j: u64 = 0u64
+        while j < max_j {
+            let a = first.byte(j)
+            let b = other.byte(j)
+            let la = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+            let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            if la != lb { break }
+            j += 1u64
+        }
+        common_len = j
+        if common_len == 0u64 { break }
+    }
+    while common_len > 0u64 && common_len < first.len() && (first.byte(common_len) & 0xC0u8) == 0x80u8 {
+        common_len -= 1u64
+    }
+    let v: view str = first[0u64..common_len]
+    v.to_owned()
+}
+
+/// Expands leading `~` or `~/` against `home`.
+pub fn expand_user_path(raw: str, home: str) -> str {
+    let t = raw.trim()
+    if t == "~" { return home.clone() }
+    if t.starts_with("~/") {
+        let rest: view str = t[1u64..t.len()]
+        return "${home}${rest}"
+    }
+    t
+}
+
+/// Formats a completed `(dir, name)` path, appending `/` for directories and collapsing `tilde_home` to `~` when non-empty.
+pub fn format_completed_path(dir: str, name: str, is_dir: bool, tilde_home: str) -> str {
+    let joined = join_path(dir, name)
+    let out = if is_dir { "${joined}/" } else { joined }
+    if tilde_home.len() > 1u64 {
+        if out == tilde_home { return "~" }
+        if out.starts_with("${tilde_home}/") {
+            let rest: view str = out[tilde_home.len()..out.len()]
+            return "~${rest}"
+        }
+    }
+    out
+}
+
+/// Completes a path bar input via `FileHost.list_dir` (dirs first, case-insensitive prefix).
+pub fn complete_path_input(raw: str, home: str) -> (str, u64) needs { FileHost } {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0u64 { return ("", 0u64) }
+    if trimmed == "~" { return ("~/", 1u64) }
+    let norm_home = trim_trailing_slashes(home)
+    let tilde_home = if trimmed.starts_with("~/") && norm_home.len() > 1u64 { norm_home.clone() } else { "" }
+    let (dir, prefix) = split_path_dir_prefix(expand_user_path(trimmed, norm_home))
+    if dir.len() == 0u64 { return (trimmed, 0u64) }
+    let (entries, err) = FileHost.list_dir(dir, ListDirOptions { show_hidden: prefix.starts_with("."), sort_by: .Name, sort_desc: false })
+    if err.len() > 0u64 { return (trimmed, 0u64) }
+    let pref_low = ascii_lower(prefix)
+    let dirs: Vec<FileEntry> = []
+    let files: Vec<FileEntry> = []
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if ascii_lower(e.name).starts_with(pref_low) {
+            if e.is_dir { dirs.push(e.clone()) } else { files.push(e.clone()) }
+        }
+    }
+    let matches: Vec<FileEntry> = dirs
+    for i in 0u64..files.len() { matches.push(files[i].clone()) }
+    if matches.len() == 0u64 { return (trimmed, 0u64) }
+    if matches.len() == 1u64 {
+        let m = matches[0u64]
+        return (format_completed_path(dir, m.name, m.is_dir, tilde_home), 1u64)
+    }
+    let names: Vec<str> = []
+    for i in 0u64..matches.len() { names.push(matches[i].name.clone()) }
+    let lcp = longest_common_prefix_ci(names)
+    (format_completed_path(dir, lcp, false, tilde_home), matches.len())
+}
