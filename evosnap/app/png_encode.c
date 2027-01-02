@@ -187,7 +187,8 @@ uint64_t evosnap_png_encode_begin(
             zs.next_out = out + pos;
             zs.avail_out = (uInt)avail;
             int ret = deflate(&zs, flush);
-            if (ret != Z_OK && ret != Z_STREAM_END && ret != Z_BUF_ERROR) {
+            if ((ret != Z_OK && ret != Z_STREAM_END && ret != Z_BUF_ERROR) ||
+                (ret == Z_BUF_ERROR && zs.avail_out == avail)) {
                 ok = 0;
                 break;
             }

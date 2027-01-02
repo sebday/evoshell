@@ -193,9 +193,10 @@ priv fn clip_socket_path() -> str needs { std.sys.Env } {
 }
 
 /// Copies `payload` directly over `clip.sock` with zero extra copies.
-/// Returns `.Ok(true)` if copied, `.Ok(false)` if socket unreachable (caller should fall back), or `.Err(msg)`.
-pub fn clip_socket_copy(mime: str, payload: [u8]) -> Result<bool, str>
+/// Returns `true` if copied, `false` if socket unreachable (caller should fall back), or fails with `SnapError`.
+pub fn clip_socket_copy(mime: str, payload: [u8]) -> bool
     needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { evosnap_core.SnapError }
 {
     let sock_path = clip_socket_path()
     let fd_opt: Option<std.os.Fd> = try {
@@ -205,26 +206,26 @@ pub fn clip_socket_copy(mime: str, payload: [u8]) -> Result<bool, str>
     }
     let fd = match move fd_opt {
         .Some(f) => move f,
-        .None => return .Ok(false),
+        .None => return false,
     }
     defer std.sys.Net.close_quiet(move fd)
     let nb_ok = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
-    if !nb_ok { return .Ok(false) }
+    if !nb_ok { return false }
 
     let hdr = "COPY ${mime} ${payload.len()}\n"
     let hb: [u8] = hdr
     if !sock_send_two(fd, hb, payload, 5_000_000_000u64) {
-        return .Err("clip.sock write failed")
+        fail evosnap_core.SnapError { message: "clip.sock write failed" }
     }
     let (ok, resp) = sock_read_until(fd, 256u64, 5_000_000_000u64, true)
     if !ok {
-        return .Err("clip.sock read failed")
+        fail evosnap_core.SnapError { message: "clip.sock read failed" }
     }
     let txt = std.bytes.Bytes.into_str_lossy(move resp)
     if txt.starts_with("OK") {
-        return .Ok(true)
+        return true
     }
-    .Err("clip.sock: ${txt.trim()}")
+    fail evosnap_core.SnapError { message: "clip.sock: ${txt.trim()}" }
 }
 
 priv fn ipc_socket_path() -> str needs { std.sys.Env } {
@@ -241,11 +242,6 @@ priv fn ipc_socket_path() -> str needs { std.sys.Env } {
         return "${h}/.local/state/evoshell/ipc.sock"
     }
     ""
-}
-
-priv fn encode_bash_exec_argv(cmd: str) -> str {
-    let argv: Vec<str> = ["bash", "-c", cmd.clone()]
-    std.json.encode(argv)
 }
 
 /// Sends a notification toast directly to `evodesk` over `ipc.sock`; returns `false` if unreachable.
@@ -281,11 +277,11 @@ pub fn notify_socket_send(spec: NotifySpec) -> bool
     }
     w.field_i64("urgency", 1)
     w.field_i64("timeout", timeout_ms)
-    if !spec.exec_cmd.is_empty() {
-        w.field_str("exec_argv", encode_bash_exec_argv(spec.exec_cmd))
+    if !spec.exec_argv.is_empty() {
+        w.field_str("exec_argv", std.json.encode(spec.exec_argv))
     }
-    if !spec.right_exec_cmd.is_empty() {
-        w.field_str("right_exec_argv", encode_bash_exec_argv(spec.right_exec_cmd))
+    if !spec.right_exec_argv.is_empty() {
+        w.field_str("right_exec_argv", std.json.encode(spec.right_exec_argv))
     }
     w.end_object()
     w.newline()
