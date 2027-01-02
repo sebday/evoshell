@@ -21,7 +21,11 @@ pub fn list_trash_fs(home: str) -> Vec<FileEntry> needs { std.sys.Fs, sys.Host }
         let info_path = join_path(info_dir, "${name}.trashinfo")
         if config.read_text_opt(info_path) is .Some(raw_info) {
             let (orig, del_date) = parse_trashinfo(raw_info)
-            entry.trash_orig = orig
+            entry.trash_orig = if orig.len() > 0u64 && !orig.starts_with("/") {
+                join_path(home, orig)
+            } else {
+                orig
+            }
             entry.trash_date = del_date
         }
         out.push(entry)
@@ -73,9 +77,11 @@ pub fn trash_paths_fs(paths: Vec<str>, home: str) -> str needs { std.sys.Fs, std
     }
     if !dir_ok { return "Cannot initialize Trash directory" }
     let del_date = format_trash_del_date_now()
+    let norm_home = trim_trailing_slashes(home)
     for i in 0u64..paths.len() {
         let src = trim_trailing_slashes(paths[i])
         if src.len() == 0u64 || src == "/" { return "Refusing to trash root path" }
+        if norm_home.len() > 0u64 && src == norm_home { return "Refusing to trash home directory" }
         if !sys.stat_meta(src, false).ok { return "Not found: ${base_name(src)}" }
         let trash_name = unique_trash_name(files_dir, info_dir, base_name(src))
         let dst_file = join_path(files_dir, trash_name)
@@ -103,9 +109,14 @@ pub fn restore_trash_fs(entries: Vec<FileEntry>, home: str) -> str needs { std.s
         if e.trash_orig.len() == 0u64 {
             return "Missing original path for ${e.name}"
         }
-        let orig_parent = parent_dir(e.trash_orig)
+        let orig_abs = if e.trash_orig.starts_with("/") {
+            e.trash_orig.clone()
+        } else {
+            join_path(home, e.trash_orig)
+        }
+        let orig_parent = parent_dir(orig_abs)
         let _ = try { std.sys.Fs.make_dir_all(orig_parent)?; true } catch { std.sys.IoError { .. } => false }
-        let dst = unique_dest_path_fs(orig_parent, base_name(e.trash_orig))
+        let dst = unique_dest_path_fs(orig_parent, base_name(orig_abs))
         let err = move_path_safe_fs(e.path, dst)
         if err.len() > 0u64 { return err }
         let info_path = join_path(info_dir, "${e.name}.trashinfo")
