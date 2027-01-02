@@ -19,6 +19,7 @@ priv struct HostLoop {
     last_title: str = "",
     theme_mtime: i64 = 0,
     host_mtime: i64 = 0,
+    icons_mtime: i64 = 0,
     next_theme_ns: u64 = 0u64,
     last_cursor: Option<ui.PointerCursor> = .None,
 }
@@ -85,7 +86,7 @@ priv fn sync_thumbnails(mut win: ui.Window, mut s: State) needs { ui.WindowHost,
         let keep_dir = active_pane_state(s).dir
         let stale: Vec<str> = []
         s.thumb_map.for_each { k, _v =>
-            if k != s.preview.image_path && k != s.preview.path && !k.starts_with(keep_dir) {
+            if k != s.preview.image_path && k != s.preview.path && !k.starts_with(keep_dir) && !k.starts_with(ICON_KEY_PREFIX) {
                 stale.push(k.clone())
             }
         }
@@ -117,23 +118,48 @@ priv fn sync_thumbnails(mut win: ui.Window, mut s: State) needs { ui.WindowHost,
         let end = if start + 36u64 < vis.len() { start + 36u64 } else { vis.len() }
         for i in start..end {
             let e = vis[i]
-            if e.kind != .Image && e.kind != .Video { continue }
-            if s.thumb_map.contains_str(e.path) || s.failed_thumbs.contains_str(e.path) { continue }
-            if uploaded >= 4u64 {
-                more_left = true
-                break
+            let is_media = e.kind == .Image || e.kind == .Video
+            if is_media && !s.thumb_map.contains_str(e.path) && !s.failed_thumbs.contains_str(e.path) {
+                if uploaded >= 4u64 {
+                    more_left = true
+                    break
+                }
+                match FileHost.ensure_thumb_png(e, s.paths.cache_dir) {
+                    .Some(png_path) => {
+                        if upload_thumb_path(mut win, mut s, e.path, png_path, 256u32, 192u32) {
+                            uploaded += 1u64
+                            changed = true
+                        }
+                    },
+                    .None => {
+                        let _ = s.failed_thumbs.insert(e.path.clone())
+                    },
+                }
             }
-            match FileHost.ensure_thumb_png(e, s.paths.cache_dir) {
-                .Some(png_path) => {
-                    if upload_thumb_path(mut win, mut s, e.path, png_path, 256u32, 192u32) {
-                        uploaded += 1u64
-                        changed = true
-                    }
-                },
-                .None => {
-                    let _ = s.failed_thumbs.insert(e.path.clone())
-                },
+            // Thunar-style themed icon for folders/files without a real thumbnail (+ symlink emblem)
+            let names: Vec<str> = []
+            if !(is_media && s.thumb_map.contains_str(e.path)) { names.push(icon_name_for_entry(e)) }
+            if e.is_symlink { names.push(EMBLEM_SYMLINK.clone()) }
+            for n in 0u64..names.len() {
+                let key = icon_key(names[n])
+                if s.thumb_map.contains_str(key) || s.failed_thumbs.contains_str(key) { continue }
+                if uploaded >= 4u64 {
+                    more_left = true
+                    break
+                }
+                match FileHost.ensure_icon_png(names[n], s.paths.cache_dir) {
+                    .Some(png_path) => {
+                        if upload_thumb_path(mut win, mut s, key, png_path, 256u32, 256u32) {
+                            uploaded += 1u64
+                            changed = true
+                        }
+                    },
+                    .None => {
+                        let _ = s.failed_thumbs.insert(key)
+                    },
+                }
             }
+            if more_left { break }
         }
     }
 
@@ -145,15 +171,38 @@ priv fn sync_thumbnails(mut win: ui.Window, mut s: State) needs { ui.WindowHost,
     }
 }
 
+/// Releases cached themed icon textures so the next frame re-rasterizes the new theme's icons.
+priv fn drop_icon_textures(mut win: ui.Window, mut s: State) needs { ui.WindowHost } {
+    let stale: Vec<str> = []
+    s.thumb_map.for_each { k, _v =>
+        if k.starts_with(ICON_KEY_PREFIX) { stale.push(k.clone()) }
+    }
+    for i in 0u64..stale.len() {
+        match s.thumb_map.remove(stale[i]) {
+            .Some(old_id) => win.release_image(old_id),
+            .None => {},
+        }
+        let _ = s.failed_thumbs.remove(stale[i])
+    }
+    s.thumbs_dirty = true
+    bump_rev(mut s)
+}
+
 priv fn poll_theme_reload(mut win: ui.Window, mut s: State, mut lp: HostLoop, now_ns: u64) needs { ui.WindowHost, std.sys.Env, std.sys.Fs, sys.Host, FileHost } {
     if now_ns < lp.next_theme_ns { return }
     lp.next_theme_ns = now_ns + THEME_POLL_NS
     let tm = sys.stat_meta("${s.paths.state_dir}/theme.json", true).mtime
     let hm = sys.stat_meta("${s.paths.config_dir}/host.json", true).mtime
+    let im = sys.stat_meta(icon_theme_stamp_path(), true).mtime
     if lp.theme_mtime == 0 && lp.host_mtime == 0 {
         lp.theme_mtime = tm
         lp.host_mtime = hm
+        lp.icons_mtime = im
         return
+    }
+    if im != lp.icons_mtime {
+        lp.icons_mtime = im
+        drop_icon_textures(mut win, mut s)
     }
     if tm != lp.theme_mtime || hm != lp.host_mtime {
         lp.theme_mtime = tm

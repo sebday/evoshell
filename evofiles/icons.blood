@@ -1,0 +1,95 @@
+namespace evofiles
+
+// Thunar-style themed icons: maps entries to freedesktop icon names and rasterizes the
+// live `evo-current` icon theme (recoloured per theme by `evotheme`) to cached 256px PNGs.
+
+pub const ICON_KEY_PREFIX: str = "icon:"
+pub const EMBLEM_SYMLINK: str = "emblem-symbolic-link"
+priv const ICON_PX: str = "256"
+
+/// Freedesktop icon name for a directory, matching well-known XDG folder names like Thunar.
+pub fn dir_icon_name(name: str) -> str {
+    let lo = config.ascii_lower(name)
+    if lo == "documents" { return "folder-documents" }
+    if lo == "downloads" { return "folder-download" }
+    if lo == "music" { return "folder-music" }
+    if lo == "pictures" || lo == "photos" { return "folder-pictures" }
+    if lo == "videos" { return "folder-videos" }
+    if lo == "projects" { return "folder-projects" }
+    if lo == "public" { return "folder-publicshare" }
+    if lo == "templates" { return "folder-templates" }
+    if lo == "desktop" { return "user-desktop" }
+    "folder"
+}
+
+/// Freedesktop icon name for any entry (folders by XDG name, files by kind/extension).
+pub fn icon_name_for_entry(e: FileEntry) -> str {
+    match e.kind {
+        .Dir => dir_icon_name(e.name),
+        .Image => "image-x-generic",
+        .Video => "video-x-generic",
+        .Audio => "audio-x-generic",
+        .Archive => "package-x-generic",
+        .Pdf => "x-office-document",
+        .Exec => "application-x-executable",
+        .Text => {
+            if e.ext == "html" || e.ext == "htm" {
+                "text-html"
+            } else if e.ext == "sh" || e.ext == "py" || e.ext == "blood" || e.ext == "lua" || e.ext == "js" || e.ext == "ts" || e.ext == "c" || e.ext == "rs" {
+                "text-x-script"
+            } else {
+                "text-x-generic"
+            }
+        },
+        .File => "application-x-generic",
+    }
+}
+
+pub fn icon_key(name: str) -> str {
+    "${ICON_KEY_PREFIX}${name}"
+}
+
+priv fn icon_theme_root() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0u64 { return "" }
+    "${home}/.local/share/icons/evo-current"
+}
+
+/// Path whose mtime changes whenever `evotheme` regenerates the themed icon set.
+pub fn icon_theme_stamp_path() -> str needs { std.sys.Env } {
+    let root = icon_theme_root()
+    if root.len() == 0u64 { "" } else { "${root}/.stamp" }
+}
+
+priv fn icon_theme_stamp(root: str) -> str needs { std.sys.Fs } {
+    let raw = config.read_text_opt("${root}/.stamp") ?? ""
+    let t = raw.trim()
+    if t.len() == 0u64 { return "default" }
+    let n = if t.len() > 16u64 { 16u64 } else { t.len() }
+    let short_v: view str = t[0u64..n]
+    short_v.to_owned()
+}
+
+priv fn find_icon_svg(root: str, name: str) -> str needs { sys.Host } {
+    let cats: Vec<str> = ["places", "mimetypes", "emblems", "devices"]
+    for i in 0u64..cats.len() {
+        let p = "${root}/scalable/${cats[i]}/${name}.svg"
+        if sys.is_regular_file(sys.stat_meta(p, true)) { return p }
+    }
+    ""
+}
+
+/// Ensures a cached 256px PNG of themed icon `name` exists; keyed by the icon-set stamp so
+/// theme switches re-render automatically.
+pub fn ensure_icon_png_fs(name: str, cache_dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, sys.Host } {
+    let root = icon_theme_root()
+    if root.len() == 0u64 || name.len() == 0u64 || cache_dir.len() == 0u64 { return .None }
+    let out_dir = join_path(cache_dir, "evofiles-icons/${icon_theme_stamp(root)}")
+    let out_path = join_path(out_dir, "${name}.png")
+    if sys.stat_meta(out_path, false).ok { return .Some(out_path) }
+    let svg = find_icon_svg(root, name)
+    if svg.len() == 0u64 { return .None }
+    let _ = try { std.sys.Fs.make_dir_all(out_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let (ok, _) = proc.capture_cmd("/usr/bin/rsvg-convert", ["-w", ICON_PX, "-h", ICON_PX, "-o", out_path.clone(), svg], 1024u64, 5000u64)
+    if ok && sys.stat_meta(out_path, false).ok { .Some(out_path) } else { .None }
+}
