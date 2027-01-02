@@ -435,7 +435,18 @@ pub fn refresh_taskbar_windows(mut s: State) needs { Feed } {
 }
 
 pub fn refresh_bar(mut s: State) needs { Feed } {
-    s.tick_count = s.tick_count.wrapping_add(1u64)
+    refresh_bar_inner(mut s, false)
+}
+
+pub fn refresh_bar_pushed(mut s: State) needs { Feed } {
+    refresh_bar_inner(mut s, true)
+}
+
+priv fn refresh_bar_inner(mut s: State, pushed: bool) needs { Feed } {
+    if !pushed {
+        s.tick_count = s.tick_count.wrapping_add(1u64)
+    }
+    let pop_changed = false
 
     let prev_clock = s.clock_text.clone()
     let prev_pop = s.ctrl.active_popout
@@ -461,6 +472,7 @@ pub fn refresh_bar(mut s: State) needs { Feed } {
     let prev_bat_cap = s.battery.capacity
     let prev_bat_st = s.battery.status.clone()
     let prev_bat_ac = s.battery.ac_online
+    let prev_bat_prof = s.battery.power_profile.clone()
     let prev_wifi_dev = s.wifi.has_device
     let prev_wifi_on = s.wifi.radio_on
     let prev_wifi_ssid = s.wifi.active_ssid.clone()
@@ -474,46 +486,68 @@ pub fn refresh_bar(mut s: State) needs { Feed } {
     let tor_st = stat_stamp(tor_p)
     if tor_st != s.file_stamps.torrent {
         s.file_stamps.torrent = tor_st
-        s.torrent_active = if tor_st.ok { parse_torrent_active(Feed.read_optional(tor_p) ?? "") } else { false }
+        let tor_raw = if tor_st.ok { Feed.read_optional(tor_p) ?? "" } else { "" }
+        s.torrent_active = if tor_st.ok { parse_torrent_active(tor_raw) } else { false }
+        if s.ctrl.active_popout == .Network {
+            parse_torrents_popout(tor_raw, mut s.net_pop)
+            pop_changed = true
+        }
     }
     s.recording = Feed.query_recording()
 
     let es_poll_mod: u64 = if evosync_is_active(s.evosync) { 3u64 } else { 5u64 }
-    if s.tick_count == 1u64 || s.tick_count % es_poll_mod == 0u64 {
+    if pushed || s.ctrl.active_popout == .EvoSync || s.tick_count == 1u64 || s.tick_count % es_poll_mod == 0u64 {
         let es_p = evosync_status_path(s.paths)
         let es_st = stat_stamp(es_p)
         if es_st.ok {
             if es_st != s.file_stamps.evosync || !s.evosync.ok {
                 s.file_stamps.evosync = es_st
                 s.evosync = parse_evosync_snapshot(Feed.read_optional(es_p) ?? "")
+                if s.ctrl.active_popout == .EvoSync { pop_changed = true }
             }
         } else {
             if s.file_stamps.evosync.ok {
                 s.file_stamps.evosync = es_st
             }
-            if s.tick_count == 1u64 || s.tick_count % 30u64 == 0u64 {
+            if !pushed && (s.tick_count == 1u64 || s.tick_count % 30u64 == 0u64) {
                 s.evosync = parse_evosync_snapshot(Feed.query_evosync(s.paths.evoshell_root))
+                if s.ctrl.active_popout == .EvoSync { pop_changed = true }
             }
         }
     }
-    if s.ctrl.active_popout == .Audio && s.tick_count % 5u64 != 0u64 {
+    let slow_due = pushed || s.tick_count % 5u64 == 0u64
+    if s.ctrl.active_popout == .Audio && !slow_due {
         s.volume = parse_wpctl_volume(Feed.query_wpctl_volume())
     }
-    if s.tick_count % 5u64 == 0u64 {
+    if slow_due || s.ctrl.active_popout == .Btc {
         let btc_p = "${s.paths.cache_dir}/bar-history/btc-history.json"
         let btc_st = stat_stamp(btc_p)
         if btc_st != s.file_stamps.btc {
             s.file_stamps.btc = btc_st
             s.btc = parse_stock_quote(if btc_st.ok { Feed.read_optional(btc_p) ?? "" } else { "" }, "BTC")
+            if s.ctrl.active_popout == .Btc {
+                let r30 = Feed.read_optional("${s.paths.cache_dir}/stocks/bar/btc-30.json") ?? ""
+                let rnw = Feed.read_optional("${s.paths.cache_dir}/stocks/bar/news-btc.json") ?? ""
+                s.btc_pop = parse_market_popout(r30, rnw, true)
+                pop_changed = true
+            }
         }
-
+    }
+    if slow_due || s.ctrl.active_popout == .Spcx {
         let spcx_p = "${s.paths.cache_dir}/bar-history/spcx-history.json"
         let spcx_st = stat_stamp(spcx_p)
         if spcx_st != s.file_stamps.spcx {
             s.file_stamps.spcx = spcx_st
             s.spcx = parse_stock_quote(if spcx_st.ok { Feed.read_optional(spcx_p) ?? "" } else { "" }, "SPCX")
+            if s.ctrl.active_popout == .Spcx {
+                let r30 = Feed.read_optional("${s.paths.cache_dir}/stocks/bar/spcx-30.json") ?? ""
+                let rnw = Feed.read_optional("${s.paths.cache_dir}/stocks/bar/news-spcx.json") ?? ""
+                s.spcx_pop = parse_market_popout(r30, rnw, false)
+                pop_changed = true
+            }
         }
-
+    }
+    if slow_due || s.ctrl.active_popout == .Github {
         let gh_p = "${s.paths.cache_dir}/github/github.json"
         let gh_dirty_p = "${s.paths.cache_dir}/github/repo-dirty.json"
         let gh_st = stat_stamp(gh_p)
@@ -525,30 +559,23 @@ pub fn refresh_bar(mut s: State) needs { Feed } {
                 if gh_st.ok { Feed.read_optional(gh_p) ?? "" } else { "" },
                 if gh_dirty_st.ok { Feed.read_optional(gh_dirty_p) ?? "" } else { "" },
             )
+            if s.ctrl.active_popout == .Github { pop_changed = true }
         }
-
+    }
+    if slow_due || s.ctrl.active_popout == .Secmon {
         let sec_p = "${s.paths.cache_dir}/secmon/status.json"
         let sec_st = stat_stamp(sec_p)
         if sec_st != s.file_stamps.secmon {
             s.file_stamps.secmon = sec_st
-            s.secmon = parse_secmon_snapshot(if sec_st.ok { Feed.read_optional(sec_p) ?? "" } else { "" })
-        }
-
-        if s.tick_count == 5u64 || s.tick_count % 60u64 == 0u64 {
-            Feed.trigger_secmon_refresh(s.paths.home)
-        }
-        s.volume = parse_wpctl_volume(Feed.query_wpctl_volume())
-        s.battery = Feed.query_battery(false)
-        if s.tick_count % 15u64 == 0u64 {
-            let prev_sig = s.wifi.active_signal
-            let prev_wssid = s.wifi.active_ssid.clone()
-            let next_w = Feed.query_wifi(false)
-            if next_w.radio_on && next_w.active_ssid.len() > 0u64 && next_w.active_ssid == prev_wssid {
-                if next_w.active_signal == 0 && prev_sig > 0 { next_w.active_signal = prev_sig }
+            let sec_raw = if sec_st.ok { Feed.read_optional(sec_p) ?? "" } else { "" }
+            s.secmon = parse_secmon_snapshot(sec_raw)
+            if s.ctrl.active_popout == .Secmon {
+                s.secmon_findings = parse_secmon_findings(sec_raw)
+                pop_changed = true
             }
-            s.wifi = next_w
         }
-
+    }
+    if slow_due || s.ctrl.active_popout == .Weather {
         let wx_loc_p = "${s.paths.state_dir}/weather/location.json"
         let wx_cur_p = "${s.paths.cache_dir}/weather/current.json"
         let wx_loc_st = stat_stamp(wx_loc_p)
@@ -562,9 +589,35 @@ pub fn refresh_bar(mut s: State) needs { Feed } {
                 let w = parse_open_meteo_weather(cached_wx, wloc)
                 if w.ok { s.weather = w }
             }
+            if s.ctrl.active_popout == .Weather {
+                let hraw = Feed.read_optional("${s.paths.cache_dir}/weather/hourly.json") ?? ""
+                let prev_rad = s.weather_pop.has_radar
+                s.weather_pop = parse_weather_forecast(hraw)
+                s.weather_pop.has_radar = prev_rad
+                pop_changed = true
+            }
         }
     }
-    if (!s.weather.ok && s.tick_count == 3u64) || (s.tick_count > 0u64 && s.tick_count % 900u64 == 0u64) {
+    if slow_due {
+        if !pushed && (s.tick_count == 5u64 || s.tick_count % 60u64 == 0u64) {
+            Feed.trigger_secmon_refresh(s.paths.home)
+        }
+        s.volume = parse_wpctl_volume(Feed.query_wpctl_volume())
+        s.battery = Feed.query_battery(false)
+        if s.battery.power_profile.len() == 0u64 && prev_bat_prof.len() > 0u64 {
+            s.battery.power_profile = prev_bat_prof
+        }
+        if !pushed && s.tick_count % 15u64 == 0u64 {
+            let prev_sig = s.wifi.active_signal
+            let prev_wssid = s.wifi.active_ssid.clone()
+            let next_w = Feed.query_wifi(false)
+            if next_w.radio_on && next_w.active_ssid.len() > 0u64 && next_w.active_ssid == prev_wssid {
+                if next_w.active_signal == 0 && prev_sig > 0 { next_w.active_signal = prev_sig }
+            }
+            s.wifi = next_w
+        }
+    }
+    if !pushed && ((!s.weather.ok && s.tick_count == 3u64) || (s.tick_count > 0u64 && s.tick_count % 900u64 == 0u64)) {
         let wloc = parse_weather_location(Feed.read_optional("${s.paths.state_dir}/weather/location.json") ?? "")
         Feed.trigger_weather_refresh(s.paths.home, wloc.lat, wloc.lon)
     }
@@ -601,6 +654,12 @@ pub fn refresh_bar(mut s: State) needs { Feed } {
         s.bar_rev = s.bar_rev.wrapping_add(1u64)
     }
     if s.ctrl.active_popout == .Audio && (s.volume.percent != prev_vol_pct || s.volume.muted != prev_vol_muted) {
+        pop_changed = true
+    }
+    if s.ctrl.active_popout == .Battery && (s.battery.capacity != prev_bat_cap || s.battery.status != prev_bat_st || s.battery.ac_online != prev_bat_ac) {
+        pop_changed = true
+    }
+    if pop_changed {
         s.pop_rev = s.pop_rev.wrapping_add(1u64)
     }
 }
