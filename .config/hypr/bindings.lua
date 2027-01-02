@@ -97,8 +97,18 @@ if window_mode then
 	bindd("SUPER + M", "Minimize Window", minimize_active)
 	bindd("SUPER + SHIFT + D", "Show Desktop", show_desktop_toggle)
 	bindd("SUPER + F", "Fullscreen", hl.dsp.window.fullscreen({ mode = "fullscreen", action = "toggle" }))
-	bindd("SUPER + Up", "Maximize Window", function() hl_elena_toggle_max() end)
-	bindd("SUPER + Down", "Minimize Window", minimize_active)
+	bindd("SUPER + Up", "Maximize Window", function()
+		if hl_elena_toggle_max then
+			hl_elena_toggle_max()
+		end
+	end)
+	bindd("SUPER + Down", "Restore or Minimize Window", function()
+		if hl_elena_down then
+			hl_elena_down()
+		else
+			minimize_active()
+		end
+	end)
 	bindd("SUPER + Left", "Snap Window Left", function() snap_active("left") end)
 	bindd("SUPER + Right", "Snap Window Right", function() snap_active("right") end)
 
