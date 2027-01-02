@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <sys/eventfd.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 volatile sig_atomic_t g_evo_bridge_stop = 0;
@@ -76,6 +77,7 @@ static void *idle_thread(void *arg) {
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     prctl(PR_SET_PDEATHSIG, SIGTERM);
+    umask(0077);
 
     g_stop_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     signal(SIGINT, on_term_signal);
