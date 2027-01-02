@@ -210,12 +210,21 @@ priv fn home_count_files(node: std.json.DocNode) -> i64 {
     n
 }
 
-priv fn parse_home_repo(dirty_raw: str, fallback_path: str) -> HomeRepoData {
-    let repo = HomeRepoData { path: fallback_path.clone() }
+priv fn parse_home_repos(dirty_raw: str, fallback_path: str) -> (HomeRepoData, Vec<HomeRepoData>) {
+    let fallback = HomeRepoData { path: fallback_path.clone() }
+    let all: Vec<HomeRepoData> = []
+    let primary = HomeRepoData { path: fallback_path.clone() }
+    let found_primary = false
     let trimmed = std.text.trim_view(dirty_raw)
-    if trimmed.len() == 0u64 { return repo }
+    if trimmed.len() == 0u64 {
+        all.push(fallback)
+        return (primary, all)
+    }
     let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
-    let .Some(d) = move d_opt else { return repo }
+    let .Some(d) = move d_opt else {
+        all.push(fallback)
+        return (primary, all)
+    }
     let doc = d.root()
     match doc.get("repos") {
         .Some(arr) => {
@@ -224,26 +233,54 @@ priv fn parse_home_repo(dirty_raw: str, fallback_path: str) -> HomeRepoData {
                 while it.next(arr) is .Some(r) {
                     let name = config.plain_text(hj_str(r, "name"), 40u64)
                     let path = hj_str(r, "path")
-                    if name == "evoshell" || path == fallback_path {
-                        repo.name = if name.len() > 0u64 { name } else { "evoshell" }
-                        if path.len() > 0u64 { repo.path = path }
-                        repo.branch = config.plain_text(hj_str(r, "branch"), 24u64)
-                        repo.dirty_count = hj_i64(r, "dirtyCount")
-                        if repo.dirty_count <= 0 { repo.dirty_count = hj_i64(r, "dirty_count") }
-                        repo.unpushed = hj_i64(r, "unpushed")
-                        if repo.unpushed <= 0 { repo.unpushed = hj_i64(r, "ahead") }
-                        return repo
+                    let branch = config.plain_text(hj_str(r, "branch"), 24u64)
+                    let dirty_count = hj_i64(r, "dirtyCount")
+                    if dirty_count <= 0 { dirty_count = hj_i64(r, "dirty_count") }
+                    let unpushed = hj_i64(r, "unpushed")
+                    if unpushed <= 0 { unpushed = hj_i64(r, "ahead") }
+                    let item = HomeRepoData {
+                        name: if name.len() > 0u64 { name } else { "repo" },
+                        path: path.clone(),
+                        branch,
+                        dirty_count,
+                        unpushed,
+                    }
+                    if !found_primary && (item.name == "evoshell" || path == fallback_path) {
+                        primary = HomeRepoData {
+                            name: item.name.clone(),
+                            path: item.path.clone(),
+                            branch: item.branch.clone(),
+                            dirty_count: item.dirty_count,
+                            unpushed: item.unpushed,
+                        }
+                        found_primary = true
+                    }
+                    if all.len() < 8u64 {
+                        all.push(item)
                     }
                 }
             }
         },
         .None => {},
     }
-    repo
+    if all.len() == 0u64 {
+        all.push(fallback)
+    } else if !found_primary {
+        let first = all[0u64]
+        primary = HomeRepoData {
+            name: first.name.clone(),
+            path: first.path.clone(),
+            branch: first.branch.clone(),
+            dirty_count: first.dirty_count,
+            unpushed: first.unpushed,
+        }
+    }
+    (primary, all)
 }
 
 pub fn parse_home_github(gh_raw: str, dirty_raw: str, fallback_path: str) -> HomeGithubData {
-    let g = HomeGithubData { repo: parse_home_repo(dirty_raw, fallback_path) }
+    let (primary, all_repos) = parse_home_repos(dirty_raw, fallback_path)
+    let g = HomeGithubData { repo: primary, repos: all_repos }
     let trimmed = std.text.trim_view(gh_raw)
     if trimmed.len() == 0u64 { return g }
     let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
@@ -609,16 +646,14 @@ pub fn spawn_home_refreshes(s: HomeState, force_radar: bool) needs { std.sys.Pro
     ])
 }
 
-pub fn spawn_home_commit(s: HomeState) needs { std.sys.Process } {
-    if s.github.repo.path.len() == 0u64 || s.github.repo.dirty_count <= 0 { return }
-    if s.paths.evoshell_root.len() == 0u64 { return }
+pub fn spawn_home_commit(s: HomeState, path: str) needs { std.sys.Process } {
+    if path.len() == 0u64 || s.paths.evoshell_root.len() == 0u64 { return }
     let script = "${s.paths.evoshell_root}/modules/github/bin/repo-agent-commit"
-    proc.spawn_detached("/usr/bin/bash", [script, s.github.repo.path.clone()])
+    proc.spawn_detached("/usr/bin/bash", [script, path.clone()])
 }
 
-pub fn spawn_home_push(s: HomeState) needs { std.sys.Process } {
-    if s.github.repo.path.len() == 0u64 || s.github.repo.unpushed <= 0 { return }
-    if s.paths.evoshell_root.len() == 0u64 { return }
+pub fn spawn_home_push(s: HomeState, path: str) needs { std.sys.Process } {
+    if path.len() == 0u64 || s.paths.evoshell_root.len() == 0u64 { return }
     let script = "${s.paths.evoshell_root}/modules/github/bin/repo-git-push"
-    proc.spawn_detached("/usr/bin/bash", [script, s.github.repo.path.clone()])
+    proc.spawn_detached("/usr/bin/bash", [script, path.clone()])
 }
