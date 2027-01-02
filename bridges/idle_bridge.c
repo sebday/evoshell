@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <wayland-client.h>
@@ -39,6 +40,7 @@ static void spawn_lock(const char *evo_path) {
             sigset_t empty;
             sigemptyset(&empty);
             (void)sigprocmask(SIG_SETMASK, &empty, NULL);
+            umask(0022);
             setsid();
             execl(evo_path, "evo", "system", "lock", (char *)NULL);
             _exit(127);
@@ -46,7 +48,7 @@ static void spawn_lock(const char *evo_path) {
         _exit(0);
     }
     if (pid > 0) {
-        (void)waitpid(pid, NULL, 0);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
     }
 }
 
@@ -92,10 +94,16 @@ int evo_idle_bridge_run(uint32_t secs) {
     int stop_fd = evo_bridge_stop_fd();
     if (secs < 10 || secs > 86400) secs = 1200;
 
+    char home_buf[512] = "";
     const char *home = getenv("HOME");
     if (!home || !home[0]) {
-        struct passwd *pw = getpwuid(geteuid());
-        if (pw && pw->pw_dir && pw->pw_dir[0]) home = pw->pw_dir;
+        struct passwd pwd;
+        struct passwd *pw = NULL;
+        char pwbuf[1024];
+        if (getpwuid_r(geteuid(), &pwd, pwbuf, sizeof(pwbuf), &pw) == 0 && pw && pw->pw_dir && pw->pw_dir[0]) {
+            snprintf(home_buf, sizeof(home_buf), "%s", pw->pw_dir);
+            home = home_buf;
+        }
     }
     if (!home || !home[0]) {
         fprintf(stderr, "evo-idle-bridge: cannot determine HOME directory\n");
@@ -119,6 +127,8 @@ int evo_idle_bridge_run(uint32_t secs) {
 
     if (!ctx.seat || !ctx.notifier) {
         fprintf(stderr, "evo-idle-bridge: compositor missing seat or ext-idle-notify-v1\n");
+        if (ctx.notifier) ext_idle_notifier_v1_destroy(ctx.notifier);
+        if (ctx.seat) wl_seat_destroy(ctx.seat);
         wl_registry_destroy(reg);
         wl_display_disconnect(dpy);
         return 1;

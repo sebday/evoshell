@@ -106,7 +106,11 @@ static void send_ipc_line(const char *line) {
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+    if (strlen(path) >= sizeof(addr.sun_path)) {
+        close(fd);
+        return;
+    }
+    memcpy(addr.sun_path, path, strlen(path) + 1);
 
     struct timeval tv = { .tv_sec = 0, .tv_usec = 300000 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -117,7 +121,11 @@ static void send_ipc_line(const char *line) {
         size_t sent = 0;
         while (sent < len) {
             ssize_t n = send(fd, line + sent, len - sent, MSG_NOSIGNAL);
-            if (n <= 0) break;
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) break;
             sent += (size_t)n;
         }
         char discard[256];
@@ -304,6 +312,10 @@ int evo_notify_bridge_run(void) {
     if (!conn || dbus_error_is_set(&err)) {
         fprintf(stderr, "evo-notify-bridge: dbus connect failed: %s\n", err.message ? err.message : "unknown");
         dbus_error_free(&err);
+        if (conn) {
+            dbus_connection_close(conn);
+            dbus_connection_unref(conn);
+        }
         return 1;
     }
 

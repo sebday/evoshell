@@ -40,8 +40,8 @@ typedef struct {
 static TrayItem g_items[MAX_TRAY_ITEMS];
 static int g_count = 0;
 static int g_tray_dirty = 0;
-static char g_out_path[256] = "";
-static char g_tmp_path[272] = "";
+static char g_out_path[288] = "";
+static char g_tmp_path[304] = "";
 static TimeoutSlot g_timeouts[MAX_DBUS_TIMEOUTS];
 static int g_timeout_count = 0;
 
@@ -178,7 +178,11 @@ static void write_tray_json(void) {
         fputs("\"}", fp);
     }
     fputs("]}\n", fp);
-    fclose(fp);
+    int write_err = ferror(fp);
+    if (fclose(fp) != 0 || write_err) {
+        unlink(g_tmp_path);
+        return;
+    }
     rename(g_tmp_path, g_out_path);
 }
 
@@ -464,6 +468,10 @@ int evo_tray_bridge_run(void) {
     DBusConnection *conn = dbus_bus_get_private(DBUS_BUS_SESSION, &err);
     if (!conn || dbus_error_is_set(&err)) {
         dbus_error_free(&err);
+        if (conn) {
+            dbus_connection_close(conn);
+            dbus_connection_unref(conn);
+        }
         return 1;
     }
 
