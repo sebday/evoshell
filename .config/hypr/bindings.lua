@@ -88,7 +88,7 @@ if window_mode then
 
 	bindd("SUPER + SHIFT + S", "Screenshot", hl.dsp.exec_cmd("evosnap"))
 
-	bindd("SUPER + E", "Files (Yazi)", hl.dsp.exec_cmd(terminal .. " --gtk-single-instance=false --title=Yazi -e yazi"))
+	bindd("SUPER + E", "Files (EvoFiles)", hl.dsp.exec_cmd(home .. "/.local/bin/evofiles"))
 	bindd("SUPER + Return", "Terminal", hl.dsp.exec_cmd(terminal))
 	bindd("SUPER + 1", "Brave Browser", hl.dsp.exec_cmd(browser))
 
@@ -158,7 +158,7 @@ bindd(
 bindd("SUPER + grave", "Toggle quake console", function()
 	require("qconsole").toggle()
 end)
-bindd("SUPER + space", "File Manager (Yazi)", hl.dsp.exec_cmd(terminal .. " --gtk-single-instance=false --title=Yazi -e yazi"))
+bindd("SUPER + space", "File Manager (EvoFiles)", hl.dsp.exec_cmd(home .. "/.local/bin/evofiles"))
 bindd("SUPER + W", "Close Active Window", hl.dsp.window.close())
 bindd("SUPER + T", "Toggle Floating Window", hl.dsp.window.float({ action = "toggle" }))
 bindd("SUPER + F", "Fullscreen", hl.dsp.window.fullscreen({ mode = "fullscreen", action = "toggle" }))
