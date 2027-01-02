@@ -134,17 +134,18 @@ static bool decode_webp_cover_xrgb(
         return false;
     }
     size_t fsz = (size_t)st.st_size;
-    uint8_t *raw = (uint8_t *)malloc(fsz);
-    if (!raw) { close(fd); return false; }
-    bool r_ok = read_exact_fd(fd, raw, fsz);
-    close(fd);
-    if (!r_ok) { free(raw); return false; }
-
-    /* Quick RIFF....WEBP magic check so non-WebP files fall back immediately */
-    if (memcmp(raw, "RIFF", 4) != 0 || memcmp(raw + 8, "WEBP", 4) != 0) {
-        free(raw);
+    /* Peek the 12-byte RIFF....WEBP header before reading multi-MB non-WebP files into RAM */
+    uint8_t hdr[12];
+    if (!read_exact_fd(fd, hdr, sizeof(hdr)) || memcmp(hdr, "RIFF", 4) != 0 || memcmp(hdr + 8, "WEBP", 4) != 0) {
+        close(fd);
         return false;
     }
+    uint8_t *raw = (uint8_t *)malloc(fsz);
+    if (!raw) { close(fd); return false; }
+    memcpy(raw, hdr, sizeof(hdr));
+    bool r_ok = read_exact_fd(fd, raw + sizeof(hdr), fsz - sizeof(hdr));
+    close(fd);
+    if (!r_ok) { free(raw); return false; }
 
     WebPDecoderConfig cfg;
     if (!WebPInitDecoderConfig(&cfg)) { free(raw); return false; }

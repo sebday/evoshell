@@ -10,6 +10,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -314,12 +315,12 @@ static void teardown_output(WpOutput *out) {
 static void on_reg_global(void *data, struct wl_registry *reg, uint32_t name,
                           const char *iface, uint32_t ver) {
     WpApp *app = (WpApp *)data;
-    if (strcmp(iface, wl_compositor_interface.name) == 0) {
+    if (strcmp(iface, wl_compositor_interface.name) == 0 && !app->compositor) {
         uint32_t bind_v = ver < 4 ? ver : 4;
         app->compositor = wl_registry_bind(reg, name, &wl_compositor_interface, bind_v);
-    } else if (strcmp(iface, wl_shm_interface.name) == 0) {
+    } else if (strcmp(iface, wl_shm_interface.name) == 0 && !app->shm) {
         app->shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
-    } else if (strcmp(iface, wp_zwlr_layer_shell_v1_interface.name) == 0) {
+    } else if (strcmp(iface, wp_zwlr_layer_shell_v1_interface.name) == 0 && !app->layer_shell) {
         uint32_t bind_v = ver < 4 ? ver : 4;
         app->layer_shell = wl_registry_bind(reg, name, &wp_zwlr_layer_shell_v1_interface, bind_v);
     } else if (strcmp(iface, wl_output_interface.name) == 0) {
@@ -481,6 +482,8 @@ static void render_pixels_xrgb(
 
 /* ---- Public FFI API ---- */
 
+void evo_wp_close(void);
+
 int32_t evo_wp_init(void) {
     if (g_wp_inited) return 0;
     memset(&g_wp, 0, sizeof(g_wp));
@@ -493,7 +496,11 @@ int32_t evo_wp_init(void) {
         return -1;
     }
     wl_registry_add_listener(g_wp.reg, &wp_reg_listener, &g_wp);
-    wl_display_roundtrip(g_wp.dpy);
+    g_wp_inited = true;
+    if (wl_display_roundtrip(g_wp.dpy) < 0 || !g_wp.compositor || !g_wp.shm || !g_wp.layer_shell) {
+        evo_wp_close();
+        return -1;
+    }
 
     /* Ensure surfaces exist for any wl_outputs announced before compositor/layer_shell */
     for (int i = 0; i < MAX_WP_OUTPUTS; i++) {
@@ -501,8 +508,10 @@ int32_t evo_wp_init(void) {
             attach_surface_for_output(&g_wp.outputs[i]);
         }
     }
-    wl_display_roundtrip(g_wp.dpy);
-    g_wp_inited = true;
+    if (wl_display_roundtrip(g_wp.dpy) < 0) {
+        evo_wp_close();
+        return -1;
+    }
     return 0;
 }
 
@@ -587,8 +596,14 @@ static int32_t wp_commit_outputs(
         }
         uint32_t w = o->width;
         uint32_t h = o->height;
-        uint32_t stride = w * 4u;
-        size_t size = (size_t)stride * (size_t)h;
+        uint64_t stride64 = (uint64_t)w * 4ULL;
+        uint64_t size64 = stride64 * (uint64_t)h;
+        if (w > 16384u || h > 16384u || size64 == 0ULL || size64 > (uint64_t)INT32_MAX) {
+            done[i] = true;
+            continue;
+        }
+        uint32_t stride = (uint32_t)stride64;
+        size_t size = (size_t)size64;
 
         int fd = create_shm_file(size);
         if (fd < 0) { done[i] = true; continue; }
