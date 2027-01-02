@@ -534,26 +534,40 @@ priv fn reconcile_runner(
     mut s: OverlayUiState,
     mut wl_out_cache: Map<str, i32>,
     mut evs: Vec<ui.engine.HostEvent>,
-) needs { ui.WindowHost, ui.WaylandHost, sys.Host, std.sys.Fs, std.sys.Process, std.sys.Env } {
+) -> bool needs { ui.WindowHost, ui.WaylandHost, sys.Host, std.sys.Fs, std.sys.Process, std.sys.Env } {
     let want = !s.ctrl.locked && s.runner.open
-    if !want && rw.open {
+    if !want && (rw.open || rw.scrim.is_open()) {
         close_runner_windows(mut rw)
-        return
+        return false
     }
-    if !want { return }
+    if !want { return false }
     let (pw, ph) = runner_panel_size(s)
     let need_reopen = !rw.open || rw.mon != s.mon_name
     if need_reopen {
-        if rw.open { close_runner_windows(mut rw) }
+        if rw.open || rw.scrim.is_open() { close_runner_windows(mut rw) }
+        let had_cached = wl_out_cache.contains_str(s.mon_name)
         let p_out = cached_wl_output_index(mut wl_out_cache, s.mon_name)
         let smw = if s.mon_w > 0 { s.mon_w.to_f32() } else { 1920.0 }
         let smh = if s.mon_h > 0 { s.mon_h.to_f32() } else { 1080.0 }
         rw.scrim = open_runner_scrim_window(smw, smh, p_out)
+        rw.win = open_runner_window(pw, ph, p_out)
+        if !rw.win.is_open() && had_cached {
+            if rw.scrim.is_open() { rw.scrim.close() }
+            wl_out_cache.clear()
+            let p_out2 = cached_wl_output_index(mut wl_out_cache, s.mon_name)
+            rw.scrim = open_runner_scrim_window(smw, smh, p_out2)
+            rw.win = open_runner_window(pw, ph, p_out2)
+        }
+        if !rw.win.is_open() {
+            if rw.scrim.is_open() { rw.scrim.close() }
+            rw.open = false
+            rw.scrim_painted = false
+            return false
+        }
         rw.scrim_scene = ui.Scene.open<Msg>(16u64, smw, smh)
         rw.scrim_painted = false
-        rw.win = open_runner_window(pw, ph, p_out)
         rw.scene = ui.Scene.open<Msg>(1024u64, pw, ph)
-        rw.open = rw.win.is_open()
+        rw.open = true
         rw.w = pw
         rw.h = ph
         rw.mon = s.mon_name.clone()
@@ -584,7 +598,12 @@ priv fn reconcile_runner(
         if !(pk is ui.engine.FrameKind.Idle) {
             let _ = ui.Window.present(mut rw.win, mut rw.scene, pk, false)
         }
+        let rev_before = s.runner.rev
         pump_runner_scrim(mut rw.scrim, mut s, mut evs)
         pump_runner(mut rw.win, mut rw.scene, mut s, mut evs)
+        if s.runner.rev != rev_before || !s.runner.open {
+            return true
+        }
     }
+    false
 }

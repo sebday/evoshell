@@ -123,7 +123,10 @@ priv fn submit_polkit_modal(mut mw: ModalWins, mut s: OverlayUiState, home: str)
     s.polkit.error = ""
     s.polkit.pw_chars = 0u64
     s.polkit.spinner_tick = 0u64
-    send_polkit_password_to(sock, ck, mut mw.secret)
+    if !send_polkit_password_to(sock, ck, mut mw.secret) {
+        s.polkit.submitting = false
+        s.polkit.error = "Auth agent unavailable"
+    }
     bump_polkit(mut s)
 }
 
@@ -231,18 +234,26 @@ priv fn open_polkit_file_modal(
     true
 }
 
-priv fn exec_power_action(idx: u64, home: str) needs { std.sys.Process } {
+priv fn power_action_cmd(idx: u64, home: str) -> Option<(str, Vec<str>)> {
     let evo = "${home}/.local/bin/evo"
     if idx == 0u64 {
-        proc.spawn_detached(evo, ["system", "lock"])
+        .Some((evo, ["system", "lock"]))
     } else if idx == 1u64 {
-        proc.spawn_detached("systemctl", ["suspend"])
+        .Some(("systemctl", ["suspend"]))
     } else if idx == 2u64 {
-        proc.spawn_detached("hyprctl", ["dispatch", "hl.dsp.exit()"])
+        .Some(("hyprctl", ["dispatch", "exit"]))
     } else if idx == 3u64 {
-        proc.spawn_detached(evo, ["system", "reboot"])
+        .Some((evo, ["system", "reboot"]))
     } else if idx == 4u64 {
-        proc.spawn_detached(evo, ["system", "shutdown"])
+        .Some((evo, ["system", "shutdown"]))
+    } else {
+        .None
+    }
+}
+
+priv fn exec_power_action(idx: u64, home: str) needs { std.sys.Process } {
+    if power_action_cmd(idx, home) is .Some((prog, args)) {
+        proc.spawn_detached(prog, args)
     }
 }
 
@@ -575,7 +586,7 @@ priv fn reconcile_modals(
     mut evs: Vec<ui.engine.HostEvent>,
     home: str,
     now_ns: u64,
-) needs { ui.WindowHost, ui.WaylandHost, sys.Host, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net } {
+) -> bool needs { ui.WindowHost, ui.WaylandHost, sys.Host, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net } {
     poll_polkit_file_state(mut mw, mut s, now_ns)
     if s.polkit.open && s.polkit.submitting && now_ns >= mw.next_spin_ns {
         mw.next_spin_ns = now_ns + POLKIT_SPIN_NS
@@ -594,11 +605,11 @@ priv fn reconcile_modals(
     }
 
     if want_kind == MODAL_NONE {
-        if mw.open {
+        if mw.open || mw.scrim.is_open() {
             wipe_secret_buf(mut mw.secret)
             close_modal_windows(mut mw)
         }
-        return
+        return false
     }
 
     let (pw, ph) = if want_kind == MODAL_POLKIT {
@@ -608,19 +619,34 @@ priv fn reconcile_modals(
     }
     let need_reopen = !mw.open || mw.kind != want_kind || mw.mon != s.mon_name
     if need_reopen {
-        if mw.open { close_modal_windows(mut mw) }
+        if mw.open || mw.scrim.is_open() { close_modal_windows(mut mw) }
+        let had_cached = wl_out_cache.contains_str(s.mon_name)
         let p_out = cached_wl_output_index(mut wl_out_cache, s.mon_name)
         let smw = if s.mon_w > 0 { s.mon_w.to_f32() } else { 1920.0 }
         let smh = if s.mon_h > 0 { s.mon_h.to_f32() } else { 1080.0 }
         let scrim_ns = if want_kind == MODAL_POLKIT { "evo-polkit-scrim" } else { "evo-power-scrim" }
         let win_ns = if want_kind == MODAL_POLKIT { "evo-polkit" } else { "evo-power" }
         mw.scrim = open_modal_scrim_window(smw, smh, scrim_ns, p_out)
+        mw.win = open_modal_window(pw, ph, win_ns, p_out)
+        if !mw.win.is_open() && had_cached {
+            if mw.scrim.is_open() { mw.scrim.close() }
+            wl_out_cache.clear()
+            let p_out2 = cached_wl_output_index(mut wl_out_cache, s.mon_name)
+            mw.scrim = open_modal_scrim_window(smw, smh, scrim_ns, p_out2)
+            mw.win = open_modal_window(pw, ph, win_ns, p_out2)
+        }
+        if !mw.win.is_open() {
+            if mw.scrim.is_open() { mw.scrim.close() }
+            mw.kind = MODAL_NONE
+            mw.open = false
+            mw.scrim_painted = false
+            return false
+        }
         mw.scrim_scene = ui.Scene.open<Msg>(16u64, smw, smh)
         mw.scrim_painted = false
-        mw.win = open_modal_window(pw, ph, win_ns, p_out)
         mw.scene = ui.Scene.open<Msg>(512u64, pw, ph)
         mw.kind = want_kind
-        mw.open = mw.win.is_open()
+        mw.open = true
         mw.w = pw
         mw.h = ph
         mw.mon = s.mon_name.clone()
@@ -656,11 +682,17 @@ priv fn reconcile_modals(
         if !(pk is ui.engine.FrameKind.Idle) {
             let _ = ui.Window.present(mut mw.win, mut mw.scene, pk, false)
         }
+        let rev_before = if want_kind == MODAL_POLKIT { s.polkit.rev } else { s.power.rev }
         pump_modal_scrim(mut mw, mut s, mut evs, home)
         if want_kind == MODAL_POLKIT && s.polkit.open {
             pump_polkit_modal(mut mw, mut s, mut evs, home)
         } else if want_kind == MODAL_POWER && s.power.open {
             pump_power_modal(mut mw, mut s, mut evs, home)
         }
+        let rev_after = if want_kind == MODAL_POLKIT { s.polkit.rev } else { s.power.rev }
+        if rev_after != rev_before || (!s.polkit.open && !s.power.open) {
+            return true
+        }
     }
+    false
 }
