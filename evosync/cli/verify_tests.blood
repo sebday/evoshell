@@ -111,3 +111,61 @@ test "normalize_self_exe strips Linux (deleted) suffix and RcloneConfCache cache
         }
     }
 }
+
+test "cmd_set_folder rejects overlap with another pair's relocated folder_locals" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evosync-overlap")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let cfg_dir = std.path.join(root, "cfg")
+        let st_dir = std.path.join(root, "state")
+        let local_a = std.path.join(root, "drive-a")
+        let local_b = std.path.join(root, "drive-b")
+        let relocated = std.path.join(root, "shared-videos")
+        let nested = std.path.join(relocated, "sub")
+        std.sys.Fs.make_dir_all(cfg_dir)?
+        std.sys.Fs.make_dir_all(st_dir)?
+        std.sys.Fs.make_dir_all(local_a)?
+        std.sys.Fs.make_dir_all(local_b)?
+        std.sys.Fs.make_dir_all(nested)?
+
+        provide { std.sys.Env.Test, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            std.sys.Env.Test.set("EVOSYNC_CONFIG", cfg_dir)
+            std.sys.Env.Test.set("EVOSYNC_STATE", st_dir)
+            let fl_a = Map.new<str, str>()
+            fl_a.insert("Videos", relocated.clone())
+            let cfg = sync_config.default_config()
+            cfg.pairs.push(sync_config.Pair {
+                id: "pair-a",
+                name: "A",
+                email: "a@example.com",
+                provider: "Google Drive",
+                remote: "gdrive-a",
+                remote_path: "",
+                local: local_a,
+                engine: "drive",
+                exclude: [],
+                folder_locals: fl_a,
+                needs_resync: false,
+            })
+            cfg.pairs.push(sync_config.Pair {
+                id: "pair-b",
+                name: "B",
+                email: "b@example.com",
+                provider: "Google Drive",
+                remote: "gdrive-b",
+                remote_path: "",
+                local: local_b,
+                engine: "drive",
+                exclude: [],
+                folder_locals: Map.new(),
+                needs_resync: false,
+            })
+            sync_config.save_config(cfg)?
+
+            // Relocating pair-b's Clips onto pair-a's relocated Videos (or inside it) must fail.
+            assert cmd_set_folder(SetFolderArgs { pair_id: "pair-b", folder_raw: "Clips", mode_raw: "path", dest_raw: relocated }) != 0u8
+            assert cmd_set_folder(SetFolderArgs { pair_id: "pair-b", folder_raw: "Clips", mode_raw: "path", dest_raw: nested }) != 0u8
+        }
+    }
+}
