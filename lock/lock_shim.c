@@ -82,7 +82,7 @@ static const struct ext_session_lock_v1_listener g_lock_listener = {
 static void on_kbd_keymap(void *data, struct wl_keyboard *kbd, uint32_t format, int32_t fd, uint32_t size) {
     (void)kbd;
     LockApp *app = (LockApp *)data;
-    if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) {
+    if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 || size == 0) {
         close(fd);
         return;
     }
@@ -187,7 +187,7 @@ static void on_kbd_key(void *data, struct wl_keyboard *kbd, uint32_t serial, uin
 
     char utf8[32];
     int n = xkb_state_key_get_utf8(app->xkb_state, kc, utf8, sizeof(utf8));
-    if (n > 0 && (unsigned char)utf8[0] >= 0x20) {
+    if (n > 0 && (size_t)n < sizeof(utf8) && (unsigned char)utf8[0] >= 0x20 && (unsigned char)utf8[0] != 0x7F) {
         if (app->pw_len + (size_t)n < MAX_PW_LEN - 1) {
             memcpy(app->password + app->pw_len, utf8, (size_t)n);
             app->pw_len += (size_t)n;

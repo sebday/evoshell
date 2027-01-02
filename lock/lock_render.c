@@ -90,8 +90,8 @@ static bool verify_pam_password(const char *user, const char *pam_dir, const cha
     if (rc == PAM_SUCCESS && pamh) {
         rc = pam_authenticate(pamh, PAM_SILENT);
         if (rc == PAM_SUCCESS) {
-            int acct = pam_acct_mgmt(pamh, PAM_SILENT);
-            ok = (acct == PAM_SUCCESS || acct == PAM_NEW_AUTHTOK_REQD);
+            rc = pam_acct_mgmt(pamh, PAM_SILENT);
+            ok = (rc == PAM_SUCCESS || rc == PAM_NEW_AUTHTOK_REQD);
         }
         pam_end(pamh, rc);
     }
@@ -220,8 +220,10 @@ static const struct wl_buffer_listener g_buf_listener = {
 };
 
 static LockShmBuf *create_shm_buf(struct wl_shm *shm, uint32_t buf_w, uint32_t buf_h) {
+    if (buf_w == 0 || buf_h == 0 || buf_w > 16384u || buf_h > 16384u) return NULL;
     uint32_t stride = buf_w * 4u;
     size_t size = (size_t)stride * (size_t)buf_h;
+    if (size > (size_t)INT32_MAX) return NULL;
     int fd = create_shm_file(size);
     if (fd < 0) return NULL;
 
@@ -261,6 +263,10 @@ static LockShmBuf *create_shm_buf(struct wl_shm *shm, uint32_t buf_w, uint32_t b
     sb->buf_h = buf_h;
     sb->surf = cairo_image_surface_create_for_data(data, CAIRO_FORMAT_ARGB32, (int)buf_w, (int)buf_h, (int)stride);
     sb->cr = cairo_create(sb->surf);
+    if (cairo_surface_status(sb->surf) != CAIRO_STATUS_SUCCESS || cairo_status(sb->cr) != CAIRO_STATUS_SUCCESS) {
+        destroy_shm_buf(sb);
+        return NULL;
+    }
     return sb;
 }
 
@@ -483,6 +489,9 @@ void lock_render_output(LockOutput *out) {
         }
         double start_x = fx + (fw - total_w) * 0.5 + dot_r;
         double cy = fy + fh * 0.5;
+        cairo_save(cr);
+        rounded_rect(cr, fx + 6.0, fy + 4.0, fw - 12.0, fh - 8.0, rad > 4.0 ? rad - 4.0 : 0.0);
+        cairo_clip(cr);
         cairo_set_source_rgb(cr, ch_r(app->pal.fg), ch_g(app->pal.fg), ch_b(app->pal.fg));
         for (size_t i = 0; i < dots; i++) {
             double cx = start_x + (double)i * (dot_r * 2.0 + gap);
@@ -490,6 +499,7 @@ void lock_render_output(LockOutput *out) {
             cairo_arc(cr, cx, cy, dot_r, 0, 2.0 * M_PI);
             cairo_fill(cr);
         }
+        cairo_restore(cr);
     } else {
         const char *label = checking ? "Checking..." : (has_err ? err_copy : "Enter Password");
         uint32_t txt_rgb = checking ? app->pal.fg : (has_err ? app->pal.error : app->pal.muted);
