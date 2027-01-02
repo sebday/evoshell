@@ -210,11 +210,24 @@ pub fn cmd_connect(pair_id: str) -> u8 needs { http.Client, std.os.Libc, std.sys
             match ab_opt {
                 .Some(ab) => {
                     if ab.email.len() > 0u64 {
-                        cfg.pairs[idx.to_u64()].email = ab.email
-                        try {
-                            sync_config.save_config(cfg)?
+                        let save_res = try {
+                            let cfg_lk = sync_paths.FileLock.acquire_blocking("${sync_paths.config_file()}.lock")?
+                            defer sync_paths.FileLock.release(move cfg_lk)
+                            let fresh_cfg = sync_config.ensure_config()?
+                            let fidx = sync_config.pair_index(fresh_cfg, pair_id)
+                            if fidx >= 0 {
+                                fresh_cfg.pairs[fidx.to_u64()].email = ab.email
+                                sync_config.save_config(fresh_cfg)?
+                                cfg = fresh_cfg
+                            }
+                            ""
                         } catch {
-                            e => print_err("connected, but failed to save account email: ${e.kind.message()}"),
+                            std.sys.IoError { kind, .. } => kind.message(),
+                            std.Malformed { .. } => "malformed config",
+                            std.json.Bad { .. } => "invalid config JSON",
+                        }
+                        if save_res.len() > 0u64 {
+                            print_err("connected, but failed to save account email: ${save_res}")
                         }
                     }
                 },
@@ -250,6 +263,15 @@ pub fn cmd_set_client(client_id: str, client_secret_arg: str) -> u8 needs { std.
     } else {
         client_secret_arg.clone()
     }
+    let cfg_lk = try {
+        sync_paths.FileLock.acquire_blocking("${sync_paths.config_file()}.lock")?
+    } catch {
+        e => {
+            print_err("failed to lock config: ${e.kind.message()}")
+            return 1u8
+        },
+    }
+    defer sync_paths.FileLock.release(move cfg_lk)
     let cfg = try {
         sync_config.ensure_config()?
     } catch {
@@ -288,6 +310,15 @@ pub fn cmd_set_engine(pair_id: str, raw_engine: str) -> u8 needs { std.sys.Clock
         .None => return 1u8,
     }
     defer sync_paths.FileLock.release(move lk)
+    let cfg_lk = try {
+        sync_paths.FileLock.acquire_blocking("${sync_paths.config_file()}.lock")?
+    } catch {
+        e => {
+            print_err("failed to lock config: ${e.kind.message()}")
+            return 1u8
+        },
+    }
+    defer sync_paths.FileLock.release(move cfg_lk)
     let cfg = try {
         sync_config.ensure_config()?
     } catch {
