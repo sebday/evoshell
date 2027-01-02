@@ -42,15 +42,20 @@ priv fn draw_quicklook_modal(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
             clip_children: true,
         })
         v.col("ql_body", ui.Box { style: body_st, w: .Fill, h: .Fill, gap: theme.SPACE_XXS }) { mut v =>
-            let img_opt: Option<ui.ImageId> = match lookup_thumb(s, s.preview.image_path) {
-                .Some(id) => .Some(id),
-                .None => lookup_thumb(s, s.preview.path),
+            let ql_key = if s.preview.image_path.len() > 0u64 { "ql:${s.preview.image_path}" } else { "" }
+            let img_opt: Option<ThumbTex> = match lookup_thumb(s, ql_key) {
+                .Some(tex) => .Some(tex),
+                .None => match lookup_thumb(s, s.preview.image_path) {
+                    .Some(tex) => .Some(tex),
+                    .None => lookup_thumb(s, s.preview.path),
+                },
             }
-            if img_opt is .Some(img) {
+            if img_opt is .Some(tex) {
                 let iw = if mw > 72.0 { mw - 72.0 } else { 240.0 }
                 let ih = if body_h > 28.0 { body_h - 24.0 } else { 120.0 }
+                let fit = fit_box_aspect(tex.w, tex.h, iw, ih)
                 v.col("ql_imw", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                    v.image("ql_im", ui.Size { w: iw, h: ih }, img)
+                    v.image("ql_im", fit, tex.id)
                 }
             } else if s.preview.text_lines.len() > 0u64 {
                 let max_l = (body_h / 20.0).to_u64()
@@ -68,8 +73,9 @@ priv fn draw_quicklook_modal(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
                 let total = s.preview.archive_items.len()
                 let start = if s.preview.scroll < total { s.preview.scroll } else { 0u64 }
                 let end = if start + cap < total { start + cap } else { total }
+                let max_ch = if mw >= 600.0 { 60u64 } else { 38u64 }
                 for li in start..end {
-                    v.text("ql_a_${li}", theme.truncate_utf8(s.preview.archive_items[li], 60u64), v.style(theme.text_style(p.fg, theme.TYPE_UI, false)))
+                    v.text("ql_a_${li}", theme.truncate_utf8(s.preview.archive_items[li], max_ch), v.style(theme.text_style(p.fg, theme.TYPE_UI, false)))
                 }
             } else if entry_opt is .Some(e) {
                 v.col("ql_info", ui.Box { w: .Fill, h: .Fill, gap: theme.SPACE_SM, align: .Center, justify: .Center }) { mut v =>
@@ -107,13 +113,14 @@ priv fn draw_quicklook_modal(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
     }
 }
 
-priv fn draw_input_modal(s: State, mut v: ui.View<Msg>, is_rename: bool) {
+priv fn draw_input_modal(s: State, mut v: ui.View<Msg>, vw: f32, is_rename: bool) {
     let p = s.pal
     let has_err = s.modal_err.len() > 0u64
     let hue = if has_err { p.urgent } else { p.accent }
     let title = if is_rename { "Rename" } else { "New Folder" }
     let placeholder = if is_rename { "New name…" } else { "Folder name…" }
     let ok_label = if is_rename { "rename" } else { "create" }
+    let mw: f32 = if vw > 444.0 { 420.0 } else if vw > 264.0 { vw - 24.0 } else { 240.0 }
     let mh: f32 = if has_err { 164.0 } else { 138.0 }
 
     let wrap_st = v.style(ui.Style {
@@ -131,7 +138,7 @@ priv fn draw_input_modal(s: State, mut v: ui.View<Msg>, is_rename: bool) {
         clip_children: true,
     })
 
-    v.col("in_dlg", ui.Box { style: wrap_st, w: .Fixed(420.0), h: .Fixed(mh) }) { mut v =>
+    v.col("in_dlg", ui.Box { style: wrap_st, w: .Fixed(mw), h: .Fixed(mh) }) { mut v =>
         let fs = theme.open_fieldset_hue(mut v, "in_fs", theme.CARD_GAP, .Fill, hue, true, p)
 
         v.row("in_box", ui.Box { style: in_st, w: .Fill, h: .Fixed(36.0), gap: theme.SPACE_1, align: .Center }) { mut v =>
@@ -161,6 +168,8 @@ priv fn draw_input_modal(s: State, mut v: ui.View<Msg>, is_rename: bool) {
     }
 }
 
+priv const CTX_ROW_H: f32 = 26.0
+
 priv fn draw_ctx_row(
     mut v: ui.View<Msg>,
     key: str,
@@ -170,8 +179,11 @@ priv fn draw_ctx_row(
     move msg: Msg,
     p: theme.Palette,
 ) {
-    let r_st = v.style(theme.selectable_row_style(p, p.bg, false))
-    v.row(key, ui.Box { style: r_st, w: .Fill, h: .Fixed(ROW_H), gap: theme.SPACE_SM, align: .Center }) { mut v =>
+    let r_st = v.style(ui.Style {
+        pad: ui.Insets.xy(theme.SPACE_MD, theme.SPACE_XS),
+        ..theme.selectable_row_style(p, p.bg, false)
+    })
+    v.row(key, ui.Box { style: r_st, w: .Fill, h: .Fixed(CTX_ROW_H), gap: theme.SPACE_SM, align: .Center }) { mut v =>
         v.on_click(move msg)
         v.text("ic", icon, v.style(theme.icon_style(col, theme.ICON_SM)))
         v.text("lb", label, v.style(theme.text_style(p.fg, theme.TYPE_UI, false)))
@@ -183,6 +195,7 @@ priv fn draw_context_menu(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
     let hue = p.accent
     let pane = active_pane_state(s)
     let entry_opt = if s.ctx_path.len() > 0u64 { find_entry_by_path(s, s.ctx_path) } else { selected_entry(s) }
+    let has_entry = entry_opt.is_some()
     let is_media = match entry_opt {
         .Some(e) => e.kind == .Video || e.kind == .Audio,
         .None => false,
@@ -194,12 +207,16 @@ priv fn draw_context_menu(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
     let has_paste = !pane.in_trash && s.clip_op != .Empty && s.clip_paths.len() > 0u64
     let row_count: u64 = if pane.in_trash {
         2u64
-    } else {
+    } else if has_entry {
         9u64 + (if is_media { 1u64 } else { 0u64 }) + (if is_audio { 1u64 } else { 0u64 }) + (if has_paste { 1u64 } else { 0u64 })
+    } else {
+        3u64 + (if has_paste { 1u64 } else { 0u64 })
     }
     let menu_w: f32 = 228.0
-    let menu_h: f32 = 52.0 + row_count.to_f32() * (ROW_H + theme.SPACE_XXS)
     let margin = theme.SPACE_MD
+    let raw_h: f32 = 52.0 + row_count.to_f32() * (CTX_ROW_H + theme.SPACE_XXS)
+    let max_h = if vh > margin * 2.0 + 64.0 { vh - margin * 2.0 } else { raw_h }
+    let menu_h = if raw_h > max_h { max_h } else { raw_h }
     let mx = s.ctx_x
     if mx + menu_w > vw - margin { mx = vw - menu_w - margin }
     if mx < margin { mx = margin }
@@ -233,24 +250,30 @@ priv fn draw_context_menu(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
                 draw_ctx_row(mut v, "cx_res", "󰁯", "Restore", p.green, Msg.RestoreTrashSelected, p)
                 draw_ctx_row(mut v, "cx_emp", "󰩹", "Empty Trash", p.urgent, Msg.EmptyTrash, p)
             } else {
-                draw_ctx_row(mut v, "cx_op", "󰏌", "Open", p.accent, Msg.OpenRow { idx: pane.selected }, p)
-                draw_ctx_row(mut v, "cx_ql", "󰈈", "Quick Look", p.cyan, Msg.ToggleQuickLook, p)
-                if is_media && entry_opt is .Some(e) {
-                    draw_ctx_row(mut v, "cx_mpv", "󰐊", "Open in mpv", p.orange, Msg.OpenInMpv { path: e.path.clone() }, p)
-                }
-                if is_audio && entry_opt is .Some(e) {
-                    draw_ctx_row(mut v, "cx_qu", "󰲸", "Queue in EvoPlayer", p.green, Msg.QueueInPlayer { path: e.path.clone() }, p)
+                if has_entry {
+                    draw_ctx_row(mut v, "cx_op", "󰏌", "Open", p.accent, Msg.OpenRow { idx: pane.selected }, p)
+                    draw_ctx_row(mut v, "cx_ql", "󰈈", "Quick Look", p.cyan, Msg.ToggleQuickLook, p)
+                    if is_media && entry_opt is .Some(e) {
+                        draw_ctx_row(mut v, "cx_mpv", "󰐊", "Open in mpv", p.orange, Msg.OpenInMpv { path: e.path.clone() }, p)
+                    }
+                    if is_audio && entry_opt is .Some(e) {
+                        draw_ctx_row(mut v, "cx_qu", "󰲸", "Queue in EvoPlayer", p.green, Msg.QueueInPlayer { path: e.path.clone() }, p)
+                    }
                 }
                 draw_ctx_row(mut v, "cx_nf", "󰝰", "New Folder", p.accent, Msg.OpenNewFolder, p)
                 draw_ctx_row(mut v, "cx_tm", "󰆍", "Open Terminal Here", p.blue, Msg.OpenTerminalHere, p)
-                draw_ctx_row(mut v, "cx_cp", "󰆏", "Copy", p.fg, Msg.CopySelected, p)
-                draw_ctx_row(mut v, "cx_ct", "󰆐", "Cut", p.yellow, Msg.CutSelected, p)
+                if has_entry {
+                    draw_ctx_row(mut v, "cx_cp", "󰆏", "Copy", p.fg, Msg.CopySelected, p)
+                    draw_ctx_row(mut v, "cx_ct", "󰆐", "Cut", p.yellow, Msg.CutSelected, p)
+                }
                 if has_paste {
                     draw_ctx_row(mut v, "cx_ps", "󰆒", "Paste", p.cyan, Msg.PasteHere, p)
                 }
                 draw_ctx_row(mut v, "cx_pth", "󰅍", "Copy Path", p.muted, Msg.CopyPathSelected, p)
-                draw_ctx_row(mut v, "cx_rn", "󰑕", "Rename", p.yellow, Msg.OpenRename, p)
-                draw_ctx_row(mut v, "cx_tr", "󰩹", "Move to Trash", p.urgent, Msg.TrashSelected, p)
+                if has_entry {
+                    draw_ctx_row(mut v, "cx_rn", "󰑕", "Rename", p.yellow, Msg.OpenRename, p)
+                    draw_ctx_row(mut v, "cx_tr", "󰩹", "Move to Trash", p.urgent, Msg.TrashSelected, p)
+                }
             }
 
             theme.close_fieldset_tui_with_close(mut v, move fs, "", title, "", hue, true, p, Msg.CloseModal)
@@ -274,8 +297,8 @@ pub fn draw_active_modal(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
             v.col("modal_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                 match s.modal {
                     .QuickLook => draw_quicklook_modal(s, mut v, vw, vh),
-                    .Rename => draw_input_modal(s, mut v, true),
-                    .NewFolder => draw_input_modal(s, mut v, false),
+                    .Rename => draw_input_modal(s, mut v, vw, true),
+                    .NewFolder => draw_input_modal(s, mut v, vw, false),
                     .ContextMenu | .Closed => {},
                 }
             }

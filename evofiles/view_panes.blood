@@ -5,9 +5,43 @@ namespace evofiles
 pub fn grid_cols_for_width(pane_w: f32, tile_px: i64) -> u64 {
     let clamped = if tile_px < GRID_THUMB_MIN { GRID_THUMB_MIN } else if tile_px > GRID_THUMB_MAX { GRID_THUMB_MAX } else { tile_px }
     let tile_w = clamped.to_f32()
-    let usable = if pane_w > 16.0 { pane_w - 8.0 } else { tile_w * 2.0 }
+    let usable = if pane_w > 0.0 { pane_w } else { tile_w }
     let n = ((usable + theme.CARD_GAP) / (tile_w + theme.CARD_GAP)).to_u64()
-    if n < 2u64 { 2u64 } else if n > 8u64 { 8u64 } else { n }
+    if n < 1u64 { 1u64 } else if n > 12u64 { 12u64 } else { n }
+}
+
+pub fn fit_box_aspect(src_w: u32, src_h: u32, box_w: f32, box_h: f32) -> ui.Size {
+    if box_w <= 0.0 || box_h <= 0.0 {
+        return ui.Size { w: 0.0, h: 0.0 }
+    }
+    if src_w == 0u32 || src_h == 0u32 {
+        return ui.Size { w: box_w, h: box_h }
+    }
+    let sw = src_w.to_f32()
+    let sh = src_h.to_f32()
+    let scale_w = box_w / sw
+    let scale_h = box_h / sh
+    let scale = if scale_w < scale_h { scale_w } else { scale_h }
+    let w = sw * scale
+    let h = sh * scale
+    ui.Size {
+        w: if w > box_w { box_w } else if w < 1.0 { 1.0 } else { w },
+        h: if h > box_h { box_h } else if h < 1.0 { 1.0 } else { h },
+    }
+}
+
+pub fn list_page_cap(body_h: f32) -> u64 {
+    let avail_h = if body_h > 44.0 { body_h - 36.0 } else { 120.0 }
+    let cap_raw = (avail_h / (ROW_H + theme.SPACE_XXS)).to_u64()
+    if cap_raw == 0u64 { 1u64 } else { cap_raw }
+}
+
+priv fn grid_thumb_w_for_cell(cell_w: f32, tile_w: f32) -> f32 {
+    let pad_x = theme.SPACE_SM * 2.0
+    let inner_w = if cell_w > pad_x + 8.0 { cell_w - pad_x } else { 8.0 }
+    let max_thumb_w = if inner_w > 8.0 { inner_w - 4.0 } else { inner_w }
+    let want_thumb_w = if tile_w > 24.0 { tile_w - 24.0 } else { tile_w }
+    if want_thumb_w < max_thumb_w { want_thumb_w } else { max_thumb_w }
 }
 
 priv fn draw_empty_state(mut v: ui.View<Msg>, pane: PaneState, p: theme.Palette) {
@@ -35,8 +69,11 @@ priv fn draw_list_view(
     body_h: f32,
 ) {
     let p = s.pal
-    let show_mtime = pane_w >= 460.0
-    let name_chars: u64 = if pane_w >= 700.0 { 44u64 } else if pane_w >= 500.0 { 30u64 } else { 20u64 }
+    let show_mtime = pane_w >= 520.0
+    let right_reserve: f32 = if show_mtime { 220.0 } else { 110.0 }
+    let name_avail = if pane_w > right_reserve + 64.0 { pane_w - right_reserve - 48.0 } else { 80.0 }
+    let name_chars_raw = (name_avail / 10.6).to_u64()
+    let name_chars = if name_chars_raw < 8u64 { 8u64 } else if name_chars_raw > 56u64 { 56u64 } else { name_chars_raw }
 
     // Column header strip
     v.row("lhdr", ui.Box { w: .Fill, h: .Fixed(22.0), gap: theme.SPACE_SM, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(theme.SPACE_MD, 0.0) }) { mut v =>
@@ -51,9 +88,7 @@ priv fn draw_list_view(
     }
     draw_divider(mut v, "ldiv", p)
 
-    let avail_h = if body_h > 44.0 { body_h - 36.0 } else { 120.0 }
-    let cap_raw = (avail_h / (ROW_H + theme.SPACE_XXS)).to_u64()
-    let page_cap = if cap_raw == 0u64 { 1u64 } else { cap_raw }
+    let page_cap = list_page_cap(body_h)
     let start = if vis.len() > page_cap && pane.scroll > vis.len() - page_cap {
         vis.len() - page_cap
     } else if vis.len() <= page_cap {
@@ -69,7 +104,10 @@ priv fn draw_list_view(
             let is_sel = i == pane.selected
             let is_multi = pane.multi_sel.contains_str(e.path)
             let is_cut = s.clip_op == .Cut && s.clip_paths.len() > 0u64 && path_in_vec(s.clip_paths, e.path)
-            let r_st = v.style(theme.selectable_row_style(p, p.bg, is_sel || is_multi))
+            let r_st = v.style(ui.Style {
+                clip_children: true,
+                ..theme.selectable_row_style(p, p.bg, is_sel || is_multi)
+            })
             let name_col = if is_cut { p.muted } else { p.fg }
 
             v.row("r_${i}", ui.Box { style: r_st, w: .Fill, h: .Fixed(ROW_H), gap: theme.SPACE_SM, align: .Center, justify: .SpaceBetween }) { mut v =>
@@ -114,24 +152,37 @@ priv fn draw_grid_view(
     let tile_px = if s.grid_thumb_px < GRID_THUMB_MIN { GRID_THUMB_MIN } else if s.grid_thumb_px > GRID_THUMB_MAX { GRID_THUMB_MAX } else { s.grid_thumb_px }
     let tile_w = tile_px.to_f32()
     let gcols = grid_cols_for_width(pane_w, tile_px)
-    let usable_w = if pane_w > 16.0 { pane_w - 8.0 } else { tile_w * 2.0 }
-    let cell_w = (usable_w - theme.CARD_GAP * (gcols.to_f32() - 1.0)) / gcols.to_f32()
-    let max_thumb_w = if cell_w > 28.0 { cell_w - 24.0 } else { 64.0 }
-    let want_thumb_w = if tile_w > 24.0 { tile_w - 24.0 } else { 64.0 }
-    let thumb_w = if want_thumb_w < max_thumb_w { want_thumb_w } else { max_thumb_w }
-    let thumb_h = (thumb_w * 0.72).to_i64().to_f32()
+    let usable_w = if pane_w > 0.0 { pane_w } else { tile_w }
+    let cell_raw = (usable_w - theme.CARD_GAP * (gcols.to_f32() - 1.0)) / gcols.to_f32()
+    let cell_w = if cell_raw > 32.0 { cell_raw } else { 32.0 }
+    let pad_x = theme.SPACE_SM * 2.0
+    let inner_w = if cell_w > pad_x + 8.0 { cell_w - pad_x } else { 8.0 }
+    let thumb_w = grid_thumb_w_for_cell(cell_w, tile_w)
+    let thumb_h_raw = (thumb_w * 0.72).to_i64().to_f32()
+    let thumb_h = if thumb_h_raw > 12.0 { thumb_h_raw } else { 12.0 }
     let card_h = thumb_h + 44.0
     let im_w = if thumb_w > 8.0 { thumb_w - 4.0 } else { thumb_w }
     let im_h = if thumb_h > 8.0 { thumb_h - 4.0 } else { thumb_h }
-    let name_chars_raw = (thumb_w / 8.0).to_u64()
-    let name_chars = if name_chars_raw < 9u64 { 9u64 } else if name_chars_raw > 30u64 { 30u64 } else { name_chars_raw }
+    let label_w = if inner_w > 8.0 { inner_w - 4.0 } else { inner_w }
+    let name_chars_raw = (label_w / 8.4).to_u64()
+    let name_chars = if name_chars_raw < 3u64 { 3u64 } else if name_chars_raw > 30u64 { 30u64 } else { name_chars_raw }
     let avail_h = if body_h > 24.0 { body_h - 12.0 } else { card_h }
     let vis_rows_raw = ((avail_h + theme.CARD_GAP) / (card_h + theme.CARD_GAP)).to_u64()
     let vis_rows = if vis_rows_raw == 0u64 { 1u64 } else { vis_rows_raw }
-    let start_row = pane.scroll / gcols
+    let total_rows = (vis.len() + gcols - 1u64) / gcols
+    let max_start_row = if total_rows > vis_rows { total_rows - vis_rows } else { 0u64 }
+    let raw_start_row = pane.scroll / gcols
+    let start_row = if raw_start_row > max_start_row { max_start_row } else { raw_start_row }
     let start_idx = start_row * gcols
     let cap = vis_rows * gcols
     let end_idx = if start_idx + cap < vis.len() { start_idx + cap } else { vis.len() }
+
+    let thumb_st = v.style(ui.Style {
+        radius: theme.RADIUS_SM,
+        bg: .Some(p.mantle),
+        clip_children: true,
+    })
+    let lbl_box_st = v.style(ui.Style { clip_children: true })
 
     v.col("grid", ui.Box { w: .Fill, h: .Fill, gap: theme.CARD_GAP }) { mut v =>
         let row_i: u64 = 0u64
@@ -147,22 +198,24 @@ priv fn draw_grid_view(
                     let e = vis[idx]
                     let is_sel = idx == pane.selected
                     let is_multi = pane.multi_sel.contains_str(e.path)
-                    let c_st = v.style(theme.selectable_row_style(p, p.bg, is_sel || is_multi))
+                    let is_cut = s.clip_op == .Cut && s.clip_paths.len() > 0u64 && path_in_vec(s.clip_paths, e.path)
+                    let name_col = if is_cut { p.muted } else { p.fg }
+                    let c_st = v.style(ui.Style {
+                        pad: ui.Insets.xy(theme.SPACE_SM, theme.SPACE_SM),
+                        clip_children: true,
+                        ..theme.selectable_row_style(p, p.bg, is_sel || is_multi)
+                    })
                     v.col("gc_${idx}", ui.Box { style: c_st, w: .Fill, h: .Fixed(card_h), gap: theme.SPACE_XS, align: .Center, justify: .Center }) { mut v =>
                         v.on_click(Msg.SelectRow { idx, toggle_multi: false })
                         v.on_right_click(Msg.OpenContextMenu { path: e.path.clone() })
                         let real_thumb = lookup_thumb(s, e.path)
                         let icon_img = lookup_thumb(s, icon_key(icon_name_for_entry(e)))
                         if real_thumb.is_some() || icon_img.is_none() {
-                            let thumb_st = v.style(ui.Style {
-                                radius: theme.RADIUS_SM,
-                                bg: .Some(p.mantle),
-                                clip_children: true,
-                            })
                             v.col("thb", ui.Box { style: thumb_st, w: .Fixed(thumb_w), h: .Fixed(thumb_h), align: .Center, justify: .Center }) { mut v =>
                                 match real_thumb {
-                                    .Some(img) => {
-                                        v.image("im", ui.Size { w: im_w, h: im_h }, img)
+                                    .Some(tex) => {
+                                        let fit = fit_box_aspect(tex.w, tex.h, im_w, im_h)
+                                        v.image("im", fit, tex.id)
                                     },
                                     .None => {
                                         let ic_sz = if tile_px >= 196 { theme.HEADER_ICON_PT } else { theme.ICON_XL }
@@ -174,18 +227,26 @@ priv fn draw_grid_view(
                             // Thunar-style themed icon on the bare background (+ symlink emblem badge)
                             let side = if thumb_h < thumb_w { thumb_h } else { thumb_w }
                             let emb = side * 0.3
-                            v.stack("thb", ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
-                                v.image("ic", ui.Size { w: side, h: side }, ic)
-                                if e.is_symlink {
-                                    if lookup_thumb(s, icon_key(EMBLEM_SYMLINK)) is .Some(em) {
-                                        v.col("emb", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End }) { mut v =>
-                                            v.image("em", ui.Size { w: emb, h: emb }, em)
+                            v.col("thb_wrap", ui.Box { w: .Fixed(thumb_w), h: .Fixed(thumb_h), align: .Center, justify: .Center }) { mut v =>
+                                v.stack("thb", ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
+                                    v.image("ic", ui.Size { w: side, h: side }, ic.id)
+                                    if e.is_symlink {
+                                        if lookup_thumb(s, icon_key(EMBLEM_SYMLINK)) is .Some(em) {
+                                            v.col("emb", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End }) { mut v =>
+                                                v.image("em", ui.Size { w: emb, h: emb }, em.id)
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
-                        v.text("nm", theme.truncate_utf8(e.name, name_chars), v.style(theme.text_style(p.fg, theme.TYPE_SUB, is_sel)))
+                        let lbl_st = v.style(ui.Style {
+                            text_align: .Some(.Center),
+                            ..theme.text_style(name_col, theme.TYPE_SUB, is_sel)
+                        })
+                        v.row("nmw", ui.Box { style: lbl_box_st, w: .Fill, h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+                            v.text("nm", theme.truncate_utf8(e.name, name_chars), lbl_st)
+                        }
                     }
                 }
             }

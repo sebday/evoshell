@@ -424,3 +424,147 @@ test "evofiles uni-bar opens a native path field that receives focus and edits p
         assert s.primary.dir == "/home/seb/Pictures" && s.focus == .Primary
     }
 }
+
+priv fn assert_grid_cards_contained(sc: ui.Scene<Msg>, row_i: u64, start_idx: u64, count: u64) {
+    let row_id = ui.Id.root()
+        .child("evofiles_root")
+        .child("shell")
+        .child("workspace")
+        .child("pane_pri")
+        .child("grid")
+        .child("gr_${row_i}")
+    let prev_right: f32 = -1.0
+    for c in 0u64..count {
+        let idx = start_idx + c
+        let card_id = row_id.child("gc_${idx}")
+        let .Some(card) = sc.rect_of(card_id) else {
+            assert false
+            return
+        }
+        assert card.w > 24.0 && card.h > 40.0
+        if prev_right >= 0.0 {
+            assert card.x >= prev_right - 0.5
+        }
+        prev_right = card.x + card.w
+
+        let thb_id = card_id.child("thb")
+        if sc.rect_of(thb_id) is .Some(thb) {
+            assert thb.x >= card.x - 0.5 && thb.x + thb.w <= card.x + card.w + 0.5
+            assert thb.y >= card.y - 0.5 && thb.y + thb.h <= card.y + card.h + 0.5
+            if sc.rect_of(thb_id.child("im")) is .Some(im) {
+                assert im.x >= thb.x - 0.5 && im.x + im.w <= thb.x + thb.w + 0.5
+                assert im.y >= thb.y - 0.5 && im.y + im.h <= thb.y + thb.h + 0.5
+            }
+        }
+        let wrap_id = card_id.child("thb_wrap")
+        if sc.rect_of(wrap_id) is .Some(tw) {
+            assert tw.x >= card.x - 0.5 && tw.x + tw.w <= card.x + card.w + 0.5
+            if sc.rect_of(wrap_id.child("thb")) is .Some(ic_box) {
+                assert ic_box.x >= card.x - 0.5 && ic_box.x + ic_box.w <= card.x + card.w + 0.5
+            }
+        }
+        let nmw_id = card_id.child("nmw")
+        let .Some(nmw) = sc.rect_of(nmw_id) else {
+            assert false
+            return
+        }
+        assert nmw.x >= card.x - 0.5 && nmw.x + nmw.w <= card.x + card.w + 0.5
+        if sc.rect_of(nmw_id.child("nm")) is .Some(nm) {
+            assert nm.h <= 20.0
+            assert nm.x >= card.x - 0.5 && nm.x + nm.w <= card.x + card.w + 0.5
+        }
+    }
+}
+
+test "evofiles Grid narrow-width layout audit: raster thumbs, themed icons, all zooms, and live EV_RESIZE rebuild" {
+    provide { FakeFileHost } {
+        let s = init_state(fake_paths(), "/home/seb/Pictures")
+        assert s.view_mode == .Grid
+        // Simulate real Avatars folder with raster thumbnails (square, portrait, landscape) + themed icon + symlink emblem
+        s.primary.entries = [
+            FileEntry { name: "graffiti.jpg", path: "/home/seb/Pictures/graffiti.jpg", kind: .Image, is_dir: false, is_symlink: false, is_hidden: false, size: 120000, mtime_sec: 1767225600, ext: "jpg" },
+            FileEntry { name: "pdog.jpg", path: "/home/seb/Pictures/pdog.jpg", kind: .Image, is_dir: false, is_symlink: false, is_hidden: false, size: 98000, mtime_sec: 1767225500, ext: "jpg" },
+            FileEntry { name: "robot-seb.jpg", path: "/home/seb/Pictures/robot-seb.jpg", kind: .Image, is_dir: false, is_symlink: false, is_hidden: false, size: 144000, mtime_sec: 1767225400, ext: "jpg" },
+            FileEntry { name: "seb.webp", path: "/home/seb/Pictures/seb.webp", kind: .Image, is_dir: false, is_symlink: false, is_hidden: false, size: 84000, mtime_sec: 1767225300, ext: "webp" },
+            FileEntry { name: "Screenshots", path: "/home/seb/Pictures/Screenshots", kind: .Dir, is_dir: true, is_symlink: true, is_hidden: false, size: 0, mtime_sec: 1767225200, ext: "" },
+            FileEntry { name: "very-long-photograph-filename-2027.png", path: "/home/seb/Pictures/very-long-photograph-filename-2027.png", kind: .Image, is_dir: false, is_symlink: false, is_hidden: false, size: 220000, mtime_sec: 1767225100, ext: "png" },
+        ]
+        let fake_img = ui.ImageId { raw: 1u32 }
+        s.thumb_map.insert("/home/seb/Pictures/graffiti.jpg", ThumbTex { id: fake_img, w: 256u32, h: 144u32 })
+        s.thumb_map.insert("/home/seb/Pictures/pdog.jpg", ThumbTex { id: fake_img, w: 192u32, h: 192u32 })
+        s.thumb_map.insert("/home/seb/Pictures/robot-seb.jpg", ThumbTex { id: fake_img, w: 144u32, h: 192u32 })
+        s.thumb_map.insert("/home/seb/Pictures/seb.webp", ThumbTex { id: fake_img, w: 200u32, h: 200u32 })
+        s.thumb_map.insert(icon_key("folder"), ThumbTex { id: fake_img, w: 256u32, h: 256u32 })
+        s.thumb_map.insert(icon_key(EMBLEM_SYMLINK), ThumbTex { id: fake_img, w: 256u32, h: 256u32 })
+
+        // Verify pure helpers across aspect ratios and narrow/wide widths
+        let sq = fit_box_aspect(200u32, 200u32, 120.0, 86.0)
+        assert sq.w <= 86.5 && sq.h <= 86.5 && sq.w >= 85.5
+        let land = fit_box_aspect(256u32, 144u32, 120.0, 86.0)
+        assert land.w <= 120.5 && land.h <= 68.0
+        assert grid_cols_for_width(240.0, GRID_THUMB_MAX) == 1u64
+        assert grid_cols_for_width(3587.0, GRID_THUMB_DEFAULT) == 12u64
+
+        // Audit narrow, portrait, normal, and 4K widths across all zoom levels
+        let widths: Vec<(f32, f32)> = [
+            (620.0, 700.0),
+            (720.0, 900.0),
+            (760.0, 900.0),
+            (900.0, 1000.0),
+            (940.0, 1400.0),
+            (3840.0, 2160.0),
+        ]
+        let zooms: Vec<i64> = [GRID_THUMB_MIN, GRID_THUMB_DEFAULT, GRID_THUMB_MAX]
+        for z in zooms {
+            s.grid_thumb_px = z
+            for (w, h) in widths {
+                assert_layout_clean(s, w, h)
+                let sc = ui.Scene.open<Msg>(4096u64, w, h)
+                let sh = ui.FakeShell {}
+                let _ = sc.step_with(s, mut sh, ui.OutlineText {}, draw_evofiles)
+                assert sc.reads_viewport()
+                let cols = grid_cols_for_width(center_width_for_vp(w), z)
+                let first_row_n = if cols < s.primary.entries.len() { cols } else { s.primary.entries.len() }
+                assert_grid_cards_contained(sc, 0u64, 0u64, first_row_n)
+            }
+        }
+
+        // Live EV_RESIZE regression test: start wide (1240x780), then narrow via compositor EV_RESIZE
+        s.grid_thumb_px = GRID_THUMB_DEFAULT
+        let sc = ui.Scene.open<Msg>(4096u64, 1240.0, 780.0)
+        let sh = ui.FakeShell {}
+        let _ = sc.step_with(s, mut sh, ui.OutlineText {}, draw_evofiles)
+        assert sc.reads_viewport()
+
+        let narrow_ev = ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0u32, a: 620i32 * 16i32, b: 700i32 * 16i32, t_ns: 1u64 }
+        let _ = ui.engine.dispatch_host_event_with(narrow_ev, mut sc, mut s, { a, mut v =>
+            draw_evofiles(a, mut v)
+        }, { mut _a, move _m, move cmds => move cmds })
+        let fk = sc.step_with(s, mut sh, ui.OutlineText {}, draw_evofiles)
+        assert fk is ui.engine.FrameKind.Rebuild { .. }
+        assert sc.vp().w == 620.0
+        let cols_620 = grid_cols_for_width(center_width_for_vp(620.0), GRID_THUMB_DEFAULT)
+        assert_grid_cards_contained(sc, 0u64, 0u64, cols_620)
+
+        // Resize to 760x900 (sidebar returns, 3 columns) and verify containment
+        let med_ev = ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0u32, a: 760i32 * 16i32, b: 900i32 * 16i32, t_ns: 2u64 }
+        let _ = ui.engine.dispatch_host_event_with(med_ev, mut sc, mut s, { a, mut v =>
+            draw_evofiles(a, mut v)
+        }, { mut _a, move _m, move cmds => move cmds })
+        let fk2 = sc.step_with(s, mut sh, ui.OutlineText {}, draw_evofiles)
+        assert fk2 is ui.engine.FrameKind.Rebuild { .. }
+        let cols_760 = grid_cols_for_width(center_width_for_vp(760.0), GRID_THUMB_DEFAULT)
+        assert_grid_cards_contained(sc, 0u64, 0u64, cols_760)
+
+        // Verify min-height context menu (680x420) and narrow input modals pass layout audit
+        s.primary.entries = sample_entries("/home/seb")
+        s.primary.dir = "/home/seb"
+        apply_msg(mut s, Msg.SelectRow { idx: 4u64, toggle_multi: false })
+        apply_msg(mut s, Msg.CopySelected)
+        s.ctx_x = 670.0
+        s.ctx_y = 410.0
+        apply_msg(mut s, Msg.OpenContextMenu { path: "/home/seb/track.flac" })
+        assert_layout_clean(s, 680.0, 420.0)
+        apply_msg(mut s, Msg.CloseModal)
+    }
+}
