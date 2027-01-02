@@ -212,3 +212,34 @@ test "hypr_roundtrip_path exchanges IPC payloads cleanly over a Unix socket" {
         assert got == reply
     }
 }
+
+test "hardlink preserves destination on missing source or same-path and replaces atomically" {
+    provide { std.sys.Host, Host } {
+        let tmp = std.r#test.TempDir.with_prefix("evo-sys-hlink")?
+        let root = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let src = "${root}/src.txt"
+        let dst = "${root}/dst.txt"
+        let b1: [u8] = "alpha"
+        let b2: [u8] = "beta"
+        assert write_inplace(src, b1, 384u32)
+        assert write_inplace(dst, b2, 384u32)
+
+        // Missing source must fail without destroying existing destination
+        assert !hardlink("${root}/missing.txt", dst)
+        assert std.sys.Fs.read_text(dst)? == "beta"
+
+        // Linking a file onto itself must succeed and preserve contents
+        assert hardlink(src, src)
+        assert std.sys.Fs.read_text(src)? == "alpha"
+
+        // Atomic replacement over an existing destination links both to the same inode
+        assert hardlink(src, dst)
+        assert std.sys.Fs.read_text(dst)? == "alpha"
+        assert stat_meta(src, false).nlink == 2u64
+        // Re-linking already linked paths is a safe no-op
+        assert hardlink(src, dst)
+        assert std.sys.Fs.read_text(dst)? == "alpha"
+    }
+}

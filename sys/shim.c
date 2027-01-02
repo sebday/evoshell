@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -454,7 +455,7 @@ int32_t evo_sys_stat_meta(const uint8_t *path, uint64_t len, int32_t follow, int
 }
 
 int32_t evo_sys_write_inplace(const uint8_t *path, uint64_t plen, const uint8_t *data, uint64_t dlen, uint32_t mode) {
-    if (!path || plen == 0 || plen >= 4096) return -EINVAL;
+    if (!path || plen == 0 || plen >= 4096 || (dlen > 0 && !data)) return -EINVAL;
     char buf[4096];
     memcpy(buf, path, (size_t)plen);
     buf[plen] = '\0';
@@ -474,12 +475,18 @@ int32_t evo_sys_write_inplace(const uint8_t *path, uint64_t plen, const uint8_t 
             close(fd);
             return -e;
         }
+        if (n == 0) {
+            close(fd);
+            return -EIO;
+        }
         off += (uint64_t)n;
     }
     (void)fsync(fd);
     close(fd);
     return 0;
 }
+
+static _Atomic uint64_t g_atomic_tmp_seq = 0;
 
 int32_t evo_sys_symlink_atomic(const uint8_t *target, uint64_t tlen, const uint8_t *link_path, uint64_t llen) {
     if (!target || tlen == 0 || tlen >= 4096 || !link_path || llen == 0 || llen >= 3900) return -EINVAL;
@@ -488,7 +495,8 @@ int32_t evo_sys_symlink_atomic(const uint8_t *target, uint64_t tlen, const uint8
     tbuf[tlen] = '\0';
     memcpy(lbuf, link_path, (size_t)llen);
     lbuf[llen] = '\0';
-    snprintf(tmp, sizeof(tmp), "%s.tmp.%d", lbuf, (int)getpid());
+    uint64_t seq = atomic_fetch_add(&g_atomic_tmp_seq, 1u);
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%d.%llu", lbuf, (int)getpid(), (unsigned long long)seq);
     (void)unlink(tmp);
     if (symlink(tbuf, tmp) != 0) return -errno;
     if (rename(tmp, lbuf) != 0) {
@@ -500,14 +508,30 @@ int32_t evo_sys_symlink_atomic(const uint8_t *target, uint64_t tlen, const uint8
 }
 
 int32_t evo_sys_hardlink(const uint8_t *src, uint64_t slen, const uint8_t *dst, uint64_t dlen) {
-    if (!src || slen == 0 || slen >= 4096 || !dst || dlen == 0 || dlen >= 4096) return -EINVAL;
+    if (!src || slen == 0 || slen >= 4096 || !dst || dlen == 0 || dlen >= 3900) return -EINVAL;
     char sbuf[4096], dbuf[4096];
     memcpy(sbuf, src, (size_t)slen);
     sbuf[slen] = '\0';
     memcpy(dbuf, dst, (size_t)dlen);
     dbuf[dlen] = '\0';
-    (void)unlink(dbuf);
-    if (link(sbuf, dbuf) != 0) return -errno;
+    struct stat sst;
+    if (lstat(sbuf, &sst) != 0) return -errno;
+    struct stat dst_st;
+    if (lstat(dbuf, &dst_st) == 0 && sst.st_dev == dst_st.st_dev && sst.st_ino == dst_st.st_ino) {
+        return 0;
+    }
+    if (link(sbuf, dbuf) == 0) return 0;
+    if (errno != EEXIST) return -errno;
+    char tmp[4096];
+    uint64_t seq = atomic_fetch_add(&g_atomic_tmp_seq, 1u);
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%d.%llu", dbuf, (int)getpid(), (unsigned long long)seq);
+    (void)unlink(tmp);
+    if (link(sbuf, tmp) != 0) return -errno;
+    if (rename(tmp, dbuf) != 0) {
+        int e = errno;
+        (void)unlink(tmp);
+        return -e;
+    }
     return 0;
 }
 
