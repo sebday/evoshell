@@ -60,8 +60,7 @@ pub fn visible_entries(p: PaneState) -> Vec<FileEntry> {
 
 pub fn next_view_mode(mode: ViewMode) -> ViewMode {
     match mode {
-        .List => .Columns,
-        .Columns => .Grid,
+        .List => .Grid,
         .Grid => .List,
     }
 }
@@ -69,7 +68,6 @@ pub fn next_view_mode(mode: ViewMode) -> ViewMode {
 pub fn view_mode_label(mode: ViewMode) -> str {
     match mode {
         .List => "list",
-        .Columns => "cols",
         .Grid => "grid",
     }
 }
@@ -109,14 +107,6 @@ pub fn find_entry_by_path(s: State, path: str) -> Option<FileEntry> {
     for i in 0u64..vis.len() {
         if vis[i].path == path { return .Some(vis[i].clone()) }
     }
-    if s.view_mode == .Columns {
-        for ci in 0u64..s.primary.columns.len() {
-            let col = s.primary.columns[ci]
-            for ri in 0u64..col.entries.len() {
-                if col.entries[ri].path == path { return .Some(col.entries[ri].clone()) }
-            }
-        }
-    }
     .None
 }
 
@@ -152,36 +142,10 @@ priv fn step_u64_clamped(cur: u64, delta: i64, total: u64) -> u64 {
 priv struct NavFlags {
     push_back: bool = true,
     clear_fwd: bool = true,
-    want_cols: bool = false,
 }
 
 priv fn list_opts_of(s: State) -> ListDirOptions {
     ListDirOptions { show_hidden: s.show_hidden, sort_by: s.sort_by, sort_desc: s.sort_desc }
-}
-
-priv fn build_columns_for_dir(
-    dir: str,
-    opts: ListDirOptions,
-    cur_entries: Vec<FileEntry>,
-    cur_sel: u64,
-) -> Vec<ColumnLevel> needs { FileHost } {
-    let cols: Vec<ColumnLevel> = []
-    if dir == "trash://" || dir.len() == 0u64 {
-        cols.push(ColumnLevel { dir: dir.clone(), entries: cur_entries.clone(), selected: cur_sel, scroll: 0u64 })
-        return cols
-    }
-    let p1 = parent_dir(dir)
-    if p1 != dir && p1.len() > 0u64 {
-        let p2 = parent_dir(p1)
-        if p2 != p1 && p2.len() > 0u64 {
-            let (e2, _) = FileHost.list_dir(p2, opts)
-            cols.push(ColumnLevel { dir: p2.clone(), entries: e2.clone(), selected: find_idx_by_path(e2, p1) ?? 0u64, scroll: 0u64 })
-        }
-        let (e1, _) = FileHost.list_dir(p1, opts)
-        cols.push(ColumnLevel { dir: p1.clone(), entries: e1.clone(), selected: find_idx_by_path(e1, dir) ?? 0u64, scroll: 0u64 })
-    }
-    cols.push(ColumnLevel { dir: dir.clone(), entries: cur_entries.clone(), selected: cur_sel, scroll: 0u64 })
-    cols
 }
 
 pub fn refresh_preview(mut s: State, force: bool) needs { FileHost } {
@@ -239,18 +203,13 @@ priv fn load_dir_into_pane(
             clamp_scroll_for_sel(mut p, p.entries.len(), 18u64)
         }
     }
-    p.columns = if nav.want_cols {
-        build_columns_for_dir(target, opts, p.entries, p.selected)
-    } else {
-        []
-    }
 }
 
 priv fn reload_pane_keep_sel(mut s: State) needs { FileHost } {
     let opts = list_opts_of(s)
     let keep = match selected_entry_in_pane(s.primary) { .Some(e) => e.path.clone(), .None => "" }
     let cur = s.primary.dir.clone()
-    load_dir_into_pane(mut s.primary, cur, s.paths.home, opts, NavFlags { push_back: false, clear_fwd: false, want_cols: s.view_mode == .Columns }, keep)
+    load_dir_into_pane(mut s.primary, cur, s.paths.home, opts, NavFlags { push_back: false, clear_fwd: false }, keep)
     s.thumbs_dirty = true
 }
 
@@ -260,7 +219,7 @@ pub fn init_state(paths: config.Paths, start_dir: str) -> State needs { FileHost
     let dir = if start_dir.len() > 0u64 { start_dir } else { paths.home.clone() }
     let view_mode = default_view_for_dir(dir, paths.home)
     let s = State { paths: paths.clone(), pal, view_mode, places, path_input: dir.clone() }
-    load_dir_into_pane(mut s.primary, dir, s.paths.home, list_opts_of(s), NavFlags { push_back: false, clear_fwd: true, want_cols: view_mode == .Columns }, "")
+    load_dir_into_pane(mut s.primary, dir, s.paths.home, list_opts_of(s), NavFlags { push_back: false, clear_fwd: true }, "")
     s.thumbs_dirty = true
     refresh_preview(mut s, true)
     s
@@ -271,7 +230,7 @@ priv fn navigate_pane(mut s: State, dir: str, nav: NavFlags, select_path: str) n
     s.modal = .Closed
     s.modal_err = ""
     let opts = list_opts_of(s)
-    load_dir_into_pane(mut s.primary, dir, s.paths.home, opts, NavFlags { push_back: nav.push_back, clear_fwd: nav.clear_fwd, want_cols: s.view_mode == .Columns }, select_path)
+    load_dir_into_pane(mut s.primary, dir, s.paths.home, opts, nav, select_path)
     s.thumbs_dirty = true
     refresh_preview(mut s, true)
 }
@@ -376,48 +335,6 @@ priv fn select_in_pane(mut p: PaneState, idx: u64, toggle_multi: bool) {
     }
 }
 
-priv fn apply_select_column(mut s: State, col_idx: u64, row_idx: u64, open_dir: bool) needs { FileHost } {
-    s.focus = .Primary
-    if col_idx >= s.primary.columns.len() { return }
-    let col = s.primary.columns[col_idx].clone()
-    if row_idx >= col.entries.len() { return }
-    let entry = col.entries[row_idx].clone()
-    s.primary.columns[col_idx].selected = row_idx
-    let kept: Vec<ColumnLevel> = []
-    for i in 0u64..(col_idx + 1u64) { kept.push(s.primary.columns[i].clone()) }
-    if entry.is_dir {
-        let (child_ents, child_err) = FileHost.list_dir(entry.path, list_opts_of(s))
-        kept.push(ColumnLevel { dir: entry.path.clone(), entries: child_ents.clone(), selected: 0u64, scroll: 0u64 })
-        if open_dir {
-            s.primary.dir = entry.path.clone()
-            s.primary.entries = child_ents
-            s.primary.selected = 0u64
-            s.primary.scroll = 0u64
-            s.primary.err = child_err
-            s.primary.git = FileHost.detect_git_badge(entry.path)
-        } else {
-            s.primary.dir = col.dir.clone()
-            s.primary.entries = col.entries.clone()
-            s.primary.selected = row_idx
-            s.primary.git = FileHost.detect_git_badge(col.dir)
-        }
-    } else {
-        s.primary.dir = col.dir.clone()
-        s.primary.entries = col.entries.clone()
-        s.primary.selected = row_idx
-        s.primary.git = FileHost.detect_git_badge(col.dir)
-        if open_dir { FileHost.op_open(entry.path) }
-    }
-    if kept.len() > 3u64 {
-        let trimmed: Vec<ColumnLevel> = []
-        for i in (kept.len() - 3u64)..kept.len() { trimmed.push(kept[i].clone()) }
-        s.primary.columns = trimmed
-    } else {
-        s.primary.columns = kept
-    }
-    refresh_preview(mut s, true)
-}
-
 priv fn apply_open_row(mut s: State, idx: u64) needs { FileHost } {
     s.focus = .Primary
     select_in_pane(mut s.primary, idx, false)
@@ -450,7 +367,7 @@ priv fn apply_history(mut s: State, forward: bool) needs { FileHost } {
         }
     }
     if next_opt is .Some(dir) {
-        navigate_pane(mut s, dir, NavFlags { push_back: forward, clear_fwd: false, want_cols: false }, "")
+        navigate_pane(mut s, dir, NavFlags { push_back: forward, clear_fwd: false }, "")
     }
 }
 
@@ -520,9 +437,7 @@ priv fn apply_select_place(mut s: State, idx: u64) needs { FileHost } {
             navigate_pane(mut s, mounted, NavFlags {}, "")
         }
     } else {
-        if s.view_mode != .Columns {
-            s.view_mode = default_view_for_dir(pl.path, s.paths.home)
-        }
+        s.view_mode = default_view_for_dir(pl.path, s.paths.home)
         navigate_pane(mut s, pl.path, NavFlags {}, "")
     }
 }
@@ -546,13 +461,9 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { FileHost } {
             refresh_preview(mut s, false)
         },
         Msg.OpenRow { idx } => apply_open_row(mut s, idx),
-        Msg.SelectColumnRow { col_idx, row_idx } => apply_select_column(mut s, col_idx, row_idx, false),
-        Msg.OpenColumnRow { col_idx, row_idx } => apply_select_column(mut s, col_idx, row_idx, true),
         Msg.SetViewMode { mode } => {
             s.view_mode = mode
-            if mode == .Columns {
-                s.primary.columns = build_columns_for_dir(s.primary.dir, list_opts_of(s), s.primary.entries, s.primary.selected)
-            } else if mode == .Grid { s.thumbs_dirty = true }
+            if mode == .Grid { s.thumbs_dirty = true }
         },
         Msg.StepGridZoom { delta } => {
             let next = if delta == 0 {
