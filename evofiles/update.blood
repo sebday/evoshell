@@ -58,8 +58,24 @@ pub fn visible_entries(p: PaneState) -> Vec<FileEntry> {
     out
 }
 
+pub fn next_view_mode(mode: ViewMode) -> ViewMode {
+    match mode {
+        .List => .Columns,
+        .Columns => .Grid,
+        .Grid => .List,
+    }
+}
+
+pub fn view_mode_label(mode: ViewMode) -> str {
+    match mode {
+        .List => "list",
+        .Columns => "cols",
+        .Grid => "grid",
+    }
+}
+
 pub fn active_pane_state(s: State) -> PaneState {
-    if s.split_open && s.active_pane == 1u8 { s.secondary.clone() } else { s.primary.clone() }
+    s.primary.clone()
 }
 
 pub fn selected_entry_in_pane(p: PaneState) -> Option<FileEntry> {
@@ -230,17 +246,11 @@ priv fn load_dir_into_pane(
     }
 }
 
-priv fn reload_pane_keep_sel(mut s: State, pane_idx: u8) needs { FileHost } {
+priv fn reload_pane_keep_sel(mut s: State) needs { FileHost } {
     let opts = list_opts_of(s)
-    if pane_idx == 1u8 && s.split_open {
-        let keep = match selected_entry_in_pane(s.secondary) { .Some(e) => e.path.clone(), .None => "" }
-        let cur = s.secondary.dir.clone()
-        load_dir_into_pane(mut s.secondary, cur, s.paths.home, opts, NavFlags { push_back: false, clear_fwd: false, want_cols: false }, keep)
-    } else {
-        let keep = match selected_entry_in_pane(s.primary) { .Some(e) => e.path.clone(), .None => "" }
-        let cur = s.primary.dir.clone()
-        load_dir_into_pane(mut s.primary, cur, s.paths.home, opts, NavFlags { push_back: false, clear_fwd: false, want_cols: s.view_mode == .Columns }, keep)
-    }
+    let keep = match selected_entry_in_pane(s.primary) { .Some(e) => e.path.clone(), .None => "" }
+    let cur = s.primary.dir.clone()
+    load_dir_into_pane(mut s.primary, cur, s.paths.home, opts, NavFlags { push_back: false, clear_fwd: false, want_cols: s.view_mode == .Columns }, keep)
     s.thumbs_dirty = true
 }
 
@@ -256,22 +266,12 @@ pub fn init_state(paths: config.Paths, start_dir: str) -> State needs { FileHost
     s
 }
 
-priv fn pane_focus_for(s: State) -> FocusPane {
-    if s.split_open && s.active_pane == 1u8 { .Secondary } else { .Primary }
-}
-
-priv fn navigate_pane(mut s: State, pane_idx: u8, dir: str, nav: NavFlags, select_path: str) needs { FileHost } {
-    let target_pane = if s.split_open && pane_idx == 1u8 { 1u8 } else { 0u8 }
-    s.active_pane = target_pane
-    s.focus = pane_focus_for(s)
+priv fn navigate_pane(mut s: State, dir: str, nav: NavFlags, select_path: str) needs { FileHost } {
+    s.focus = .Primary
     s.modal = .Closed
     s.modal_err = ""
     let opts = list_opts_of(s)
-    if target_pane == 1u8 {
-        load_dir_into_pane(mut s.secondary, dir, s.paths.home, opts, NavFlags { push_back: nav.push_back, clear_fwd: nav.clear_fwd, want_cols: false }, select_path)
-    } else {
-        load_dir_into_pane(mut s.primary, dir, s.paths.home, opts, NavFlags { push_back: nav.push_back, clear_fwd: nav.clear_fwd, want_cols: s.view_mode == .Columns }, select_path)
-    }
+    load_dir_into_pane(mut s.primary, dir, s.paths.home, opts, NavFlags { push_back: nav.push_back, clear_fwd: nav.clear_fwd, want_cols: s.view_mode == .Columns }, select_path)
     s.thumbs_dirty = true
     refresh_preview(mut s, true)
 }
@@ -308,12 +308,7 @@ pub fn apply_text_input(mut s: State, txt: str) needs { FileHost } {
         return
     }
     if s.focus == .FilterBar {
-        if s.split_open && s.active_pane == 1u8 {
-            if s.secondary.filter_text.len() < 120u64 {
-                s.secondary.filter_text.push(txt)
-                update_pane_filter(mut s.secondary, s.show_hidden)
-            }
-        } else if s.primary.filter_text.len() < 120u64 {
+        if s.primary.filter_text.len() < 120u64 {
             s.primary.filter_text.push(txt)
             update_pane_filter(mut s.primary, s.show_hidden)
         }
@@ -335,13 +330,8 @@ pub fn apply_text_backspace(mut s: State) needs { FileHost } {
         return
     }
     if s.focus == .FilterBar {
-        if s.split_open && s.active_pane == 1u8 {
-            s.secondary.filter_text = pop_last_utf8_char(s.secondary.filter_text)
-            update_pane_filter(mut s.secondary, s.show_hidden)
-        } else {
-            s.primary.filter_text = pop_last_utf8_char(s.primary.filter_text)
-            update_pane_filter(mut s.primary, s.show_hidden)
-        }
+        s.primary.filter_text = pop_last_utf8_char(s.primary.filter_text)
+        update_pane_filter(mut s.primary, s.show_hidden)
         refresh_preview(mut s, false)
         bump_rev(mut s)
     }
@@ -350,13 +340,9 @@ pub fn apply_text_backspace(mut s: State) needs { FileHost } {
 pub fn cycle_focus_pane(mut s: State) needs { FileHost } {
     if s.modal != .Closed { return }
     match s.focus {
-        .Sidebar => { s.active_pane = 0u8; s.focus = .Primary },
-        .Primary => {
-            if s.split_open { s.active_pane = 1u8; s.focus = .Secondary }
-            else { s.focus = .Sidebar }
-        },
-        .Secondary => { s.active_pane = 0u8; s.focus = .Sidebar },
-        .PathBar | .FilterBar => { s.focus = pane_focus_for(s) },
+        .Sidebar => { s.focus = .Primary },
+        .Primary => { s.focus = .Sidebar },
+        .PathBar | .FilterBar => { s.focus = .Primary },
     }
     refresh_preview(mut s, false)
     bump_rev(mut s)
@@ -391,7 +377,6 @@ priv fn select_in_pane(mut p: PaneState, idx: u64, toggle_multi: bool) {
 }
 
 priv fn apply_select_column(mut s: State, col_idx: u64, row_idx: u64, open_dir: bool) needs { FileHost } {
-    s.active_pane = 0u8
     s.focus = .Primary
     if col_idx >= s.primary.columns.len() { return }
     let col = s.primary.columns[col_idx].clone()
@@ -433,19 +418,15 @@ priv fn apply_select_column(mut s: State, col_idx: u64, row_idx: u64, open_dir: 
     refresh_preview(mut s, true)
 }
 
-priv fn apply_open_row(mut s: State, pane_idx: u8, idx: u64) needs { FileHost } {
-    let target = if s.split_open && pane_idx == 1u8 { 1u8 } else { 0u8 }
-    s.active_pane = target
-    s.focus = pane_focus_for(s)
-    if target == 1u8 { select_in_pane(mut s.secondary, idx, false) }
-    else { select_in_pane(mut s.primary, idx, false) }
-    let p = active_pane_state(s)
-    if selected_entry_in_pane(p) is .Some(e) {
-        if p.in_trash {
+priv fn apply_open_row(mut s: State, idx: u64) needs { FileHost } {
+    s.focus = .Primary
+    select_in_pane(mut s.primary, idx, false)
+    if selected_entry_in_pane(s.primary) is .Some(e) {
+        if s.primary.in_trash {
             s.modal = .QuickLook
             refresh_preview(mut s, true)
         } else if e.is_dir {
-            navigate_pane(mut s, pane_idx, e.path, NavFlags {}, "")
+            navigate_pane(mut s, e.path, NavFlags {}, "")
         } else {
             FileHost.op_open(e.path)
         }
@@ -456,33 +437,20 @@ priv fn pop_str_opt(mut v: Vec<str>) -> Option<str> {
     try { .Some(v.pop()?) } catch { std.NotFound { .. } => .None }
 }
 
-priv fn apply_history(mut s: State, pane_idx: u8, forward: bool) needs { FileHost } {
-    let target = if s.split_open && pane_idx == 1u8 { 1u8 } else { 0u8 }
-    let next_opt: Option<str> = if target == 1u8 {
-        if forward { pop_str_opt(mut s.secondary.fwd_stack) }
-        else {
-            match pop_str_opt(mut s.secondary.back_stack) {
-                .Some(d) => {
-                    if s.secondary.dir.len() > 0u64 { s.secondary.fwd_stack.push(s.secondary.dir.clone()) }
-                    .Some(d)
-                },
-                .None => .None,
-            }
-        }
+priv fn apply_history(mut s: State, forward: bool) needs { FileHost } {
+    let next_opt: Option<str> = if forward {
+        pop_str_opt(mut s.primary.fwd_stack)
     } else {
-        if forward { pop_str_opt(mut s.primary.fwd_stack) }
-        else {
-            match pop_str_opt(mut s.primary.back_stack) {
-                .Some(d) => {
-                    if s.primary.dir.len() > 0u64 { s.primary.fwd_stack.push(s.primary.dir.clone()) }
-                    .Some(d)
-                },
-                .None => .None,
-            }
+        match pop_str_opt(mut s.primary.back_stack) {
+            .Some(d) => {
+                if s.primary.dir.len() > 0u64 { s.primary.fwd_stack.push(s.primary.dir.clone()) }
+                .Some(d)
+            },
+            .None => .None,
         }
     }
     if next_opt is .Some(dir) {
-        navigate_pane(mut s, target, dir, NavFlags { push_back: forward, clear_fwd: false, want_cols: false }, "")
+        navigate_pane(mut s, dir, NavFlags { push_back: forward, clear_fwd: false, want_cols: false }, "")
     }
 }
 
@@ -500,17 +468,15 @@ priv fn apply_copy_cut(mut s: State, is_cut: bool) needs { FileHost } {
 }
 
 priv fn apply_paste(mut s: State) needs { FileHost } {
-    let p = active_pane_state(s)
-    if p.in_trash || s.clip_paths.len() == 0u64 || s.clip_op == .Empty { return }
+    if s.primary.in_trash || s.clip_paths.len() == 0u64 || s.clip_op == .Empty { return }
     let is_cut = s.clip_op == .Cut
-    let err = FileHost.op_copy_or_move(s.clip_paths, p.dir, is_cut)
+    let err = FileHost.op_copy_or_move(s.clip_paths, s.primary.dir, is_cut)
     if err.len() > 0u64 {
         set_status(mut s, err, true)
     } else {
         let count = s.clip_paths.len()
         if is_cut { s.clip_op = .Empty; s.clip_paths = [] }
-        reload_pane_keep_sel(mut s, 0u8)
-        if s.split_open { reload_pane_keep_sel(mut s, 1u8) }
+        reload_pane_keep_sel(mut s)
         refresh_preview(mut s, true)
         set_status(mut s, "${if is_cut { "Moved" } else { "Copied" }} ${count} item(s)", false)
     }
@@ -518,25 +484,24 @@ priv fn apply_paste(mut s: State) needs { FileHost } {
 }
 
 priv fn apply_trash_ops(mut s: State, kind: u8) needs { FileHost } {
-    let p = active_pane_state(s)
-    if kind == 0u8 && !p.in_trash {
+    if kind == 0u8 && !s.primary.in_trash {
         let ents = selected_entries_for_op(s)
         if ents.len() == 0u64 { return }
         let paths: Vec<str> = []
         for i in 0u64..ents.len() { paths.push(ents[i].path.clone()) }
         let err = FileHost.op_trash(paths, s.paths.home)
         if err.len() > 0u64 { set_status(mut s, err, true) }
-        else { reload_pane_keep_sel(mut s, s.active_pane); refresh_preview(mut s, true); set_status(mut s, "Moved ${ents.len()} item(s) to Trash", false) }
-    } else if kind == 1u8 && p.in_trash {
+        else { reload_pane_keep_sel(mut s); refresh_preview(mut s, true); set_status(mut s, "Moved ${ents.len()} item(s) to Trash", false) }
+    } else if kind == 1u8 && s.primary.in_trash {
         let ents = selected_entries_for_op(s)
         if ents.len() == 0u64 { return }
         let err = FileHost.op_restore_trash(ents, s.paths.home)
         if err.len() > 0u64 { set_status(mut s, err, true) }
-        else { reload_pane_keep_sel(mut s, s.active_pane); refresh_preview(mut s, true); set_status(mut s, "Restored ${ents.len()} item(s)", false) }
-    } else if kind == 2u8 && p.in_trash {
+        else { reload_pane_keep_sel(mut s); refresh_preview(mut s, true); set_status(mut s, "Restored ${ents.len()} item(s)", false) }
+    } else if kind == 2u8 && s.primary.in_trash {
         let err = FileHost.op_empty_trash(s.paths.home)
         if err.len() > 0u64 { set_status(mut s, err, true) }
-        else { reload_pane_keep_sel(mut s, s.active_pane); refresh_preview(mut s, true); set_status(mut s, "Trash emptied", false) }
+        else { reload_pane_keep_sel(mut s); refresh_preview(mut s, true); set_status(mut s, "Trash emptied", false) }
     }
     s.modal = .Closed
 }
@@ -546,52 +511,43 @@ priv fn apply_select_place(mut s: State, idx: u64) needs { FileHost } {
     s.sidebar_sel = idx
     let pl = s.places[idx]
     if pl.is_trash {
-        navigate_pane(mut s, s.active_pane, "trash://", NavFlags {}, "")
+        navigate_pane(mut s, "trash://", NavFlags {}, "")
     } else if pl.is_remote {
         let (mounted, err) = FileHost.op_mount_remote(pl.path, s.paths.home)
         if err.len() > 0u64 { set_status(mut s, err, true) }
         else if mounted.len() > 0u64 {
             set_status(mut s, "Mounted ${pl.label}", false)
-            navigate_pane(mut s, s.active_pane, mounted, NavFlags {}, "")
+            navigate_pane(mut s, mounted, NavFlags {}, "")
         }
     } else {
-        if s.view_mode != .Columns && !s.split_open {
+        if s.view_mode != .Columns {
             s.view_mode = default_view_for_dir(pl.path, s.paths.home)
         }
-        navigate_pane(mut s, s.active_pane, pl.path, NavFlags {}, "")
+        navigate_pane(mut s, pl.path, NavFlags {}, "")
     }
 }
 
 pub fn apply_msg(mut s: State, msg: Msg) needs { FileHost } {
     match msg {
         Msg.SelectPlace { idx } => apply_select_place(mut s, idx),
-        Msg.Navigate { pane, dir } => navigate_pane(mut s, pane, dir, NavFlags {}, ""),
-        Msg.GoUp { pane } => {
-            let p = if s.split_open && pane == 1u8 { s.secondary } else { s.primary }
-            if p.in_trash { navigate_pane(mut s, pane, s.paths.home.clone(), NavFlags {}, "") }
+        Msg.Navigate { dir } => navigate_pane(mut s, dir, NavFlags {}, ""),
+        Msg.GoUp => {
+            if s.primary.in_trash { navigate_pane(mut s, s.paths.home.clone(), NavFlags {}, "") }
             else {
-                let par = parent_dir(p.dir)
-                if par.len() > 0u64 && par != p.dir { navigate_pane(mut s, pane, par, NavFlags {}, p.dir.clone()) }
+                let par = parent_dir(s.primary.dir)
+                if par.len() > 0u64 && par != s.primary.dir { navigate_pane(mut s, par, NavFlags {}, s.primary.dir.clone()) }
             }
         },
-        Msg.GoBack { pane } => apply_history(mut s, pane, false),
-        Msg.GoForward { pane } => apply_history(mut s, pane, true),
-        Msg.SelectRow { pane, idx, toggle_multi } => {
-            let target = if s.split_open && pane == 1u8 { 1u8 } else { 0u8 }
-            s.active_pane = target
-            s.focus = pane_focus_for(s)
-            if target == 1u8 { select_in_pane(mut s.secondary, idx, toggle_multi) }
-            else { select_in_pane(mut s.primary, idx, toggle_multi) }
+        Msg.GoBack => apply_history(mut s, false),
+        Msg.GoForward => apply_history(mut s, true),
+        Msg.SelectRow { idx, toggle_multi } => {
+            s.focus = .Primary
+            select_in_pane(mut s.primary, idx, toggle_multi)
             refresh_preview(mut s, false)
         },
-        Msg.OpenRow { pane, idx } => apply_open_row(mut s, pane, idx),
+        Msg.OpenRow { idx } => apply_open_row(mut s, idx),
         Msg.SelectColumnRow { col_idx, row_idx } => apply_select_column(mut s, col_idx, row_idx, false),
         Msg.OpenColumnRow { col_idx, row_idx } => apply_select_column(mut s, col_idx, row_idx, true),
-        Msg.SetActivePane { pane } => {
-            s.active_pane = if s.split_open && pane == 1u8 { 1u8 } else { 0u8 }
-            s.focus = pane_focus_for(s)
-            refresh_preview(mut s, false)
-        },
         Msg.SetViewMode { mode } => {
             s.view_mode = mode
             if mode == .Columns {
@@ -600,42 +556,28 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { FileHost } {
         },
         Msg.CycleSort => {
             s.sort_by = match s.sort_by { .Name => .Modified, .Modified => .Size, .Size => .Kind, .Kind => .Name }
-            reload_pane_keep_sel(mut s, 0u8)
-            if s.split_open { reload_pane_keep_sel(mut s, 1u8) }
+            reload_pane_keep_sel(mut s)
             set_status(mut s, "Sorted by ${sort_label(s.sort_by, s.sort_desc)}", false)
         },
         Msg.ToggleHidden => {
             s.show_hidden = !s.show_hidden
-            reload_pane_keep_sel(mut s, 0u8)
-            if s.split_open { reload_pane_keep_sel(mut s, 1u8) }
+            reload_pane_keep_sel(mut s)
             refresh_preview(mut s, false)
         },
         Msg.ToggleInspector => {
             s.show_inspector = !s.show_inspector
             if s.show_inspector { refresh_preview(mut s, false) }
         },
-        Msg.ToggleSplit => {
-            s.split_open = !s.split_open
-            if s.split_open {
-                if s.secondary.dir.len() == 0u64 {
-                    let seed = if s.primary.dir == "trash://" { s.paths.home.clone() } else { s.primary.dir.clone() }
-                    load_dir_into_pane(mut s.secondary, seed, s.paths.home, list_opts_of(s), NavFlags { push_back: false, clear_fwd: true, want_cols: false }, "")
-                }
-                s.active_pane = 1u8; s.focus = .Secondary
-            } else { s.active_pane = 0u8; s.focus = .Primary }
-            refresh_preview(mut s, false)
-        },
         Msg.OpenPathBar => {
-            let p = active_pane_state(s)
-            s.path_input = if p.in_trash { s.paths.home.clone() } else { p.dir.clone() }
+            s.path_input = if s.primary.in_trash { s.paths.home.clone() } else { s.primary.dir.clone() }
             s.focus = .PathBar; s.modal = .Closed
         },
         Msg.SubmitPathBar => {
             let target = expand_user_path(s.path_input, s.paths.home)
-            s.focus = pane_focus_for(s)
-            if target.len() > 0u64 { navigate_pane(mut s, s.active_pane, target, NavFlags {}, "") }
+            s.focus = .Primary
+            if target.len() > 0u64 { navigate_pane(mut s, target, NavFlags {}, "") }
         },
-        Msg.CancelPathBar => { s.focus = pane_focus_for(s) },
+        Msg.CancelPathBar => { s.focus = .Primary },
         Msg.CompletePathBar => {
             let (next_in, count) = complete_path_input(s.path_input, s.paths.home)
             if count == 0u64 { set_status(mut s, "No path matches", false) }
@@ -647,16 +589,12 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { FileHost } {
         },
         Msg.OpenFilter { recursive } => {
             s.modal = .Closed; s.focus = .FilterBar
-            if s.split_open && s.active_pane == 1u8 {
-                s.secondary.search_mode = recursive; if !recursive { s.secondary.search_results = [] }
-            } else {
-                s.primary.search_mode = recursive; if !recursive { s.primary.search_results = [] }
-            }
+            s.primary.search_mode = recursive
+            if !recursive { s.primary.search_results = [] }
         },
         Msg.ClearFilter => {
-            if s.split_open && s.active_pane == 1u8 { clear_pane_filter(mut s.secondary) }
-            else { clear_pane_filter(mut s.primary) }
-            s.focus = pane_focus_for(s)
+            clear_pane_filter(mut s.primary)
+            s.focus = .Primary
             refresh_preview(mut s, false)
         },
         Msg.ToggleQuickLook => {
@@ -666,8 +604,7 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { FileHost } {
             }
         },
         Msg.QuickLookStep { delta } => {
-            if s.split_open && s.active_pane == 1u8 { step_pane_sel(mut s.secondary, delta, 18u64) }
-            else { step_pane_sel(mut s.primary, delta, 18u64) }
+            step_pane_sel(mut s.primary, delta, 18u64)
             refresh_preview(mut s, true); s.preview.scroll = 0u64
         },
         Msg.QuickLookScroll { delta } => {
@@ -675,7 +612,7 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { FileHost } {
             if total > 0u64 { s.preview.scroll = step_u64_clamped(s.preview.scroll, delta, total) }
         },
         Msg.OpenRename => {
-            if !active_pane_state(s).in_trash {
+            if !s.primary.in_trash {
                 let target = if s.ctx_path.len() > 0u64 && s.modal == .ContextMenu { find_entry_by_path(s, s.ctx_path) } else { selected_entry(s) }
                 if target is .Some(e) {
                     s.ctx_path = e.path.clone(); s.modal_input = e.name.clone(); s.modal_err = ""; s.modal = .Rename
@@ -690,31 +627,31 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { FileHost } {
                 if err.len() > 0u64 { s.modal_err = err }
                 else {
                     s.modal = .Closed; s.modal_err = ""
-                    reload_pane_keep_sel(mut s, s.active_pane); refresh_preview(mut s, true)
+                    reload_pane_keep_sel(mut s); refresh_preview(mut s, true)
                     set_status(mut s, "Renamed to ${next_name}", false)
                 }
             }
         },
         Msg.OpenNewFolder => {
-            if !active_pane_state(s).in_trash { s.modal_input = ""; s.modal_err = ""; s.modal = .NewFolder }
+            if !s.primary.in_trash { s.modal_input = ""; s.modal_err = ""; s.modal = .NewFolder }
         },
         Msg.SubmitNewFolder => {
             let name = s.modal_input.trim()
             if name.len() == 0u64 || name.contains("/") { s.modal_err = "Invalid folder name" }
             else {
-                let err = FileHost.op_mkdir(active_pane_state(s).dir, name)
+                let err = FileHost.op_mkdir(s.primary.dir, name)
                 if err.len() > 0u64 { s.modal_err = err }
                 else {
                     s.modal = .Closed; s.modal_err = ""
-                    reload_pane_keep_sel(mut s, s.active_pane)
+                    reload_pane_keep_sel(mut s)
                     set_status(mut s, "Created ${name}", false)
                 }
             }
         },
         Msg.OpenContextMenu { path } => {
             s.ctx_path = path.clone()
-            if find_idx_by_path(visible_entries(active_pane_state(s)), path) is .Some(idx) {
-                if s.split_open && s.active_pane == 1u8 { s.secondary.selected = idx } else { s.primary.selected = idx }
+            if find_idx_by_path(visible_entries(s.primary), path) is .Some(idx) {
+                s.primary.selected = idx
                 refresh_preview(mut s, false)
             }
             s.modal = .ContextMenu
@@ -728,15 +665,14 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { FileHost } {
         Msg.EmptyTrash => apply_trash_ops(mut s, 2u8),
         Msg.CopyPathSelected => {
             let path = if s.modal == .ContextMenu && s.ctx_path.len() > 0u64 { s.ctx_path.clone() }
-                else { match selected_entry(s) { .Some(e) => e.path.clone(), .None => active_pane_state(s).dir.clone() } }
+                else { match selected_entry(s) { .Some(e) => e.path.clone(), .None => s.primary.dir.clone() } }
             if path.len() > 0u64 { FileHost.op_clip_set_text(path); set_status(mut s, "Copied path", false) }
             s.modal = .Closed
         },
         Msg.OpenTerminalHere => {
-            let p = active_pane_state(s)
-            let dir = if p.in_trash { s.paths.home.clone() }
+            let dir = if s.primary.in_trash { s.paths.home.clone() }
                 else if s.modal == .ContextMenu && find_entry_by_path(s, s.ctx_path) is .Some(e) && e.is_dir { e.path.clone() }
-                else { p.dir.clone() }
+                else { s.primary.dir.clone() }
             FileHost.op_open_terminal(dir)
             s.modal = .Closed
         },
@@ -745,23 +681,19 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { FileHost } {
             if path.len() > 0u64 { FileHost.op_queue_player(path); set_status(mut s, "Queued in EvoPlayer", false) }
             s.modal = .Closed
         },
-        Msg.ScrollPane { pane, delta } => {
-            if s.split_open && pane == 1u8 { scroll_pane_by(mut s.secondary, delta, 16u64) }
-            else { scroll_pane_by(mut s.primary, delta, 16u64) }
+        Msg.ScrollPane { delta } => {
+            scroll_pane_by(mut s.primary, delta, 16u64)
         },
         Msg.StepSelection { delta } => {
             if s.focus == .Sidebar {
                 if s.places.len() > 0u64 { s.sidebar_sel = step_u64_clamped(s.sidebar_sel, delta, s.places.len()) }
-            } else if s.split_open && s.active_pane == 1u8 {
-                step_pane_sel(mut s.secondary, delta, 18u64); refresh_preview(mut s, false)
             } else {
                 step_pane_sel(mut s.primary, delta, 18u64); refresh_preview(mut s, false)
             }
         },
         Msg.Refresh => {
             s.places = FileHost.load_places(s.paths)
-            reload_pane_keep_sel(mut s, 0u8)
-            if s.split_open { reload_pane_keep_sel(mut s, 1u8) }
+            reload_pane_keep_sel(mut s)
             refresh_preview(mut s, true)
             set_status(mut s, "Refreshed", false)
         },
