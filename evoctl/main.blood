@@ -142,22 +142,28 @@ priv fn send_ipc_request_inner(req: str, err_prefix: str, quiet: bool) -> (bool,
                 1i32
             }
         } catch {
-            std.sys.IoError { kind, .. } => match kind {
-                .WouldBlock => 2i32,
-                _ => 0i32,
+            std.sys.IoError { kind, .. } => if kind.is_interrupted() {
+                3i32
+            } else {
+                match kind {
+                    .WouldBlock => 2i32,
+                    _ => 0i32,
+                }
             },
         }
+        if step == 3i32 { continue }
         if step == 0i32 { break }
         if step == 2i32 {
             let now = std.sys.Clock.now()
             if now >= write_deadline { break }
             events.clear()
-            let waited = try {
-                std.sys.Poll.wait(mut poller, mut events, .Some(write_deadline - now))?
+            let waited: i32 = try {
+                if std.sys.Poll.wait(mut poller, mut events, .Some(write_deadline - now))? > 0u64 { 1i32 } else { 0i32 }
             } catch {
-                std.sys.IoError { .. } => 0u64,
+                std.sys.IoError { kind, .. } => if kind.is_interrupted() { 2i32 } else { 0i32 },
             }
-            if waited == 0u64 { break }
+            if waited == 2i32 { continue }
+            if waited == 0i32 { break }
         }
     }
     if sent < tx.len() {
@@ -186,11 +192,16 @@ priv fn send_ipc_request_inner(req: str, err_prefix: str, quiet: bool) -> (bool,
             let n = std.sys.Net.recv(fd, mut chunk)?
             if n == 0u64 { 0i32 } else { 1i32 }
         } catch {
-            std.sys.IoError { kind, .. } => match kind {
-                .WouldBlock => 2i32,
-                _ => 0i32,
+            std.sys.IoError { kind, .. } => if kind.is_interrupted() {
+                3i32
+            } else {
+                match kind {
+                    .WouldBlock => 2i32,
+                    _ => 0i32,
+                }
             },
         }
+        if step == 3i32 { continue }
         if step == 0i32 { break }
         if step == 2i32 {
             let now = std.sys.Clock.now()
@@ -199,12 +210,13 @@ priv fn send_ipc_request_inner(req: str, err_prefix: str, quiet: bool) -> (bool,
                 break
             }
             events.clear()
-            let waited = try {
-                std.sys.Poll.wait(mut poller, mut events, .Some(read_deadline - now))?
+            let waited: i32 = try {
+                if std.sys.Poll.wait(mut poller, mut events, .Some(read_deadline - now))? > 0u64 { 1i32 } else { 0i32 }
             } catch {
-                std.sys.IoError { .. } => 0u64,
+                std.sys.IoError { kind, .. } => if kind.is_interrupted() { 2i32 } else { 0i32 },
             }
-            if waited == 0u64 {
+            if waited == 2i32 { continue }
+            if waited == 0i32 {
                 timed_out = true
                 break
             }
@@ -351,7 +363,7 @@ priv fn request_bar_screenshot_direct(path: str) -> (bool, str) needs { std.sys.
             if line == "ok" {
                 return (true, "{\"ok\":true,\"path\":\"${path}\",\"target\":\"bar\"}\n")
             }
-            return (false, "{\"ok\":false,\"error\":\"${line}\"}\n")
+            return (false, "{\"ok\":false,\"error\":${config.j_esc(line)}}\n")
         }
         std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
     }

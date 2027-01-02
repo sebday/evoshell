@@ -6,6 +6,15 @@ priv fn clip_usage_text() -> str {
     "usage: evo clip <command> [args...]\n\ncommands:\n  copy [-n] [-t MIME] [TEXT...]   copy text args or stdin bytes to Wayland clipboard\n  paste                           write current clipboard bytes to stdout\n  list [N]                        list clipboard history (id<TAB>preview)\n  select <id>                     restore history entry <id> to clipboard\n  preview <id>                    print stored image path for history entry <id>\n  delete <id>                     remove history entry <id>\n  clear                           wipe clipboard history\n  ping                            check evo-clip-bridge reachability\n"
 }
 
+pub fn clip_token_ok(tok: str) -> bool {
+    if tok.len() == 0u64 || tok.len() > 63u64 { return false }
+    for i in 0u64..tok.len() {
+        let b = tok.byte(i)
+        if b <= 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
 priv fn clip_socket_path() -> str needs { std.sys.Env } {
     match std.sys.Env.var("XDG_RUNTIME_DIR") {
         .Some(rt) => if rt.len() > 0u64 && rt.starts_with("/") { return "${rt}/evoshell/clip.sock" },
@@ -13,6 +22,10 @@ priv fn clip_socket_path() -> str needs { std.sys.Env } {
     }
     match std.sys.Env.var("EVOSHELL_STATE") {
         .Some(st) => if st.len() > 0u64 && st.starts_with("/") { return "${st}/clipboard/clip.sock" },
+        .None => {},
+    }
+    match std.sys.Env.var("XDG_STATE_HOME") {
+        .Some(st) => if st.len() > 0u64 && st.starts_with("/") { return "${st}/evoshell/clipboard/clip.sock" },
         .None => {},
     }
     let home = std.sys.Env.var("HOME") ?? "."
@@ -41,18 +54,28 @@ priv fn clip_send_all(fd: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net, s
             let n = std.sys.Net.send_from(fd, tx, sent)?
             if n == 0u64 { 0i32 } else { sent += n; 1i32 }
         } catch {
-            std.sys.IoError { kind, .. } => match kind {
-                .WouldBlock => 2i32,
-                _ => 0i32,
+            std.sys.IoError { kind, .. } => if kind.is_interrupted() {
+                3i32
+            } else {
+                match kind {
+                    .WouldBlock => 2i32,
+                    _ => 0i32,
+                }
             },
         }
+        if step == 3i32 { continue }
         if step == 0i32 { return false }
         if step == 2i32 {
             let now = std.sys.Clock.now()
             if now >= deadline { return false }
             evs.clear()
-            let waited = try { std.sys.Poll.wait(mut poller, mut evs, .Some(deadline - now))? } catch { std.sys.IoError { .. } => 0u64 }
-            if waited == 0u64 { return false }
+            let waited: i32 = try {
+                if std.sys.Poll.wait(mut poller, mut evs, .Some(deadline - now))? > 0u64 { 1i32 } else { 0i32 }
+            } catch {
+                std.sys.IoError { kind, .. } => if kind.is_interrupted() { 2i32 } else { 0i32 },
+            }
+            if waited == 2i32 { continue }
+            if waited == 0i32 { return false }
         }
     }
     true
@@ -79,19 +102,29 @@ priv fn clip_read_all(fd: std.os.Fd, max_bytes: u64) -> (bool, std.bytes.Bytes) 
             let n = std.sys.Net.recv_upto(fd, mut out, chunk)?
             if n == 0u64 { 0i32 } else { 1i32 }
         } catch {
-            std.sys.IoError { kind, .. } => match kind {
-                .WouldBlock => 2i32,
-                _ => -1i32,
+            std.sys.IoError { kind, .. } => if kind.is_interrupted() {
+                3i32
+            } else {
+                match kind {
+                    .WouldBlock => 2i32,
+                    _ => -1i32,
+                }
             },
         }
+        if step == 3i32 { continue }
         if step == 0i32 { return (true, move out) }
         if step == -1i32 { return (false, move out) }
         if step == 2i32 {
             let now = std.sys.Clock.now()
             if now >= deadline { return (out.len() > 0u64, move out) }
             evs.clear()
-            let waited = try { std.sys.Poll.wait(mut poller, mut evs, .Some(deadline - now))? } catch { std.sys.IoError { .. } => 0u64 }
-            if waited == 0u64 { return (out.len() > 0u64, move out) }
+            let waited: i32 = try {
+                if std.sys.Poll.wait(mut poller, mut evs, .Some(deadline - now))? > 0u64 { 1i32 } else { 0i32 }
+            } catch {
+                std.sys.IoError { kind, .. } => if kind.is_interrupted() { 2i32 } else { 0i32 },
+            }
+            if waited == 2i32 { continue }
+            if waited == 0i32 { return (out.len() > 0u64, move out) }
         }
     }
     (true, move out)
@@ -201,6 +234,11 @@ priv fn run_clip_copy(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Unix, s
         }
     }
 
+    if !clip_token_ok(mime) {
+        write_err("evo clip copy: invalid MIME type")
+        return 1u8
+    }
+
     let hdr = "COPY ${mime} ${payload.len()}\n"
     let (ok, resp) = clip_rpc(hdr, payload.view_of())
     if !ok { return 1u8 }
@@ -255,6 +293,10 @@ pub fn run_evo_clip(tail: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Unix, std
     }
     if sub == "list" {
         let lim = if rest.len() > 0u64 { rest[0u64].clone() } else { "60" }
+        if !clip_token_ok(lim) {
+            write_err("evo clip list: invalid limit")
+            return 1u8
+        }
         let (ok, resp) = clip_rpc("LIST ${lim}\n", empty)
         if !ok { return 1u8 }
         if resp.len() > 0u64 {
@@ -263,8 +305,8 @@ pub fn run_evo_clip(tail: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Unix, std
         return 0u8
     }
     if sub == "select" || sub == "copy-id" {
-        if rest.len() == 0u64 {
-            write_err("evo clip select: missing entry id")
+        if rest.len() == 0u64 || !clip_token_ok(rest[0u64]) {
+            write_err("evo clip select: missing or invalid entry id")
             return 1u8
         }
         let (ok, resp) = clip_rpc("COPY_ID ${rest[0u64]}\n", empty)
@@ -273,8 +315,8 @@ pub fn run_evo_clip(tail: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Unix, std
         return if txt.starts_with("OK") { 0u8 } else { 1u8 }
     }
     if sub == "preview" {
-        if rest.len() == 0u64 {
-            write_err("evo clip preview: missing entry id")
+        if rest.len() == 0u64 || !clip_token_ok(rest[0u64]) {
+            write_err("evo clip preview: missing or invalid entry id")
             return 1u8
         }
         let (ok, resp) = clip_rpc("PREVIEW ${rest[0u64]}\n", empty)
@@ -285,8 +327,8 @@ pub fn run_evo_clip(tail: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Unix, std
         return 0u8
     }
     if sub == "delete" {
-        if rest.len() == 0u64 {
-            write_err("evo clip delete: missing entry id")
+        if rest.len() == 0u64 || !clip_token_ok(rest[0u64]) {
+            write_err("evo clip delete: missing or invalid entry id")
             return 1u8
         }
         let (ok, resp) = clip_rpc("DELETE ${rest[0u64]}\n", empty)
