@@ -1,0 +1,312 @@
+namespace evofiles
+
+// Sidebar places loader: Home folders, Trash, EvoSync accounts, mounted Drives, and Remote SSHFS hosts.
+
+@derive(std.Json)
+priv struct SyncAccountWire {
+    id: Option<str> = .None,
+    name: Option<str> = .None,
+    state: Option<str> = .None,
+    local: Option<str> = .None,
+    paused: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct SyncStatusWire {
+    ok: Option<bool> = .None,
+    daemon: Option<bool> = .None,
+    status: Option<str> = .None,
+    paused: Option<bool> = .None,
+    accounts: Option<Vec<SyncAccountWire>> = .None,
+}
+
+/// Parses EvoSync `status.json` into sidebar `.Sync` `PlaceItem` entries.
+pub fn parse_evosync_places(raw: str) -> Vec<PlaceItem> {
+    let out: Vec<PlaceItem> = []
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return out }
+    let parsed: Option<SyncStatusWire> = try {
+        .Some(std.json.decode<SyncStatusWire>(trimmed)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let wire = match parsed { .Some(w) => w, .None => return out }
+    if !(wire.ok ?? false) { return out }
+    let daemon_up = wire.daemon ?? true
+    let global_paused = wire.paused ?? false
+    let global_status = config.ascii_lower(config.plain_text(wire.status ?? "", 24u64))
+    let accs = match wire.accounts {
+        .Some(a) => a,
+        .None => return out,
+    }
+    for i in 0u64..accs.len() {
+        let a = accs[i]
+        let local = (a.local ?? "").trim()
+        if local.len() == 0u64 { continue }
+        let nm = config.plain_text(a.name ?? "", 32u64)
+        let id = config.plain_text(a.id ?? "", 32u64)
+        let label = if nm.len() > 0u64 { nm } else if id.len() > 0u64 { id } else { base_name(local) }
+        let st = config.ascii_lower(config.plain_text(a.state ?? "", 24u64))
+        let acct_paused = a.paused ?? false
+        let badge = if !daemon_up {
+            "offline"
+        } else if global_paused || acct_paused {
+            "paused"
+        } else if global_status == "syncing" {
+            "sync"
+        } else if st == "ready" || st.len() == 0u64 {
+            "ok"
+        } else {
+            st
+        }
+        out.push(PlaceItem {
+            section: .Sync,
+            label,
+            glyph: "󰅟",
+            path: local,
+            badge,
+        })
+    }
+    out
+}
+
+priv fn unescape_mount_path(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        if raw.byte(i) == 92u8 && i + 3u64 < n {
+            let d0 = raw.byte(i + 1u64)
+            let d1 = raw.byte(i + 2u64)
+            let d2 = raw.byte(i + 3u64)
+            if d0 >= 48u8 && d0 <= 55u8 && d1 >= 48u8 && d1 <= 55u8 && d2 >= 48u8 && d2 <= 55u8 {
+                let val = ((d0 - 48u8).to_u32() * 64u32) + ((d1 - 48u8).to_u32() * 8u32) + (d2 - 48u8).to_u32()
+                if val <= 255u32 {
+                    out.push_byte(val.to_u8())
+                    i += 4u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(raw.byte(i))
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn split_space_field(line: str, idx: u64) -> str {
+    let cur: u64 = 0u64
+    let i: u64 = 0u64
+    let n = line.len()
+    while i < n {
+        while i < n && (line.byte(i) == 32u8 || line.byte(i) == 9u8) { i += 1u64 }
+        let start = i
+        while i < n && line.byte(i) != 32u8 && line.byte(i) != 9u8 { i += 1u64 }
+        if start < i {
+            if cur == idx {
+                let v: view str = line[start..i]
+                return v.to_owned()
+            }
+            cur += 1u64
+        }
+    }
+    ""
+}
+
+/// Parses `/proc/mounts` lines for `/mnt/*` and `/run/media/*` mounts, skipping paths in `skip_paths`.
+pub fn parse_proc_mounts_places(raw: str, skip_paths: Set<str>) -> Vec<PlaceItem> {
+    let out: Vec<PlaceItem> = []
+    let seen: Set<str> = Set.new<str>()
+    for line in raw.lines() {
+        let t = line.trim()
+        if t.len() == 0u64 { continue }
+        let mp_raw = split_space_field(t, 1u64)
+        let fstype = split_space_field(t, 2u64)
+        if mp_raw.len() == 0u64 { continue }
+        let mp = unescape_mount_path(mp_raw)
+        let is_drive = (mp.starts_with("/mnt/") && mp.len() > 5u64)
+            || (mp.starts_with("/run/media/") && mp.len() > 11u64)
+        if !is_drive { continue }
+        if skip_paths.contains_str(mp) || seen.contains_str(mp) { continue }
+        let _ = seen.insert(mp.clone())
+        out.push(PlaceItem {
+            section: .Drives,
+            label: base_name(mp),
+            glyph: "󰋊",
+            path: mp,
+            badge: fstype,
+        })
+    }
+    out
+}
+
+priv fn is_mounted_in_proc(mounts_raw: str, target_dir: str) -> bool {
+    if target_dir.len() == 0u64 { return false }
+    for line in mounts_raw.lines() {
+        let mp_raw = split_space_field(line, 1u64)
+        if mp_raw.len() > 0u64 && unescape_mount_path(mp_raw) == target_dir {
+            return true
+        }
+    }
+    false
+}
+
+priv fn remote_mount_dir(host: str, home: str) -> str needs { std.sys.Env } {
+    if config.env_nonempty("XDG_RUNTIME_DIR") is .Some(rt) && rt.starts_with("/") {
+        return "${rt}/evofiles-remote/${host}"
+    }
+    "${home}/.cache/evofiles-remote/${host}"
+}
+
+priv fn read_evosync_status_raw(paths: config.Paths) -> str needs { std.sys.Fs } {
+    let candidates: Vec<str> = [
+        "${paths.home}/.cache/evosync/status.json",
+        "${paths.home}/.local/state/evosync/status.json",
+    ]
+    if paths.cache_dir.len() > 0u64 {
+        let p = parent_dir(paths.cache_dir)
+        if p.len() > 1u64 { candidates.push("${p}/evosync/status.json") }
+    }
+    if paths.state_dir.len() > 0u64 {
+        let p = parent_dir(paths.state_dir)
+        if p.len() > 1u64 { candidates.push("${p}/evosync/status.json") }
+    }
+    for i in 0u64..candidates.len() {
+        if config.read_text_opt(candidates[i]) is .Some(txt) && txt.trim_view().len() > 0u64 {
+            return txt
+        }
+    }
+    ""
+}
+
+priv fn count_trash_items(home: str) -> u64 needs { std.sys.Fs } {
+    let files_dir = join_path(home, ".local/share/Trash/files")
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(files_dir)? } catch { std.sys.IoError { .. } => return 0u64 }
+    let count: u64 = 0u64
+    for i in 0u64..entries.len() {
+        let nm = entries[i].name
+        if nm != "." && nm != ".." { count += 1u64 }
+    }
+    count
+}
+
+/// Loads all sidebar `PlaceItem` entries across Home, Sync, Drives, and Remote sections.
+pub fn load_places_fs(paths: config.Paths) -> Vec<PlaceItem> needs { std.sys.Fs, std.sys.Env, sys.Host } {
+    let out: Vec<PlaceItem> = []
+    let home = paths.home
+
+    // 1. Home places (only include existing directories).
+    let home_defs: Vec<(str, str, str)> = [
+        ("Home", "󰋜", home.clone()),
+        ("Documents", "󰈙", join_path(home, "Documents")),
+        ("Downloads", "󰇚", join_path(home, "Downloads")),
+        ("Pictures", "󰈟", join_path(home, "Pictures")),
+        ("Projects", "󰲋", join_path(home, "Projects")),
+        ("Work", "󰃖", join_path(home, "Work")),
+        ("Videos", "󰈫", join_path(home, "Videos")),
+        ("Music", "󰈣", join_path(home, "Music")),
+    ]
+    for i in 0u64..home_defs.len() {
+        let (label, glyph, p) = home_defs[i]
+        if p.len() > 0u64 && sys.is_dir(sys.stat_meta(p, true)) {
+            out.push(PlaceItem {
+                section: .Home,
+                label: label.clone(),
+                glyph: glyph.clone(),
+                path: p.clone(),
+            })
+        }
+    }
+    let trash_n = count_trash_items(home)
+    out.push(PlaceItem {
+        section: .Home,
+        label: "Trash",
+        glyph: "󰩹",
+        path: join_path(home, ".local/share/Trash/files"),
+        badge: if trash_n > 0u64 { "${trash_n}" } else { "" },
+        is_trash: true,
+    })
+
+    // 2. EvoSync places.
+    let skip_paths: Set<str> = Set.new<str>()
+    let sync_raw = read_evosync_status_raw(paths)
+    let sync_items = parse_evosync_places(sync_raw)
+    for item in move sync_items {
+        let _ = skip_paths.insert(item.path.clone())
+        out.push(move item)
+    }
+
+    // 3. Mounted drives (/mnt/* and /run/media/*).
+    let mounts_raw = config.read_text_opt("/proc/mounts") ?? ""
+    let drive_items = parse_proc_mounts_places(mounts_raw, skip_paths)
+    for item in move drive_items {
+        out.push(move item)
+    }
+
+    // 4. Remote machines (Seb's fleet, mounted on demand via sshfs).
+    let remotes: Vec<str> = ["laptop", "pie", "zotac"]
+    for i in 0u64..remotes.len() {
+        let host = remotes[i]
+        let mnt = remote_mount_dir(host, home)
+        let mounted = is_mounted_in_proc(mounts_raw, mnt)
+        out.push(PlaceItem {
+            section: .Remote,
+            label: host.clone(),
+            glyph: "󰣀",
+            path: if mounted { mnt } else { "remote://${host}" },
+            badge: if mounted { "mounted" } else { "" },
+            is_remote: true,
+        })
+    }
+    out
+}
+
+priv fn valid_remote_host(host: str) -> bool {
+    let n = host.len()
+    if n == 0u64 || n > 64u64 { return false }
+    for i in 0u64..n {
+        let b = host.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 45u8 || b == 46u8 || b == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Mounts a remote machine on demand via `sshfs` into `$XDG_RUNTIME_DIR/evofiles-remote/<host>`.
+/// Returns `(mount_path, "")` on success or `("", error_msg)` on failure.
+pub fn mount_remote_fs(host: str, home: str) -> (str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, sys.Host } {
+    if !valid_remote_host(host) {
+        return ("", "Invalid remote host")
+    }
+    let mnt = remote_mount_dir(host, home)
+    let mounts_raw = config.read_text_opt("/proc/mounts") ?? ""
+    if is_mounted_in_proc(mounts_raw, mnt) {
+        return (mnt, "")
+    }
+    let dir_ok = try { std.sys.Fs.make_dir_all(mnt)?; true } catch { std.sys.IoError { .. } => false }
+    if !dir_ok {
+        return ("", "Cannot create mountpoint ${mnt}")
+    }
+    if !sys.stat_meta("/usr/bin/sshfs", true).ok {
+        return ("", "sshfs not installed (pacman -S sshfs)")
+    }
+    let (ok, _out, err) = try {
+        proc.capture_output(
+            "/usr/bin/sshfs",
+            ["-o", "reconnect,ConnectTimeout=4,BatchMode=yes,ServerAliveInterval=15", "${host}:", mnt.clone()],
+            4096u64,
+            6_000_000_000u64,
+        )?
+    } catch {
+        std.sys.IoError { .. } => return ("", "sshfs not available"),
+    }
+    if ok {
+        (mnt, "")
+    } else {
+        let clean = err.trim()
+        ("", if clean.len() > 0u64 { clean } else { "Failed to mount ${host}" })
+    }
+}

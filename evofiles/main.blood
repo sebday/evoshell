@@ -1,0 +1,620 @@
+namespace evofiles
+
+// ---- Native GPU Window Host, Event Loop, Thumbnail Upload & Live Theme Reload ----
+
+priv const THEME_POLL_NS: u64 = 300_000_000u64
+priv const DBLCLICK_NS: u64 = 400_000_000u64
+priv const DEFAULT_W: f32 = 1240.0
+priv const DEFAULT_H: f32 = 780.0
+
+@derive(Copy)
+priv struct ClickTracker {
+    ctrl_held: bool = false,
+    last_pane: u8 = 0u8,
+    last_idx: u64 = 0u64,
+    last_col: u64 = 0u64,
+    last_is_col: bool = false,
+    last_ns: u64 = 0u64,
+}
+
+priv struct HostLoop {
+    pending_msgs: Vec<Msg> = [],
+    clicks: ClickTracker = ClickTracker {},
+    last_title: str = "",
+    theme_mtime: i64 = 0,
+    host_mtime: i64 = 0,
+    next_theme_ns: u64 = 0u64,
+    last_cursor: Option<ui.PointerCursor> = .None,
+}
+
+priv fn resolve_start_dir(paths: config.Paths, args: Vec<str>) -> str needs { sys.Host } {
+    if args.len() > 0u64 {
+        let raw = args[0u64].trim()
+        if raw.len() > 0u64 && !raw.starts_with("-") {
+            let expanded = if raw == "~" {
+                paths.home.clone()
+            } else if raw.starts_with("~/") {
+                let rest: view str = raw[1u64..raw.len()]
+                "${paths.home}${rest}"
+            } else {
+                raw
+            }
+            match sys.realpath(expanded) {
+                .Some(real) => return real,
+                .None => return expanded,
+            }
+        }
+    }
+    if paths.home.len() > 0u64 { paths.home.clone() } else { "/" }
+}
+
+priv fn upload_thumb_path(
+    mut win: ui.Window,
+    mut s: State,
+    key: str,
+    img_path: str,
+    max_w: u32,
+    max_h: u32,
+) -> bool needs { ui.WindowHost, FileHost } {
+    if key.len() == 0u64 || img_path.len() == 0u64 { return false }
+    if s.thumb_map.contains_str(key) || s.failed_thumbs.contains_str(key) { return false }
+    let ok = match FileHost.read_bytes_optional(img_path) {
+        .Some(raw) => match decode_rgba_fit(raw.view_of(), max_w, max_h) {
+            .Some((px, w, h)) => {
+                if w > 0u32 && h > 0u32 {
+                    let tid = win.upload_image(px.view_of(), w.to_u64(), h.to_u64())
+                    s.thumb_map.insert(key.clone(), tid)
+                    true
+                } else {
+                    false
+                }
+            },
+            .None => false,
+        },
+        .None => false,
+    }
+    if !ok {
+        let _ = s.failed_thumbs.insert(key.clone())
+    }
+    ok
+}
+
+priv fn sync_thumbnails(mut win: ui.Window, mut s: State) needs { ui.WindowHost, FileHost } {
+    if !win.is_open() || !s.thumbs_dirty { return }
+    let changed = false
+    let uploaded: u64 = 0u64
+
+    // Evict cache if it grows large
+    if s.thumb_map.len() > 160u64 {
+        let keep_dir = active_pane_state(s).dir
+        let stale: Vec<str> = []
+        s.thumb_map.for_each { k, _v =>
+            if k != s.preview.image_path && k != s.preview.path && !k.starts_with(keep_dir) {
+                stale.push(k.clone())
+            }
+        }
+        for i in 0u64..stale.len() {
+            match s.thumb_map.remove(stale[i]) {
+                .Some(old_id) => win.release_image(old_id),
+                .None => {},
+            }
+        }
+    }
+
+    // 1. Prioritize active QuickLook or Inspector preview image
+    if s.preview.image_path.len() > 0u64 {
+        let mw: u32 = if s.modal == .QuickLook { 680u32 } else { 256u32 }
+        let mh: u32 = if s.modal == .QuickLook { 460u32 } else { 256u32 }
+        let k = s.preview.image_path.clone()
+        if upload_thumb_path(mut win, mut s, k, k, mw, mh) {
+            uploaded += 1u64
+            changed = true
+        }
+    }
+
+    // 2. Upload visible Grid thumbnails in small batches
+    let more_left = false
+    if s.view_mode == .Grid {
+        let p = active_pane_state(s)
+        let vis = visible_entries(p)
+        let start = if p.scroll < vis.len() { p.scroll } else { 0u64 }
+        let end = if start + 36u64 < vis.len() { start + 36u64 } else { vis.len() }
+        for i in start..end {
+            let e = vis[i]
+            if e.kind != .Image && e.kind != .Video { continue }
+            if s.thumb_map.contains_str(e.path) || s.failed_thumbs.contains_str(e.path) { continue }
+            if uploaded >= 4u64 {
+                more_left = true
+                break
+            }
+            match FileHost.ensure_thumb_png(e, s.paths.cache_dir) {
+                .Some(png_path) => {
+                    if upload_thumb_path(mut win, mut s, e.path, png_path, 160u32, 120u32) {
+                        uploaded += 1u64
+                        changed = true
+                    }
+                },
+                .None => {
+                    let _ = s.failed_thumbs.insert(e.path.clone())
+                },
+            }
+        }
+    }
+
+    if !more_left {
+        s.thumbs_dirty = false
+    }
+    if changed {
+        bump_rev(mut s)
+    }
+}
+
+priv fn poll_theme_reload(mut win: ui.Window, mut s: State, mut lp: HostLoop, now_ns: u64) needs { ui.WindowHost, std.sys.Env, std.sys.Fs, sys.Host, FileHost } {
+    if now_ns < lp.next_theme_ns { return }
+    lp.next_theme_ns = now_ns + THEME_POLL_NS
+    let tm = sys.stat_meta("${s.paths.state_dir}/theme.json", true).mtime
+    let hm = sys.stat_meta("${s.paths.config_dir}/host.json", true).mtime
+    if lp.theme_mtime == 0 && lp.host_mtime == 0 {
+        lp.theme_mtime = tm
+        lp.host_mtime = hm
+        return
+    }
+    if tm != lp.theme_mtime || hm != lp.host_mtime {
+        lp.theme_mtime = tm
+        lp.host_mtime = hm
+        s.pal = FileHost.load_palette(s.paths)
+        theme.register_window_fonts(mut win)
+        bump_rev(mut s)
+    }
+}
+
+priv fn sync_window_title(win: ui.Window, s: State, mut lp: HostLoop) needs { ui.WindowHost } {
+    let p = active_pane_state(s)
+    let name = if p.in_trash {
+        "Trash"
+    } else {
+        let bn = base_name(p.dir)
+        if bn.len() > 0u64 { bn } else { p.dir.clone() }
+    }
+    let title = "EvoFiles — ${name}"
+    if title != lp.last_title {
+        let _ = win.set_title(title)
+        lp.last_title = title
+    }
+}
+
+priv fn handle_key_in_text_input(mut s: State, key: ui.KeyIn, mods: ui.Mods) needs { FileHost } {
+    match key {
+        ui.KeyIn.Escape => {
+            if s.modal == .Rename || s.modal == .NewFolder {
+                apply_msg(mut s, Msg.CloseModal)
+            } else if s.focus == .PathBar {
+                apply_msg(mut s, Msg.CancelPathBar)
+            } else {
+                apply_msg(mut s, Msg.ClearFilter)
+            }
+        },
+        ui.KeyIn.Enter => {
+            if s.modal == .Rename {
+                apply_msg(mut s, Msg.SubmitRename)
+            } else if s.modal == .NewFolder {
+                apply_msg(mut s, Msg.SubmitNewFolder)
+            } else if s.focus == .PathBar {
+                apply_msg(mut s, Msg.SubmitPathBar)
+            } else if s.focus == .FilterBar {
+                let p = active_pane_state(s)
+                if visible_entries(p).len() > 0u64 {
+                    apply_msg(mut s, Msg.OpenRow { pane: s.active_pane, idx: p.selected })
+                } else {
+                    apply_msg(mut s, Msg.ClearFilter)
+                }
+            }
+        },
+        ui.KeyIn.Backspace => {
+            if s.focus == .FilterBar && active_pane_state(s).filter_text.len() == 0u64 {
+                apply_msg(mut s, Msg.ClearFilter)
+            } else {
+                apply_text_backspace(mut s)
+            }
+        },
+        ui.KeyIn.Up => {
+            if s.focus == .FilterBar { apply_msg(mut s, Msg.StepSelection { delta: -1 }) }
+        },
+        ui.KeyIn.Down => {
+            if s.focus == .FilterBar { apply_msg(mut s, Msg.StepSelection { delta: 1 }) }
+        },
+        ui.KeyIn.Space => {
+            if !mods.ctrl && !mods.cmd && !mods.opt {
+                apply_text_input(mut s, " ")
+            }
+        },
+        ui.KeyIn.Char { ch } => {
+            if mods.ctrl && (ch == 99u32 || ch == 67u32) {
+                if s.modal != .Closed { apply_msg(mut s, Msg.CloseModal) }
+                else if s.focus == .PathBar { apply_msg(mut s, Msg.CancelPathBar) }
+                else { apply_msg(mut s, Msg.ClearFilter) }
+                return
+            }
+            if mods.ctrl && (ch == 117u32 || ch == 85u32) {
+                if s.modal == .Rename || s.modal == .NewFolder {
+                    s.modal_input = ""
+                    s.modal_err = ""
+                    bump_rev(mut s)
+                } else if s.focus == .PathBar {
+                    s.path_input = ""
+                    bump_rev(mut s)
+                } else {
+                    apply_msg(mut s, Msg.ClearFilter)
+                }
+                return
+            }
+            if !mods.ctrl && !mods.cmd && !mods.opt && ch >= 32u32 && ch < 0x110000u32 {
+                let tmp = ""
+                push_codepoint(mut tmp, ch)
+                apply_text_input(mut s, tmp)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn handle_key_quicklook(mut s: State, key: ui.KeyIn) needs { FileHost } {
+    match key {
+        ui.KeyIn.Escape | ui.KeyIn.Space => apply_msg(mut s, Msg.CloseModal),
+        ui.KeyIn.Left => apply_msg(mut s, Msg.QuickLookStep { delta: -1 }),
+        ui.KeyIn.Right => apply_msg(mut s, Msg.QuickLookStep { delta: 1 }),
+        ui.KeyIn.Up => apply_msg(mut s, Msg.QuickLookScroll { delta: -3 }),
+        ui.KeyIn.Down => apply_msg(mut s, Msg.QuickLookScroll { delta: 3 }),
+        ui.KeyIn.PageUp => apply_msg(mut s, Msg.QuickLookScroll { delta: -15 }),
+        ui.KeyIn.PageDown => apply_msg(mut s, Msg.QuickLookScroll { delta: 15 }),
+        ui.KeyIn.Enter => {
+            let p = active_pane_state(s)
+            apply_msg(mut s, Msg.OpenRow { pane: s.active_pane, idx: p.selected })
+        },
+        ui.KeyIn.Char { ch } => {
+            if ch == 104u32 { apply_msg(mut s, Msg.QuickLookStep { delta: -1 }) }
+            else if ch == 108u32 { apply_msg(mut s, Msg.QuickLookStep { delta: 1 }) }
+            else if ch == 107u32 { apply_msg(mut s, Msg.QuickLookScroll { delta: -3 }) }
+            else if ch == 106u32 { apply_msg(mut s, Msg.QuickLookScroll { delta: 3 }) }
+        },
+        _ => {},
+    }
+}
+
+priv fn handle_key_normal(mut s: State, key: ui.KeyIn, mods: ui.Mods, gcols: i64) needs { FileHost } {
+    match key {
+        ui.KeyIn.Escape => {
+            let p = active_pane_state(s)
+            if p.filter_text.len() > 0u64 || p.search_mode {
+                apply_msg(mut s, Msg.ClearFilter)
+            } else if p.multi_sel.len() > 0u64 {
+                if s.split_open && s.active_pane == 1u8 { s.secondary.multi_sel = Set.new<str>() }
+                else { s.primary.multi_sel = Set.new<str>() }
+                bump_rev(mut s)
+            }
+        },
+        ui.KeyIn.Tab => { cycle_focus_pane(mut s) },
+        ui.KeyIn.Up => {
+            let d = if s.focus != .Sidebar && s.view_mode == .Grid { -gcols } else { -1 }
+            apply_msg(mut s, Msg.StepSelection { delta: d })
+        },
+        ui.KeyIn.Down => {
+            let d = if s.focus != .Sidebar && s.view_mode == .Grid { gcols } else { 1 }
+            apply_msg(mut s, Msg.StepSelection { delta: d })
+        },
+        ui.KeyIn.Left => {
+            if mods.opt {
+                apply_msg(mut s, Msg.GoBack { pane: s.active_pane })
+            } else if s.focus != .Sidebar && s.view_mode == .Grid {
+                apply_msg(mut s, Msg.StepSelection { delta: -1 })
+            } else {
+                apply_msg(mut s, Msg.GoUp { pane: s.active_pane })
+            }
+        },
+        ui.KeyIn.Right => {
+            if mods.opt {
+                apply_msg(mut s, Msg.GoForward { pane: s.active_pane })
+            } else if s.focus != .Sidebar && s.view_mode == .Grid {
+                apply_msg(mut s, Msg.StepSelection { delta: 1 })
+            } else if selected_entry(s) is .Some(e) && e.is_dir {
+                let p = active_pane_state(s)
+                apply_msg(mut s, Msg.OpenRow { pane: s.active_pane, idx: p.selected })
+            }
+        },
+        ui.KeyIn.PageUp => { apply_msg(mut s, Msg.StepSelection { delta: -12 }) },
+        ui.KeyIn.PageDown => { apply_msg(mut s, Msg.StepSelection { delta: 12 }) },
+        ui.KeyIn.Home => { apply_msg(mut s, Msg.StepSelection { delta: -100000 }) },
+        ui.KeyIn.End => { apply_msg(mut s, Msg.StepSelection { delta: 100000 }) },
+        ui.KeyIn.Enter => {
+            if s.focus == .Sidebar {
+                apply_msg(mut s, Msg.SelectPlace { idx: s.sidebar_sel })
+            } else {
+                let p = active_pane_state(s)
+                apply_msg(mut s, Msg.OpenRow { pane: s.active_pane, idx: p.selected })
+            }
+        },
+        ui.KeyIn.Backspace => { apply_msg(mut s, Msg.GoUp { pane: s.active_pane }) },
+        ui.KeyIn.Space => {
+            if !mods.ctrl && !mods.opt && !mods.cmd {
+                apply_msg(mut s, Msg.ToggleQuickLook)
+            }
+        },
+        ui.KeyIn.Delete => { apply_msg(mut s, Msg.TrashSelected) },
+        ui.KeyIn.F { n } => {
+            if n == 2u8 { apply_msg(mut s, Msg.OpenRename) }
+            else if n == 5u8 { apply_msg(mut s, Msg.Refresh) }
+        },
+        ui.KeyIn.Char { ch } => {
+            if mods.ctrl && mods.opt && (ch == 110u32 || ch == 78u32) {
+                apply_msg(mut s, Msg.ToggleSplit)
+                return
+            }
+            if mods.ctrl && mods.shift && (ch == 110u32 || ch == 78u32) {
+                apply_msg(mut s, Msg.OpenNewFolder)
+                return
+            }
+            if mods.ctrl && !mods.opt && !mods.cmd {
+                if ch == 113u32 || ch == 81u32 { apply_msg(mut s, Msg.Quit) }
+                else if ch == 49u32 { apply_msg(mut s, Msg.SetViewMode { mode: .List }) }
+                else if ch == 50u32 { apply_msg(mut s, Msg.SetViewMode { mode: .Columns }) }
+                else if ch == 51u32 { apply_msg(mut s, Msg.SetViewMode { mode: .Grid }) }
+                else if ch == 105u32 || ch == 73u32 { apply_msg(mut s, Msg.ToggleInspector) }
+                else if ch == 108u32 || ch == 76u32 { apply_msg(mut s, Msg.OpenPathBar) }
+                else if ch == 99u32 || ch == 67u32 { apply_msg(mut s, Msg.CopySelected) }
+                else if ch == 120u32 || ch == 88u32 { apply_msg(mut s, Msg.CutSelected) }
+                else if ch == 118u32 || ch == 86u32 { apply_msg(mut s, Msg.PasteHere) }
+                else if ch == 114u32 || ch == 82u32 { apply_msg(mut s, Msg.Refresh) }
+                return
+            }
+            if mods.ctrl || mods.opt || mods.cmd { return }
+            if ch == 106u32 {
+                let d = if s.focus != .Sidebar && s.view_mode == .Grid { gcols } else { 1 }
+                apply_msg(mut s, Msg.StepSelection { delta: d })
+            } else if ch == 107u32 {
+                let d = if s.focus != .Sidebar && s.view_mode == .Grid { -gcols } else { -1 }
+                apply_msg(mut s, Msg.StepSelection { delta: d })
+            } else if ch == 104u32 {
+                if s.focus != .Sidebar && s.view_mode == .Grid { apply_msg(mut s, Msg.StepSelection { delta: -1 }) }
+                else { apply_msg(mut s, Msg.GoUp { pane: s.active_pane }) }
+            } else if ch == 108u32 {
+                if s.focus != .Sidebar && s.view_mode == .Grid { apply_msg(mut s, Msg.StepSelection { delta: 1 }) }
+                else if selected_entry(s) is .Some(e) && e.is_dir {
+                    apply_msg(mut s, Msg.OpenRow { pane: s.active_pane, idx: active_pane_state(s).selected })
+                }
+            } else if ch == 46u32 {
+                apply_msg(mut s, Msg.ToggleHidden)
+            } else if ch == 47u32 {
+                apply_msg(mut s, Msg.OpenFilter { recursive: true })
+            } else if ch == 116u32 {
+                apply_msg(mut s, Msg.OpenTerminalHere)
+            } else if ch > 32u32 && ch < 127u32 {
+                apply_msg(mut s, Msg.OpenFilter { recursive: false })
+                let tmp = ""
+                push_codepoint(mut tmp, ch)
+                apply_text_input(mut s, tmp)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn dispatch_pending_msg(mut s: State, mut lp: HostLoop, msg: Msg, now_ns: u64) needs { FileHost } {
+    match msg {
+        Msg.SelectRow { pane, idx, toggle_multi } => {
+            if lp.clicks.ctrl_held {
+                lp.clicks.last_ns = 0u64
+                apply_msg(mut s, Msg.SelectRow { pane, idx, toggle_multi: true })
+                return
+            }
+            let is_dbl = !lp.clicks.last_is_col
+                && lp.clicks.last_ns > 0u64
+                && now_ns >= lp.clicks.last_ns
+                && (now_ns - lp.clicks.last_ns) <= DBLCLICK_NS
+                && lp.clicks.last_pane == pane
+                && lp.clicks.last_idx == idx
+            if is_dbl {
+                lp.clicks.last_ns = 0u64
+                apply_msg(mut s, Msg.OpenRow { pane, idx })
+            } else {
+                lp.clicks.last_is_col = false
+                lp.clicks.last_pane = pane
+                lp.clicks.last_idx = idx
+                lp.clicks.last_ns = now_ns
+                apply_msg(mut s, Msg.SelectRow { pane, idx, toggle_multi })
+            }
+        },
+        Msg.SelectColumnRow { col_idx, row_idx } => {
+            let is_dbl = lp.clicks.last_is_col
+                && lp.clicks.last_ns > 0u64
+                && now_ns >= lp.clicks.last_ns
+                && (now_ns - lp.clicks.last_ns) <= DBLCLICK_NS
+                && lp.clicks.last_col == col_idx
+                && lp.clicks.last_idx == row_idx
+            if is_dbl {
+                lp.clicks.last_ns = 0u64
+                apply_msg(mut s, Msg.OpenColumnRow { col_idx, row_idx })
+            } else {
+                lp.clicks.last_is_col = true
+                lp.clicks.last_col = col_idx
+                lp.clicks.last_idx = row_idx
+                lp.clicks.last_ns = now_ns
+                apply_msg(mut s, Msg.SelectColumnRow { col_idx, row_idx })
+            }
+        },
+        other => {
+            lp.clicks.last_ns = 0u64
+            apply_msg(mut s, other)
+        },
+    }
+}
+
+priv fn pump_events(
+    mut win: ui.Window,
+    mut sc: ui.Scene<Msg>,
+    mut s: State,
+    mut lp: HostLoop,
+    mut evs: Vec<ui.engine.HostEvent>,
+) needs { ui.WindowHost, FileHost } {
+    let n = win.poll(16u64, mut evs)
+    let vp = sc.vp()
+    let gcols = grid_cols_for_width(vp.w - SIDEBAR_W - INSPECTOR_W).to_i64()
+
+    for i in 0u64..n {
+        let ev = evs[i]
+        if ev.kind == ui.engine.EV_QUIT {
+            s.quit = true
+            return
+        }
+        if ev.kind == ui.engine.EV_SCROLL {
+            match ev.input(0.0, 0.0) {
+                .Some(ui.Input.Wheel { dy, .. }) => {
+                    let step: i64 = if dy > 0.0 { 3 } else if dy < 0.0 { -3 } else { 0 }
+                    if step != 0 {
+                        if s.modal == .QuickLook {
+                            apply_msg(mut s, Msg.QuickLookScroll { delta: step })
+                        } else if s.modal == .Closed {
+                            let mult = if s.view_mode == .Grid { gcols } else { 1 }
+                            apply_msg(mut s, Msg.ScrollPane { pane: s.active_pane, delta: step * mult })
+                        }
+                        continue
+                    }
+                },
+                _ => {},
+            }
+        }
+        if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_COMMIT || ev.kind == ui.engine.EV_TEXT {
+            match win.event_input(ev, 0.0, 0.0) {
+                .Some(ui.Input.Commit { text, .. }) => {
+                    if s.modal == .Rename || s.modal == .NewFolder || s.focus == .PathBar || s.focus == .FilterBar {
+                        apply_text_input(mut s, text)
+                    } else if s.modal == .Closed && text.len() > 0u64 {
+                        apply_msg(mut s, Msg.OpenFilter { recursive: false })
+                        apply_text_input(mut s, text)
+                    }
+                    continue
+                },
+                .Some(ui.Input.Key { key, mods }) => {
+                    if s.modal == .Rename || s.modal == .NewFolder || s.focus == .PathBar || s.focus == .FilterBar {
+                        handle_key_in_text_input(mut s, key, mods)
+                    } else if s.modal == .QuickLook {
+                        handle_key_quicklook(mut s, key)
+                    } else if s.modal == .ContextMenu {
+                        if key is ui.KeyIn.Escape { apply_msg(mut s, Msg.CloseModal) }
+                    } else {
+                        handle_key_normal(mut s, key, mods, gcols)
+                    }
+                    if s.quit { return }
+                    continue
+                },
+                _ => {},
+            }
+        }
+
+        let is_right = ev.kind == ui.engine.EV_MENU
+            || (ev.kind == ui.engine.EV_DOWN && ui.engine.button_from_mods(ev.mods) == ui.Button.Right)
+        if ev.kind == ui.engine.EV_DOWN {
+            lp.clicks.ctrl_held = ui.engine.mac_mods(ev.mods).ctrl
+        }
+
+        let before_msgs = lp.pending_msgs.len()
+        let _ = ui.engine.dispatch_host_event_with(ev, mut sc, mut lp, { _l, mut v =>
+            draw_evofiles(s, mut v)
+        }, { mut l, move msg, move cmds =>
+            l.pending_msgs.push(move msg)
+            move cmds
+        })
+
+        if is_right && lp.pending_msgs.len() == before_msgs && s.modal == .Closed {
+            let p = match selected_entry(s) {
+                .Some(e) => e.path.clone(),
+                .None => active_pane_state(s).dir.clone(),
+            }
+            lp.pending_msgs.push(Msg.OpenContextMenu { path: p })
+        }
+
+        if lp.pending_msgs.len() > 0u64 {
+            let batch = move lp.pending_msgs
+            lp.pending_msgs = []
+            let now_ns = ui.WindowHost.now_ns()
+            for m in batch {
+                dispatch_pending_msg(mut s, mut lp, m, now_ns)
+            }
+        }
+    }
+
+    let hov = sc.hovered()
+    let root_id = ui.Id.root().child("evofiles_root")
+    let cur = if !hov.is_none() && hov != root_id {
+        ui.PointerCursor.Pointer
+    } else {
+        ui.PointerCursor.Default
+    }
+    let need_cur = match lp.last_cursor {
+        .Some(prev) => prev != cur,
+        .None => true,
+    }
+    if need_cur {
+        let _ = win.set_cursor(cur)
+        lp.last_cursor = .Some(cur)
+    }
+}
+
+pub fn run_evofiles(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, ui.WindowHost, sys.Host, FileHost } {
+    let paths = config.load_paths()
+    let start_dir = resolve_start_dir(paths, args)
+    let s = init_state(paths, start_dir)
+
+    let mode = ui.SurfaceMode.Standard {
+        min_w_pt: 680.0,
+        min_h_pt: 420.0,
+    }
+    let win = ui.Window.open(DEFAULT_W, DEFAULT_H, "EvoFiles", .Dark, mode)
+    if !win.is_open() {
+        return 1u8
+    }
+    theme.register_window_fonts(mut win)
+
+    let sc = ui.Scene.open<Msg>(4096u64, DEFAULT_W, DEFAULT_H)
+    let lp = HostLoop {}
+    let evs: Vec<ui.engine.HostEvent> = []
+    for _ in 0u64..64u64 {
+        evs.push(ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    }
+    let last_rev: u64 = 0u64
+
+    while !s.quit && win.is_open() {
+        let now_ns = ui.WindowHost.now_ns()
+        poll_theme_reload(mut win, mut s, mut lp, now_ns)
+        sync_thumbnails(mut win, mut s)
+        sync_window_title(win, s, mut lp)
+
+        if last_rev != s.rev {
+            last_rev = s.rev
+            sc.invalidate()
+        }
+        let fk = sc.step_host_with(s, mut win, draw_evofiles)
+        if !(fk is ui.engine.FrameKind.Idle) {
+            let _ = ui.Window.present(mut win, mut sc, fk, true)
+        }
+        pump_events(mut win, mut sc, mut s, mut lp, mut evs)
+    }
+
+    if win.is_open() {
+        win.close()
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        ui.WindowHost,
+        sys.Host,
+    } {
+        provide { LiveFileHost } {
+            let args = std.os.args()
+            run_evofiles(args)
+        }
+    }
+}

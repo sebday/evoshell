@@ -1,0 +1,270 @@
+namespace evofiles
+
+// Live host layer and Freedesktop Trash filesystem operations for `evofiles`.
+
+/// Lists Freedesktop Trash entries from `${home}/.local/share/Trash/{files,info}`.
+pub fn list_trash_fs(home: str) -> Vec<FileEntry> needs { std.sys.Fs, sys.Host } {
+    let files_dir = join_path(home, ".local/share/Trash/files")
+    let info_dir = join_path(home, ".local/share/Trash/info")
+    let raw_entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(files_dir)?
+    } catch {
+        std.sys.IoError { .. } => return [],
+    }
+    let out: Vec<FileEntry> = Vec.with_capacity<FileEntry>(raw_entries.len())
+    for i in 0u64..raw_entries.len() {
+        let name = raw_entries[i].name.clone()
+        if name == "." || name == ".." { continue }
+        let full = join_path(files_dir, name)
+        let hint_dir = raw_entries[i].kind is std.sys.FileKind.Dir
+        let entry = entry_from_path(full, name, hint_dir)
+        let info_path = join_path(info_dir, "${name}.trashinfo")
+        if config.read_text_opt(info_path) is .Some(raw_info) {
+            let (orig, del_date) = parse_trashinfo(raw_info)
+            entry.trash_orig = orig
+            entry.trash_date = del_date
+        }
+        out.push(entry)
+    }
+    sort_entries(mut out, .Modified, true)
+    out
+}
+
+priv fn unique_trash_name(files_dir: str, info_dir: str, base: str) -> str needs { sys.Host } {
+    let cand0 = base.clone()
+    if !sys.stat_meta(join_path(files_dir, cand0), false).ok
+        && !sys.stat_meta(join_path(info_dir, "${cand0}.trashinfo"), false).ok
+    {
+        return cand0
+    }
+    let (stem, dot_ext) = split_stem_ext(base)
+    for n in 1u64..10000u64 {
+        let cand = "${stem} (${n})${dot_ext}"
+        if !sys.stat_meta(join_path(files_dir, cand), false).ok
+            && !sys.stat_meta(join_path(info_dir, "${cand}.trashinfo"), false).ok
+        {
+            return cand
+        }
+    }
+    "${stem} (10000)${dot_ext}"
+}
+
+priv fn format_trash_del_date_now() -> str needs { std.sys.Clock, sys.Host } {
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+    let dt = sys.localtime(now_s)
+    if dt.ok {
+        "${pad4(dt.year)}-${pad2(dt.month)}-${pad2(dt.day)}T${pad2(dt.hour)}:${pad2(dt.minute)}:${pad2(dt.second)}"
+    } else {
+        "1970-01-01T00:00:00"
+    }
+}
+
+/// Moves `paths` into the Freedesktop Trash with `.trashinfo` metadata. Returns `""` on success.
+pub fn trash_paths_fs(paths: Vec<str>, home: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, sys.Host } {
+    if paths.len() == 0u64 { return "" }
+    let files_dir = join_path(home, ".local/share/Trash/files")
+    let info_dir = join_path(home, ".local/share/Trash/info")
+    let dir_ok = try {
+        std.sys.Fs.make_dir_all(files_dir)?
+        std.sys.Fs.make_dir_all(info_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !dir_ok { return "Cannot initialize Trash directory" }
+    let del_date = format_trash_del_date_now()
+    for i in 0u64..paths.len() {
+        let src = trim_trailing_slashes(paths[i])
+        if src.len() == 0u64 || src == "/" { return "Refusing to trash root path" }
+        if !sys.stat_meta(src, false).ok { return "Not found: ${base_name(src)}" }
+        let trash_name = unique_trash_name(files_dir, info_dir, base_name(src))
+        let dst_file = join_path(files_dir, trash_name)
+        let info_path = join_path(info_dir, "${trash_name}.trashinfo")
+        let enc_orig = percent_encode_path(src)
+        let info_body = "[Trash Info]\nPath=${enc_orig}\nDeletionDate=${del_date}\n"
+        if !config.write_atomic_text(info_path, info_body) {
+            return "Cannot write trashinfo for ${base_name(src)}"
+        }
+        let err = move_path_safe_fs(src, dst_file)
+        if err.len() > 0u64 {
+            let _ = try { std.sys.Fs.remove(info_path)?; true } catch { std.sys.IoError { .. } => false }
+            return err
+        }
+    }
+    ""
+}
+
+/// Restores Trash entries to their original paths (non-overwriting) and deletes their `.trashinfo`.
+pub fn restore_trash_fs(entries: Vec<FileEntry>, home: str) -> str needs { std.sys.Fs, std.sys.Process, sys.Host } {
+    if entries.len() == 0u64 { return "" }
+    let info_dir = join_path(home, ".local/share/Trash/info")
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if e.trash_orig.len() == 0u64 {
+            return "Missing original path for ${e.name}"
+        }
+        let orig_parent = parent_dir(e.trash_orig)
+        let _ = try { std.sys.Fs.make_dir_all(orig_parent)?; true } catch { std.sys.IoError { .. } => false }
+        let dst = unique_dest_path_fs(orig_parent, base_name(e.trash_orig))
+        let err = move_path_safe_fs(e.path, dst)
+        if err.len() > 0u64 { return err }
+        let info_path = join_path(info_dir, "${e.name}.trashinfo")
+        let _ = try { std.sys.Fs.remove(info_path)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    ""
+}
+
+priv fn remove_tree_fs(path: str) needs { std.sys.Fs, sys.Host } {
+    let st = sys.stat_meta(path, false)
+    if !st.ok { return }
+    if sys.is_dir(st) && !sys.is_symlink(st) {
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(path)? } catch { std.sys.IoError { .. } => [] }
+        for i in 0u64..entries.len() {
+            let nm = entries[i].name
+            if nm == "." || nm == ".." { continue }
+            remove_tree_fs(join_path(path, nm))
+        }
+    }
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn clear_dir_children_fs(dir: str) -> bool needs { std.sys.Fs, sys.Host } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return true }
+    let ok = true
+    for i in 0u64..entries.len() {
+        let nm = entries[i].name
+        if nm == "." || nm == ".." { continue }
+        let full = join_path(dir, nm)
+        remove_tree_fs(full)
+        if sys.stat_meta(full, false).ok { ok = false }
+    }
+    ok
+}
+
+/// Empties `${home}/.local/share/Trash/{files,info}`. Returns `""` on success.
+pub fn empty_trash_fs(home: str) -> str needs { std.sys.Fs, sys.Host } {
+    let files_ok = clear_dir_children_fs(join_path(home, ".local/share/Trash/files"))
+    let info_ok = clear_dir_children_fs(join_path(home, ".local/share/Trash/info"))
+    if files_ok && info_ok { "" } else { "Some items in Trash could not be removed" }
+}
+
+priv fn format_uri_list_payload(paths: Vec<str>) -> str {
+    let b = std.bytes.Bytes.with_capacity(paths.len() * 64u64)
+    for i in 0u64..paths.len() {
+        let p = paths[i]
+        if p.len() == 0u64 { continue }
+        b.push_str("file://")
+        b.push_str(percent_encode_path(p))
+        b.push_byte(13u8)
+        b.push_byte(10u8)
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+pub layer LiveFileHost: FileHost needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.Host } {
+    fn list_dir(dir: str, options: ListDirOptions) -> (Vec<FileEntry>, str) {
+        list_dir_fs(dir, options)
+    }
+
+    fn list_trash(home: str) -> Vec<FileEntry> {
+        list_trash_fs(home)
+    }
+
+    fn load_places(paths: config.Paths) -> Vec<PlaceItem> {
+        load_places_fs(paths)
+    }
+
+    fn search_recursive(dir: str, query: str, show_hidden: bool) -> Vec<FileEntry> {
+        search_recursive_fs(dir, query, show_hidden)
+    }
+
+    fn detect_git_badge(dir: str) -> GitBadge {
+        detect_git_badge_fs(dir)
+    }
+
+    fn load_preview(entry: FileEntry, cache_dir: str) -> PreviewData {
+        load_preview_fs(entry, cache_dir)
+    }
+
+    fn ensure_thumb_png(entry: FileEntry, cache_dir: str) -> Option<str> {
+        ensure_thumb_png_fs(entry, cache_dir)
+    }
+
+    fn read_bytes_optional(path: str) -> Option<Vec<u8>> {
+        config.read_bytes_opt(path)
+    }
+
+    fn load_palette(paths: config.Paths) -> theme.Palette {
+        theme.load_live_with_looks(paths.theme_dir, paths.state_dir, paths.config_dir)
+    }
+
+    fn op_open(path: str) {
+        if path.len() == 0u64 { return }
+        proc.spawn_detached("/usr/bin/xdg-open", [path.clone()])
+    }
+
+    fn op_open_terminal(dir: str) {
+        if dir.len() == 0u64 { return }
+        proc.spawn_detached("/usr/bin/ghostty", ["--working-directory=${dir}"])
+    }
+
+    fn op_open_mpv(path: str) {
+        if path.len() == 0u64 { return }
+        proc.spawn_detached("/usr/bin/mpv", [path.clone()])
+    }
+
+    fn op_queue_player(path: str) {
+        if path.len() == 0u64 { return }
+        proc.spawn_detached("evo", ["player", "queue", "append", path.clone()])
+    }
+
+    fn op_rename(old_path: str, new_name: str) -> str {
+        rename_fs(old_path, new_name)
+    }
+
+    fn op_mkdir(dir: str, name: str) -> str {
+        mkdir_fs(dir, name)
+    }
+
+    fn op_copy_or_move(paths: Vec<str>, dest_dir: str, is_cut: bool) -> str {
+        copy_or_move_fs(paths, dest_dir, is_cut)
+    }
+
+    fn op_trash(paths: Vec<str>, home: str) -> str {
+        trash_paths_fs(paths, home)
+    }
+
+    fn op_restore_trash(entries: Vec<FileEntry>, home: str) -> str {
+        restore_trash_fs(entries, home)
+    }
+
+    fn op_empty_trash(home: str) -> str {
+        empty_trash_fs(home)
+    }
+
+    fn op_clip_set_uris(paths: Vec<str>, _is_cut: bool) {
+        if paths.len() == 0u64 { return }
+        let payload = format_uri_list_payload(paths)
+        let bytes: [u8] = payload
+        let _ = try {
+            let _ = proc.run_stdin("evo", ["clip", "copy", "-t", "text/uri-list"], bytes, 1024u64)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+
+    fn op_clip_set_text(text: str) {
+        let bytes: [u8] = text
+        let _ = try {
+            let _ = proc.run_stdin("evo", ["clip", "copy", "-n"], bytes, 1024u64)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+
+    fn op_mount_remote(host: str, home: str) -> (str, str) {
+        mount_remote_fs(host, home)
+    }
+}

@@ -1,0 +1,358 @@
+namespace evofiles
+
+// ---- Pure GPU Root View, Top Toolbar/Breadcrumbs, Places Sidebar & Status Bar ----
+
+pub const SIDEBAR_W: f32 = 216.0
+pub const INSPECTOR_W: f32 = 256.0
+pub const TOPBAR_H: f32 = 34.0
+pub const STATUSBAR_H: f32 = 30.0
+pub const ROW_H: f32 = 28.0
+pub const PLACE_ROW_H: f32 = 28.0
+
+pub fn kind_color(kind: EntryKind, p: theme.Palette) -> ui.Color {
+    match kind {
+        .Dir => theme.tone_color(p, theme.Tone.Blue),
+        .Image => theme.tone_color(p, theme.Tone.Magenta),
+        .Video => theme.tone_color(p, theme.Tone.Orange),
+        .Audio => theme.tone_color(p, theme.Tone.Cyan),
+        .Text => theme.tone_color(p, theme.Tone.Fg),
+        .Archive => theme.tone_color(p, theme.Tone.Yellow),
+        .Pdf => theme.tone_color(p, theme.Tone.Urgent),
+        .Exec => theme.tone_color(p, theme.Tone.Green),
+        .File => theme.tone_color(p, theme.Tone.Muted),
+    }
+}
+
+pub fn kind_label(kind: EntryKind) -> str {
+    match kind {
+        .Dir => "Folder",
+        .Image => "Image",
+        .Video => "Video",
+        .Audio => "Audio",
+        .Text => "Text",
+        .Archive => "Archive",
+        .Pdf => "PDF",
+        .Exec => "Executable",
+        .File => "File",
+    }
+}
+
+pub fn lookup_thumb(s: State, path: str) -> Option<ui.ImageId> {
+    if path.len() == 0u64 { return .None }
+    match s.thumb_map.get_view_str(path) {
+        .Some(id_v) => .Some(id_v.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn draw_action_chip(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    hue: ui.Color,
+    active: bool,
+    move on_click: Msg,
+    p: theme.Palette,
+) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(theme.SPACE_SM, theme.SPACE_XXS),
+        radius: theme.RADIUS_XS,
+        bg: if active { .Some(theme.active_surface(p.bg, p)) } else { .Some(theme.hover_surface(p.bg, p)) },
+        hover_bg: .Some(theme.active_surface(p.bg, p)),
+        pressed_bg: .Some(theme.pressed_surface(p.bg, p)),
+    })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed(26.0), align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move on_click)
+        v.text("t", "[${label}]", v.style(theme.text_style(hue, theme.TYPE_SUB, true)))
+    }
+}
+
+pub fn draw_divider(mut v: ui.View<Msg>, key: str, p: theme.Palette) {
+    let st = v.style(ui.Style { bg: .Some(p.divider) })
+    v.rect(key, ui.Box { style: st, w: .Fill, h: .Fixed(theme.BORDER_THIN) })
+}
+
+priv fn draw_nav_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    glyph: str,
+    enabled: bool,
+    move msg: Msg,
+    p: theme.Palette,
+) {
+    let col = if enabled { p.fg } else { p.muted }
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(theme.SPACE_XS, theme.SPACE_XXS),
+        radius: theme.RADIUS_XS,
+        bg: .None,
+        hover_bg: if enabled { .Some(theme.hover_bar_surface(p.bg, p)) } else { .None },
+        pressed_bg: if enabled { .Some(theme.pressed_surface(p.bg, p)) } else { .None },
+    })
+    v.row(key, ui.Box { style: st, w: .Fixed(theme.ICON_BTN_SM), h: .Fixed(26.0), align: .Center, justify: .Center }) { mut v =>
+        if enabled {
+            v.on_click(move msg)
+        }
+        v.text("g", glyph, v.style(theme.text_style(col, theme.TYPE_UI, true)))
+    }
+}
+
+priv fn draw_topbar(s: State, mut v: ui.View<Msg>, vw: f32) {
+    let p = s.pal
+    let pane = active_pane_state(s)
+    let compact = vw < 980.0
+
+    v.row("topbar", ui.Box { w: .Fill, h: .Fixed(TOPBAR_H), gap: theme.SPACE_SM, align: .Center, justify: .SpaceBetween }) { mut v =>
+        // Left: back/forward/up + breadcrumbs or inline path/filter input
+        v.row("tb_left", ui.Box { w: .Fill, h: .Fill, gap: theme.SPACE_XS, align: .Center }) { mut v =>
+            draw_nav_btn(mut v, "nav_bk", "←", pane.back_stack.len() > 0u64, Msg.GoBack { pane: s.active_pane }, p)
+            draw_nav_btn(mut v, "nav_fw", "→", pane.fwd_stack.len() > 0u64, Msg.GoForward { pane: s.active_pane }, p)
+            draw_nav_btn(mut v, "nav_up", "↑", pane.dir != "/" && pane.dir.len() > 0u64, Msg.GoUp { pane: s.active_pane }, p)
+
+            if s.focus == .PathBar {
+                let in_st = v.style(ui.Style {
+                    pad: ui.Insets.xy(theme.SPACE_SM, theme.SPACE_XXS),
+                    radius: theme.RADIUS_SM,
+                    bg: .Some(p.mantle),
+                    border_w: theme.BORDER_THIN,
+                    border: .Some(theme.tui_border_color(p, p.accent, true)),
+                    clip_children: true,
+                })
+                v.row("path_in", ui.Box { style: in_st, w: .Fill, h: .Fixed(28.0), gap: theme.SPACE_XXS, align: .Center }) { mut v =>
+                    v.text("pr", "󰉋", v.style(theme.icon_style(p.accent, theme.ICON_SM)))
+                    let shown = theme.truncate_utf8(s.path_input, if compact { 32u64 } else { 58u64 })
+                    v.text("tx", shown, v.style(theme.text_style(p.fg, theme.TYPE_TERM, false)))
+                    v.text("cr", "▏", v.style(theme.text_style(p.accent, theme.TYPE_TERM, true)))
+                }
+                draw_action_chip(mut v, "path_go", "go", p.green, false, Msg.SubmitPathBar, p)
+                draw_action_chip(mut v, "path_no", "cancel", p.muted, false, Msg.CancelPathBar, p)
+            } else if s.focus == .FilterBar || pane.filter_text.len() > 0u64 || pane.search_mode {
+                let hue = if pane.search_mode { p.cyan } else { p.yellow }
+                let in_st = v.style(ui.Style {
+                    pad: ui.Insets.xy(theme.SPACE_SM, theme.SPACE_XXS),
+                    radius: theme.RADIUS_SM,
+                    bg: .Some(p.mantle),
+                    border_w: theme.BORDER_THIN,
+                    border: .Some(theme.tui_border_color(p, hue, s.focus == .FilterBar)),
+                    clip_children: true,
+                })
+                v.row("flt_in", ui.Box { style: in_st, w: .Fill, h: .Fixed(28.0), gap: theme.SPACE_XS, align: .Center }) { mut v =>
+                    v.text("ic", if pane.search_mode { "" } else { "󰈲" }, v.style(theme.icon_style(hue, theme.ICON_SM)))
+                    if pane.filter_text.len() > 0u64 {
+                        v.text("tx", theme.truncate_utf8(pane.filter_text, 44u64), v.style(theme.text_style(p.fg, theme.TYPE_TERM, false)))
+                    } else {
+                        let ph = if pane.search_mode { "Search folder…" } else { "Filter…" }
+                        v.text("ph", ph, v.style(theme.muted_style(p, theme.TYPE_TERM)))
+                    }
+                    if s.focus == .FilterBar {
+                        v.text("cr", "▏", v.style(theme.text_style(hue, theme.TYPE_TERM, true)))
+                    }
+                }
+                draw_action_chip(mut v, "flt_clr", "clear", p.muted, false, Msg.ClearFilter, p)
+            } else {
+                let bc_st = v.style(ui.Style {
+                    pad: ui.Insets.xy(theme.SPACE_SM, theme.SPACE_XXS),
+                    radius: theme.RADIUS_SM,
+                    bg: .Some(p.mantle),
+                    border_w: theme.BORDER_THIN,
+                    border: .Some(p.divider),
+                    clip_children: true,
+                })
+                v.row("crumbs", ui.Box { style: bc_st, w: .Fill, h: .Fixed(28.0), gap: theme.SPACE_XXS, align: .Center }) { mut v =>
+                    if pane.in_trash {
+                        v.text("tr_ic", "󰩹", v.style(theme.icon_style(p.urgent, theme.ICON_SM)))
+                        v.text("tr_lb", "Trash", v.style(theme.text_style(p.fg, theme.TYPE_TERM, true)))
+                    } else {
+                        let segs = breadcrumb_segments(pane.dir, s.paths.home)
+                        let max_segs: u64 = if compact { 3u64 } else { 5u64 }
+                        let start: u64 = if segs.len() > max_segs { segs.len() - max_segs } else { 0u64 }
+                        if start > 0u64 {
+                            v.text("bc_el", "…/", v.style(theme.muted_style(p, theme.TYPE_SUB)))
+                        }
+                        for i in start..segs.len() {
+                            let (lbl_v, seg_path_v) = segs[i]
+                            let lbl = lbl_v.clone()
+                            let seg_path = seg_path_v.clone()
+                            let is_last = i + 1u64 == segs.len()
+                            let seg_st = v.style(ui.Style {
+                                pad: ui.Insets.xy(theme.SPACE_XS, theme.SPACE_1),
+                                radius: theme.RADIUS_XS,
+                                hover_bg: .Some(theme.hover_surface(p.mantle, p)),
+                                pressed_bg: .Some(theme.pressed_surface(p.mantle, p)),
+                            })
+                            v.row("bc_${i}", ui.Box { style: seg_st, w: .Hug, h: .Fixed(22.0), align: .Center }) { mut v =>
+                                v.on_click(Msg.Navigate { pane: s.active_pane, dir: seg_path.clone() })
+                                v.text("l", theme.truncate_utf8(lbl, 16u64), v.style(theme.text_style(if is_last { p.fg } else { p.muted }, theme.TYPE_SUB, is_last)))
+                            }
+                            if !is_last {
+                                v.text("bs_${i}", "/", v.style(theme.muted_style(p, theme.TYPE_SUB)))
+                            }
+                        }
+                    }
+                }
+                draw_action_chip(mut v, "tb_path", "path", p.muted, false, Msg.OpenPathBar, p)
+            }
+        }
+
+        // Right: view modes & panel toggles
+        v.row("tb_right", ui.Box { w: .Hug, h: .Fill, gap: theme.SPACE_XS, align: .Center }) { mut v =>
+            draw_action_chip(mut v, "vm_list", "list", if s.view_mode == .List { p.accent } else { p.muted }, s.view_mode == .List, Msg.SetViewMode { mode: .List }, p)
+            draw_action_chip(mut v, "vm_cols", "cols", if s.view_mode == .Columns { p.accent } else { p.muted }, s.view_mode == .Columns, Msg.SetViewMode { mode: .Columns }, p)
+            draw_action_chip(mut v, "vm_grid", "grid", if s.view_mode == .Grid { p.accent } else { p.muted }, s.view_mode == .Grid, Msg.SetViewMode { mode: .Grid }, p)
+            if !compact {
+                draw_action_chip(mut v, "vm_spl", "split", if s.split_open { p.cyan } else { p.muted }, s.split_open, Msg.ToggleSplit, p)
+                draw_action_chip(mut v, "vm_inf", "info", if s.show_inspector { p.cyan } else { p.muted }, s.show_inspector, Msg.ToggleInspector, p)
+                draw_action_chip(mut v, "vm_srt", sort_label(s.sort_by, s.sort_desc), p.muted, false, Msg.CycleSort, p)
+                draw_action_chip(mut v, "vm_hid", if s.show_hidden { ".all" } else { ".hid" }, if s.show_hidden { p.yellow } else { p.muted }, s.show_hidden, Msg.ToggleHidden, p)
+            }
+        }
+    }
+}
+
+priv fn place_section_title(sec: PlaceSection) -> str {
+    match sec {
+        .Home => "Home",
+        .Sync => "Sync",
+        .Drives => "Drives",
+        .Remote => "Remote",
+    }
+}
+
+priv fn draw_places_sidebar(s: State, mut v: ui.View<Msg>, body_h: f32) {
+    let p = s.pal
+    let active = s.focus == .Sidebar
+    let hue = if active { p.accent } else { p.blue }
+    let cur_dir = active_pane_state(s).dir
+    let in_trash = active_pane_state(s).in_trash
+
+    v.col("sidebar_wrap", ui.Box { w: .Fixed(SIDEBAR_W), h: .Fill }) { mut v =>
+        let fs = theme.open_fieldset_hue(mut v, "places_fs", theme.SPACE_XXS, .Fill, hue, active, p)
+        if s.places.len() == 0u64 {
+            v.col("pl_empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.text("t", "No places", v.style(theme.muted_style(p, theme.TYPE_TERM)))
+            }
+        } else {
+            let inner_h = if body_h > 48.0 { body_h - 42.0 } else { 120.0 }
+            let max_items = (inner_h / (PLACE_ROW_H + theme.SPACE_XXS)).to_u64()
+            let cap = if max_items == 0u64 { 1u64 } else { max_items }
+            let used: u64 = 0u64
+            let last_sec_set = false
+            let last_sec = PlaceSection.Home
+            for i in 0u64..s.places.len() {
+                let pl = s.places[i]
+                let need_hdr = !last_sec_set || pl.section != last_sec
+                let cost = if need_hdr { 2u64 } else { 1u64 }
+                if used + cost > cap { break }
+                if need_hdr {
+                    if last_sec_set {
+                        draw_divider(mut v, "pl_dv_${i}", p)
+                    }
+                    v.row("pl_sh_${i}", ui.Box { w: .Fill, h: .Fixed(18.0), align: .Center, pad: ui.Insets.xy(theme.SPACE_XS, 0.0) }) { mut v =>
+                        v.text("t", place_section_title(pl.section), v.style(theme.muted_style(p, theme.TYPE_SUB)))
+                    }
+                    last_sec = pl.section
+                    last_sec_set = true
+                    used += 1u64
+                }
+                let is_cur = (pl.is_trash && in_trash) || (!pl.is_trash && !in_trash && pl.path == cur_dir)
+                let is_sel = (active && i == s.sidebar_sel) || is_cur
+                let r_st = v.style(theme.selectable_row_style(p, p.bg, is_sel))
+                v.row("pl_${i}", ui.Box { style: r_st, w: .Fill, h: .Fixed(PLACE_ROW_H), gap: theme.SPACE_SM, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.on_click(Msg.SelectPlace { idx: i })
+                    v.row("pll", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_SM, align: .Center }) { mut v =>
+                        let ic_col = if is_cur { p.accent } else if pl.is_trash { p.urgent } else if pl.is_remote { p.cyan } else { p.blue }
+                        v.text("ic", pl.glyph, v.style(theme.icon_style(ic_col, theme.ICON_SM)))
+                        v.text("lb", theme.truncate_utf8(pl.label, 12u64), v.style(theme.text_style(if is_sel { p.fg } else { p.muted }, theme.TYPE_UI, is_sel)))
+                    }
+                    if pl.badge.len() > 0u64 {
+                        v.text("bd", theme.truncate_utf8(pl.badge, 7u64), v.style(theme.muted_style(p, theme.TYPE_SUB)))
+                    }
+                }
+                used += 1u64
+            }
+        }
+        theme.close_fieldset_tui(mut v, move fs, "", "Places", "", hue, active, p)
+    }
+}
+
+priv fn draw_statusbar(s: State, mut v: ui.View<Msg>, vw: f32) {
+    let p = s.pal
+    let pane = active_pane_state(s)
+    let compact = vw < 920.0
+
+    v.row("statusbar", ui.Box { w: .Fill, h: .Fixed(STATUSBAR_H), gap: theme.SPACE_SM, align: .Center, justify: .SpaceBetween }) { mut v =>
+        // Left: status message or selected entry readout + clipboard paste chip
+        v.row("sb_left", ui.Box { w: .Fill, h: .Fill, gap: theme.SPACE_SM, align: .Center }) { mut v =>
+            if s.status_msg.len() > 0u64 {
+                let col = if s.status_urgent { p.urgent } else { p.green }
+                v.text("st", theme.truncate_utf8(s.status_msg, if compact { 32u64 } else { 56u64 }), v.style(theme.text_style(col, theme.TYPE_SUB, s.status_urgent)))
+            } else if selected_entry(s) is .Some(e) {
+                let sz = if e.is_dir { "folder" } else { format_size_human(e.size) }
+                let tm = format_mtime_short(e.mtime_sec)
+                let summary = "${e.name} · ${sz} · ${tm}"
+                v.text("sel", theme.truncate_utf8(summary, if compact { 36u64 } else { 64u64 }), v.style(theme.muted_style(p, theme.TYPE_SUB)))
+            } else {
+                v.text("em", theme.truncate_utf8(pane.dir, 48u64), v.style(theme.muted_style(p, theme.TYPE_SUB)))
+            }
+            if s.clip_op != .Empty && s.clip_paths.len() > 0u64 && !pane.in_trash {
+                let lbl = if s.clip_op == .Cut { "paste cut (${s.clip_paths.len()})" } else { "paste (${s.clip_paths.len()})" }
+                draw_action_chip(mut v, "sb_pst", lbl, p.cyan, false, Msg.PasteHere, p)
+            }
+        }
+
+        // Right: contextual lowercase action chips
+        v.row("sb_right", ui.Box { w: .Hug, h: .Fill, gap: theme.SPACE_XS, align: .Center }) { mut v =>
+            if pane.in_trash {
+                draw_action_chip(mut v, "sb_res", "restore", p.green, false, Msg.RestoreTrashSelected, p)
+                draw_action_chip(mut v, "sb_emp", "empty", p.urgent, false, Msg.EmptyTrash, p)
+            } else {
+                draw_action_chip(mut v, "sb_trm", "terminal", p.blue, false, Msg.OpenTerminalHere, p)
+                draw_action_chip(mut v, "sb_new", "new", p.accent, false, Msg.OpenNewFolder, p)
+                if selected_entry(s) is .Some(_) {
+                    draw_action_chip(mut v, "sb_ren", "rename", p.yellow, false, Msg.OpenRename, p)
+                    draw_action_chip(mut v, "sb_del", "trash", p.urgent, false, Msg.TrashSelected, p)
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_evofiles(s: State, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let vp = v.vp()
+    let vw = if vp.w > 320.0 { vp.w } else { 1200.0 }
+    let vh = if vp.h > 240.0 { vp.h } else { 760.0 }
+    let show_sidebar = vw >= 720.0
+    let show_insp = s.show_inspector && vw >= 980.0
+    let body_h = vh - TOPBAR_H - STATUSBAR_H - theme.SPACE_MD * 2.0 - theme.CARD_GAP * 2.0
+    let center_w = vw - theme.SPACE_MD * 2.0
+        - (if show_sidebar { SIDEBAR_W + theme.CARD_GAP } else { 0.0 })
+        - (if show_insp { INSPECTOR_W + theme.CARD_GAP } else { 0.0 })
+
+    let root_st = v.style(ui.Style {
+        bg: .Some(p.bg),
+        clip_children: true,
+    })
+    v.stack("evofiles_root", ui.Box { style: root_st, w: .Fill, h: .Fill }) { mut v =>
+        let shell_st = v.style(ui.Style {
+            pad: ui.Insets.all(theme.SPACE_MD),
+            bg: .Some(p.bg),
+            clip_children: true,
+        })
+        v.col("shell", ui.Box { style: shell_st, w: .Fill, h: .Fill, gap: theme.CARD_GAP }) { mut v =>
+            draw_topbar(s, mut v, vw)
+            v.row("workspace", ui.Box { w: .Fill, h: .Fill, gap: theme.CARD_GAP }) { mut v =>
+                if show_sidebar {
+                    draw_places_sidebar(s, mut v, body_h)
+                }
+                draw_center_panes(s, mut v, center_w, body_h)
+                if show_insp {
+                    draw_inspector_pane(s, mut v, body_h)
+                }
+            }
+            draw_statusbar(s, mut v, vw)
+        }
+        if s.modal != .Closed {
+            draw_active_modal(s, mut v, vw, vh)
+        }
+    }
+}

@@ -1,0 +1,745 @@
+namespace evofiles
+
+// Pure path/sort/classify/format helpers and safe host filesystem operations.
+
+priv fn extract_lower_ext(name: str) -> str {
+    let n = name.len()
+    if n <= 1u64 { return "" }
+    let i = n
+    while i > 1u64 {
+        i -= 1u64
+        if name.byte(i) == 46u8 {
+            if i + 1u64 >= n { return "" }
+            let raw: view str = name[(i + 1u64)..n]
+            return config.ascii_lower(raw.to_owned())
+        }
+    }
+    ""
+}
+
+priv fn is_extensionless_text_name(lower_name: str) -> bool {
+    lower_name == "makefile"
+        || lower_name == "dockerfile"
+        || lower_name == "readme"
+        || lower_name == "license"
+        || lower_name == "licence"
+        || lower_name == "changelog"
+        || lower_name == "authors"
+        || lower_name == "contributing"
+        || lower_name == "todo"
+        || lower_name == ".bashrc"
+        || lower_name == ".zshrc"
+        || lower_name == ".profile"
+        || lower_name == ".gitconfig"
+        || lower_name == ".gitignore"
+        || lower_name == ".dockerignore"
+        || lower_name == ".env"
+}
+
+/// Classifies a filename into `(EntryKind, lowercase_ext)`.
+pub fn classify_entry(name: str, is_dir: bool) -> (EntryKind, str) {
+    if is_dir {
+        return (.Dir, "")
+    }
+    let ext = extract_lower_ext(name)
+    if ext.len() == 0u64 {
+        if is_extensionless_text_name(config.ascii_lower(name)) {
+            return (.Text, "")
+        }
+        return (.File, "")
+    }
+    let kind: EntryKind = match ext {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg" | "ico" | "avif" | "heic" | "heif" | "tif" | "tiff" | "jxl" => .Image,
+        "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "flv" | "wmv" | "m2ts" | "mts" | "mpg" | "mpeg" | "ogv" => .Video,
+        "mp3" | "flac" | "wav" | "ogg" | "opus" | "m4a" | "aac" | "wma" | "aiff" | "alac" | "mid" | "midi" => .Audio,
+        "pdf" => .Pdf,
+        "zip" | "tar" | "gz" | "tgz" | "xz" | "txz" | "bz2" | "tbz2" | "zst" | "tzst" | "7z" | "rar" | "lz4" | "deb" | "rpm" | "iso" | "apk" | "jar" | "whl" => .Archive,
+        "txt" | "md" | "markdown" | "blood" | "rs" | "c" | "h" | "cpp" | "hpp" | "cc" | "py" | "js" | "ts" | "jsx" | "tsx" | "mjs" | "cjs" | "json" | "jsonc" | "toml" | "yaml" | "yml" | "xml" | "html" | "htm" | "css" | "scss" | "sh" | "bash" | "zsh" | "fish" | "lua" | "go" | "rb" | "java" | "kt" | "swift" | "zig" | "nix" | "sql" | "csv" | "tsv" | "ini" | "conf" | "cfg" | "env" | "log" | "diff" | "patch" | "service" | "timer" | "target" | "desktop" | "tex" | "org" | "rst" | "vim" | "cmake" | "lock" | "sum" => .Text,
+        "appimage" | "bin" | "run" | "elf" | "out" | "so" | "exe" => .Exec,
+        _ => .File,
+    }
+    (kind, ext)
+}
+
+/// Returns the canonical Nerd Font glyph for an `EntryKind`.
+@budget(max_heap_allocs: 0)
+pub fn entry_glyph(kind: EntryKind) -> str {
+    match kind {
+        .Dir => "󰉋",
+        .Image => "󰈟",
+        .Video => "󰈫",
+        .Audio => "󰈣",
+        .Text => "󰈙",
+        .Archive => "󰗄",
+        .Pdf => "󰈦",
+        .Exec => "󰆍",
+        .File => "󰈔",
+    }
+}
+
+priv fn format_scaled_unit(bytes: i64, unit_size: i64, unit: str) -> str {
+    let tenths = (bytes * 10 + unit_size / 2) / unit_size
+    let whole = tenths / 10
+    let frac = tenths % 10
+    if whole >= 100 || frac == 0 {
+        "${whole} ${unit}"
+    } else {
+        "${whole}.${frac} ${unit}"
+    }
+}
+
+/// Formats byte counts cleanly (`"1.4 GB"`, `"320 KB"`, `"42 B"`, `"—"`).
+pub fn format_size_human(bytes: i64) -> str {
+    if bytes < 0 { return "—" }
+    if bytes < 1024 { return "${bytes} B" }
+    let kib: i64 = 1024
+    let mib: i64 = 1024 * 1024
+    let gib: i64 = 1024 * 1024 * 1024
+    let tib: i64 = gib * 1024
+    if bytes < mib {
+        return format_scaled_unit(bytes, kib, "KB")
+    }
+    if bytes < gib {
+        return format_scaled_unit(bytes, mib, "MB")
+    }
+    if bytes < tib {
+        return format_scaled_unit(bytes, gib, "GB")
+    }
+    format_scaled_unit(bytes, tib, "TB")
+}
+
+priv fn pad2(v: i64) -> str {
+    if v < 10 { "0${v}" } else { "${v}" }
+}
+
+priv fn pad4(v: i64) -> str {
+    if v < 10 { "000${v}" }
+    else if v < 100 { "00${v}" }
+    else if v < 1000 { "0${v}" }
+    else { "${v}" }
+}
+
+/// Formats a Unix timestamp in seconds as compact `"YYYY-MM-DD HH:MM"` (or `"—"` if <= 0).
+pub fn format_mtime_short(sec: i64) -> str {
+    if sec <= 0 { return "—" }
+    let days = sec / 86400
+    let rem = sec % 86400
+    let hour = rem / 3600
+    let minute = (rem % 3600) / 60
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = mp + (if mp < 10 { 3 } else { -9 })
+    let year = y + (if month <= 2 { 1 } else { 0 })
+    "${pad4(year)}-${pad2(month)}-${pad2(day)} ${pad2(hour)}:${pad2(minute)}"
+}
+
+priv fn trim_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    if end == path.len() { return path.clone() }
+    let v: view str = path[0u64..end]
+    v.to_owned()
+}
+
+/// Returns the parent directory of `path` (root `"/"` returns `"/"`).
+pub fn parent_dir(path: str) -> str {
+    let norm = trim_trailing_slashes(path)
+    if norm.len() == 0u64 || norm == "/" { return "/" }
+    let i = norm.len()
+    while i > 0u64 {
+        i -= 1u64
+        if norm.byte(i) == 47u8 {
+            if i == 0u64 { return "/" }
+            let v: view str = norm[0u64..i]
+            return v.to_owned()
+        }
+    }
+    "."
+}
+
+/// Returns the final path component of `path`.
+pub fn base_name(path: str) -> str {
+    let norm = trim_trailing_slashes(path)
+    if norm == "/" { return "/" }
+    let i = norm.len()
+    while i > 0u64 {
+        i -= 1u64
+        if norm.byte(i) == 47u8 {
+            let v: view str = norm[(i + 1u64)..norm.len()]
+            return v.to_owned()
+        }
+    }
+    norm
+}
+
+/// Joins `dir` and `name` cleanly without duplicate slashes.
+pub fn join_path(dir: str, name: str) -> str {
+    if name.len() == 0u64 { return dir.clone() }
+    if dir.len() == 0u64 || name.starts_with("/") { return name.clone() }
+    let clean = trim_trailing_slashes(dir)
+    if clean == "/" { return "/${name}" }
+    "${clean}/${name}"
+}
+
+/// Splits `path` into `(label, full_path)` breadcrumb segments, collapsing `home` to `"~"`.
+pub fn breadcrumb_segments(path: str, home: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let norm = trim_trailing_slashes(path)
+    if norm.len() == 0u64 { return out }
+    let norm_home = trim_trailing_slashes(home)
+    let cur = ""
+    let rest_start: u64 = 0u64
+    if norm_home.len() > 1u64 && (norm == norm_home || norm.starts_with("${norm_home}/")) {
+        out.push(("~", norm_home.clone()))
+        if norm == norm_home { return out }
+        cur = norm_home
+        rest_start = cur.len() + 1u64
+    } else if norm.starts_with("/") {
+        out.push(("/", "/"))
+        if norm == "/" { return out }
+        cur = "/"
+        rest_start = 1u64
+    }
+    let i = rest_start
+    let seg_start = rest_start
+    while i <= norm.len() {
+        if i == norm.len() || norm.byte(i) == 47u8 {
+            if i > seg_start {
+                let seg_v: view str = norm[seg_start..i]
+                let seg = seg_v.to_owned()
+                cur = join_path(cur, seg)
+                out.push((seg, cur.clone()))
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lower_ascii_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cmp_str_ci(a: str, b: str) -> i32 {
+    let na = a.len()
+    let nb = b.len()
+    let n = if na < nb { na } else { nb }
+    for i in 0u64..n {
+        let ca = lower_ascii_byte(a.byte(i))
+        let cb = lower_ascii_byte(b.byte(i))
+        if ca < cb { return -1 }
+        if ca > cb { return 1 }
+    }
+    if na < nb { return -1 }
+    if na > nb { return 1 }
+    for i in 0u64..n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb { return -1 }
+        if ca > cb { return 1 }
+    }
+    0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kind_rank(k: EntryKind) -> i32 {
+    match k {
+        .Dir => 0,
+        .Image => 1,
+        .Video => 2,
+        .Audio => 3,
+        .Pdf => 4,
+        .Text => 5,
+        .Archive => 6,
+        .Exec => 7,
+        .File => 8,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cmp_entries(a: FileEntry, b: FileEntry, sort_by: SortBy, desc: bool) -> i32 {
+    // Directories always come first regardless of sort order or direction.
+    if a.is_dir != b.is_dir {
+        return if a.is_dir { -1 } else { 1 }
+    }
+    let raw: i32 = match sort_by {
+        .Name => cmp_str_ci(a.name, b.name),
+        .Modified => {
+            if a.mtime_sec < b.mtime_sec { -1 }
+            else if a.mtime_sec > b.mtime_sec { 1 }
+            else { cmp_str_ci(a.name, b.name) }
+        },
+        .Size => {
+            if a.size < b.size { -1 }
+            else if a.size > b.size { 1 }
+            else { cmp_str_ci(a.name, b.name) }
+        },
+        .Kind => {
+            let ka = kind_rank(a.kind)
+            let kb = kind_rank(b.kind)
+            if ka < kb { -1 }
+            else if ka > kb { 1 }
+            else {
+                let ke = cmp_str_ci(a.ext, b.ext)
+                if ke != 0 { ke } else { cmp_str_ci(a.name, b.name) }
+            }
+        },
+    }
+    if desc { -raw } else { raw }
+}
+
+priv fn sift_down(mut entries: Vec<FileEntry>, start: u64, end: u64, sort_by: SortBy, desc: bool) {
+    let root = start
+    while root * 2u64 + 1u64 <= end {
+        let child = root * 2u64 + 1u64
+        let swap_idx = root
+        if cmp_entries(entries[swap_idx], entries[child], sort_by, desc) < 0 {
+            swap_idx = child
+        }
+        if child + 1u64 <= end && cmp_entries(entries[swap_idx], entries[child + 1u64], sort_by, desc) < 0 {
+            swap_idx = child + 1u64
+        }
+        if swap_idx == root {
+            return
+        }
+        entries.swap(root, swap_idx)
+        root = swap_idx
+    }
+}
+
+/// In-place heapsort: always places directories first, then sorts by `sort_by` and `desc`.
+pub fn sort_entries(mut entries: Vec<FileEntry>, sort_by: SortBy, desc: bool) {
+    let n = entries.len()
+    if n <= 1u64 { return }
+    let start = (n - 2u64) / 2u64
+    loop {
+        sift_down(mut entries, start, n - 1u64, sort_by, desc)
+        if start == 0u64 { break }
+        start -= 1u64
+    }
+    let end = n - 1u64
+    while end > 0u64 {
+        entries.swap(end, 0u64)
+        end -= 1u64
+        sift_down(mut entries, 0u64, end, sort_by, desc)
+    }
+}
+
+priv fn split_stem_ext(base: str) -> (str, str) {
+    let n = base.len()
+    if n <= 1u64 { return (base.clone(), "") }
+    let i = n
+    while i > 1u64 {
+        i -= 1u64
+        if base.byte(i) == 46u8 {
+            let stem_v: view str = base[0u64..i]
+            let ext_v: view str = base[i..n]
+            return (stem_v.to_owned(), ext_v.to_owned())
+        }
+    }
+    (base.clone(), "")
+}
+
+/// Returns a non-colliding destination path inside `dest_dir`, appending `" (1)"`, `" (2)"`, ... while preserving extension.
+pub fn unique_dest_path(dest_dir: str, base: str, existing_names: Set<str>) -> str {
+    if !existing_names.contains_str(base) {
+        return join_path(dest_dir, base)
+    }
+    let (stem, dot_ext) = split_stem_ext(base)
+    for n in 1u64..10000u64 {
+        let cand_name = "${stem} (${n})${dot_ext}"
+        if !existing_names.contains_str(cand_name) {
+            return join_path(dest_dir, cand_name)
+        }
+    }
+    join_path(dest_dir, "${stem} (10000)${dot_ext}")
+}
+
+priv fn unique_dest_path_fs(dest_dir: str, base: str) -> str needs { std.sys.Fs, sys.Host } {
+    if !sys.stat_meta(join_path(dest_dir, base), false).ok {
+        return join_path(dest_dir, base)
+    }
+    let existing: Set<str> = Set.new<str>()
+    let raw: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dest_dir)? } catch { std.sys.IoError { .. } => [] }
+    for i in 0u64..raw.len() {
+        let _ = existing.insert(raw[i].name.clone())
+    }
+    let _ = existing.insert(base.clone())
+    unique_dest_path(dest_dir, base, existing)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hex_val(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() }
+    if b >= 65u8 && b <= 70u8 { return (b - 65u8 + 10u8).to_i32() }
+    if b >= 97u8 && b <= 102u8 { return (b - 97u8 + 10u8).to_i32() }
+    -1
+}
+
+/// Percent-decodes a Freedesktop `.trashinfo` `Path=` value.
+pub fn percent_decode(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == 37u8 && i + 2u64 < n {
+            let hi = hex_val(raw.byte(i + 1u64))
+            let lo = hex_val(raw.byte(i + 2u64))
+            if hi >= 0 && lo >= 0 {
+                out.push_byte(((hi << 4) | lo).to_u8())
+                i += 3u64
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Percent-encodes an absolute path for Freedesktop `.trashinfo` and `file://` URIs (keeps `/` and RFC 3986 unreserved bytes).
+pub fn percent_encode_path(path: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(path.len() + 16u64)
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        let safe = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8 || b == 47u8
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            let v = b.to_u64()
+            out.push_byte(hex.byte((v >> 4u64) & 15u64))
+            out.push_byte(hex.byte(v & 15u64))
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Parses a Freedesktop `.trashinfo` file into `(decoded_orig_path, deletion_date)`.
+pub fn parse_trashinfo(raw: str) -> (str, str) {
+    let orig = ""
+    let del_date = ""
+    for line in raw.lines() {
+        let t = line.trim()
+        if t.starts_with("Path=") {
+            let v: view str = t[5u64..t.len()]
+            orig = percent_decode(v.to_owned())
+        } else if t.starts_with("DeletionDate=") {
+            let v: view str = t[13u64..t.len()]
+            del_date = v.to_owned()
+        }
+    }
+    (orig, del_date)
+}
+
+/// Picks the default `ViewMode` for a directory (`.Grid` for Pictures/Screenshots/Wallpapers, `.List` elsewhere).
+pub fn default_view_for_dir(dir: str, home: str) -> ViewMode {
+    let norm = trim_trailing_slashes(dir)
+    let lo_base = config.ascii_lower(base_name(norm))
+    if lo_base == "pictures" || lo_base == "screenshots" || lo_base == "wallpapers" {
+        return .Grid
+    }
+    let norm_home = trim_trailing_slashes(home)
+    if norm_home.len() > 0u64 {
+        let pics = config.ascii_lower("${norm_home}/Pictures")
+        let lo_dir = config.ascii_lower(norm)
+        if lo_dir == pics || lo_dir.starts_with("${pics}/") {
+            return .Grid
+        }
+    }
+    .List
+}
+
+/// Validates a single filename component for rename / mkdir (rejects empty, `.`, `..`, `/`, control bytes).
+pub fn validate_entry_name(name: str) -> str {
+    let trimmed = name.trim()
+    if trimmed.len() == 0u64 { return "Name cannot be empty" }
+    if trimmed == "." || trimmed == ".." { return "Invalid name" }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == 47u8 { return "Name cannot contain '/'" }
+        if b < 32u8 || b == 127u8 { return "Name contains invalid control characters" }
+    }
+    ""
+}
+
+/// Parses `git status --porcelain=v1 -b` output into a `GitBadge`.
+pub fn parse_git_status_porcelain(raw: str) -> GitBadge {
+    let branch = ""
+    let dirty: i64 = 0
+    let saw_header = false
+    for line in raw.lines() {
+        if line.len() == 0u64 { continue }
+        if !saw_header && line.starts_with("## ") {
+            saw_header = true
+            let rest_v: view str = line[3u64..line.len()]
+            let rest = rest_v.to_owned()
+            if rest.starts_with("No commits yet on ") {
+                let b_v: view str = rest[18u64..rest.len()]
+                branch = b_v.to_owned()
+            } else if rest.starts_with("Initial commit on ") {
+                let b_v: view str = rest[18u64..rest.len()]
+                branch = b_v.to_owned()
+            } else if rest.starts_with("HEAD (") {
+                branch = "HEAD"
+            } else {
+                let dots_opt: Option<u64> = try { .Some(rest.find("...")?) } catch { std.NotFound { .. } => .None }
+                branch = match dots_opt {
+                    .Some(idx) => {
+                        let bv: view str = rest[0u64..idx]
+                        bv.to_owned()
+                    },
+                    .None => rest,
+                }
+            }
+        } else {
+            dirty += 1
+        }
+    }
+    if !saw_header && branch.len() == 0u64 {
+        return GitBadge {}
+    }
+    GitBadge { active: true, branch, dirty_count: dirty }
+}
+
+// ---- Host Filesystem Operations ----
+
+priv fn entry_from_path(full: str, name: str, hint_dir: bool) -> FileEntry needs { sys.Host } {
+    let lst = sys.stat_meta(full, false)
+    let is_symlink = sys.is_symlink(lst)
+    let st = if is_symlink {
+        let t = sys.stat_meta(full, true)
+        if t.ok { t } else { lst }
+    } else {
+        lst
+    }
+    let is_dir = if st.ok { sys.is_dir(st) } else { hint_dir }
+    let (kind0, ext) = classify_entry(name, is_dir)
+    let kind = if !is_dir && kind0 == .File && st.ok && (st.mode & 0x49u32) != 0u32 {
+        EntryKind.Exec
+    } else {
+        kind0
+    }
+    let size: i64 = if is_dir || !st.ok { -1 } else { st.size.to_i64() }
+    let mtime_sec: i64 = if st.ok { st.mtime } else { 0 }
+    FileEntry {
+        name: name.clone(),
+        path: full.clone(),
+        kind,
+        is_dir,
+        is_symlink,
+        is_hidden: name.starts_with("."),
+        size,
+        mtime_sec,
+        ext,
+    }
+}
+
+/// Options for `list_dir_fs` (groups hidden-filter and sort order cleanly).
+@derive(Copy, Eq)
+pub struct ListDirOptions {
+    pub show_hidden: bool,
+    pub sort_by: SortBy,
+    pub sort_desc: bool,
+}
+
+/// Lists a directory with stat metadata, hidden-file filtering, and sorting.
+pub fn list_dir_fs(dir: str, options: ListDirOptions) -> (Vec<FileEntry>, str) needs { std.sys.Fs, sys.Host } {
+    let norm = trim_trailing_slashes(dir)
+    if norm.len() == 0u64 {
+        return ([], "Empty directory path")
+    }
+    let raw_entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(norm)?
+    } catch {
+        std.sys.IoError { .. } => return ([], "Cannot open ${norm}"),
+    }
+    let out: Vec<FileEntry> = Vec.with_capacity<FileEntry>(raw_entries.len())
+    for i in 0u64..raw_entries.len() {
+        let name = raw_entries[i].name.clone()
+        if name == "." || name == ".." { continue }
+        if !options.show_hidden && name.starts_with(".") { continue }
+        let full = join_path(norm, name)
+        let hint_dir = raw_entries[i].kind is std.sys.FileKind.Dir
+        out.push(entry_from_path(full, name, hint_dir))
+    }
+    sort_entries(mut out, options.sort_by, options.sort_desc)
+    (out, "")
+}
+
+priv fn move_path_safe_fs(src: str, dst: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let moved = try {
+        std.sys.Fs.rename(src, dst)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if moved { return "" }
+    let (ok, _out, err) = try {
+        proc.capture_output("/usr/bin/mv", ["--", src.clone(), dst.clone()], 4096u64, 60_000_000_000u64)?
+    } catch {
+        std.sys.IoError { .. } => (false, "", "failed to execute mv"),
+    }
+    if ok { "" } else {
+        let clean = err.trim()
+        if clean.len() > 0u64 { clean } else { "Move failed: ${base_name(src)}" }
+    }
+}
+
+/// Copies or moves `paths` into `dest_dir` safely without overwriting existing files.
+pub fn copy_or_move_fs(paths: Vec<str>, dest_dir: str, is_cut: bool) -> str needs { std.sys.Fs, std.sys.Process, sys.Host } {
+    if paths.len() == 0u64 { return "" }
+    let norm_dest = trim_trailing_slashes(dest_dir)
+    if !sys.is_dir(sys.stat_meta(norm_dest, true)) {
+        return "Destination is not a directory"
+    }
+    for i in 0u64..paths.len() {
+        let src = trim_trailing_slashes(paths[i])
+        if src.len() == 0u64 || !sys.stat_meta(src, false).ok {
+            return "Source not found: ${base_name(src)}"
+        }
+        if norm_dest == src || norm_dest.starts_with("${src}/") {
+            return "Cannot transfer directory into itself"
+        }
+        let dst = unique_dest_path_fs(norm_dest, base_name(src))
+        if is_cut {
+            let err = move_path_safe_fs(src, dst)
+            if err.len() > 0u64 { return err }
+        } else {
+            let (ok, _out, err) = try {
+                proc.capture_output("/usr/bin/cp", ["-a", "--", src.clone(), dst], 4096u64, 60_000_000_000u64)?
+            } catch {
+                std.sys.IoError { .. } => (false, "", "failed to execute cp"),
+            }
+            if !ok {
+                let clean = err.trim()
+                return if clean.len() > 0u64 { clean } else { "Copy failed: ${base_name(src)}" }
+            }
+        }
+    }
+    ""
+}
+
+/// Renames `old_path` to `new_name` in the same directory without overwriting.
+pub fn rename_fs(old_path: str, new_name: str) -> str needs { std.sys.Fs, sys.Host } {
+    let v_err = validate_entry_name(new_name)
+    if v_err.len() > 0u64 { return v_err }
+    let norm_old = trim_trailing_slashes(old_path)
+    if !sys.stat_meta(norm_old, false).ok { return "Source no longer exists" }
+    let new_path = join_path(parent_dir(norm_old), new_name)
+    if new_path == norm_old { return "" }
+    if sys.stat_meta(new_path, false).ok { return "Already exists: ${new_name}" }
+    try {
+        std.sys.Fs.rename(norm_old, new_path)?
+        ""
+    } catch {
+        std.sys.IoError { .. } => "Rename failed: ${new_name}",
+    }
+}
+
+/// Creates a new subdirectory `name` inside `dir` (validates no path traversal).
+pub fn mkdir_fs(dir: str, name: str) -> str needs { std.sys.Fs, sys.Host } {
+    let v_err = validate_entry_name(name)
+    if v_err.len() > 0u64 { return v_err }
+    let norm_dir = trim_trailing_slashes(dir)
+    if !sys.is_dir(sys.stat_meta(norm_dir, true)) { return "Parent directory does not exist" }
+    let target = join_path(norm_dir, name)
+    if sys.stat_meta(target, false).ok { return "Already exists: ${name}" }
+    try {
+        std.sys.Fs.make_dir_all(target)?
+        ""
+    } catch {
+        std.sys.IoError { .. } => "Failed to create folder: ${name}",
+    }
+}
+
+/// Recursive filename search using `fd` (capped at 200 results, 1.5s timeout).
+pub fn search_recursive_fs(dir: str, query: str, show_hidden: bool) -> Vec<FileEntry> needs { std.sys.Process, sys.Host } {
+    let q = query.trim()
+    if q.len() == 0u64 { return [] }
+    let norm = trim_trailing_slashes(dir)
+    if norm.len() == 0u64 { return [] }
+    let args: Vec<str> = ["--color=never", "--max-results", "200", "--fixed-strings", "--ignore-case"]
+    if show_hidden {
+        args.push("--hidden")
+    }
+    args.push("--")
+    args.push(q)
+    args.push(norm)
+    let (ok, out, _err) = try {
+        proc.capture_output("/usr/bin/fd", args, 262_144u64, 1_500_000_000u64)?
+    } catch {
+        std.sys.IoError { .. } => (false, "", ""),
+    }
+    if !ok && out.len() == 0u64 { return [] }
+    let results: Vec<FileEntry> = []
+    for line in out.lines() {
+        if results.len() >= 200u64 { break }
+        let raw = line.trim()
+        if raw.len() == 0u64 { continue }
+        let hint_dir = raw.ends_with("/")
+        let full = trim_trailing_slashes(raw)
+        let name = base_name(full)
+        results.push(entry_from_path(full, name, hint_dir))
+    }
+    results
+}
+
+priv fn has_git_repo(dir: str, home: str) -> bool needs { sys.Host } {
+    let norm = trim_trailing_slashes(dir)
+    if norm.len() == 0u64 { return false }
+    if sys.stat_meta(join_path(norm, ".git"), false).ok {
+        return true
+    }
+    let norm_home = trim_trailing_slashes(home)
+    if norm_home.len() == 0u64 { return false }
+    let proj_root = join_path(norm_home, "Projects")
+    let work_root = join_path(norm_home, "Work")
+    let under_proj = norm == proj_root || norm.starts_with("${proj_root}/")
+    let under_work = norm == work_root || norm.starts_with("${work_root}/")
+    if !under_proj && !under_work {
+        return false
+    }
+    let stop_root = if under_proj { proj_root } else { work_root }
+    let cur = norm
+    let depth: u64 = 0u64
+    while cur.len() > stop_root.len() && depth < 12u64 {
+        cur = parent_dir(cur)
+        if sys.stat_meta(join_path(cur, ".git"), false).ok {
+            return true
+        }
+        depth += 1u64
+    }
+    false
+}
+
+/// Detects git branch and dirty file count when `dir` is a git repo (or inside `~/Projects` / `~/Work`).
+pub fn detect_git_badge_fs(dir: str) -> GitBadge needs { std.sys.Env, std.sys.Process, sys.Host } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !has_git_repo(dir, home) {
+        return GitBadge {}
+    }
+    let (ok, out, _err) = try {
+        proc.capture_output("/usr/bin/git", ["-C", dir.clone(), "status", "--porcelain=v1", "-b"], 65536u64, 800_000_000u64)?
+    } catch {
+        std.sys.IoError { .. } => (false, "", ""),
+    }
+    if !ok { return GitBadge {} }
+    parse_git_status_porcelain(out)
+}

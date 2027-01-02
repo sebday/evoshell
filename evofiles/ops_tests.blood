@@ -1,0 +1,244 @@
+namespace evofiles
+
+// Unit tests for pure filesystem helpers, places parsers, preview helpers, and live TempDir ops.
+
+priv fn mk_entry(name: str, is_dir: bool, size: i64, mtime: i64) -> FileEntry {
+    let (kind, ext) = classify_entry(name, is_dir)
+    FileEntry {
+        name: name.clone(),
+        path: "/mock/${name}",
+        kind,
+        is_dir,
+        is_symlink: false,
+        is_hidden: name.starts_with("."),
+        size,
+        mtime_sec: mtime,
+        ext,
+    }
+}
+
+test "classify_entry, entry_glyph, format_size_human, format_mtime_short, default_view_for_dir" {
+    let (k_dir, e_dir) = classify_entry("Projects", true)
+    assert k_dir == .Dir && e_dir == "" && entry_glyph(k_dir) == "󰉋"
+
+    let (k_img, e_img) = classify_entry("Sunset.JPG", false)
+    assert k_img == .Image && e_img == "jpg" && entry_glyph(k_img) == "󰈟"
+
+    let (k_vid, e_vid) = classify_entry("clip.mkv", false)
+    assert k_vid == .Video && e_vid == "mkv" && entry_glyph(k_vid) == "󰈫"
+
+    let (k_aud, e_aud) = classify_entry("track.FLAC", false)
+    assert k_aud == .Audio && e_aud == "flac" && entry_glyph(k_aud) == "󰈣"
+
+    let (k_txt, e_txt) = classify_entry("main.blood", false)
+    assert k_txt == .Text && e_txt == "blood" && entry_glyph(k_txt) == "󰈙"
+
+    let (k_mk, e_mk) = classify_entry("Makefile", false)
+    assert k_mk == .Text && e_mk == ""
+
+    let (k_arc, e_arc) = classify_entry("backup.tar.zst", false)
+    assert k_arc == .Archive && e_arc == "zst" && entry_glyph(k_arc) == "󰗄"
+
+    let (k_pdf, e_pdf) = classify_entry("spec.pdf", false)
+    assert k_pdf == .Pdf && e_pdf == "pdf" && entry_glyph(k_pdf) == "󰈦"
+
+    let (k_dot, e_dot) = classify_entry(".hidden", false)
+    assert k_dot == .File && e_dot == "" && entry_glyph(k_dot) == "󰈔"
+
+    assert format_size_human(-1) == "—"
+    assert format_size_human(0) == "0 B"
+    assert format_size_human(42) == "42 B"
+    assert format_size_human(320 * 1024) == "320 KB"
+    assert format_size_human(1503238554) == "1.4 GB"
+
+    assert format_mtime_short(0) == "—"
+    assert format_mtime_short(1704067200) == "2024-01-01 00:00"
+
+    assert default_view_for_dir("/home/seb/Pictures", "/home/seb") == .Grid
+    assert default_view_for_dir("/home/seb/Pictures/Screenshots", "/home/seb") == .Grid
+    assert default_view_for_dir("/mnt/internal/Wallpapers", "/home/seb") == .Grid
+    assert default_view_for_dir("/home/seb/Projects/evoshell", "/home/seb") == .List
+}
+
+test "path helpers, breadcrumbs, and non-overwriting unique_dest_path" {
+    assert parent_dir("/home/seb/Projects/") == "/home/seb"
+    assert parent_dir("/home") == "/"
+    assert parent_dir("/") == "/"
+    assert base_name("/home/seb/Projects/") == "Projects"
+    assert base_name("/") == "/"
+    assert join_path("/home/seb/", "notes.md") == "/home/seb/notes.md"
+    assert join_path("/", "mnt") == "/mnt"
+
+    let crumbs = breadcrumb_segments("/home/seb/Projects/evoshell", "/home/seb")
+    assert crumbs.len() == 3u64
+    assert crumbs[0u64].0 == "~" && crumbs[0u64].1 == "/home/seb"
+    assert crumbs[1u64].0 == "Projects" && crumbs[1u64].1 == "/home/seb/Projects"
+    assert crumbs[2u64].0 == "evoshell" && crumbs[2u64].1 == "/home/seb/Projects/evoshell"
+
+    let root_crumbs = breadcrumb_segments("/mnt/internal", "/home/seb")
+    assert root_crumbs.len() == 3u64
+    assert root_crumbs[0u64].0 == "/" && root_crumbs[0u64].1 == "/"
+    assert root_crumbs[1u64].0 == "mnt" && root_crumbs[1u64].1 == "/mnt"
+    assert root_crumbs[2u64].0 == "internal" && root_crumbs[2u64].1 == "/mnt/internal"
+
+    let existing: Set<str> = Set.new<str>()
+    let _ = existing.insert("report.pdf")
+    let _ = existing.insert("report (1).pdf")
+    let _ = existing.insert(".bashrc")
+    assert unique_dest_path("/dst", "fresh.txt", existing) == "/dst/fresh.txt"
+    assert unique_dest_path("/dst", "report.pdf", existing) == "/dst/report (2).pdf"
+    assert unique_dest_path("/dst", ".bashrc", existing) == "/dst/.bashrc (1)"
+}
+
+test "sort_entries keeps directories first across sort modes and directions" {
+    let items: Vec<FileEntry> = [
+        mk_entry("zebra.txt", false, 100, 10),
+        mk_entry("Alpha", true, -1, 5),
+        mk_entry("beta.png", false, 500, 30),
+        mk_entry("docs", true, -1, 20),
+        mk_entry("apple.md", false, 50, 40),
+    ]
+    sort_entries(mut items, .Name, false)
+    assert items[0u64].name == "Alpha" && items[1u64].name == "docs"
+    assert items[2u64].name == "apple.md" && items[3u64].name == "beta.png" && items[4u64].name == "zebra.txt"
+
+    sort_entries(mut items, .Name, true)
+    assert items[0u64].name == "docs" && items[1u64].name == "Alpha"
+    assert items[2u64].name == "zebra.txt" && items[3u64].name == "beta.png" && items[4u64].name == "apple.md"
+
+    sort_entries(mut items, .Size, true)
+    assert items[0u64].is_dir && items[1u64].is_dir
+    assert items[2u64].name == "beta.png" && items[3u64].name == "zebra.txt" && items[4u64].name == "apple.md"
+
+    sort_entries(mut items, .Modified, true)
+    assert items[0u64].name == "docs" && items[1u64].name == "Alpha"
+    assert items[2u64].name == "apple.md"
+}
+
+test "parse_trashinfo, percent encoding, git porcelain, places parsers, and preview helpers" {
+    let orig = "/home/seb/My Docs/hello world%25.txt"
+    let enc = percent_encode_path(orig)
+    assert percent_decode(enc) == orig
+
+    let raw_ti = "[Trash Info]\nPath=/home/seb/My%20Docs/notes.md\nDeletionDate=2027-01-02T03:04:05\n"
+    let (p_orig, p_date) = parse_trashinfo(raw_ti)
+    assert p_orig == "/home/seb/My Docs/notes.md"
+    assert p_date == "2027-01-02T03:04:05"
+
+    let gb = parse_git_status_porcelain("## blood...origin/blood\n M evofiles/model.blood\n?? evofiles/host.blood\n")
+    assert gb.active && gb.branch == "blood" && gb.dirty_count == 2
+
+    let sync_json = "{\"ok\":true,\"daemon\":true,\"status\":\"Idle\",\"paused\":false,\"accounts\":[{\"id\":\"home\",\"name\":\"Home\",\"state\":\"ready\",\"local\":\"/mnt/internal\",\"paused\":false},{\"id\":\"work\",\"name\":\"Work\",\"state\":\"ready\",\"local\":\"/mnt/work\",\"paused\":true}]}"
+    let sync_places = parse_evosync_places(sync_json)
+    assert sync_places.len() == 2u64
+    assert sync_places[0u64].label == "Home" && sync_places[0u64].path == "/mnt/internal" && sync_places[0u64].badge == "ok"
+    assert sync_places[1u64].label == "Work" && sync_places[1u64].badge == "paused"
+
+    let skip: Set<str> = Set.new<str>()
+    let _ = skip.insert("/mnt/internal")
+    let mounts = "/dev/nvme0n1p2 / btrfs rw 0 0\n/dev/sda1 /mnt/internal ext4 rw 0 0\n/dev/sdb1 /mnt/My\\040Drive exfat rw 0 0\n/dev/sdc1 /run/media/seb/USB vfat rw 0 0\n"
+    let drives = parse_proc_mounts_places(mounts, skip)
+    assert drives.len() == 2u64
+    assert drives[0u64].label == "My Drive" && drives[0u64].path == "/mnt/My Drive" && drives[0u64].badge == "exfat"
+    assert drives[1u64].label == "USB" && drives[1u64].badge == "vfat"
+
+    assert fit_dimensions(1920u32, 1080u32, 256u32, 256u32) == (256u32, 144u32)
+    assert fit_dimensions(100u32, 200u32, 256u32, 256u32) == (100u32, 200u32)
+    assert fit_dimensions(100u32, 400u32, 256u32, 200u32) == (50u32, 200u32)
+
+    let txt_raw = "line1\tindented\r\nline2\nline3\n"
+    let tb: [u8] = txt_raw
+    let plines = format_text_preview_lines(tb, 2u64)
+    assert plines.len() == 2u64
+    assert plines[0u64] == "line1    indented"
+    assert plines[1u64] == "line2"
+}
+
+test "TempDir filesystem ops: list_dir, dotfiles, mkdir, rename, safe copy/move, trash lifecycle, preview" {
+    provide { std.sys.Host, std.sys.ProcSys, sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("evofiles-ops")?
+        let root = td.path().clone()
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let fake_home = join_path(root, "home")
+        let work_dir = join_path(root, "work")
+        let dest_dir = join_path(root, "dest")
+        std.sys.Fs.make_dir_all(fake_home)?
+        std.sys.Fs.make_dir_all(work_dir)?
+        std.sys.Fs.make_dir_all(dest_dir)?
+
+        // Create files, hidden dotfile, and subdirectory.
+        assert config.write_atomic_text(join_path(work_dir, "notes.txt"), "hello\tworld\nsecond line\n")
+        assert config.write_atomic_text(join_path(work_dir, ".secret"), "hidden")
+        assert mkdir_fs(work_dir, "sub") == ""
+        assert mkdir_fs(work_dir, "bad/name").len() > 0u64
+        assert mkdir_fs(work_dir, "..").len() > 0u64
+        assert mkdir_fs(work_dir, "sub").len() > 0u64
+
+        // List directory without hidden, then with hidden.
+        let (vis, err1) = list_dir_fs(work_dir, ListDirOptions { show_hidden: false, sort_by: .Name, sort_desc: false })
+        assert err1 == "" && vis.len() == 2u64
+        assert vis[0u64].name == "sub" && vis[0u64].is_dir
+        assert vis[1u64].name == "notes.txt" && vis[1u64].kind == .Text
+
+        let (all, err2) = list_dir_fs(work_dir, ListDirOptions { show_hidden: true, sort_by: .Name, sort_desc: false })
+        assert err2 == "" && all.len() == 3u64
+
+        // Safe rename + validation.
+        let notes_p = join_path(work_dir, "notes.txt")
+        assert rename_fs(notes_p, "bad/slash").len() > 0u64
+        assert rename_fs(notes_p, "readme.txt") == ""
+        let readme_p = join_path(work_dir, "readme.txt")
+        assert sys.stat_meta(readme_p, false).ok && !sys.stat_meta(notes_p, false).ok
+
+        // Non-overwriting copy twice creates "readme.txt" and "readme (1).txt".
+        assert copy_or_move_fs([readme_p.clone()], dest_dir, false) == ""
+        assert copy_or_move_fs([readme_p.clone()], dest_dir, false) == ""
+        assert sys.stat_meta(join_path(dest_dir, "readme.txt"), false).ok
+        assert sys.stat_meta(join_path(dest_dir, "readme (1).txt"), false).ok
+
+        // Safe move into dest creates "readme (2).txt" and removes source.
+        assert copy_or_move_fs([readme_p.clone()], dest_dir, true) == ""
+        assert !sys.stat_meta(readme_p, false).ok
+        assert sys.stat_meta(join_path(dest_dir, "readme (2).txt"), false).ok
+
+        // Preview text file and directory.
+        let (dest_list, _) = list_dir_fs(dest_dir, ListDirOptions { show_hidden: false, sort_by: .Name, sort_desc: false })
+        assert dest_list.len() == 3u64
+        let txt_prev = load_preview_fs(dest_list[0u64], join_path(root, "cache"))
+        assert txt_prev.kind == .Text && txt_prev.text_lines.len() == 2u64
+        assert txt_prev.text_lines[0u64] == "hello    world"
+
+        let dir_entry = FileEntry {
+            name: "dest",
+            path: dest_dir.clone(),
+            kind: .Dir,
+            is_dir: true,
+            is_symlink: false,
+            is_hidden: false,
+            size: -1,
+            mtime_sec: 0,
+            ext: "",
+        }
+        let dir_prev = load_preview_fs(dir_entry, join_path(root, "cache"))
+        assert dir_prev.child_count == 3 && dir_prev.text_lines.len() == 3u64
+
+        // Freedesktop Trash: trash -> list -> restore -> trash again -> empty.
+        let f1 = join_path(dest_dir, "readme.txt")
+        assert trash_paths_fs([f1.clone()], fake_home) == ""
+        assert !sys.stat_meta(f1, false).ok
+        let trashed = list_trash_fs(fake_home)
+        assert trashed.len() == 1u64
+        assert trashed[0u64].trash_orig == f1
+        assert trashed[0u64].trash_date.len() > 0u64
+
+        assert restore_trash_fs(trashed, fake_home) == ""
+        assert sys.stat_meta(f1, false).ok
+        assert list_trash_fs(fake_home).len() == 0u64
+
+        assert trash_paths_fs([f1.clone()], fake_home) == ""
+        assert list_trash_fs(fake_home).len() == 1u64
+        assert empty_trash_fs(fake_home) == ""
+        assert list_trash_fs(fake_home).len() == 0u64
+    }
+}

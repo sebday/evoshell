@@ -1,0 +1,328 @@
+namespace evofiles
+
+// GPU thumbnail decoder and inspector/QuickLook preview loader.
+
+priv const MAX_IMAGE_PREVIEW_BYTES: i64 = 32 * 1024 * 1024
+priv const MAX_TEXT_PREVIEW_BYTES: u64 = 16384u64
+priv const MAX_TEXT_PREVIEW_LINES: u64 = 120u64
+priv const MAX_TEXT_LINE_CHARS: u64 = 200u64
+priv const MAX_DIR_PREVIEW_ITEMS: u64 = 24u64
+priv const MAX_ARCHIVE_PREVIEW_ITEMS: u64 = 80u64
+
+/// Computes aspect-ratio-preserving dimensions fitting inside `(max_w, max_h)` without upscaling.
+@budget(max_heap_allocs: 0)
+pub fn fit_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if src_w == 0u32 || src_h == 0u32 || max_w == 0u32 || max_h == 0u32 {
+        return (0u32, 0u32)
+    }
+    if src_w <= max_w && src_h <= max_h {
+        return (src_w, src_h)
+    }
+    let sw = src_w.to_u64()
+    let sh = src_h.to_u64()
+    let mw = max_w.to_u64()
+    let mh = max_h.to_u64()
+    // Compare sw/mw vs sh/mh using cross-multiplication to avoid float rounding drift.
+    let (dw, dh): (u64, u64) = if sw * mh >= sh * mw {
+        let h_scaled = (sh * mw + sw / 2u64) / sw
+        (mw, if h_scaled == 0u64 { 1u64 } else { h_scaled })
+    } else {
+        let w_scaled = (sw * mh + sh / 2u64) / sh
+        (if w_scaled == 0u64 { 1u64 } else { w_scaled }, mh)
+    }
+    (dw.to_u32(), dh.to_u32())
+}
+
+/// Decodes image bytes and resizes preserving aspect ratio to fit within `(max_w, max_h)`.
+/// Returns `(rgba_pixels, width, height)` for `ui.Window.upload_image`.
+pub fn decode_rgba_fit(bytes: [u8], max_w: u32, max_h: u32) -> Option<(Vec<u8>, u32, u32)> {
+    if bytes.len() == 0u64 || max_w == 0u32 || max_h == 0u32 { return .None }
+    let img_opt: Option<image.Image> = try {
+        .Some(image.decode(bytes, image.Caps.default())?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
+    }
+    let img = match move img_opt { .Some(im) => move im, .None => return .None }
+    if img.w == 0u32 || img.h == 0u32 { return .None }
+    let (tw, th) = fit_dimensions(img.w, img.h, max_w, max_h)
+    if tw == 0u32 || th == 0u32 { return .None }
+    if tw == img.w && th == img.h {
+        return .Some((img.pixels, img.w, img.h))
+    }
+    let resized_opt: Option<image.Image> = try {
+        .Some(image.resize(img, tw, th)?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
+    }
+    match move resized_opt {
+        .Some(r) => .Some((r.pixels, r.w, r.h)),
+        .None => .None,
+    }
+}
+
+priv fn sanitize_preview_line(line: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(line.len() + 8u64)
+    let chars: u64 = 0u64
+    let i: u64 = 0u64
+    let n = line.len()
+    while i < n && chars < MAX_TEXT_LINE_CHARS {
+        let b = line.byte(i)
+        if b == 9u8 {
+            let spaces: u64 = 0u64
+            while spaces < 4u64 && chars < MAX_TEXT_LINE_CHARS {
+                out.push_byte(32u8)
+                spaces += 1u64
+                chars += 1u64
+            }
+            i += 1u64
+        } else if b == 13u8 {
+            i += 1u64
+        } else if b < 32u8 || b == 127u8 {
+            i += 1u64
+        } else if b < 0x80u8 {
+            out.push_byte(b)
+            chars += 1u64
+            i += 1u64
+        } else {
+            out.push_byte(b)
+            if (b & 0xC0u8) != 0x80u8 {
+                chars += 1u64
+            }
+            i += 1u64
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Converts raw bytes into up to `max_lines` clean UTF-8 preview lines (tabs expanded, control bytes stripped).
+pub fn format_text_preview_lines(bytes: [u8], max_lines: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if bytes.len() == 0u64 || max_lines == 0u64 { return out }
+    let buf = std.bytes.Bytes.with_capacity(bytes.len())
+    buf.push_bytes(bytes)
+    let text = std.bytes.Bytes.into_str_lossy(move buf)
+    for line in text.lines() {
+        if out.len() >= max_lines { break }
+        out.push(sanitize_preview_line(line))
+    }
+    out
+}
+
+priv fn is_raster_thumb_ext(ext: str) -> bool {
+    ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp" || ext == "gif" || ext == "bmp"
+}
+
+priv fn resolve_thumb_cache_dir(cache_dir: str) -> str needs { std.sys.Env } {
+    if cache_dir.len() > 0u64 {
+        return join_path(cache_dir, "thumbnails/normal")
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() > 0u64 {
+        return "${home}/.cache/thumbnails/normal"
+    }
+    ""
+}
+
+priv fn video_thumb_cache_path(entry: FileEntry, cache_dir: str) -> str needs { std.sys.Env } {
+    let dir = resolve_thumb_cache_dir(cache_dir)
+    if dir.len() == 0u64 { return "" }
+    let key_src = "${entry.path}\n${entry.mtime_sec}"
+    let kb: [u8] = key_src
+    let digest = config.sha256_hex(kb)
+    let short_v: view str = digest[0u64..32u64]
+    join_path(dir, "${short_v}.png")
+}
+
+/// Ensures a thumbnail image path exists for `entry` (direct path for images, cached PNG for videos).
+pub fn ensure_thumb_png_fs(entry: FileEntry, cache_dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, sys.Host } {
+    if entry.kind == .Image {
+        if is_raster_thumb_ext(entry.ext) && entry.size > 0 && entry.size <= MAX_IMAGE_PREVIEW_BYTES {
+            return .Some(entry.path.clone())
+        }
+        return .None
+    }
+    if entry.kind == .Video {
+        let out_path = video_thumb_cache_path(entry, cache_dir)
+        if out_path.len() == 0u64 { return .None }
+        if sys.stat_meta(out_path, false).ok {
+            return .Some(out_path)
+        }
+        let dir = parent_dir(out_path)
+        let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+        // Prefer ffmpegthumbnailer when installed; fall back to ffmpeg single-frame grab.
+        if sys.stat_meta("/usr/bin/ffmpegthumbnailer", true).ok {
+            let (ok, _o, _e) = try {
+                proc.capture_output(
+                    "/usr/bin/ffmpegthumbnailer",
+                    ["-i", entry.path.clone(), "-o", out_path.clone(), "-s", "256", "-q", "6"],
+                    1024u64,
+                    2_000_000_000u64,
+                )?
+            } catch {
+                std.sys.IoError { .. } => (false, "", ""),
+            }
+            if ok && sys.stat_meta(out_path, false).ok {
+                return .Some(out_path)
+            }
+        }
+        if sys.stat_meta("/usr/bin/ffmpeg", true).ok {
+            let (ok, _o, _e) = try {
+                proc.capture_output(
+                    "/usr/bin/ffmpeg",
+                    ["-y", "-loglevel", "error", "-ss", "00:00:01", "-i", entry.path.clone(), "-frames:v", "1", "-vf", "scale=256:-2", out_path.clone()],
+                    1024u64,
+                    2_000_000_000u64,
+                )?
+            } catch {
+                std.sys.IoError { .. } => (false, "", ""),
+            }
+            if ok && sys.stat_meta(out_path, false).ok {
+                return .Some(out_path)
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn read_head_bytes(path: str, max_bytes: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if path.len() == 0u64 || max_bytes == 0u64 { return .None }
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(path, .Read)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let fd = match move fd_opt { .Some(f) => move f, .None => return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.with_capacity(max_bytes)
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    while out.len() < max_bytes {
+        chunk.clear()
+        let n = try {
+            std.sys.Fs.read_some(fd, mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => break,
+        }
+        if n == 0u64 { break }
+        let room = max_bytes - out.len()
+        if chunk.len() > room {
+            out.push_bytes(chunk.view_range(0u64, room))
+            break
+        } else {
+            out.push_bytes(chunk.view_of())
+        }
+    }
+    .Some(out.into_vec())
+}
+
+priv fn fast_png_dims(bytes: [u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24u64 { return .None }
+    // PNG signature + IHDR chunk header.
+    if bytes[0u64] != 0x89u8 || bytes[1u64] != 0x50u8 || bytes[2u64] != 0x4Eu8 || bytes[3u64] != 0x47u8 {
+        return .None
+    }
+    if bytes[12u64] != 0x49u8 || bytes[13u64] != 0x48u8 || bytes[14u64] != 0x44u8 || bytes[15u64] != 0x52u8 {
+        return .None
+    }
+    let w = (bytes[16u64].to_u32() << 24u32)
+        | (bytes[17u64].to_u32() << 16u32)
+        | (bytes[18u64].to_u32() << 8u32)
+        | bytes[19u64].to_u32()
+    let h = (bytes[20u64].to_u32() << 24u32)
+        | (bytes[21u64].to_u32() << 16u32)
+        | (bytes[22u64].to_u32() << 8u32)
+        | bytes[23u64].to_u32()
+    if w > 0u32 && h > 0u32 { .Some((w, h)) } else { .None }
+}
+
+priv fn probe_image_dims(path: str, size: i64) -> str needs { std.sys.Fs } {
+    if read_head_bytes(path, 32u64) is .Some(head) {
+        if fast_png_dims(head.view_of()) is .Some((w, h)) {
+            return "${w} × ${h}"
+        }
+    }
+    if size <= 0 || size > MAX_IMAGE_PREVIEW_BYTES { return "" }
+    let raw_opt = config.read_bytes_opt(path)
+    let raw = match raw_opt { .Some(b) => b, .None => return "" }
+    let img_opt: Option<image.Image> = try {
+        .Some(image.decode(raw.view_of(), image.Caps.default())?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
+    }
+    match move img_opt {
+        .Some(im) => if im.w > 0u32 && im.h > 0u32 { "${im.w} × ${im.h}" } else { "" },
+        .None => "",
+    }
+}
+
+priv fn list_archive_entries_fs(entry: FileEntry) -> Vec<str> needs { std.sys.Process } {
+    let ext = entry.ext
+    let (exe, args): (str, Vec<str>) = if ext == "zip" || ext == "jar" || ext == "whl" || ext == "apk" {
+        ("/usr/bin/unzip", ["-Z1", entry.path.clone()])
+    } else if ext == "tar" || ext == "gz" || ext == "tgz" || ext == "xz" || ext == "txz" || ext == "bz2" || ext == "tbz2" || ext == "zst" || ext == "tzst" {
+        ("/usr/bin/tar", ["-tf", entry.path.clone()])
+    } else {
+        return []
+    }
+    let (ok, out, _err) = try {
+        proc.capture_output(exe, args, 65536u64, 1_500_000_000u64)?
+    } catch {
+        std.sys.IoError { .. } => (false, "", ""),
+    }
+    if !ok && out.len() == 0u64 { return [] }
+    let items: Vec<str> = []
+    for line in out.lines() {
+        if items.len() >= MAX_ARCHIVE_PREVIEW_ITEMS { break }
+        let t = line.trim()
+        if t.len() > 0u64 {
+            items.push(t)
+        }
+    }
+    items
+}
+
+/// Loads Inspector / QuickLook `PreviewData` for `entry`.
+pub fn load_preview_fs(entry: FileEntry, cache_dir: str) -> PreviewData needs { std.sys.Fs, std.sys.Env, std.sys.Process, sys.Host } {
+    let out = PreviewData {
+        path: entry.path.clone(),
+        kind: entry.kind,
+    }
+    match entry.kind {
+        .Dir => {
+            let (children, err) = list_dir_fs(entry.path, ListDirOptions { show_hidden: false, sort_by: .Name, sort_desc: false })
+            if err.len() == 0u64 {
+                out.child_count = children.len().to_i64()
+                let lim = if children.len() > MAX_DIR_PREVIEW_ITEMS { MAX_DIR_PREVIEW_ITEMS } else { children.len() }
+                for i in 0u64..lim {
+                    let c = children[i]
+                    let suffix = if c.is_dir { "/" } else { "" }
+                    out.text_lines.push("${entry_glyph(c.kind)} ${c.name}${suffix}")
+                }
+            }
+        },
+        .Image => {
+            if is_raster_thumb_ext(entry.ext) {
+                out.image_path = entry.path.clone()
+                out.dims = probe_image_dims(entry.path, entry.size)
+            }
+        },
+        .Video => {
+            if ensure_thumb_png_fs(entry, cache_dir) is .Some(tp) {
+                out.image_path = tp
+            }
+            let ext_up = if entry.ext.len() > 0u64 { entry.ext } else { "video" }
+            out.text_lines.push("Format: ${ext_up}")
+            out.text_lines.push("Size: ${format_size_human(entry.size)}")
+        },
+        .Text => {
+            if read_head_bytes(entry.path, MAX_TEXT_PREVIEW_BYTES) is .Some(head) {
+                out.text_lines = format_text_preview_lines(head.view_of(), MAX_TEXT_PREVIEW_LINES)
+            }
+        },
+        .Archive => {
+            out.archive_items = list_archive_entries_fs(entry)
+        },
+        _ => {},
+    }
+    out
+}

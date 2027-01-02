@@ -1,0 +1,262 @@
+namespace evofiles
+
+// ---- Pure GPU Modal Overlays: QuickLook, Rename, New Folder, Context Menu ----
+
+priv fn draw_quicklook_modal(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
+    let p = s.pal
+    let hue = p.accent
+    let mw: f32 = if vw - 80.0 < 740.0 { if vw > 360.0 { vw - 80.0 } else { 320.0 } } else { 740.0 }
+    let mh: f32 = if vh - 80.0 < 540.0 { if vh > 280.0 { vh - 80.0 } else { 240.0 } } else { 540.0 }
+    let entry_opt = selected_entry(s)
+    let title = match entry_opt {
+        .Some(e) => theme.truncate_utf8(e.name, 34u64),
+        .None => "Quick Look",
+    }
+    let meta = if s.preview.dims.len() > 0u64 {
+        s.preview.dims.clone()
+    } else if entry_opt is .Some(e) {
+        if e.is_dir {
+            if s.preview.child_count >= 0 { "${s.preview.child_count} items" } else { "Folder" }
+        } else {
+            format_size_human(e.size)
+        }
+    } else {
+        ""
+    }
+
+    let wrap_st = v.style(ui.Style {
+        pad: ui.Insets.all(theme.SPACE_XS),
+        radius: theme.RADIUS_MD,
+        bg: .Some(p.bg),
+        clip_children: true,
+    })
+    v.col("ql_box", ui.Box { style: wrap_st, w: .Fixed(mw), h: .Fixed(mh) }) { mut v =>
+        let fs = theme.open_fieldset_hue(mut v, "ql_fs", theme.SPACE_SM, .Fill, hue, true, p)
+
+        // Preview body
+        let body_h = if mh > 110.0 { mh - 106.0 } else { 120.0 }
+        let body_st = v.style(ui.Style {
+            pad: ui.Insets.all(theme.SPACE_SM),
+            radius: theme.RADIUS_SM,
+            bg: .Some(p.mantle),
+            clip_children: true,
+        })
+        v.col("ql_body", ui.Box { style: body_st, w: .Fill, h: .Fill, gap: theme.SPACE_XXS }) { mut v =>
+            let img_opt: Option<ui.ImageId> = match lookup_thumb(s, s.preview.image_path) {
+                .Some(id) => .Some(id),
+                .None => lookup_thumb(s, s.preview.path),
+            }
+            if img_opt is .Some(img) {
+                let iw = if mw > 72.0 { mw - 72.0 } else { 240.0 }
+                let ih = if body_h > 28.0 { body_h - 24.0 } else { 120.0 }
+                v.col("ql_imw", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.image("ql_im", ui.Size { w: iw, h: ih }, img)
+                }
+            } else if s.preview.text_lines.len() > 0u64 {
+                let max_l = (body_h / 20.0).to_u64()
+                let cap = if max_l == 0u64 { 1u64 } else { max_l }
+                let total = s.preview.text_lines.len()
+                let start = if s.preview.scroll < total { s.preview.scroll } else { 0u64 }
+                let end = if start + cap < total { start + cap } else { total }
+                let max_ch = if mw >= 600.0 { 68u64 } else { 42u64 }
+                for li in start..end {
+                    v.text("ql_t_${li}", theme.truncate_utf8(s.preview.text_lines[li], max_ch), v.style(theme.text_style(p.fg, theme.TYPE_UI, false)))
+                }
+            } else if s.preview.archive_items.len() > 0u64 {
+                let max_l = (body_h / 20.0).to_u64()
+                let cap = if max_l == 0u64 { 1u64 } else { max_l }
+                let total = s.preview.archive_items.len()
+                let start = if s.preview.scroll < total { s.preview.scroll } else { 0u64 }
+                let end = if start + cap < total { start + cap } else { total }
+                for li in start..end {
+                    v.text("ql_a_${li}", theme.truncate_utf8(s.preview.archive_items[li], 60u64), v.style(theme.text_style(p.fg, theme.TYPE_UI, false)))
+                }
+            } else if entry_opt is .Some(e) {
+                v.col("ql_info", ui.Box { w: .Fill, h: .Fill, gap: theme.SPACE_SM, align: .Center, justify: .Center }) { mut v =>
+                    v.text("ic", entry_glyph(e.kind), v.style(theme.icon_style(kind_color(e.kind, p), theme.HEADER_ICON_PT)))
+                    v.text("nm", theme.truncate_utf8(e.name, 42u64), v.style(theme.text_style(p.fg, theme.TYPE_TERM, true)))
+                    v.text("kd", "${kind_label(e.kind)} · ${meta}", v.style(theme.muted_style(p, theme.TYPE_SUB)))
+                }
+            }
+        }
+
+        // Bottom action strip
+        v.row("ql_acts", ui.Box { w: .Fill, h: .Fixed(28.0), gap: theme.SPACE_SM, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("ql_nav", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_XS, align: .Center }) { mut v =>
+                draw_action_chip(mut v, "ql_pr", "prev", p.muted, false, Msg.QuickLookStep { delta: -1 }, p)
+                draw_action_chip(mut v, "ql_nx", "next", p.muted, false, Msg.QuickLookStep { delta: 1 }, p)
+            }
+            v.row("ql_do", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_XS, align: .Center }) { mut v =>
+                if entry_opt is .Some(e) {
+                    let pane = active_pane_state(s)
+                    if !pane.in_trash {
+                        draw_action_chip(mut v, "ql_op", "open", p.accent, false, Msg.OpenRow { pane: s.active_pane, idx: pane.selected }, p)
+                        if e.kind == .Video || e.kind == .Audio {
+                            draw_action_chip(mut v, "ql_mpv", "mpv", p.orange, false, Msg.OpenInMpv { path: e.path.clone() }, p)
+                        }
+                        if e.kind == .Audio {
+                            draw_action_chip(mut v, "ql_qu", "queue", p.green, false, Msg.QueueInPlayer { path: e.path.clone() }, p)
+                        }
+                    }
+                }
+                draw_action_chip(mut v, "ql_cl", "close", p.muted, false, Msg.CloseModal, p)
+            }
+        }
+
+        theme.close_fieldset_tui_with_close(mut v, move fs, "", title, meta, hue, true, p, Msg.CloseModal)
+    }
+}
+
+priv fn draw_input_modal(s: State, mut v: ui.View<Msg>, is_rename: bool) {
+    let p = s.pal
+    let has_err = s.modal_err.len() > 0u64
+    let hue = if has_err { p.urgent } else { p.accent }
+    let title = if is_rename { "Rename" } else { "New Folder" }
+    let placeholder = if is_rename { "New name…" } else { "Folder name…" }
+    let ok_label = if is_rename { "rename" } else { "create" }
+    let mh: f32 = if has_err { 164.0 } else { 138.0 }
+
+    let wrap_st = v.style(ui.Style {
+        pad: ui.Insets.all(theme.SPACE_XS),
+        radius: theme.RADIUS_MD,
+        bg: .Some(p.bg),
+        clip_children: true,
+    })
+    let in_st = v.style(ui.Style {
+        pad: ui.Insets.xy(theme.SPACE_MD, theme.SPACE_XS),
+        radius: theme.RADIUS_SM,
+        bg: .Some(p.surface),
+        border_w: theme.BORDER_THIN,
+        border: .Some(theme.tui_border_color(p, hue, true)),
+        clip_children: true,
+    })
+
+    v.col("in_dlg", ui.Box { style: wrap_st, w: .Fixed(420.0), h: .Fixed(mh) }) { mut v =>
+        let fs = theme.open_fieldset_hue(mut v, "in_fs", theme.CARD_GAP, .Fill, hue, true, p)
+
+        v.row("in_box", ui.Box { style: in_st, w: .Fill, h: .Fixed(36.0), gap: theme.SPACE_1, align: .Center }) { mut v =>
+            if s.modal_input.len() > 0u64 {
+                v.text("tx", theme.truncate_utf8(s.modal_input, 34u64), v.style(theme.text_style(p.fg, theme.TYPE_TERM, false)))
+                v.text("cr", "▏", v.style(theme.text_style(hue, theme.TYPE_TERM, true)))
+            } else {
+                v.text("ph", placeholder, v.style(theme.muted_style(p, theme.TYPE_TERM)))
+                v.text("cr", "▏", v.style(theme.text_style(hue, theme.TYPE_TERM, true)))
+            }
+        }
+
+        if has_err {
+            v.text("in_er", theme.truncate_utf8(s.modal_err, 42u64), v.style(theme.text_style(p.urgent, theme.TYPE_SUB, true)))
+        }
+
+        v.row("in_acts", ui.Box { w: .Fill, h: .Fixed(28.0), justify: .End, align: .Center, gap: theme.CARD_GAP }) { mut v =>
+            draw_action_chip(mut v, "in_can", "cancel", p.muted, false, Msg.CloseModal, p)
+            if is_rename {
+                draw_action_chip(mut v, "in_ok", ok_label, p.accent, true, Msg.SubmitRename, p)
+            } else {
+                draw_action_chip(mut v, "in_ok", ok_label, p.accent, true, Msg.SubmitNewFolder, p)
+            }
+        }
+
+        theme.close_fieldset_tui_with_close(mut v, move fs, "", title, "", hue, true, p, Msg.CloseModal)
+    }
+}
+
+priv fn draw_ctx_row(
+    mut v: ui.View<Msg>,
+    key: str,
+    icon: str,
+    label: str,
+    col: ui.Color,
+    move msg: Msg,
+    p: theme.Palette,
+) {
+    let r_st = v.style(theme.selectable_row_style(p, p.bg, false))
+    v.row(key, ui.Box { style: r_st, w: .Fill, h: .Fixed(ROW_H), gap: theme.SPACE_SM, align: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.text("ic", icon, v.style(theme.icon_style(col, theme.ICON_SM)))
+        v.text("lb", label, v.style(theme.text_style(p.fg, theme.TYPE_UI, false)))
+    }
+}
+
+priv fn draw_context_menu(s: State, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let hue = p.accent
+    let pane = active_pane_state(s)
+    let entry_opt = if s.ctx_path.len() > 0u64 { find_entry_by_path(s, s.ctx_path) } else { selected_entry(s) }
+    let is_media = match entry_opt {
+        .Some(e) => e.kind == .Video || e.kind == .Audio,
+        .None => false,
+    }
+    let is_audio = match entry_opt {
+        .Some(e) => e.kind == .Audio,
+        .None => false,
+    }
+    let has_paste = !pane.in_trash && s.clip_op != .Empty && s.clip_paths.len() > 0u64
+    let row_count: u64 = if pane.in_trash {
+        2u64
+    } else {
+        8u64 + (if is_media { 1u64 } else { 0u64 }) + (if is_audio { 1u64 } else { 0u64 }) + (if has_paste { 1u64 } else { 0u64 })
+    }
+    let mh: f32 = 52.0 + row_count.to_f32() * (ROW_H + theme.SPACE_XXS)
+    let title = match entry_opt {
+        .Some(e) => theme.truncate_utf8(e.name, 18u64),
+        .None => "Actions",
+    }
+
+    let wrap_st = v.style(ui.Style {
+        pad: ui.Insets.all(theme.SPACE_XS),
+        radius: theme.RADIUS_MD,
+        bg: .Some(p.bg),
+        clip_children: true,
+    })
+
+    v.col("ctx_box", ui.Box { style: wrap_st, w: .Fixed(260.0), h: .Fixed(mh) }) { mut v =>
+        let fs = theme.open_fieldset_hue(mut v, "ctx_fs", theme.SPACE_XXS, .Fill, hue, true, p)
+
+        if pane.in_trash {
+            draw_ctx_row(mut v, "cx_res", "󰁯", "Restore", p.green, Msg.RestoreTrashSelected, p)
+            draw_ctx_row(mut v, "cx_emp", "󰩹", "Empty Trash", p.urgent, Msg.EmptyTrash, p)
+        } else {
+            draw_ctx_row(mut v, "cx_op", "󰏌", "Open", p.accent, Msg.OpenRow { pane: s.active_pane, idx: pane.selected }, p)
+            draw_ctx_row(mut v, "cx_ql", "󰈈", "Quick Look", p.cyan, Msg.ToggleQuickLook, p)
+            if is_media && entry_opt is .Some(e) {
+                draw_ctx_row(mut v, "cx_mpv", "󰐊", "Open in mpv", p.orange, Msg.OpenInMpv { path: e.path.clone() }, p)
+            }
+            if is_audio && entry_opt is .Some(e) {
+                draw_ctx_row(mut v, "cx_qu", "󰲸", "Queue in EvoPlayer", p.green, Msg.QueueInPlayer { path: e.path.clone() }, p)
+            }
+            draw_ctx_row(mut v, "cx_tm", "󰆍", "Open Terminal Here", p.blue, Msg.OpenTerminalHere, p)
+            draw_ctx_row(mut v, "cx_cp", "󰆏", "Copy", p.fg, Msg.CopySelected, p)
+            draw_ctx_row(mut v, "cx_ct", "󰆐", "Cut", p.yellow, Msg.CutSelected, p)
+            if has_paste {
+                draw_ctx_row(mut v, "cx_ps", "󰆒", "Paste", p.cyan, Msg.PasteHere, p)
+            }
+            draw_ctx_row(mut v, "cx_pth", "󰅍", "Copy Path", p.muted, Msg.CopyPathSelected, p)
+            draw_ctx_row(mut v, "cx_rn", "󰑕", "Rename", p.yellow, Msg.OpenRename, p)
+            draw_ctx_row(mut v, "cx_tr", "󰩹", "Move to Trash", p.urgent, Msg.TrashSelected, p)
+        }
+
+        theme.close_fieldset_tui_with_close(mut v, move fs, "", title, "", hue, true, p, Msg.CloseModal)
+    }
+}
+
+pub fn draw_active_modal(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
+    let p = s.pal
+    let scrim_st = v.style(ui.Style {
+        bg: .Some(ui.Color.with_alpha(p.bg, 0.58)),
+    })
+    v.stack("modal_layer", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("modal_scrim", ui.Box { style: scrim_st, w: .Fill, h: .Fill }) { mut v =>
+            v.on_click(Msg.CloseModal)
+        }
+        v.col("modal_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            match s.modal {
+                .QuickLook => draw_quicklook_modal(s, mut v, vw, vh),
+                .Rename => draw_input_modal(s, mut v, true),
+                .NewFolder => draw_input_modal(s, mut v, false),
+                .ContextMenu => draw_context_menu(s, mut v),
+                .Closed => {},
+            }
+        }
+    }
+}
