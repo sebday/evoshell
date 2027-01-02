@@ -113,25 +113,27 @@ priv fn split_space_field(line: str, idx: u64) -> str {
     ""
 }
 
-/// Parses `/proc/mounts` lines for `/mnt/*` and `/run/media/*` mounts, skipping paths in `skip_paths`.
-pub fn parse_proc_mounts_places(raw: str, skip_paths: Set<str>) -> Vec<PlaceItem> {
+/// Parses `/proc/mounts` lines for `/dev/*` root (`/`), `/mnt/*`, and `/run/media/*` mounts.
+pub fn parse_proc_mounts_places(raw: str) -> Vec<PlaceItem> {
     let out: Vec<PlaceItem> = []
     let seen: Set<str> = Set.new<str>()
     for line in raw.lines() {
         let t = line.trim()
         if t.len() == 0u64 { continue }
+        let dev = split_space_field(t, 0u64)
         let mp_raw = split_space_field(t, 1u64)
         let fstype = split_space_field(t, 2u64)
         if mp_raw.len() == 0u64 { continue }
         let mp = unescape_mount_path(mp_raw)
-        let is_drive = (mp.starts_with("/mnt/") && mp.len() > 5u64)
+        let is_root = mp == "/" && dev.starts_with("/dev/")
+        let is_drive = is_root
+            || (mp.starts_with("/mnt/") && mp.len() > 5u64)
             || (mp.starts_with("/run/media/") && mp.len() > 11u64)
-        if !is_drive { continue }
-        if skip_paths.contains_str(mp) || seen.contains_str(mp) { continue }
+        if !is_drive || seen.contains_str(mp) { continue }
         let _ = seen.insert(mp.clone())
         out.push(PlaceItem {
             section: .Drives,
-            label: base_name(mp),
+            label: if is_root { "root" } else { base_name(mp) },
             glyph: "󰋊",
             path: mp,
             badge: fstype,
@@ -228,17 +230,15 @@ pub fn load_places_fs(paths: config.Paths) -> Vec<PlaceItem> needs { std.sys.Fs,
     })
 
     // 2. EvoSync places.
-    let skip_paths: Set<str> = Set.new<str>()
     let sync_raw = read_evosync_status_raw(paths)
     let sync_items = parse_evosync_places(sync_raw)
     for item in move sync_items {
-        let _ = skip_paths.insert(item.path.clone())
         out.push(move item)
     }
 
-    // 3. Mounted drives (/mnt/* and /run/media/*).
+    // 3. Mounted drives (/dev/* root, /mnt/*, and /run/media/*).
     let mounts_raw = config.read_text_opt("/proc/mounts") ?? ""
-    let drive_items = parse_proc_mounts_places(mounts_raw, skip_paths)
+    let drive_items = parse_proc_mounts_places(mounts_raw)
     for item in move drive_items {
         out.push(move item)
     }
