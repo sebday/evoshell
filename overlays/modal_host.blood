@@ -1,0 +1,666 @@
+namespace overlays
+
+// Window, keyboard/mouse input, secret zeroing, file polling, and action host for Power and Polkit modals.
+
+priv const MODAL_NONE: u8 = 0u8
+priv const MODAL_POWER: u8 = 1u8
+priv const MODAL_POLKIT: u8 = 2u8
+priv const POLKIT_FILE_POLL_NS: u64 = 80_000_000u64
+priv const POLKIT_SPIN_NS: u64 = 100_000_000u64
+
+priv struct ModalWins {
+    kind: u8,
+    win: ui.Window,
+    scene: ui.Scene<Msg>,
+    scrim: ui.Window,
+    scrim_scene: ui.Scene<Msg>,
+    open: bool,
+    scrim_painted: bool,
+    w: f32,
+    h: f32,
+    mon: str,
+    last_rev: u64,
+    secret: std.bytes.Bytes,
+    next_poll_ns: u64,
+    next_spin_ns: u64,
+}
+
+priv fn modal_wins_closed() -> ModalWins {
+    ModalWins {
+        kind: MODAL_NONE,
+        win: ui.Window.headless(.Dark),
+        scene: ui.Scene.open<Msg>(512u64, POWER_MODAL_W, POWER_MODAL_H),
+        scrim: ui.Window.headless(.Dark),
+        scrim_scene: ui.Scene.open<Msg>(16u64, 1920.0, 1080.0),
+        open: false,
+        scrim_painted: false,
+        w: 0.0,
+        h: 0.0,
+        mon: "",
+        last_rev: 0u64,
+        secret: std.bytes.Bytes.new(),
+        next_poll_ns: 0u64,
+        next_spin_ns: 0u64,
+    }
+}
+
+// ---- Power & Polkit State Transitions ----
+
+priv fn bump_power(mut s: OverlayUiState) {
+    s.power.rev = s.power.rev.wrapping_add(1u64)
+    if s.power.rev == 0u64 { s.power.rev = 1u64 }
+}
+
+priv fn bump_polkit(mut s: OverlayUiState) {
+    s.polkit.rev = s.polkit.rev.wrapping_add(1u64)
+    if s.polkit.rev == 0u64 { s.polkit.rev = 1u64 }
+}
+
+priv fn open_power_state(mut s: OverlayUiState) {
+    close_theme_picker_state(mut s)
+    close_runner_state(mut s)
+    s.power.open = true
+    s.power.sel = 0u64
+    bump_power(mut s)
+}
+
+priv fn close_power_state(mut s: OverlayUiState) {
+    if s.power.open {
+        s.power.open = false
+        bump_power(mut s)
+    }
+}
+
+priv fn clear_polkit_state(mut mw: ModalWins, mut s: OverlayUiState, keep_expected: bool) {
+    wipe_secret_buf(mut mw.secret)
+    s.polkit.open = false
+    s.polkit.cookie = ""
+    s.polkit.heading = ""
+    s.polkit.message = ""
+    s.polkit.user = ""
+    s.polkit.program = ""
+    s.polkit.command_line = ""
+    s.polkit.error = ""
+    s.polkit.pw_chars = 0u64
+    s.polkit.submitting = false
+    s.polkit.spinner_tick = 0u64
+    s.polkit.file_mode = false
+    s.polkit.prompt_path = ""
+    s.polkit.sock_path = ""
+    s.polkit.file_rev = 0u64
+    if !keep_expected {
+        s.polkit.expected_program = ""
+        s.polkit.expected_label = ""
+        s.polkit.expected_until_ns = 0u64
+    }
+    bump_polkit(mut s)
+}
+
+priv fn cancel_polkit_modal(mut mw: ModalWins, mut s: OverlayUiState, home: str) needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
+    let ck = s.polkit.cookie.clone()
+    let sock = if s.polkit.sock_path.len() > 0u64 {
+        s.polkit.sock_path.clone()
+    } else {
+        default_polkit_reply_sock(home)
+    }
+    clear_polkit_state(mut mw, mut s, false)
+    if ck.len() > 0u64 {
+        send_polkit_cancel_to(sock, ck)
+    }
+}
+
+priv fn submit_polkit_modal(mut mw: ModalWins, mut s: OverlayUiState, home: str) needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
+    if !s.polkit.open || s.polkit.submitting || mw.secret.len() == 0u64 {
+        return
+    }
+    let sock = if s.polkit.sock_path.len() > 0u64 {
+        s.polkit.sock_path.clone()
+    } else {
+        default_polkit_reply_sock(home)
+    }
+    let ck = s.polkit.cookie.clone()
+    s.polkit.submitting = true
+    s.polkit.error = ""
+    s.polkit.pw_chars = 0u64
+    s.polkit.spinner_tick = 0u64
+    send_polkit_password_to(sock, ck, mut mw.secret)
+    bump_polkit(mut s)
+}
+
+priv fn open_polkit_ipc_modal(
+    mut mw: ModalWins,
+    mut s: OverlayUiState,
+    req: PolkitFileData,
+    home: str,
+    now_ns: u64,
+) needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Poll, std.sys.Clock } {
+    if s.polkit.open && !s.polkit.file_mode && s.polkit.cookie == req.cookie && !s.polkit.submitting
+        && s.polkit.error == req.error && s.polkit.message == req.message
+    {
+        return
+    }
+    if s.polkit.open && s.polkit.cookie.len() > 0u64 && s.polkit.cookie != req.cookie {
+        cancel_polkit_modal(mut mw, mut s, home)
+    }
+    let was_open = s.polkit.open
+    close_theme_picker_state(mut s)
+    close_runner_state(mut s)
+    close_power_state(mut s)
+    if !was_open {
+        let (mn, mw_i, mh_i) = focused_monitor_info()
+        s.mon_name = mn
+        s.mon_w = mw_i
+        s.mon_h = mh_i
+    }
+    if s.polkit.expected_until_ns > 0u64 && now_ns > s.polkit.expected_until_ns {
+        s.polkit.expected_label = ""
+        s.polkit.expected_program = ""
+        s.polkit.expected_until_ns = 0u64
+    }
+    let show_expected = s.polkit.expected_label.len() > 0u64
+        && polkit_expected_matches(s.polkit.expected_program, req.program, req.command_line)
+    let heading = if show_expected {
+        s.polkit.expected_label.clone()
+    } else {
+        "Authentication Required"
+    }
+    wipe_secret_buf(mut mw.secret)
+    s.polkit.open = true
+    s.polkit.file_mode = false
+    s.polkit.prompt_path = ""
+    s.polkit.sock_path = default_polkit_reply_sock(home)
+    s.polkit.file_rev = 0u64
+    s.polkit.cookie = req.cookie.clone()
+    s.polkit.heading = heading
+    s.polkit.message = req.message.clone()
+    s.polkit.user = if req.user.len() > 0u64 { req.user.clone() } else { resolve_username() }
+    s.polkit.program = req.program.clone()
+    s.polkit.command_line = req.command_line.clone()
+    s.polkit.error = req.error.clone()
+    s.polkit.pw_chars = 0u64
+    s.polkit.submitting = false
+    s.polkit.spinner_tick = 0u64
+    mw.next_spin_ns = now_ns + POLKIT_SPIN_NS
+    bump_polkit(mut s)
+}
+
+priv fn open_polkit_file_modal(
+    mut mw: ModalWins,
+    mut s: OverlayUiState,
+    prompt_path: str,
+    sock_path: str,
+    home: str,
+    now_ns: u64,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Poll, std.sys.Clock } {
+    if !prompt_path.starts_with("/") || !sock_path.starts_with("/") {
+        return false
+    }
+    let .Some(p) = read_polkit_prompt_file(prompt_path) else {
+        return false
+    }
+    if s.polkit.open {
+        cancel_polkit_modal(mut mw, mut s, home)
+    }
+    close_theme_picker_state(mut s)
+    close_runner_state(mut s)
+    close_power_state(mut s)
+    let (mn, mw_i, mh_i) = focused_monitor_info()
+    s.mon_name = mn
+    s.mon_w = mw_i
+    s.mon_h = mh_i
+
+    wipe_secret_buf(mut mw.secret)
+    s.polkit.open = true
+    s.polkit.file_mode = true
+    s.polkit.prompt_path = prompt_path.clone()
+    s.polkit.sock_path = sock_path.clone()
+    s.polkit.file_rev = p.rev
+    s.polkit.cookie = p.cookie
+    s.polkit.heading = p.heading
+    s.polkit.message = p.message
+    s.polkit.user = if p.user.len() > 0u64 { p.user } else { resolve_username() }
+    s.polkit.program = p.program
+    s.polkit.command_line = p.command_line
+    s.polkit.error = p.error
+    s.polkit.pw_chars = 0u64
+    s.polkit.submitting = false
+    s.polkit.spinner_tick = 0u64
+    mw.next_poll_ns = now_ns + POLKIT_FILE_POLL_NS
+    mw.next_spin_ns = now_ns + POLKIT_SPIN_NS
+    bump_polkit(mut s)
+    true
+}
+
+priv fn exec_power_action(idx: u64, home: str) needs { std.sys.Process } {
+    let evo = "${home}/.local/bin/evo"
+    if idx == 0u64 {
+        proc.spawn_detached(evo, ["system", "lock"])
+    } else if idx == 1u64 {
+        proc.spawn_detached("systemctl", ["suspend"])
+    } else if idx == 2u64 {
+        proc.spawn_detached("hyprctl", ["dispatch", "hl.dsp.exit()"])
+    } else if idx == 3u64 {
+        proc.spawn_detached(evo, ["system", "reboot"])
+    } else if idx == 4u64 {
+        proc.spawn_detached(evo, ["system", "shutdown"])
+    }
+}
+
+// ---- Wayland Layer Windows & Input Pumping ----
+
+priv fn open_modal_scrim_window(mw: f32, mh: f32, ns: str, out_idx: Option<u32>) -> ui.Window needs { ui.WindowHost, ui.WaylandHost } {
+    let opts = ui.WaylandOptions {
+        layer: .Some(.Top),
+        top: .Some(0),
+        bottom: .Some(0),
+        left: .Some(0),
+        right: .Some(0),
+        exclusive_zone: -1,
+        keyboard: .None,
+        output: out_idx,
+    }
+    ui.Window.open_layer(mw, mh, ns, .Dark, .OverlayHud { ignores_mouse: false }, opts)
+}
+
+priv fn open_modal_window(w: f32, h: f32, ns: str, out_idx: Option<u32>) -> ui.Window needs { ui.WindowHost, ui.WaylandHost, std.sys.Env, std.sys.Fs } {
+    let opts = ui.WaylandOptions {
+        layer: .Some(.Overlay),
+        top: .None,
+        bottom: .None,
+        left: .None,
+        right: .None,
+        exclusive_zone: -1,
+        keyboard: .Exclusive,
+        output: out_idx,
+    }
+    let win = ui.Window.open_layer(w, h, ns, .Dark, .FloatingPanel { focus: ui.PanelFocus.Activating }, opts)
+    if win.is_open() {
+        theme.register_window_fonts(mut win)
+    }
+    win
+}
+
+priv fn close_modal_windows(mut mw: ModalWins) needs { ui.WindowHost } {
+    if mw.win.is_open() { mw.win.close() }
+    if mw.scrim.is_open() { mw.scrim.close() }
+    mw.kind = MODAL_NONE
+    mw.open = false
+    mw.scrim_painted = false
+    mw.w = 0.0
+    mw.h = 0.0
+    mw.mon = ""
+    mw.last_rev = 0u64
+}
+
+priv fn pump_modal_scrim(mut mw: ModalWins, mut s: OverlayUiState, mut evs: Vec<ui.engine.HostEvent>, home: str) needs { ui.WindowHost, std.sys.Env, std.sys.Unix, std.sys.Net } {
+    if !mw.scrim.is_open() { return }
+    let n = mw.scrim.poll(0u64, mut evs)
+    for i in 0u64..n {
+        let k = evs[i].kind
+        if k == ui.engine.EV_DOWN || k == ui.engine.EV_MENU || k == ui.engine.EV_QUIT {
+            if mw.kind == MODAL_POLKIT {
+                cancel_polkit_modal(mut mw, mut s, home)
+            } else {
+                close_power_state(mut s)
+            }
+            return
+        }
+    }
+}
+
+priv fn run_power_and_close(mut mw: ModalWins, mut s: OverlayUiState, idx: u64, home: str) needs { ui.WindowHost, std.sys.Process } {
+    close_power_state(mut s)
+    close_modal_windows(mut mw)
+    exec_power_action(idx, home)
+}
+
+priv fn pump_power_modal(
+    mut mw: ModalWins,
+    mut s: OverlayUiState,
+    mut evs: Vec<ui.engine.HostEvent>,
+    home: str,
+) needs { ui.WindowHost, std.sys.Process } {
+    if !mw.win.is_open() { return }
+    let count = power_action_specs().len()
+    let n = mw.win.poll(0u64, mut evs)
+    for i in 0u64..n {
+        let ev = evs[i]
+        if ev.kind == ui.engine.EV_QUIT || is_notif_right_down(ev) {
+            close_power_state(mut s)
+            return
+        }
+        if ev.kind == ui.engine.EV_SCROLL {
+            match ev.input(0.0, 0.0) {
+                .Some(ui.Input.Wheel { dy, .. }) => {
+                    if dy > 0.0 {
+                        s.power.sel = power_step_index(s.power.sel, 1, count)
+                        bump_power(mut s)
+                        continue
+                    } else if dy < 0.0 {
+                        s.power.sel = power_step_index(s.power.sel, -1, count)
+                        bump_power(mut s)
+                        continue
+                    }
+                },
+                _ => {},
+            }
+        }
+        if ev.kind == ui.engine.EV_KEY {
+            match mw.win.event_input(ev, 0.0, 0.0) {
+                .Some(ui.Input.Key { key, mods }) => match key {
+                    ui.KeyIn.Escape => {
+                        close_power_state(mut s)
+                        return
+                    },
+                    ui.KeyIn.Enter | ui.KeyIn.Space => {
+                        run_power_and_close(mut mw, mut s, s.power.sel, home)
+                        return
+                    },
+                    ui.KeyIn.Up | ui.KeyIn.Left => {
+                        s.power.sel = power_step_index(s.power.sel, -1, count)
+                        bump_power(mut s)
+                        continue
+                    },
+                    ui.KeyIn.Down | ui.KeyIn.Right => {
+                        s.power.sel = power_step_index(s.power.sel, 1, count)
+                        bump_power(mut s)
+                        continue
+                    },
+                    ui.KeyIn.Tab => {
+                        let d: i64 = if mods.shift { -1 } else { 1 }
+                        s.power.sel = power_step_index(s.power.sel, d, count)
+                        bump_power(mut s)
+                        continue
+                    },
+                    ui.KeyIn.Char { ch } => {
+                        if mods.ctrl && (ch == 99u32 || ch == 67u32) {
+                            close_power_state(mut s)
+                            return
+                        }
+                        if !mods.ctrl && !mods.opt && !mods.cmd {
+                            if ch == 113u32 || ch == 81u32 {
+                                close_power_state(mut s)
+                                return
+                            }
+                            if ch == 106u32 || ch == 108u32 {
+                                s.power.sel = power_step_index(s.power.sel, 1, count)
+                                bump_power(mut s)
+                                continue
+                            }
+                            if ch == 107u32 || ch == 104u32 {
+                                s.power.sel = power_step_index(s.power.sel, -1, count)
+                                bump_power(mut s)
+                                continue
+                            }
+                            if ch >= 49u32 && ch <= 53u32 {
+                                run_power_and_close(mut mw, mut s, (ch - 49u32).to_u64(), home)
+                                return
+                            }
+                        }
+                        continue
+                    },
+                    _ => {},
+                },
+                _ => {},
+            }
+        }
+        let _ = ui.engine.dispatch_host_event_with(ev, mut mw.scene, mut s, { st, mut v =>
+            draw_power_modal(st, mut v)
+        }, { mut st, move msg, move cmds =>
+            st.pending_msgs.push(move msg)
+            move cmds
+        })
+    }
+    if s.pending_msgs.len() > 0u64 {
+        let qm = move s.pending_msgs
+        s.pending_msgs = []
+        for m in qm {
+            match m {
+                Msg.PowerRun { idx } => {
+                    run_power_and_close(mut mw, mut s, idx, home)
+                    return
+                },
+                Msg.PowerClose => {
+                    close_power_state(mut s)
+                    return
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+priv fn pump_polkit_modal(
+    mut mw: ModalWins,
+    mut s: OverlayUiState,
+    mut evs: Vec<ui.engine.HostEvent>,
+    home: str,
+) needs { ui.WindowHost, std.sys.Env, std.sys.Unix, std.sys.Net } {
+    if !mw.win.is_open() { return }
+    let n = mw.win.poll(0u64, mut evs)
+    for i in 0u64..n {
+        let ev = evs[i]
+        if ev.kind == ui.engine.EV_QUIT {
+            cancel_polkit_modal(mut mw, mut s, home)
+            return
+        }
+        if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_COMMIT || ev.kind == ui.engine.EV_TEXT {
+            match mw.win.event_input(ev, 0.0, 0.0) {
+                .Some(inp) => match inp {
+                    ui.Input.Commit { text, .. } => {
+                        if !s.polkit.submitting && push_secret_str(mut mw.secret, text) {
+                            s.polkit.pw_chars = secret_char_count(mw.secret)
+                            s.polkit.error = ""
+                            bump_polkit(mut s)
+                        }
+                        continue
+                    },
+                    ui.Input.Key { key, mods } => match key {
+                        ui.KeyIn.Escape => {
+                            cancel_polkit_modal(mut mw, mut s, home)
+                            return
+                        },
+                        ui.KeyIn.Enter => {
+                            submit_polkit_modal(mut mw, mut s, home)
+                            continue
+                        },
+                        ui.KeyIn.Backspace => {
+                            if !s.polkit.submitting {
+                                pop_secret_char(mut mw.secret)
+                                s.polkit.pw_chars = secret_char_count(mw.secret)
+                                s.polkit.error = ""
+                                bump_polkit(mut s)
+                            }
+                            continue
+                        },
+                        ui.KeyIn.Space => {
+                            if !s.polkit.submitting && !mods.ctrl && !mods.cmd && !mods.opt {
+                                if push_secret_char(mut mw.secret, 32u32) {
+                                    s.polkit.pw_chars = secret_char_count(mw.secret)
+                                    s.polkit.error = ""
+                                    bump_polkit(mut s)
+                                }
+                            }
+                            continue
+                        },
+                        ui.KeyIn.Char { ch } => {
+                            if mods.ctrl && (ch == 99u32 || ch == 67u32) {
+                                cancel_polkit_modal(mut mw, mut s, home)
+                                return
+                            }
+                            if mods.ctrl && (ch == 117u32 || ch == 85u32) {
+                                if !s.polkit.submitting {
+                                    wipe_secret_buf(mut mw.secret)
+                                    s.polkit.pw_chars = 0u64
+                                    s.polkit.error = ""
+                                    bump_polkit(mut s)
+                                }
+                                continue
+                            }
+                            if !s.polkit.submitting && !mods.ctrl && !mods.cmd && !mods.opt {
+                                if push_secret_char(mut mw.secret, ch) {
+                                    s.polkit.pw_chars = secret_char_count(mw.secret)
+                                    s.polkit.error = ""
+                                    bump_polkit(mut s)
+                                }
+                            }
+                            continue
+                        },
+                        _ => {},
+                    },
+                    _ => {},
+                },
+                .None => {},
+            }
+        }
+        let _ = ui.engine.dispatch_host_event_with(ev, mut mw.scene, mut s, { st, mut v =>
+            draw_polkit_modal(st, mut v)
+        }, { mut st, move msg, move cmds =>
+            st.pending_msgs.push(move msg)
+            move cmds
+        })
+    }
+    if s.pending_msgs.len() > 0u64 {
+        let qm = move s.pending_msgs
+        s.pending_msgs = []
+        for m in qm {
+            match m {
+                Msg.PolkitCancel => {
+                    cancel_polkit_modal(mut mw, mut s, home)
+                    return
+                },
+                Msg.PolkitSubmit => {
+                    submit_polkit_modal(mut mw, mut s, home)
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+priv fn poll_polkit_file_state(mut mw: ModalWins, mut s: OverlayUiState, now_ns: u64) needs { std.sys.Fs } {
+    if !s.polkit.open || !s.polkit.file_mode { return }
+    if now_ns < mw.next_poll_ns { return }
+    mw.next_poll_ns = now_ns + POLKIT_FILE_POLL_NS
+    match read_polkit_prompt_file(s.polkit.prompt_path) {
+        .None => {
+            clear_polkit_state(mut mw, mut s, false)
+        },
+        .Some(next) => {
+            if polkit_file_changed(s.polkit, next) {
+                wipe_secret_buf(mut mw.secret)
+                s.polkit.cookie = next.cookie
+                s.polkit.file_rev = next.rev
+                s.polkit.heading = next.heading
+                s.polkit.message = next.message
+                s.polkit.program = next.program
+                s.polkit.command_line = next.command_line
+                if next.user.len() > 0u64 {
+                    s.polkit.user = next.user
+                }
+                s.polkit.error = next.error
+                s.polkit.pw_chars = 0u64
+                s.polkit.submitting = false
+                s.polkit.spinner_tick = 0u64
+                bump_polkit(mut s)
+            }
+        },
+    }
+}
+
+priv fn reconcile_modals(
+    mut mw: ModalWins,
+    mut s: OverlayUiState,
+    mut wl_out_cache: Map<str, i32>,
+    mut evs: Vec<ui.engine.HostEvent>,
+    home: str,
+    now_ns: u64,
+) needs { ui.WindowHost, ui.WaylandHost, sys.Host, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net } {
+    poll_polkit_file_state(mut mw, mut s, now_ns)
+    if s.polkit.open && s.polkit.submitting && now_ns >= mw.next_spin_ns {
+        mw.next_spin_ns = now_ns + POLKIT_SPIN_NS
+        s.polkit.spinner_tick = s.polkit.spinner_tick.wrapping_add(1u64)
+        bump_polkit(mut s)
+    }
+
+    let want_kind: u8 = if s.ctrl.locked {
+        MODAL_NONE
+    } else if s.polkit.open {
+        MODAL_POLKIT
+    } else if s.power.open {
+        MODAL_POWER
+    } else {
+        MODAL_NONE
+    }
+
+    if want_kind == MODAL_NONE {
+        if mw.open {
+            wipe_secret_buf(mut mw.secret)
+            close_modal_windows(mut mw)
+        }
+        return
+    }
+
+    let (pw, ph) = if want_kind == MODAL_POLKIT {
+        polkit_modal_size(s)
+    } else {
+        power_modal_size(s)
+    }
+    let need_reopen = !mw.open || mw.kind != want_kind || mw.mon != s.mon_name
+    if need_reopen {
+        if mw.open { close_modal_windows(mut mw) }
+        let p_out = cached_wl_output_index(mut wl_out_cache, s.mon_name)
+        let smw = if s.mon_w > 0 { s.mon_w.to_f32() } else { 1920.0 }
+        let smh = if s.mon_h > 0 { s.mon_h.to_f32() } else { 1080.0 }
+        let scrim_ns = if want_kind == MODAL_POLKIT { "evo-polkit-scrim" } else { "evo-power-scrim" }
+        let win_ns = if want_kind == MODAL_POLKIT { "evo-polkit" } else { "evo-power" }
+        mw.scrim = open_modal_scrim_window(smw, smh, scrim_ns, p_out)
+        mw.scrim_scene = ui.Scene.open<Msg>(16u64, smw, smh)
+        mw.scrim_painted = false
+        mw.win = open_modal_window(pw, ph, win_ns, p_out)
+        mw.scene = ui.Scene.open<Msg>(512u64, pw, ph)
+        mw.kind = want_kind
+        mw.open = mw.win.is_open()
+        mw.w = pw
+        mw.h = ph
+        mw.mon = s.mon_name.clone()
+        mw.last_rev = 0u64
+    } else if mw.open && mw.win.is_open() && (pw != mw.w || ph != mw.h) {
+        mw.win.set_logical_size(pw.to_u32(), ph.to_u32())
+        mw.scene = ui.Scene.open<Msg>(512u64, pw, ph)
+        mw.w = pw
+        mw.h = ph
+        mw.last_rev = 0u64
+    }
+
+    if mw.scrim.is_open() && !mw.scrim_painted {
+        mw.scrim_scene.invalidate()
+        let sk = mw.scrim_scene.step_host_with(s, mut mw.scrim, draw_modal_scrim)
+        if !(sk is ui.engine.FrameKind.Idle) {
+            let _ = ui.Window.present(mut mw.scrim, mut mw.scrim_scene, sk, false)
+            mw.scrim_painted = true
+        }
+    }
+
+    if mw.open && mw.win.is_open() {
+        let cur_rev = if want_kind == MODAL_POLKIT { s.polkit.rev } else { s.power.rev }
+        if mw.last_rev != cur_rev {
+            mw.last_rev = cur_rev
+            mw.scene.invalidate()
+        }
+        let pk = if want_kind == MODAL_POLKIT {
+            mw.scene.step_host_with(s, mut mw.win, draw_polkit_modal)
+        } else {
+            mw.scene.step_host_with(s, mut mw.win, draw_power_modal)
+        }
+        if !(pk is ui.engine.FrameKind.Idle) {
+            let _ = ui.Window.present(mut mw.win, mut mw.scene, pk, false)
+        }
+        pump_modal_scrim(mut mw, mut s, mut evs, home)
+        if want_kind == MODAL_POLKIT && s.polkit.open {
+            pump_polkit_modal(mut mw, mut s, mut evs, home)
+        } else if want_kind == MODAL_POWER && s.power.open {
+            pump_power_modal(mut mw, mut s, mut evs, home)
+        }
+    }
+}

@@ -2,6 +2,14 @@ namespace overlays
 
 // IPC server, screenshot routing, polkit prompt file dispatch, and theme/config reload for evodesk.
 
+@derive(Copy)
+priv struct OverlayDims {
+    toast_w: f32,
+    toast_h: f32,
+    theme_w: f32,
+    theme_h: f32,
+}
+
 priv fn screenshot_surface_headless(path: str, s: OverlayUiState, w: f32, h: f32, target: str) -> bool needs { ui.WindowHost, std.sys.Env, std.sys.Fs } {
     if w < 1.0 || h < 1.0 { return false }
     let win = ui.Window.open(w, h, "evo-shot", .Dark, ui.SurfaceMode.Headless {})
@@ -14,6 +22,10 @@ priv fn screenshot_surface_headless(path: str, s: OverlayUiState, w: f32, h: f32
         sc.step_host_with(s, mut win, draw_theme_picker)
     } else if target == "runner" {
         sc.step_host_with(s, mut win, draw_runner)
+    } else if target == "power" {
+        sc.step_host_with(s, mut win, draw_power_modal)
+    } else if target == "polkit" {
+        sc.step_host_with(s, mut win, draw_polkit_modal)
     } else {
         sc.step_host_with(s, mut win, draw_notifications)
     }
@@ -55,66 +67,40 @@ priv fn handle_screenshot(
     target_in: str,
     toast_win: ui.Window,
     theme_win: ui.Window,
-    runner_win: ui.Window,
+    runner_wins: RunnerWins,
+    modal_wins: ModalWins,
     s: OverlayUiState,
-    toast_w: f32,
-    toast_h: f32,
-    theme_w: f32,
-    theme_h: f32,
-    runner_w: f32,
-    runner_h: f32,
+    dims: OverlayDims,
 ) -> str needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
     if !config.screenshot_path_ok(path) {
         return "{\"ok\":false,\"error\":\"bad_screenshot_path\"}\n"
     }
     let target = if target_in.len() == 0u64 { "bar" } else { target_in.clone() }
     if target == "osd" || target == "notify" || target == "notif" {
-        return screenshot_window(toast_win, path, target, s, toast_w, toast_h)
+        return screenshot_window(toast_win, path, target, s, dims.toast_w, dims.toast_h)
     }
     if target == "themes" {
-        return screenshot_window(theme_win, path, target, s, theme_w, theme_h)
+        return screenshot_window(theme_win, path, target, s, dims.theme_w, dims.theme_h)
     }
     if target == "runner" {
-        return screenshot_window(runner_win, path, target, s, runner_w, runner_h)
+        return screenshot_window(runner_wins.win, path, target, s, runner_wins.w, runner_wins.h)
+    }
+    if target == "power" {
+        if modal_wins.kind != MODAL_POWER {
+            return "{\"ok\":false,\"error\":\"power_closed\"}\n"
+        }
+        return screenshot_window(modal_wins.win, path, target, s, modal_wins.w, modal_wins.h)
+    }
+    if target == "polkit" {
+        if modal_wins.kind != MODAL_POLKIT {
+            return "{\"ok\":false,\"error\":\"polkit_closed\"}\n"
+        }
+        return screenshot_window(modal_wins.win, path, target, s, modal_wins.w, modal_wins.h)
     }
     if target == "bar" {
         return request_bar_screenshot(path, target)
     }
     "{\"ok\":false,\"error\":\"bad_screenshot_target\"}\n"
-}
-
-priv fn write_polkit_prompt_file(p: PolkitPromptState) -> bool needs { std.sys.Env, std.sys.Fs } {
-    let path = config.polkit_prompt_path()
-    if path.len() == 0u64 { return false }
-    let show_expected = p.expected_label.len() > 0u64 && polkit_expected_matches(p.expected_program, p.program, p.command_line)
-    let heading = if show_expected {
-        p.expected_label.clone()
-    } else {
-        "Authentication Required"
-    }
-    let obj = std.json.object()
-    obj.push("cookie", std.json.Value.Str { value: p.cookie.clone() })
-    obj.push("heading", std.json.Value.Str { value: heading })
-    obj.push("message", std.json.Value.Str { value: p.message.clone() })
-    obj.push("program", std.json.Value.Str { value: p.program.clone() })
-    obj.push("command_line", std.json.Value.Str { value: p.command_line.clone() })
-    obj.push("user", std.json.Value.Str { value: p.user.clone() })
-    obj.push("error", std.json.Value.Str { value: p.error.clone() })
-    obj.push("rev", std.json.Value.from_u64(p.rev))
-    let body = "${std.json.Value.encode(obj.finish())}\n"
-    let bytes: [u8] = body
-    try {
-        std.sys.Fs.write_atomic(path, bytes)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-}
-
-priv fn remove_polkit_prompt_file() needs { std.sys.Env, std.sys.Fs } {
-    let path = config.polkit_prompt_path()
-    if path.len() == 0u64 { return }
-    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn apply_notif_msg(mut s: OverlayUiState, msg: Msg) needs { std.sys.Process } {
@@ -170,17 +156,13 @@ priv fn handle_ipc_clients(
     listen_fd: i32,
     mut s: OverlayUiState,
     mut wipe: ThemeWipeCtrl,
+    mut modal_wins: ModalWins,
     dirs: OverlayDirs,
     now_ns: u64,
     toast_win: ui.Window,
     theme_win: ui.Window,
-    runner_win: ui.Window,
-    toast_w: f32,
-    toast_h: f32,
-    theme_w: f32,
-    theme_h: f32,
-    runner_w: f32,
-    runner_h: f32,
+    runner_wins: RunnerWins,
+    dims: OverlayDims,
 ) needs { std.os.Libc, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, ui.WindowHost, WipeHost } {
     let home = dirs.home
     let state_dir = dirs.state_dir
@@ -221,6 +203,7 @@ priv fn handle_ipc_clients(
                         "{\"ok\":true,\"themes\":false}\n"
                     } else {
                         close_runner_state(mut s)
+                        close_power_state(mut s)
                         let (mn, mw, mh) = focused_monitor_info()
                         s.mon_name = mn; s.mon_w = mw; s.mon_h = mh
                         open_theme_picker_state(mut s, home, state_dir)
@@ -242,10 +225,25 @@ priv fn handle_ipc_clients(
                             "{\"ok\":true,\"runner\":false}\n"
                         }
                     } else {
+                        close_power_state(mut s)
                         let (mn, mw, mh) = focused_monitor_info()
                         s.mon_name = mn; s.mon_w = mw; s.mon_h = mh
                         open_runner_state(mut s, dirs, payload)
                         "{\"ok\":true,\"runner\":true}\n"
+                    }
+                } else if panel == "evo.power" || panel == "evo.sys.power" || panel == "power" {
+                    if s.ctrl.locked {
+                        "{\"ok\":false,\"error\":\"locked\"}\n"
+                    } else if s.polkit.open {
+                        "{\"ok\":false,\"error\":\"polkit_active\"}\n"
+                    } else if s.power.open {
+                        close_power_state(mut s)
+                        "{\"ok\":true,\"power\":false}\n"
+                    } else {
+                        let (mn, mw, mh) = focused_monitor_info()
+                        s.mon_name = mn; s.mon_w = mw; s.mon_h = mh
+                        open_power_state(mut s)
+                        "{\"ok\":true,\"power\":true}\n"
                     }
                 } else {
                     "{\"ok\":false,\"error\":\"unsupported_panel\"}\n"
@@ -257,6 +255,7 @@ priv fn handle_ipc_clients(
                         "{\"ok\":false,\"error\":\"locked\"}\n"
                     } else {
                         close_runner_state(mut s)
+                        close_power_state(mut s)
                         let (mn, mw, mh) = focused_monitor_info()
                         s.mon_name = mn; s.mon_w = mw; s.mon_h = mh
                         open_theme_picker_state(mut s, home, state_dir)
@@ -267,10 +266,22 @@ priv fn handle_ipc_clients(
                         "{\"ok\":false,\"error\":\"locked\"}\n"
                     } else {
                         close_theme_picker_state(mut s)
+                        close_power_state(mut s)
                         let (mn, mw, mh) = focused_monitor_info()
                         s.mon_name = mn; s.mon_w = mw; s.mon_h = mh
                         open_runner_state(mut s, dirs, payload)
                         "{\"ok\":true,\"runner\":true}\n"
+                    }
+                } else if panel == "evo.power" || panel == "evo.sys.power" || panel == "power" {
+                    if s.ctrl.locked {
+                        "{\"ok\":false,\"error\":\"locked\"}\n"
+                    } else if s.polkit.open {
+                        "{\"ok\":false,\"error\":\"polkit_active\"}\n"
+                    } else {
+                        let (mn, mw, mh) = focused_monitor_info()
+                        s.mon_name = mn; s.mon_w = mw; s.mon_h = mh
+                        open_power_state(mut s)
+                        "{\"ok\":true,\"power\":true}\n"
                     }
                 } else if panel == "evo.osd" || panel == "osd" {
                     if s.notif_output.len() == 0u64 {
@@ -292,10 +303,17 @@ priv fn handle_ipc_clients(
                 } else if panel == "evo.runner" || panel == "evo.sys.runner" || panel == "runner" {
                     close_runner_state(mut s)
                     "{\"ok\":true,\"runner\":false}\n"
+                } else if panel == "evo.power" || panel == "evo.sys.power" || panel == "power" {
+                    close_power_state(mut s)
+                    "{\"ok\":true,\"power\":false}\n"
+                } else if panel == "evo.polkit" || panel == "evo.sys.polkit" || panel == "polkit" {
+                    cancel_polkit_modal(mut modal_wins, mut s, home)
+                    "{\"ok\":true,\"polkit\":false}\n"
                 } else if panel == "evo.osd" || panel == "osd" || panel.len() == 0u64 {
                     if panel.len() == 0u64 {
                         close_theme_picker_state(mut s)
                         close_runner_state(mut s)
+                        close_power_state(mut s)
                     }
                     let _ = s.ctrl.hide_osd()
                     s.osd_rev = s.osd_rev.wrapping_add(1u64)
@@ -377,47 +395,38 @@ priv fn handle_ipc_clients(
             IpcRequest.PolkitPrompt { cookie, message, user, program, command_line, error } => {
                 if s.ctrl.locked {
                     if cookie.len() > 0u64 {
-                        send_polkit_reply("CANCEL\t${cookie}\n", home)
+                        send_polkit_cancel_to(default_polkit_reply_sock(home), cookie)
                     }
                     "{\"ok\":false,\"error\":\"locked\"}\n"
+                } else if cookie.len() == 0u64 {
+                    "{\"ok\":false,\"error\":\"missing_cookie\"}\n"
                 } else {
-                    if s.polkit.cookie.len() > 0u64 && s.polkit.cookie != cookie {
-                        cancel_polkit_if_active(mut s, home)
+                    let req = PolkitFileData {
+                        cookie,
+                        heading: "",
+                        message,
+                        program,
+                        command_line,
+                        user,
+                        error,
+                        rev: 0u64,
                     }
-                    s.polkit.cookie = cookie
-                    s.polkit.message = message
-                    s.polkit.user = if user.len() > 0u64 { user } else { resolve_username() }
-                    s.polkit.program = program
-                    s.polkit.command_line = command_line
-                    s.polkit.error = error
-                    s.polkit.rev = s.polkit.rev.wrapping_add(1u64)
-                    if s.polkit.rev == 0u64 { s.polkit.rev = 1u64 }
-                    if s.polkit.expected_until_ns > 0u64 && now_ns > s.polkit.expected_until_ns {
-                        s.polkit.expected_label = ""
-                        s.polkit.expected_program = ""
-                        s.polkit.expected_until_ns = 0u64
-                    }
-                    let wrote = write_polkit_prompt_file(s.polkit)
-                    if wrote {
-                        proc.spawn_detached("${home}/.local/bin/evopanel", ["open", "polkit"])
-                        "{\"ok\":true,\"polkit\":true}\n"
-                    } else {
-                        send_polkit_reply("CANCEL\t${s.polkit.cookie}\n", home)
-                        s.polkit.cookie = ""
-                        "{\"ok\":false,\"error\":\"polkit_prompt_failed\"}\n"
-                    }
+                    open_polkit_ipc_modal(mut modal_wins, mut s, req, home, now_ns)
+                    "{\"ok\":true,\"polkit\":true}\n"
+                }
+            },
+            IpcRequest.PolkitFile { prompt_path, sock_path } => {
+                if s.ctrl.locked {
+                    "{\"ok\":false,\"error\":\"locked\"}\n"
+                } else if open_polkit_file_modal(mut modal_wins, mut s, prompt_path, sock_path, home, now_ns) {
+                    "{\"ok\":true,\"polkit\":true}\n"
+                } else {
+                    "{\"ok\":false,\"error\":\"polkit_prompt_invalid\"}\n"
                 }
             },
             IpcRequest.PolkitClose { cookie } => {
-                if cookie.len() == 0u64 || s.polkit.cookie == cookie {
-                    remove_polkit_prompt_file()
-                    s.polkit.cookie = ""
-                    s.polkit.program = ""
-                    s.polkit.command_line = ""
-                    s.polkit.error = ""
-                    s.polkit.expected_label = ""
-                    s.polkit.expected_program = ""
-                    s.polkit.expected_until_ns = 0u64
+                if !s.polkit.file_mode && (cookie.len() == 0u64 || s.polkit.cookie == cookie) {
+                    clear_polkit_state(mut modal_wins, mut s, false)
                 }
                 "{\"ok\":true,\"polkit\":false}\n"
             },
@@ -429,8 +438,8 @@ priv fn handle_ipc_clients(
             },
             IpcRequest.LockEngage => {
                 abort_wipe_all(mut wipe)
-                remove_polkit_prompt_file()
-                cancel_polkit_if_active(mut s, home)
+                cancel_polkit_modal(mut modal_wins, mut s, home)
+                close_power_state(mut s)
                 close_theme_picker_state(mut s)
                 close_runner_state(mut s)
                 let _ = s.ctrl.engage_lock()
@@ -443,10 +452,10 @@ priv fn handle_ipc_clients(
                 s.notifs.rev = s.notifs.rev.wrapping_add(1u64)
                 "{\"ok\":true,\"locked\":false}\n"
             },
-            IpcRequest.Screenshot { path, target } => handle_screenshot(path, target, toast_win, theme_win, runner_win, s, toast_w, toast_h, theme_w, theme_h, runner_w, runner_h),
+            IpcRequest.Screenshot { path, target } => handle_screenshot(path, target, toast_win, theme_win, runner_wins, modal_wins, s, dims),
             IpcRequest.Shutdown => {
-                remove_polkit_prompt_file()
-                cancel_polkit_if_active(mut s, home)
+                cancel_polkit_modal(mut modal_wins, mut s, home)
+                close_power_state(mut s)
                 s.quit = true
                 "{\"ok\":true,\"shutdown\":true}\n"
             },
@@ -496,6 +505,8 @@ priv fn reload_on_inotify(
     }
     s.osd_rev = s.osd_rev.wrapping_add(1u64)
     s.notifs.rev = s.notifs.rev.wrapping_add(1u64)
+    if s.power.open { bump_power(mut s) }
+    if s.polkit.open { bump_polkit(mut s) }
     sync_theme_picker_active(mut s, home, state_dir)
 }
 

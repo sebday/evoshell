@@ -149,7 +149,20 @@ test "IPC command parser and Polkit expectation matcher" {
     assert parse_ipc_cmd("{\"cmd\":\"status\"}") is IpcRequest.Status
     assert parse_ipc_cmd("{\"cmd\":\"toggle\",\"panel\":\"evo.themes\"}") is IpcRequest.Toggle { .. }
     assert parse_ipc_cmd("{\"cmd\":\"toggle\",\"panel\":\"runner\"}") is IpcRequest.Toggle { .. }
+    assert parse_ipc_cmd("{\"cmd\":\"toggle\",\"panel\":\"power\"}") is IpcRequest.Toggle { panel: "power", .. }
+    assert parse_ipc_cmd("{\"cmd\":\"summon\",\"panel\":\"power\"}") is IpcRequest.Summon { panel: "power", .. }
+    assert parse_ipc_cmd("{\"cmd\":\"hide\",\"panel\":\"power\"}") is IpcRequest.Hide { panel: "power" }
+    assert parse_ipc_cmd("{\"cmd\":\"polkit-file\",\"prompt_path\":\"/run/user/1000/p.json\",\"sock_path\":\"/run/user/1000/r.sock\"}") is IpcRequest.PolkitFile {
+        prompt_path: "/run/user/1000/p.json",
+        sock_path: "/run/user/1000/r.sock",
+    }
+    assert parse_ipc_cmd("{\"cmd\":\"polkit_file\",\"prompt\":\"/a/p.json\",\"sock\":\"/a/r.sock\"}") is IpcRequest.PolkitFile {
+        prompt_path: "/a/p.json",
+        sock_path: "/a/r.sock",
+    }
     assert parse_ipc_cmd("{\"cmd\":\"screenshot\",\"path\":\"/tmp/s.png\",\"target\":\"runner\"}") is IpcRequest.Screenshot { .. }
+    assert parse_ipc_cmd("{\"cmd\":\"screenshot\",\"path\":\"/tmp/s.png\",\"target\":\"power\"}") is IpcRequest.Screenshot { target: "power", .. }
+    assert parse_ipc_cmd("{\"cmd\":\"screenshot\",\"path\":\"/tmp/s.png\",\"target\":\"polkit\"}") is IpcRequest.Screenshot { target: "polkit", .. }
     assert parse_ipc_cmd("{\"cmd\":\"osd\",\"payload\":{\"value\":50}}") is IpcRequest.Osd { .. }
     assert parse_ipc_cmd("{\"cmd\":\"audio\",\"action\":\"stepUp\"}") is IpcRequest.Audio { .. }
     assert parse_ipc_cmd("{\"cmd\":\"notify\",\"summary\":\"hi\"}") is IpcRequest.Notify { .. }
@@ -207,6 +220,7 @@ priv fn sample_overlay_state() -> OverlayUiState {
         wallpaper_path: "",
         wallpaper_rev: 1u64,
         polkit: PolkitPromptState.empty(),
+        power: PowerModalState.empty(),
         themes: ThemePickerState.empty(),
         runner: evorun.empty_state(),
         runner_tex: Map.new<str, ui.ImageId>(),
@@ -386,4 +400,217 @@ test "evodesk OSD and Notification GPU surfaces pass headless ui.lint_layout_fra
         check_text_below_6pt: true,
     })
     assert fl_issues.len() == 0u64
+}
+
+// ---- 4. Power & Polkit Modal Unit Tests + GPU Layout Audits ----
+
+test "Power modal actions, wrapping selection, and GPU layout audit" {
+    let specs = power_action_specs()
+    assert specs.len() == 5u64
+    assert specs[0u64].id == "lock" && !specs[0u64].danger
+    assert specs[1u64].id == "suspend" && !specs[1u64].danger
+    assert specs[2u64].id == "logout" && !specs[2u64].danger
+    assert specs[3u64].id == "reboot" && specs[3u64].danger
+    assert specs[4u64].id == "shutdown" && specs[4u64].danger
+
+    assert power_step_index(0u64, 1, 5u64) == 1u64
+    assert power_step_index(4u64, 1, 5u64) == 0u64
+    assert power_step_index(0u64, -1, 5u64) == 4u64
+    assert power_step_index(2u64, -1, 5u64) == 1u64
+    assert power_step_index(0u64, 1, 0u64) == 0u64
+
+    let s = sample_overlay_state()
+    open_power_state(mut s)
+    assert s.power.open && s.power.sel == 0u64
+
+    let (pw, ph) = power_modal_size(s)
+    let sc1 = ui.Scene.open<Msg>(512u64, pw, ph)
+    let sh1 = ui.FakeShell {}
+    let _ = sc1.step_with(s, mut sh1, ui.OutlineText {}, draw_power_modal)
+    let iss1 = ui.lint_layout_frame(sc1, ui.engine.FrameBuffers.new(), ui.LayoutLintConfig {
+        viewport: ui.Rect.new(0.0, 0.0, pw, ph),
+        check_viewport_read: false,
+        check_text_below_6pt: true,
+    })
+    assert iss1.len() == 0u64
+
+    s.power.sel = 4u64
+    let sc2 = ui.Scene.open<Msg>(512u64, pw, ph)
+    let sh2 = ui.FakeShell {}
+    let _ = sc2.step_with(s, mut sh2, ui.OutlineText {}, draw_power_modal)
+    let iss2 = ui.lint_layout_frame(sc2, ui.engine.FrameBuffers.new(), ui.LayoutLintConfig {
+        viewport: ui.Rect.new(0.0, 0.0, pw, ph),
+        check_viewport_read: false,
+        check_text_below_6pt: true,
+    })
+    assert iss2.len() == 0u64
+
+    close_power_state(mut s)
+    assert !s.power.open
+}
+
+test "Polkit secret buffer UTF-8 editing, control filtering, and volatile zeroing" {
+    let buf = std.bytes.Bytes.new()
+    assert push_secret_char(mut buf, 97u32)   // 'a'
+    assert push_secret_char(mut buf, 32u32)   // ' '
+    assert push_secret_char(mut buf, 0x00E9u32) // 'é' (2 UTF-8 bytes)
+    assert !push_secret_char(mut buf, 9u32)   // reject tab
+    assert !push_secret_char(mut buf, 10u32)  // reject newline
+    assert !push_secret_char(mut buf, 127u32) // reject DEL
+    assert secret_char_count(buf) == 3u64
+    assert buf.len() == 4u64
+
+    pop_secret_char(mut buf)
+    assert secret_char_count(buf) == 2u64
+    assert buf.len() == 2u64
+
+    assert push_secret_str(mut buf, "xy\tz\n!")
+    assert secret_char_count(buf) == 6u64
+    assert buf.len() == 6u64
+
+    wipe_secret_buf(mut buf)
+    assert buf.len() == 0u64
+    assert secret_char_count(buf) == 0u64
+
+    // End-to-end Unix socket verification: OK\t<cookie>\t<pw>\n + immediate secret zeroing, and CANCEL\t<cookie>\n
+    provide { std.sys.Host, sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("evoshell-polkit-sock")?
+        let dir = td.path()
+        defer std.r#test.TempDir.close_quiet(move td)
+        let sock = "${dir}/reply.sock"
+        let (l_opt, _) = sys.listen_unix_0600(sock, 4)
+        let .Some(listener) = move l_opt else { assert false; return }
+        defer std.sys.Net.close_quiet(move listener)
+
+        let pw_buf = std.bytes.Bytes.new()
+        assert push_secret_str(mut pw_buf, "s3cr3t!")
+        send_polkit_password_to(sock, "ck42", mut pw_buf)
+        assert pw_buf.len() == 0u64
+        let c1 = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move c1)
+        let r1 = std.bytes.Bytes.with_capacity(64u64)
+        let _ = std.sys.Net.recv(c1, mut r1)?
+        assert r1.to_str()? == "OK\tck42\ts3cr3t!\n"
+
+        send_polkit_cancel_to(sock, "ck42")
+        let c2 = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move c2)
+        let r2 = std.bytes.Bytes.with_capacity(64u64)
+        let _ = std.sys.Net.recv(c2, mut r2)?
+        assert r2.to_str()? == "CANCEL\tck42\n"
+    }
+}
+
+test "Polkit file prompt polling, retry state, and GPU layout audits" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("evoshell-polkit-modal")?
+        let dir = td.path()
+        defer std.r#test.TempDir.close_quiet(move td)
+        let prompt_path = "${dir}/prompt.json"
+        let sock_path = "${dir}/reply.sock"
+
+        let j1 = "{\"cookie\":\"ck1\",\"heading\":\"Remote sudo (laptop)\",\"message\":\"Deploy binaries\",\"program\":\"ssh laptop sudo\",\"command_line\":\"bash /tmp/deploy.sh\",\"user\":\"seb@laptop\",\"error\":\"\",\"rev\":1}\n"
+        let b1: [u8] = j1
+        std.sys.Fs.write_atomic(prompt_path, b1)?
+
+        let p1 = read_polkit_prompt_file(prompt_path)
+        assert p1 is .Some(_)
+
+        let s = sample_overlay_state()
+        let mw = modal_wins_closed()
+        if p1 is .Some(d1) {
+            s.polkit.open = true
+            s.polkit.file_mode = true
+            s.polkit.prompt_path = prompt_path.clone()
+            s.polkit.sock_path = sock_path.clone()
+            s.polkit.cookie = d1.cookie
+            s.polkit.file_rev = d1.rev
+            s.polkit.heading = d1.heading
+            s.polkit.message = d1.message
+            s.polkit.program = d1.program
+            s.polkit.command_line = d1.command_line
+            s.polkit.user = d1.user
+            s.polkit.error = d1.error
+        }
+
+        // Audit 3-line remote sudo modal (empty password, dots, verifying, error)
+        let (kw, kh) = polkit_modal_size(s)
+        let sc1 = ui.Scene.open<Msg>(512u64, kw, kh)
+        let sh1 = ui.FakeShell {}
+        let _ = sc1.step_with(s, mut sh1, ui.OutlineText {}, draw_polkit_modal)
+        let iss1 = ui.lint_layout_frame(sc1, ui.engine.FrameBuffers.new(), ui.LayoutLintConfig {
+            viewport: ui.Rect.new(0.0, 0.0, kw, kh),
+            check_viewport_read: false,
+            check_text_below_6pt: true,
+        })
+        assert iss1.len() == 0u64
+
+        s.polkit.pw_chars = 8u64
+        let sc2 = ui.Scene.open<Msg>(512u64, kw, kh)
+        let sh2 = ui.FakeShell {}
+        let _ = sc2.step_with(s, mut sh2, ui.OutlineText {}, draw_polkit_modal)
+        let iss2 = ui.lint_layout_frame(sc2, ui.engine.FrameBuffers.new(), ui.LayoutLintConfig {
+            viewport: ui.Rect.new(0.0, 0.0, kw, kh),
+            check_viewport_read: false,
+            check_text_below_6pt: true,
+        })
+        assert iss2.len() == 0u64
+
+        s.polkit.submitting = true
+        s.polkit.spinner_tick = 3u64
+        let sc3 = ui.Scene.open<Msg>(512u64, kw, kh)
+        let sh3 = ui.FakeShell {}
+        let _ = sc3.step_with(s, mut sh3, ui.OutlineText {}, draw_polkit_modal)
+        let iss3 = ui.lint_layout_frame(sc3, ui.engine.FrameBuffers.new(), ui.LayoutLintConfig {
+            viewport: ui.Rect.new(0.0, 0.0, kw, kh),
+            check_viewport_read: false,
+            check_text_below_6pt: true,
+        })
+        assert iss3.len() == 0u64
+
+        // Simulate retry update in prompt.json -> poll updates error, clears secret & submitting
+        let _ = push_secret_str(mut mw.secret, "wrongpw")
+        let j2 = "{\"cookie\":\"ck1\",\"heading\":\"Remote sudo (laptop)\",\"message\":\"Deploy binaries\",\"program\":\"ssh laptop sudo\",\"command_line\":\"bash /tmp/deploy.sh\",\"user\":\"seb@laptop\",\"error\":\"Incorrect password — try again\",\"rev\":2}\n"
+        let b2: [u8] = j2
+        std.sys.Fs.write_atomic(prompt_path, b2)?
+        poll_polkit_file_state(mut mw, mut s, 200_000_000u64)
+        assert s.polkit.open && !s.polkit.submitting
+        assert s.polkit.file_rev == 2u64
+        assert s.polkit.error == "Incorrect password — try again"
+        assert mw.secret.len() == 0u64 && s.polkit.pw_chars == 0u64
+
+        let sc4 = ui.Scene.open<Msg>(512u64, kw, kh)
+        let sh4 = ui.FakeShell {}
+        let _ = sc4.step_with(s, mut sh4, ui.OutlineText {}, draw_polkit_modal)
+        let iss4 = ui.lint_layout_frame(sc4, ui.engine.FrameBuffers.new(), ui.LayoutLintConfig {
+            viewport: ui.Rect.new(0.0, 0.0, kw, kh),
+            check_viewport_read: false,
+            check_text_below_6pt: true,
+        })
+        assert iss4.len() == 0u64
+
+        // Simulate removal of prompt.json -> poll closes modal cleanly
+        std.sys.Fs.remove(prompt_path)?
+        poll_polkit_file_state(mut mw, mut s, 400_000_000u64)
+        assert !s.polkit.open && s.polkit.cookie.len() == 0u64
+
+        // Audit standard 2-line pkexec modal
+        let s2 = sample_overlay_state()
+        s2.polkit.open = true
+        s2.polkit.heading = "Authentication Required"
+        s2.polkit.message = "Authentication is required to run '/usr/bin/pacman' as super user"
+        s2.polkit.command_line = "/usr/bin/pacman -Syu"
+        s2.polkit.user = "seb"
+        let (kw2, kh2) = polkit_modal_size(s2)
+        assert kh2 < kh
+        let sc5 = ui.Scene.open<Msg>(512u64, kw2, kh2)
+        let sh5 = ui.FakeShell {}
+        let _ = sc5.step_with(s2, mut sh5, ui.OutlineText {}, draw_polkit_modal)
+        let iss5 = ui.lint_layout_frame(sc5, ui.engine.FrameBuffers.new(), ui.LayoutLintConfig {
+            viewport: ui.Rect.new(0.0, 0.0, kw2, kh2),
+            check_viewport_read: false,
+            check_text_below_6pt: true,
+        })
+        assert iss5.len() == 0u64
+    }
 }

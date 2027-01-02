@@ -71,6 +71,7 @@ pub layer FakeBarFeed: Feed {
     fn query_hypr_cursorpos() -> str { "{\"x\": 1280, \"y\": 100}" }
     fn save_bar_placement(_config_dir: str, _out: str, _pos: str, _prev_out: str) {}
     fn save_bar_orders(_config_dir: str, _center: Vec<str>, _left: Vec<str>, _right: Vec<str>) {}
+    fn save_window_mode(_config_dir: str, _enabled: bool) {}
     fn save_taskbar_pins(_config_dir: str, _pin_ids: Vec<str>) {}
     fn query_hypr_clients() -> str { "[{\"address\":\"0x101\",\"mapped\":true,\"class\":\"brave-browser\",\"title\":\"Docs — Brave\",\"workspace\":{\"id\":10,\"name\":\"10\"}},{\"address\":\"0x102\",\"mapped\":true,\"class\":\"com.mitchellh.ghostty\",\"title\":\"nvim\",\"workspace\":{\"id\":-99,\"name\":\"special:minimized\"}}]" }
     fn query_hypr_activewindow() -> str { "{\"address\":\"0x101\",\"class\":\"brave-browser\",\"title\":\"Docs — Brave\"}" }
@@ -113,8 +114,18 @@ pub layer FakeBarFeed: Feed {
     }
     fn trigger_weather_refresh(_home: str, _lat: f64, _lon: f64) {}
     fn trigger_secmon_refresh(_home: str) {}
-    fn toggle_github_tui() {}
-    fn toggle_panel_tui(_slug: str) {}
+    fn query_audio_devices() -> AudioPopoutData {
+        AudioPopoutData {
+            sinks: [AudioDeviceItem { name: "alsa_out", label: "Built-in Audio", active: true, muted: false, is_source: false }],
+            sources: [],
+            mic_percent: 80,
+            mic_muted: false,
+            has_mic: true,
+        }
+    }
+    fn query_net_ifaces() -> (Vec<NetIfaceRow>, str) {
+        ([NetIfaceRow { name: "enp4s0", ipv4: "192.168.1.10", is_up: true, is_default: true }], "192.168.1.1")
+    }
     fn step_audio_direct(delta: i64) -> str {
         if delta > 0 { "Volume: 0.45" } else { "Volume: 0.35" }
     }
@@ -385,16 +396,105 @@ test "window-mode simplified GUI popouts and Start menu parse and lay out cleanl
         // Start menu grid shows only pinned apps, never auto-filling extra unpinned apps
         s.taskbar_apps.push(DesktopEntryLite { id: "btop", name: "btop++", wm_class: "btop", exec_cmd: "btop", icon: "", icon_path: "", terminal: true })
         assert start_grid_pins(s).len() == s.taskbar_pins.len()
-        let panels: Vec<Panel> = [.Start, .Audio, .Wifi, .Bluetooth, .Battery, .Calendar]
+        let panels: Vec<Panel> = [
+            .Start, .Audio, .Wifi, .Bluetooth, .Battery, .Calendar,
+            .EvoSync, .Watch, .Network, .Github, .Secmon, .Weather, .Btc, .Spcx,
+        ]
+        s.watch_pop = parse_watch_library("{\"ok\":true,\"tv\":[{\"name\":\"Archer\",\"kind\":\"dir\",\"path\":\"Videos/TV/Archer\",\"entries\":[{\"name\":\"Season 1\",\"kind\":\"dir\",\"path\":\"Videos/TV/Archer\",\"entries\":[{\"name\":\"S01E01\",\"kind\":\"file\",\"path\":\"Videos/TV/Archer/e1.m4v\"}]}]}],\"films\":[{\"name\":\"Heat\",\"kind\":\"file\",\"path\":\"Videos/Films/Heat.mp4\"},{\"name\":\"Ronin\",\"path\":\"Videos/Films/Ronin.mp4\",\"size\":42}]}")
+        assert s.watch_pop.ok && s.watch_pop.shows.len() == 1u64 && s.watch_pop.films.len() == 2u64
+        parse_torrents_popout("{\"ok\":true,\"daemonUp\":true,\"activeCount\":1,\"downRate\":\"2.1 MB/s\",\"upRate\":\"120 KB/s\",\"torrents\":[{\"id\":7,\"name\":\"ArchISO\",\"status\":\"downloading\",\"progress\":45.0,\"sizeBytes\":1000000000,\"downBps\":2100000,\"eta\":\"5m\",\"seeders\":12,\"leechers\":3}]}", mut s.net_pop)
+        assert s.net_pop.daemon_up && s.net_pop.torrents.len() == 1u64
+        s.secmon_findings = parse_secmon_findings("{\"findings\":[{\"severity\":\"medium\",\"target\":\"audit\",\"title\":\"Token expiry\"}]}")
+        assert s.secmon_findings.len() == 1u64
+        s.btc_pop = parse_market_popout("{\"source\":\"Kraken\",\"quote\":{\"price\":46590.5,\"changePct\":-1.5},\"period\":{\"changePct\":2.5,\"low\":43000.0,\"high\":50400.0},\"position\":{\"value\":271.2,\"upnlPct\":-39.1},\"bars\":[{\"close\":45000.0},{\"close\":46590.5}]}", "{\"items\":[{\"title\":\"BTC rally\",\"source\":\"BM\",\"url\":\"https://example.com\"}]}", true)
+        assert s.btc_pop.ok && s.btc_pop.closes.len() == 2u64 && s.btc_pop.news.len() == 1u64
+        s.weather_pop = parse_weather_forecast("{\"current\":{\"apparent_temperature\":-1.0,\"relative_humidity_2m\":90,\"wind_speed_10m\":12.0},\"daily\":{\"time\":[\"2027-01-02\",\"2027-01-03\"],\"weather_code\":[0,3],\"temperature_2m_max\":[4.0,5.0],\"temperature_2m_min\":[-1.0,0.0],\"precipitation_probability_max\":[10,20]}}")
+        assert s.weather_pop.has_forecast && s.weather_pop.days.len() == 2u64
+
         for i in 0u64..panels.len() {
-            open_win_popout_state(mut s, panels[i])
+            s.ctrl.active_popout = panels[i]
             let (pw, ph) = win_popout_size(s)
-            assert pw >= 300.0 && ph >= 90.0
+            assert pw == theme.POPOUT_W_LG && ph >= POPOUT_CHROME_H
             let w = ui.Window.headless(.Dark)
             let sc = ui.Scene.open<Msg>(512u64, pw, ph)
             let _ = sc.step_host_with(s, mut w, draw_win_popout)
             w.close()
         }
+        // Verify exact symmetric left/right/bottom inset inside FieldsetBox (no extra dead slack)
+        s.evosync = parse_evosync_snapshot("{\"ok\":true,\"status\":\"Idle\",\"paused\":false,\"syncedFiles\":42461,\"syncedBytes\":1269454244081,\"files\":[],\"accounts\":[{\"id\":\"home\",\"name\":\"Home\",\"email\":\"a@b.c\",\"state\":\"ready\",\"local\":\"/mnt/internal\",\"usedBytes\":1073741824,\"totalBytes\":21990232555520,\"paused\":false},{\"id\":\"work\",\"name\":\"Work\",\"email\":\"w@b.c\",\"state\":\"ready\",\"local\":\"/mnt/work\",\"usedBytes\":36900000000,\"totalBytes\":6500000000000,\"paused\":false}]}")
+        s.ctrl.active_popout = .EvoSync
+        let (ew, eh) = win_popout_size(s)
+        let ew_win = ui.Window.headless(.Dark)
+        let esc = ui.Scene.open<Msg>(512u64, ew, eh)
+        let _ = esc.step_host_with(s, mut ew_win, draw_win_popout)
+        ew_win.close()
+        let es_frame_id = ui.Id.root().child("win_pop_root").child("pop_es").child("fwrap").child("frame")
+        let es_last_id = es_frame_id.child("es_accs").child("esa_1")
+        let fr = match esc.rect_of(es_frame_id) { .Some(r) => r, .None => { assert false; ui.Rect.new(0.0, 0.0, 0.0, 0.0) } }
+        let lr = match esc.rect_of(es_last_id) { .Some(r) => r, .None => { assert false; ui.Rect.new(0.0, 0.0, 0.0, 0.0) } }
+        let left_inset = lr.x - fr.x
+        let right_inset = (fr.x + fr.w) - (lr.x + lr.w)
+        let bottom_inset = (fr.y + fr.h) - (lr.y + lr.h)
+        assert left_inset == theme.SPACE_MD && right_inset == theme.SPACE_MD && bottom_inset == theme.SPACE_MD
+
+        s.github = parse_github_snapshot(
+            "{\"username\":\"sebday\",\"today\":2,\"streak\":33,\"best\":66,\"cells\":[{\"color\":\"#89b4fa\"},{\"color\":\"#cba6f7\"}]}",
+            "{\"ok\":true,\"repos\":[{\"name\":\"amiblood\",\"path\":\"/home/seb/Projects/amiblood\",\"branch\":\"master\",\"dirtyCount\":0,\"unpushed\":4},{\"name\":\"evoshell\",\"path\":\"/home/seb/Projects/evoshell\",\"branch\":\"blood\",\"dirtyCount\":5,\"unpushed\":0}]}",
+        )
+        s.ctrl.active_popout = .Github
+        let (gw, gh_h) = win_popout_size(s)
+        let gw_win = ui.Window.headless(.Dark)
+        let gsc = ui.Scene.open<Msg>(512u64, gw, gh_h)
+        let _ = gsc.step_host_with(s, mut gw_win, draw_win_popout)
+        gw_win.close()
+        let gh_frame_id = ui.Id.root().child("win_pop_root").child("pop_gh").child("fwrap").child("frame")
+        let gh_last_id = gh_frame_id.child("gh_repos").child("gr_1")
+        let gfr = match gsc.rect_of(gh_frame_id) { .Some(r) => r, .None => { assert false; ui.Rect.new(0.0, 0.0, 0.0, 0.0) } }
+        let glr = match gsc.rect_of(gh_last_id) { .Some(r) => r, .None => { assert false; ui.Rect.new(0.0, 0.0, 0.0, 0.0) } }
+        assert (glr.x - gfr.x) == theme.SPACE_MD && ((gfr.y + gfr.h) - (glr.y + glr.h)) == theme.SPACE_MD
+
+        s.ctrl.active_popout = .Watch
+        let (ww, wh) = win_popout_size(s)
+        let ww_win = ui.Window.headless(.Dark)
+        let wsc = ui.Scene.open<Msg>(512u64, ww, wh)
+        let _ = wsc.step_host_with(s, mut ww_win, draw_win_popout)
+        ww_win.close()
+        let wt_frame_id = ui.Id.root().child("win_pop_root").child("pop_wt").child("fwrap").child("frame")
+        let wt_last_id = wt_frame_id.child("wt_body").child("wt_list").child("wsh_0")
+        let wfr = match wsc.rect_of(wt_frame_id) { .Some(r) => r, .None => { assert false; ui.Rect.new(0.0, 0.0, 0.0, 0.0) } }
+        let wlr = match wsc.rect_of(wt_last_id) { .Some(r) => r, .None => { assert false; ui.Rect.new(0.0, 0.0, 0.0, 0.0) } }
+        assert (wlr.x - wfr.x) == theme.SPACE_MD && ((wfr.y + wfr.h) - (wlr.y + wlr.h)) == theme.SPACE_MD
+        // Watch show -> season -> back drilldown works cleanly
+        s.ctrl.active_popout = .Watch
+        apply_msg(mut s, Msg.WatchOpenShow { idx: 0u64 })
+        assert s.watch_pop.sel_show == 0 && s.watch_pop.sel_season == 0
+        apply_msg(mut s, Msg.WatchBack)
+        assert s.watch_pop.sel_show == -1 && s.watch_pop.sel_season == -1
+        // Watch list scrolling clamps cleanly on long lists (e.g. Films > WATCH_PAGE_CAP)
+        for fi in 0u64..20u64 {
+            s.watch_pop.films.push(WatchEpisodeItem { name: "Film ${fi}", path: "Videos/Films/f${fi}.mp4" })
+        }
+        apply_msg(mut s, Msg.WatchSetTab { films: true })
+        assert s.watch_pop.scroll == 0u64
+        apply_msg(mut s, Msg.PopScroll { delta: 2 })
+        assert s.watch_pop.scroll == 2u64
+        apply_msg(mut s, Msg.PopScroll { delta: 99 })
+        assert s.watch_pop.scroll == s.watch_pop.films.len() - WATCH_PAGE_CAP
+        apply_msg(mut s, Msg.PopScroll { delta: -99 })
+        assert s.watch_pop.scroll == 0u64
+        // Verify EV_SCROLL decoding with b-only vertical wheel delta
+        let vscroll_dn = ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0u32, a: 0, b: -1500, t_ns: 4u64 }
+        match vscroll_dn.input(0.0, 0.0) {
+            .Some(ui.Input.Wheel { dy, .. }) => assert dy > 0.0,
+            _ => assert false,
+        }
+        // Tiling mode also opens GPU popouts natively (zero Ghostty evopanel spawn)
+        s.window_mode = false
+        apply_msg(mut s, Msg.TogglePopout { id: .Github })
+        assert s.ctrl.active_popout == .Github
+        apply_msg(mut s, Msg.TogglePopout { id: .Github })
+        assert s.ctrl.active_popout == .None
+        s.window_mode = true
         open_win_popout_state(mut s, .Audio)
         apply_msg(mut s, Msg.AudioStep { delta: 5 })
         assert s.volume.percent == 45 && !s.volume.muted
@@ -408,5 +508,20 @@ test "window-mode simplified GUI popouts and Start menu parse and lay out cleanl
         assert s.taskbar_pins.len() == before_pins
         apply_msg(mut s, Msg.DismissWinPopout)
         assert s.ctrl.active_popout == .None
+
+        // Unified Start menu works in tiling mode too: icon click anchors normally, Super+D floats on focused monitor
+        s.window_mode = false
+        apply_msg(mut s, Msg.TaskbarToggleStart)
+        assert s.ctrl.active_popout == .Start && !s.start_floating
+        apply_msg(mut s, Msg.TaskbarToggleStart)
+        assert s.ctrl.active_popout == .None
+        apply_msg(mut s, Msg.TaskbarToggleStartFloat)
+        assert s.ctrl.active_popout == .Start && s.start_floating && s.start_float_output == "HDMI-A-1"
+        apply_msg(mut s, Msg.ToggleWindowMode)
+        assert s.window_mode && s.ctrl.active_popout == .None && !s.start_floating
+        let wm_json = merge_window_mode_shell_json("{\"bar\":{\"position\":\"bottom\"}}", true)
+        assert parse_window_mode(wm_json)
+        let wm_off = merge_window_mode_shell_json(wm_json, false)
+        assert !parse_window_mode(wm_off)
     }
 }

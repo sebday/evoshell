@@ -6,28 +6,17 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { Feed } {
             refresh_bar(mut s)
         },
         Msg.TogglePopout { id } => {
-            if s.window_mode && is_win_gui_popout(id) {
-                if s.ctrl.active_popout == id {
-                    s.ctrl.active_popout = .None
-                } else {
-                    open_win_popout_state(mut s, id)
-                }
-                s.pop_rev = s.pop_rev.wrapping_add(1u64)
-                s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            if id == .None {
+                dismiss_win_popout_state(mut s)
                 return
             }
-            match id {
-                .Github => Feed.toggle_github_tui(),
-                .None | .Start => {},
-                other => {
-                    let slug = popout_slug(other)
-                    if slug.len() > 0 {
-                        Feed.toggle_panel_tui(slug)
-                    }
-                },
+            if s.ctrl.active_popout == id {
+                dismiss_win_popout_state(mut s)
+            } else {
+                open_win_popout_state(mut s, id)
+                s.pop_rev = s.pop_rev.wrapping_add(1u64)
+                s.bar_rev = s.bar_rev.wrapping_add(1u64)
             }
-            let _ = s.ctrl.dismiss_popout()
-            s.bar_rev = s.bar_rev.wrapping_add(1u64)
         },
         Msg.StepVolume { delta } => {
             if delta == 0 { return }
@@ -44,22 +33,43 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { Feed } {
             Feed.step_volume(up)
             if up && was_muted { s.bar_rev = s.bar_rev.wrapping_add(1u64) }
         },
-        Msg.ToggleGithubTui => {
-            Feed.toggle_github_tui()
-            let _ = s.ctrl.dismiss_popout()
+        Msg.ToggleWindowMode => {
+            dismiss_win_popout_state(mut s)
+            s.window_mode = !s.window_mode
+            Feed.save_window_mode(s.paths.config_dir, s.window_mode)
+            if s.window_mode {
+                refresh_taskbar_windows(mut s)
+            }
             s.bar_rev = s.bar_rev.wrapping_add(1u64)
         },
         Msg.TaskbarToggleStart => {
-            if s.window_mode {
-                if s.ctrl.active_popout == .Start {
-                    s.ctrl.active_popout = .None
-                } else {
-                    open_win_popout_state(mut s, .Start)
-                }
+            if s.ctrl.active_popout == .Start {
+                dismiss_win_popout_state(mut s)
+            } else {
+                s.start_floating = false
+                s.start_float_output = ""
+                open_win_popout_state(mut s, .Start)
                 s.pop_rev = s.pop_rev.wrapping_add(1u64)
                 s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            }
+        },
+        Msg.TaskbarToggleStartFloat => {
+            if s.ctrl.active_popout == .Start {
+                dismiss_win_popout_state(mut s)
             } else {
-                Feed.taskbar_toggle_start(s.paths.home)
+                let mons = parse_hypr_monitors(Feed.query_hypr_monitors(), "")
+                let focused_mon = ""
+                for mi in 0u64..mons.len() {
+                    if mons[mi].focused && !mons[mi].disabled {
+                        focused_mon = mons[mi].name.clone()
+                        break
+                    }
+                }
+                s.start_floating = true
+                s.start_float_output = focused_mon
+                open_win_popout_state(mut s, .Start)
+                s.pop_rev = s.pop_rev.wrapping_add(1u64)
+                s.bar_rev = s.bar_rev.wrapping_add(1u64)
             }
         },
         Msg.TaskbarClickPin { idx } => {
@@ -381,6 +391,123 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { Feed } {
             s.bar_rev = s.bar_rev.wrapping_add(1u64)
             s.pop_rev = s.pop_rev.wrapping_add(1u64)
         },
+        Msg.AudioToggleMicMute => {
+            let _ = Feed.run_win_action("audio-mic-mute", "", "")
+            s.audio_pop = Feed.query_audio_devices()
+            s.pop_rev = s.pop_rev.wrapping_add(1u64)
+        },
+        Msg.AudioSetSink { name } => {
+            let _ = Feed.run_win_action("audio-set-sink", name, "")
+            s.volume = parse_wpctl_volume(Feed.query_wpctl_volume())
+            s.audio_pop = Feed.query_audio_devices()
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.pop_rev = s.pop_rev.wrapping_add(1u64)
+        },
+        Msg.EvoSyncTogglePause => {
+            let verb = if s.evosync.paused { "resume" } else { "pause" }
+            let _ = Feed.run_win_action("evosync", verb, "")
+            let raw = Feed.query_evosync(s.paths.evoshell_root)
+            if raw.trim_view().len() > 0u64 { s.evosync = parse_evosync_snapshot(raw) }
+            s.bar_rev = s.bar_rev.wrapping_add(1u64)
+            s.pop_rev = s.pop_rev.wrapping_add(1u64)
+        },
+        Msg.EvoSyncRunNow => {
+            let _ = Feed.run_win_action("evosync", "sync", "")
+            s.pop_rev = s.pop_rev.wrapping_add(1u64)
+        },
+        Msg.WatchSetTab { films } => {
+            s.watch_pop.tab_films = films
+            s.watch_pop.sel_show = -1
+            s.watch_pop.sel_season = -1
+            s.watch_pop.scroll = 0u64
+            s.pop_rev = s.pop_rev.wrapping_add(1u64)
+        },
+        Msg.WatchOpenShow { idx } => {
+            if idx < s.watch_pop.shows.len() {
+                s.watch_pop.sel_show = idx.to_i64()
+                s.watch_pop.sel_season = if s.watch_pop.shows[idx].seasons.len() == 1u64 { 0 } else { -1 }
+                s.watch_pop.scroll = 0u64
+                s.pop_rev = s.pop_rev.wrapping_add(1u64)
+            }
+        },
+        Msg.WatchOpenSeason { idx } => {
+            s.watch_pop.sel_season = idx.to_i64()
+            s.watch_pop.scroll = 0u64
+            s.pop_rev = s.pop_rev.wrapping_add(1u64)
+        },
+        Msg.WatchBack => {
+            if s.watch_pop.sel_season >= 0 {
+                let sh_i = s.watch_pop.sel_show.to_u64()
+                if sh_i < s.watch_pop.shows.len() && s.watch_pop.shows[sh_i].seasons.len() == 1u64 {
+                    s.watch_pop.sel_show = -1
+                    s.watch_pop.sel_season = -1
+                } else {
+                    s.watch_pop.sel_season = -1
+                }
+            } else {
+                s.watch_pop.sel_show = -1
+            }
+            s.watch_pop.scroll = 0u64
+            s.pop_rev = s.pop_rev.wrapping_add(1u64)
+        },
+        Msg.WatchPlay { path } => {
+            let _ = Feed.run_win_action("watch-play", path, "")
+            dismiss_win_popout_state(mut s)
+        },
+        Msg.TorrentToggle { id, stopped } => {
+            let verb = if stopped { "start" } else { "stop" }
+            let _ = Feed.run_win_action("torrent", verb, "${id}")
+            let tor_raw = Feed.read_optional("${s.paths.cache_dir}/evotorrent/status.json") ?? ""
+            parse_torrents_popout(tor_raw, mut s.net_pop)
+            s.pop_rev = s.pop_rev.wrapping_add(1u64)
+        },
+        Msg.TorrentRemove { id } => {
+            let _ = Feed.run_win_action("torrent", "remove", "${id}")
+            let tor_raw = Feed.read_optional("${s.paths.cache_dir}/evotorrent/status.json") ?? ""
+            parse_torrents_popout(tor_raw, mut s.net_pop)
+            s.pop_rev = s.pop_rev.wrapping_add(1u64)
+        },
+        Msg.GithubCommit { path } => {
+            let _ = Feed.run_win_action("git-commit", path, s.paths.evoshell_root.clone())
+            dismiss_win_popout_state(mut s)
+        },
+        Msg.GithubPush { path } => {
+            let _ = Feed.run_win_action("git-push", path, s.paths.evoshell_root.clone())
+            dismiss_win_popout_state(mut s)
+        },
+        Msg.SecmonCheckNow => {
+            Feed.trigger_secmon_refresh(s.paths.home)
+            s.pop_rev = s.pop_rev.wrapping_add(1u64)
+        },
+        Msg.OpenUrl { url } => {
+            let _ = Feed.run_win_action("open-url", url, "")
+            dismiss_win_popout_state(mut s)
+        },
+        Msg.OpenPath { path } => {
+            let _ = Feed.run_win_action("open-path", path, "")
+            dismiss_win_popout_state(mut s)
+        },
+        Msg.PopScroll { delta } => {
+            if s.ctrl.active_popout == .Watch {
+                let n = watch_popout_row_count(s.watch_pop)
+                let max_sc = if n > WATCH_PAGE_CAP { n - WATCH_PAGE_CAP } else { 0u64 }
+                let next = s.watch_pop.scroll.to_i64() + delta
+                s.watch_pop.scroll = if next < 0 { 0u64 } else if next.to_u64() > max_sc { max_sc } else { next.to_u64() }
+                s.pop_rev = s.pop_rev.wrapping_add(1u64)
+            } else if s.ctrl.active_popout == .Network {
+                let n = s.net_pop.torrents.len()
+                let max_sc = if n > 4u64 { n - 4u64 } else { 0u64 }
+                let next = s.net_pop.scroll.to_i64() + delta
+                s.net_pop.scroll = if next < 0 { 0u64 } else if next.to_u64() > max_sc { max_sc } else { next.to_u64() }
+                s.pop_rev = s.pop_rev.wrapping_add(1u64)
+            } else if s.ctrl.active_popout == .Secmon {
+                let n = s.secmon_findings.len()
+                let max_sc = if n > 8u64 { n - 8u64 } else { 0u64 }
+                let next = s.secmon_scroll.to_i64() + delta
+                s.secmon_scroll = if next < 0 { 0u64 } else if next.to_u64() > max_sc { max_sc } else { next.to_u64() }
+                s.pop_rev = s.pop_rev.wrapping_add(1u64)
+            }
+        },
         Msg.WifiToggleRadio => {
             let next_on = if s.wifi.radio_on { "off" } else { "on" }
             let _ = Feed.run_win_action("wifi-radio", next_on, s.wifi.device.clone())
@@ -489,6 +616,9 @@ pub fn apply_msg(mut s: State, msg: Msg) needs { Feed } {
 priv fn dismiss_win_popout_state(mut s: State) {
     if s.ctrl.dismiss_popout() {
         s.start_power_open = false
+        s.start_floating = false
+        s.start_float_output = ""
+        s.pop_leave_ns = 0u64
         s.wifi_pw_ssid = ""
         s.wifi_pw_text = ""
         s.wifi_status = ""
@@ -499,6 +629,7 @@ priv fn dismiss_win_popout_state(mut s: State) {
 
 priv fn open_win_popout_state(mut s: State, id: Panel) needs { Feed } {
     s.ctrl.active_popout = id
+    s.pop_leave_ns = 0u64
     s.start_power_open = false
     s.wifi_pw_ssid = ""
     s.wifi_pw_text = ""
@@ -509,6 +640,7 @@ priv fn open_win_popout_state(mut s: State, id: Panel) needs { Feed } {
         s.pop_tex_dirty = true
     } else if id == .Audio {
         s.volume = parse_wpctl_volume(Feed.query_wpctl_volume())
+        s.audio_pop = Feed.query_audio_devices()
     } else if id == .Wifi {
         s.wifi = Feed.query_wifi(true)
     } else if id == .Bluetooth {
@@ -526,6 +658,38 @@ priv fn open_win_popout_state(mut s: State, id: Panel) needs { Feed } {
         s.cal_today_d = d
         s.cal_year = y
         s.cal_month = m
+    } else if id == .EvoSync {
+        let raw = Feed.query_evosync(s.paths.evoshell_root)
+        if raw.trim_view().len() > 0u64 { s.evosync = parse_evosync_snapshot(raw) }
+    } else if id == .Watch {
+        let wraw = Feed.read_optional("${s.paths.home}/.cache/evo-watch/library.json") ?? ""
+        s.watch_pop = parse_watch_library(wraw)
+    } else if id == .Network {
+        let (ifs, gw) = Feed.query_net_ifaces()
+        s.net_pop = NetworkPopoutData { ifaces: ifs, default_gw: gw }
+        let tor_raw = Feed.read_optional("${s.paths.cache_dir}/evotorrent/status.json") ?? ""
+        parse_torrents_popout(tor_raw, mut s.net_pop)
+    } else if id == .Github {
+        let gh_raw = Feed.read_optional("${s.paths.cache_dir}/github/github.json") ?? ""
+        let dr_raw = Feed.read_optional("${s.paths.cache_dir}/github/repo-dirty.json") ?? ""
+        s.github = parse_github_snapshot(gh_raw, dr_raw)
+    } else if id == .Secmon {
+        let sraw = Feed.read_optional("${s.paths.cache_dir}/secmon/status.json") ?? ""
+        s.secmon = parse_secmon_snapshot(sraw)
+        s.secmon_findings = parse_secmon_findings(sraw)
+        s.secmon_scroll = 0u64
+    } else if id == .Weather {
+        let hraw = Feed.read_optional("${s.paths.cache_dir}/weather/hourly.json") ?? ""
+        s.weather_pop = parse_weather_forecast(hraw)
+        s.pop_tex_dirty = true
+    } else if id == .Btc {
+        let r30 = Feed.read_optional("${s.paths.cache_dir}/stocks/bar/btc-30.json") ?? ""
+        let rnw = Feed.read_optional("${s.paths.cache_dir}/stocks/bar/news-btc.json") ?? ""
+        s.btc_pop = parse_market_popout(r30, rnw, true)
+    } else if id == .Spcx {
+        let r30 = Feed.read_optional("${s.paths.cache_dir}/stocks/bar/spcx-30.json") ?? ""
+        let rnw = Feed.read_optional("${s.paths.cache_dir}/stocks/bar/news-spcx.json") ?? ""
+        s.spcx_pop = parse_market_popout(r30, rnw, false)
     }
 }
 
@@ -569,7 +733,7 @@ priv fn bar_visible_index(s: State, group: u8, slug: str) -> u64 {
 
 priv fn activate_bar_item_click(mut s: State, _group: u8, slug: str) needs { Feed } {
     if slug == "github" {
-        apply_msg(mut s, Msg.ToggleGithubTui)
+        apply_msg(mut s, Msg.TogglePopout { id: .Github })
     } else if slug == "evosync" {
         apply_msg(mut s, Msg.TogglePopout { id: .EvoSync })
     } else if slug == "watch" {

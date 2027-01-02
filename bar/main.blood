@@ -4,8 +4,9 @@ pub enum Msg {
     Tick
     TogglePopout { id: Panel }
     StepVolume { delta: i64 }
-    ToggleGithubTui
+    ToggleWindowMode
     TaskbarToggleStart
+    TaskbarToggleStartFloat
     TaskbarClickPin { idx: u64 }
     TaskbarDragStart { address: str }
     TaskbarDragMove { address: str, dx: f32 }
@@ -26,6 +27,23 @@ pub enum Msg {
     StartAction { action: str }
     AudioStep { delta: i64 }
     AudioToggleMute
+    AudioToggleMicMute
+    AudioSetSink { name: str }
+    EvoSyncTogglePause
+    EvoSyncRunNow
+    WatchSetTab { films: bool }
+    WatchOpenShow { idx: u64 }
+    WatchOpenSeason { idx: u64 }
+    WatchBack
+    TorrentToggle { id: i64, stopped: bool }
+    TorrentRemove { id: i64 }
+    GithubCommit { path: str }
+    GithubPush { path: str }
+    SecmonCheckNow
+    OpenUrl { url: str }
+    OpenPath { path: str }
+    WatchPlay { path: str }
+    PopScroll { delta: i64 }
     WifiToggleRadio
     WifiScan
     WifiConnect { ssid: str, secured: bool, saved: bool }
@@ -53,6 +71,7 @@ pub service Feed {
     fn query_hypr_cursorpos() -> str
     fn save_bar_placement(config_dir: str, out: str, pos: str, prev_out: str)
     fn save_bar_orders(config_dir: str, center: Vec<str>, left: Vec<str>, right: Vec<str>)
+    fn save_window_mode(config_dir: str, enabled: bool)
     fn save_taskbar_pins(config_dir: str, pin_ids: Vec<str>)
     fn query_hypr_clients() -> str
     fn query_hypr_activewindow() -> str
@@ -68,8 +87,8 @@ pub service Feed {
     fn query_wifi(full_scan: bool) -> WifiSnapshot
     fn trigger_weather_refresh(home: str, lat: f64, lon: f64)
     fn trigger_secmon_refresh(home: str)
-    fn toggle_github_tui()
-    fn toggle_panel_tui(slug: str)
+    fn query_audio_devices() -> AudioPopoutData
+    fn query_net_ifaces() -> (Vec<NetIfaceRow>, str)
     fn step_audio_direct(delta: i64) -> str
     fn toggle_audio_mute() -> str
     fn query_bluetooth() -> (bool, Vec<BtDeviceItem>)
@@ -170,20 +189,24 @@ pub fn run_bar() -> u8 needs {
         let preview_pos = ""
         let preview_painted = false
 
-        let pop_scrim = ui.Window.headless(.Dark)
-        let scrim_scene = ui.Scene.open<Msg>(16u64, s.bar_mon_w.to_f32(), s.bar_mon_h.to_f32())
-        let scrim_painted = false
+        let pop_scrims: Vec<ui.Window> = []
+        let scrim_scenes: Vec<ui.Scene<Msg>> = []
+        let scrim_painted: Vec<bool> = []
         let pop_win = ui.Window.headless(.Dark)
         let pop_scene = ui.Scene.open<Msg>(512u64, 320.0, 200.0)
         let pop_open = false
         let pop_kind = Panel.None
+        let pop_floating = false
+        let pop_out_name = ""
         let pop_w: f32 = 0.0
         let pop_h: f32 = 0.0
         let last_pop_rev: u64 = 0u64
         defer {
             if preview_open && preview_win.is_open() { preview_win.close() }
             if pop_open && pop_win.is_open() { pop_win.close() }
-            if pop_open && pop_scrim.is_open() { pop_scrim.close() }
+            for si in 0u64..pop_scrims.len() {
+                if pop_scrims[si].is_open() { pop_scrims[si].close() }
+            }
         }
 
         while bar_win.is_open() && !s.quit {
@@ -304,48 +327,89 @@ pub fn run_bar() -> u8 needs {
                 }
             }
 
-            // Reconcile window-mode simplified GUI popout + click-outside dismiss scrim (0 VRAM when closed)
-            let want_pop = s.window_mode && is_win_gui_popout(s.ctrl.active_popout)
+            // Reconcile unified GPU popouts + multi-monitor dismiss scrims (0 VRAM when closed)
+            let want_pop = s.ctrl.active_popout != .None
             if !want_pop && pop_open {
                 if pop_win.is_open() { pop_win.close() }
-                if pop_scrim.is_open() { pop_scrim.close() }
+                for si in 0u64..pop_scrims.len() {
+                    if pop_scrims[si].is_open() { pop_scrims[si].close() }
+                }
+                pop_scrims.clear()
+                scrim_scenes.clear()
+                scrim_painted.clear()
                 s.pop_tex_map.clear()
                 s.pop_failed_icons.clear()
                 s.pop_tex_dirty = false
                 pop_open = false
-                scrim_painted = false
                 pop_kind = .None
+                pop_floating = false
+                pop_out_name = ""
                 pop_w = 0.0
                 pop_h = 0.0
             } else if want_pop {
                 let (nw, nh) = win_popout_size(s)
-                let need_reopen = !pop_open || pop_kind != s.ctrl.active_popout || pop_w != nw || pop_h != nh
+                let want_float = s.ctrl.active_popout == .Start && s.start_floating
+                let want_out = if want_float && s.start_float_output.len() > 0u64 { s.start_float_output.clone() } else { active_bar_out.clone() }
+                let need_reopen = !pop_open || pop_kind != s.ctrl.active_popout || pop_floating != want_float || pop_out_name != want_out || pop_w != nw || pop_h != nh
                 if need_reopen {
                     if pop_open && pop_win.is_open() { pop_win.close() }
-                    if !pop_open || !pop_scrim.is_open() {
-                        let sh = if s.bar_mon_h.to_f32() > bar_h { s.bar_mon_h.to_f32() - bar_h } else { s.bar_mon_h.to_f32() }
-                        pop_scrim = open_win_dismiss_scrim(s.bar_mon_w.to_f32(), s.bar_mon_h.to_f32(), active_bar_pos, bar_h, out_idx)
-                        scrim_scene = ui.Scene.open<Msg>(16u64, s.bar_mon_w.to_f32(), sh)
-                        scrim_painted = false
-                    }
-                    if pop_scrim.is_open() && !scrim_painted {
-                        scrim_scene.invalidate()
-                        let sk = scrim_scene.step_host_with(s, mut pop_scrim, draw_win_scrim)
-                        if !(sk is ui.engine.FrameKind.Idle) {
-                            let _ = ui.Window.present(mut pop_scrim, mut scrim_scene, sk, false)
-                            scrim_painted = true
+                    if !pop_open || pop_scrims.len() == 0u64 {
+                        for si in 0u64..pop_scrims.len() {
+                            if pop_scrims[si].is_open() { pop_scrims[si].close() }
+                        }
+                        pop_scrims.clear()
+                        scrim_scenes.clear()
+                        scrim_painted.clear()
+                        let mrs = parse_monitor_rects(Feed.query_hypr_monitors())
+                        if mrs.len() > 0u64 {
+                            for mi in 0u64..mrs.len() {
+                                let mr = mrs[mi]
+                                let is_bm = mr.name == active_bar_out
+                                let sw = mr.w.to_f32()
+                                let sh_full = mr.h.to_f32()
+                                let sh = if is_bm && sh_full > bar_h { sh_full - bar_h } else { sh_full }
+                                let oi = sys.wl_output_index(mr.name)
+                                pop_scrims.push(open_win_dismiss_scrim(sw, sh_full, active_bar_pos, bar_h, is_bm, oi))
+                                scrim_scenes.push(ui.Scene.open<Msg>(16u64, sw, sh))
+                                scrim_painted.push(false)
+                            }
+                        } else {
+                            let sh = if s.bar_mon_h.to_f32() > bar_h { s.bar_mon_h.to_f32() - bar_h } else { s.bar_mon_h.to_f32() }
+                            pop_scrims.push(open_win_dismiss_scrim(s.bar_mon_w.to_f32(), s.bar_mon_h.to_f32(), active_bar_pos, bar_h, true, out_idx))
+                            scrim_scenes.push(ui.Scene.open<Msg>(16u64, s.bar_mon_w.to_f32(), sh))
+                            scrim_painted.push(false)
                         }
                     }
                     s.pop_tex_map.clear()
                     s.pop_failed_icons.clear()
-                    s.pop_tex_dirty = s.ctrl.active_popout == .Start
-                    pop_win = open_win_popout_window(nw, nh, s.ctrl.active_popout, active_bar_pos, bar_h, out_idx)
+                    s.pop_tex_dirty = s.ctrl.active_popout == .Start || s.ctrl.active_popout == .Weather
+                    let pop_out_idx: Option<u32> = if want_float && want_out.len() > 0u64 {
+                        match sys.wl_output_index(want_out) {
+                            .Some(idx) => Option.Some(idx),
+                            .None => out_idx,
+                        }
+                    } else {
+                        out_idx
+                    }
+                    pop_win = open_win_popout_window(nw, nh, s.ctrl.active_popout, active_bar_pos, bar_h, s.window_mode, want_float, pop_out_idx)
                     pop_scene = ui.Scene.open<Msg>(512u64, nw, nh)
                     pop_open = pop_win.is_open()
                     pop_kind = s.ctrl.active_popout
+                    pop_floating = want_float
+                    pop_out_name = want_out
                     pop_w = nw
                     pop_h = nh
                     last_pop_rev = 0u64
+                }
+                for si in 0u64..pop_scrims.len() {
+                    if pop_scrims[si].is_open() && !scrim_painted[si] {
+                        scrim_scenes[si].invalidate()
+                        let sk = scrim_scenes[si].step_host_with(s, mut pop_scrims[si], draw_win_scrim)
+                        if !(sk is ui.engine.FrameKind.Idle) {
+                            let _ = ui.Window.present(mut pop_scrims[si], mut scrim_scenes[si], sk, false)
+                            scrim_painted[si] = true
+                        }
+                    }
                 }
                 if pop_open && pop_win.is_open() {
                     if s.pop_tex_dirty {
@@ -391,9 +455,23 @@ pub fn run_bar() -> u8 needs {
 
             let pump = pump_bar(mut bar_win, mut bar_scene, mut s, mut bar_evs, wait_ms)
             if pop_open {
-                pump_win_scrim(mut pop_scrim, mut s, mut bar_evs)
+                let pop_now = std.sys.Clock.now()
+                for si in 0u64..pop_scrims.len() {
+                    if s.ctrl.active_popout == .None { break }
+                    if pump_win_scrim(mut pop_scrims[si], mut s, mut bar_evs, pop_now) {
+                        scrim_painted[si] = false
+                    }
+                }
                 if s.ctrl.active_popout != .None {
                     pump_win_popout(mut pop_win, mut pop_scene, mut s, mut bar_evs)
+                }
+                if s.ctrl.active_popout != .None
+                    && s.pop_leave_ns > 0u64
+                    && s.wifi_pw_ssid.len() == 0u64
+                    && s.start_query.len() == 0u64
+                    && pop_now >= s.pop_leave_ns + 2_000_000_000u64
+                {
+                    apply_msg(mut s, Msg.DismissWinPopout)
                 }
             }
             if pump.shot_dirty {
@@ -404,11 +482,13 @@ pub fn run_bar() -> u8 needs {
                         let _ = try { std.sys.Fs.remove(push_f)?; true } catch { std.sys.IoError { .. } => false }
                         refresh_bar(mut s)
                     }
-                    if s.window_mode {
-                        let trig = "${rt_dir}/start-toggle"
-                        if std.sys.Fs.exists(trig) ?? false {
-                            let _ = try { std.sys.Fs.remove(trig)?; true } catch { std.sys.IoError { .. } => false }
+                    let trig = "${rt_dir}/start-toggle"
+                    if std.sys.Fs.exists(trig) ?? false {
+                        let _ = try { std.sys.Fs.remove(trig)?; true } catch { std.sys.IoError { .. } => false }
+                        if s.window_mode {
                             apply_msg(mut s, Msg.TaskbarToggleStart)
+                        } else {
+                            apply_msg(mut s, Msg.TaskbarToggleStartFloat)
                         }
                     }
                 }
@@ -433,16 +513,16 @@ pub fn run_bar() -> u8 needs {
                 let _ = theme_watcher.drain()
                 s.pal = Feed.load_palette(s.paths.theme_dir, s.paths.state_dir, s.paths.config_dir)
                 sync_shell_placement(mut s)
+                let (tb_apps, tb_pins, tb_icon_map) = Feed.load_taskbar_assets(s.paths.home, s.paths.config_dir, s.paths.evoshell_root)
+                s.taskbar_apps = tb_apps
+                s.taskbar_pins = tb_pins
+                s.taskbar_icon_map = tb_icon_map
+                s.taskbar_failed_icons.clear()
+                s.taskbar_tex_dirty = s.window_mode
+                s.pop_tex_map.clear()
+                s.pop_failed_icons.clear()
+                s.pop_tex_dirty = pop_open && (s.ctrl.active_popout == .Start || s.ctrl.active_popout == .Weather)
                 if s.window_mode {
-                    let (tb_apps, tb_pins, tb_icon_map) = Feed.load_taskbar_assets(s.paths.home, s.paths.config_dir, s.paths.evoshell_root)
-                    s.taskbar_apps = tb_apps
-                    s.taskbar_pins = tb_pins
-                    s.taskbar_icon_map = tb_icon_map
-                    s.taskbar_failed_icons.clear()
-                    s.taskbar_tex_dirty = true
-                    s.pop_tex_map.clear()
-                    s.pop_failed_icons.clear()
-                    s.pop_tex_dirty = pop_open && s.ctrl.active_popout == .Start
                     refresh_taskbar_windows(mut s)
                 }
                 let next_font = theme.load_font_family()

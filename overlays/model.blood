@@ -14,6 +14,10 @@ pub enum Msg {
     ThemeClose
     RunnerSelect { idx: u64 }
     RunnerActivate { idx: u64 }
+    PowerRun { idx: u64 }
+    PowerClose
+    PolkitSubmit
+    PolkitCancel
 }
 
 // ---- 1. Verified OSD & Lock Controller FSM ----
@@ -82,6 +86,7 @@ pub struct OverlayUiState {
     pub wallpaper_path: str,
     pub wallpaper_rev: u64,
     pub polkit: PolkitPromptState,
+    pub power: PowerModalState,
     pub themes: ThemePickerState,
     pub runner: evorun.RunnerState,
     pub runner_tex: Map<str, ui.ImageId>,
@@ -282,6 +287,7 @@ pub enum IpcRequest {
     PushState { topic: str }
     Screenshot { path: str, target: str }
     PolkitPrompt { cookie: str, message: str, user: str, program: str, command_line: str, error: str }
+    PolkitFile { prompt_path: str, sock_path: str }
     PolkitClose { cookie: str }
     PolkitExpect { program: str, label: str }
     LockEngage
@@ -347,6 +353,17 @@ priv fn parse_ipc_cmd(line: str) -> IpcRequest {
             error: j_str_field(root, "error", 256u64),
         }
     }
+    if cmd == "polkit-file" || cmd == "polkit_file" {
+        let prompt_path = j_str_field(root, "prompt_path", 4096u64)
+        if prompt_path.len() == 0u64 {
+            prompt_path = j_str_field(root, "prompt", 4096u64)
+        }
+        let sock_path = j_str_field(root, "sock_path", 4096u64)
+        if sock_path.len() == 0u64 {
+            sock_path = j_str_field(root, "sock", 4096u64)
+        }
+        return IpcRequest.PolkitFile { prompt_path, sock_path }
+    }
     if cmd == "polkit_close" {
         return IpcRequest.PolkitClose { cookie: j_str_field(root, "cookie", 256u64) }
     }
@@ -362,10 +379,23 @@ priv fn parse_ipc_cmd(line: str) -> IpcRequest {
     IpcRequest.Invalid { reason: "unknown_cmd" }
 }
 
-// ---- 5. Polkit Metadata (UI lives exclusively in `evopanel polkit`) ----
+// ---- 5. Power & Polkit Modal State ----
+
+@derive(Copy)
+pub struct PowerModalState {
+    pub open: bool = false,
+    pub sel: u64 = 0u64,
+    pub rev: u64 = 0u64,
+}
+
+pub fn PowerModalState.empty() -> PowerModalState {
+    PowerModalState {}
+}
 
 pub struct PolkitPromptState {
+    pub open: bool = false,
     pub cookie: str,
+    pub heading: str = "",
     pub message: str,
     pub user: str,
     pub program: str,
@@ -374,6 +404,13 @@ pub struct PolkitPromptState {
     pub expected_program: str,
     pub expected_label: str,
     pub expected_until_ns: u64,
+    pub pw_chars: u64 = 0u64,
+    pub submitting: bool = false,
+    pub spinner_tick: u64 = 0u64,
+    pub file_mode: bool = false,
+    pub prompt_path: str = "",
+    pub sock_path: str = "",
+    pub file_rev: u64 = 0u64,
     pub rev: u64 = 0u64,
 }
 

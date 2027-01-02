@@ -2,7 +2,6 @@
 
 local home = os.getenv("HOME") or ""
 local evo = home .. "/.local/bin/evo"
-local evopanel = home .. "/.local/bin/evopanel"
 local evodash = home .. "/.local/bin/evodash"
 local evoplayer = home .. "/.local/bin/evoplayer"
 local evotop = home .. "/.local/bin/evotop"
@@ -12,6 +11,7 @@ local browser = "brave"
 local terminal = "ghostty"
 
 local window_mode = require("mode").window_mode
+local start_toggle = "bash -c 'mkdir -p \"${XDG_RUNTIME_DIR:-/tmp}/evoshell\" && touch \"${XDG_RUNTIME_DIR:-/tmp}/evoshell/start-toggle\"'"
 
 local function bindd(keys, description, dispatcher, flags)
 	flags = flags or {}
@@ -34,7 +34,7 @@ bindd("XF86AudioNext", "Next media track", hl.dsp.exec_cmd(evo .. " media next")
 bindd("XF86AudioPrev", "Previous media track", hl.dsp.exec_cmd(evo .. " media prev"), { locked = true })
 bindd("XF86MonBrightnessUp", "Brightness up", hl.dsp.exec_cmd("brightnessctl set +5%"), { locked = true, repeating = true })
 bindd("XF86MonBrightnessDown", "Brightness down", hl.dsp.exec_cmd("brightnessctl set 5%-"), { locked = true, repeating = true })
-bindd("XF86PowerOff", "Power menu", hl.dsp.exec_cmd(evopanel .. " toggle power"), { locked = true })
+bindd("XF86PowerOff", "Power menu", hl.dsp.exec_cmd(shell_ipc .. " shell toggle power"), { locked = true })
 bindd("PRINT", "Screenshot", hl.dsp.exec_cmd("evosnap"))
 -- Lid close locks even when logind ignores the switch, such as while docked.
 -- Suspend still belongs to logind; the lock service locks again before sleep.
@@ -77,10 +77,10 @@ if window_mode then
 		end
 	end
 
-	local win_start_toggle = "bash -c 'mkdir -p \"${XDG_RUNTIME_DIR:-/tmp}/evoshell\" && touch \"${XDG_RUNTIME_DIR:-/tmp}/evoshell/start-toggle\"'"
-	bindd("SUPER + Super_L", "Start Menu", hl.dsp.exec_cmd(win_start_toggle), { release = true })
-	bindd("SUPER + R", "Start Menu / Run", hl.dsp.exec_cmd(win_start_toggle))
-	bindd("SUPER + Escape", "Power", hl.dsp.exec_cmd(evopanel .. " toggle power"))
+	bindd("SUPER + Super_L", "Start Menu", hl.dsp.exec_cmd(start_toggle), { release = true })
+	bindd("SUPER + D", "Start Menu", hl.dsp.exec_cmd(start_toggle))
+	bindd("SUPER + R", "Runner", hl.dsp.exec_cmd(shell_ipc .. " shell toggle runner"))
+	bindd("SUPER + Escape", "Power", hl.dsp.exec_cmd(shell_ipc .. " shell toggle power"))
 	bindd("SUPER + L", "Lock Screen", hl.dsp.exec_cmd(evo .. " system lock"))
 	bindd("SUPER + F5", "Restart evoshell", hl.dsp.exec_cmd(evo .. " system restart"))
 	bindd("SUPER + Home", "Theme picker", hl.dsp.exec_cmd(shell_ipc .. " shell toggle themes"))
@@ -95,7 +95,7 @@ if window_mode then
 	bindd("ALT + F4", "Close Active Window", hl.dsp.window.close())
 	bindd("SUPER + W", "Close Active Window", hl.dsp.window.close())
 	bindd("SUPER + M", "Minimize Window", minimize_active)
-	bindd("SUPER + D", "Show Desktop", show_desktop_toggle)
+	bindd("SUPER + SHIFT + D", "Show Desktop", show_desktop_toggle)
 	bindd("SUPER + F", "Fullscreen", hl.dsp.window.fullscreen({ mode = "fullscreen", action = "toggle" }))
 	bindd("SUPER + Up", "Maximize Window", function() hl_elena_toggle_max() end)
 	bindd("SUPER + Down", "Minimize Window", minimize_active)
@@ -128,7 +128,7 @@ if window_mode then
 end
 
 -- Evoshell panels and system
-bindd("SUPER + Escape", "Power", hl.dsp.exec_cmd(evopanel .. " toggle power"))
+bindd("SUPER + Escape", "Power", hl.dsp.exec_cmd(shell_ipc .. " shell toggle power"))
 bindd("SUPER + minus", "Previous wallpaper", hl.dsp.exec_cmd(shell_ipc .. " shell wallpaper prev"))
 bindd("SUPER + equal", "Next wallpaper", hl.dsp.exec_cmd(shell_ipc .. " shell wallpaper next"))
 bindd("SUPER + ALT + minus", "Previous theme", hl.dsp.exec_cmd(shell_ipc .. " shell theme prev"))
@@ -137,7 +137,8 @@ bindd("SUPER + Home", "Theme picker", hl.dsp.exec_cmd(shell_ipc .. " shell toggl
 bindd("SUPER + L", "Lock Screen", hl.dsp.exec_cmd(evo .. " system lock"))
 bindd("SUPER + F5", "Restart evoshell", hl.dsp.exec_cmd(evo .. " system restart"))
 bindd("SUPER + I", "Colour Picker", hl.dsp.exec_cmd("hyprpicker -al"))
-bindd("SUPER + D", "Runner", hl.dsp.exec_cmd(shell_ipc .. " shell toggle runner"))
+bindd("SUPER + D", "Start Menu", hl.dsp.exec_cmd(start_toggle))
+bindd("SUPER + R", "Runner", hl.dsp.exec_cmd(shell_ipc .. " shell toggle runner"))
 bindd("SUPER + V", "Clipboard", hl.dsp.exec_cmd(shell_ipc .. " shell toggle clipboard"))
 bindd("SUPER + ALT + D", "Home Dashboard", hl.dsp.exec_cmd(evodash .. " --home --launch toggle"))
 bindd("SUPER + ALT + W", "Work Dashboard", hl.dsp.exec_cmd(evodash .. " --work --launch toggle"))

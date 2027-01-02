@@ -148,6 +148,7 @@ pub fn run_overlays() -> u8 needs {
             wallpaper_path: resolve_wallpaper_path(home, state_dir),
             wallpaper_rev: 1u64,
             polkit: PolkitPromptState.empty(),
+            power: PowerModalState.empty(),
             themes: ThemePickerState.empty(),
             runner: evorun.empty_state(),
             runner_tex: Map.new<str, ui.ImageId>(),
@@ -188,13 +189,14 @@ pub fn run_overlays() -> u8 needs {
         let last_theme_rev: u64 = 0u64
         let wipe_ctrl = ThemeWipeCtrl {}
         let runner_wins = runner_wins_closed()
+        let modal_wins = modal_wins_closed()
 
         let poll_evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(16u64)
 
         defer {
             close_wipe_ctrl(move wipe_ctrl)
-            remove_polkit_prompt_file()
-            cancel_polkit_if_active(mut s, home)
+            cancel_polkit_modal(mut modal_wins, mut s, home)
+            close_modal_windows(mut modal_wins)
             if theme_open && theme_win.is_open() { theme_win.close() }
             if theme_scrim.is_open() { theme_scrim.close() }
             if runner_wins.open && runner_wins.win.is_open() { runner_wins.win.close() }
@@ -211,7 +213,13 @@ pub fn run_overlays() -> u8 needs {
         while !s.quit {
             let now_ns = std.sys.Clock.now()
 
-            handle_ipc_clients(listen_fd, mut s, mut wipe_ctrl, dirs, now_ns, toast_win, theme_win, runner_wins.win, toast_open_w, toast_open_h, theme_open_w, theme_open_h, runner_wins.w, runner_wins.h)
+            let dims = OverlayDims {
+                toast_w: toast_open_w,
+                toast_h: toast_open_h,
+                theme_w: theme_open_w,
+                theme_h: theme_open_h,
+            }
+            handle_ipc_clients(listen_fd, mut s, mut wipe_ctrl, mut modal_wins, dirs, now_ns, toast_win, theme_win, runner_wins, dims)
 
             if s.ctrl.osd_visible && s.osd.deadline_ns > 0u64 && now_ns >= s.osd.deadline_ns {
                 let _ = s.ctrl.hide_osd()
@@ -411,9 +419,15 @@ pub fn run_overlays() -> u8 needs {
                 continue
             }
 
+            reconcile_modals(mut modal_wins, mut s, mut wl_out_cache, mut notif_evs, home, now_ns)
+            if modal_wins.open && !s.polkit.open && !s.power.open {
+                continue
+            }
+
             let wipe_active = tick_theme_wipe(mut wipe_ctrl, now_ns)
 
-            let wait_opt: Option<u64> = match compute_idle_wait_ms(now_ns, toast_open && s.ctrl.osd_visible, s.osd.deadline_ns, toast_open && s.notifs.items.len() > 0u64, s.notifs, theme_open || runner_wins.open, wipe_active) {
+            let interactive_open = theme_open || runner_wins.open || modal_wins.open || s.polkit.open || s.power.open
+            let wait_opt: Option<u64> = match compute_idle_wait_ms(now_ns, toast_open && s.ctrl.osd_visible, s.osd.deadline_ns, toast_open && s.notifs.items.len() > 0u64, s.notifs, interactive_open, wipe_active) {
                 .Some(ms) => .Some(ms * 1_000_000u64),
                 .None => .None,
             }

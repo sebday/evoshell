@@ -1,0 +1,339 @@
+namespace bar
+
+// ---- Pure GPU Popout Views: GitHub, Security, Weather (+ Radar PNG), BTC & SPCX ----
+
+// ---- 1. GitHub (`@sebday` + Heatmap + Dirty Repos) ----
+
+priv fn short_home_path(path: str, home: str) -> str {
+    if home.len() > 0u64 && path.starts_with(home) {
+        let rest: view str = path[home.len()..path.len()]
+        return "~${rest}"
+    }
+    path.clone()
+}
+
+pub fn github_popout_size(s: State) -> (f32, f32) {
+    // gap = CARD_GAP (8): kpi(24) + optional hm(8+14) + 8 + div(1) + 8 + body
+    let hm_h: f32 = if s.github.cell_colors.len() > 0u64 { 22.0 } else { 0.0 }
+    let n = if s.github.dirty_repos.len() > 5u64 { 5u64 } else { s.github.dirty_repos.len() }
+    let repo_h: f32 = if n == 0u64 { 24.0 } else { n.to_f32() * 52.0 + (n - 1u64).to_f32() * 6.0 }
+    (POPOUT_W, POPOUT_CHROME_H + 41.0 + hm_h + repo_h)
+}
+
+pub fn draw_pop_github(s: State, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let gh = s.github
+    let hue = p.accent
+    let title = if gh.username.len() > 0u64 { "@${gh.username}" } else { "@sebday" }
+    let meta = if gh.streak > 0 { "Streak ${gh.streak}d" } else { "30d ${gh.total_30}" }
+    let g = theme.open_fieldset_hue<Msg>(mut v, "pop_gh", theme.CARD_GAP, .Fill, hue, true, p)
+
+    v.row("gh_kpi", ui.Box { w: .Fill, h: .Fixed(24.0), justify: .SpaceBetween, align: .Center }) { mut v =>
+        v.text("td", "Today ${gh.today}", v.style(theme.text_style(p.fg, theme.TYPE_TERM, true)))
+        v.text("t30", "30d ${gh.total_30}", v.style(theme.text_style(p.cyan, theme.TYPE_TERM, true)))
+        v.text("st", "Streak ${gh.streak}d", v.style(theme.text_style(if gh.streak > 0 { p.green } else { p.muted }, theme.TYPE_TERM, true)))
+    }
+
+    // 30-day contribution heatmap strip
+    if gh.cell_colors.len() > 0u64 {
+        let cap = if gh.cell_colors.len() > 30u64 { 30u64 } else { gh.cell_colors.len() }
+        v.row("gh_hm", ui.Box { w: .Fill, h: .Fixed(14.0), gap: theme.SPACE_XXS, align: .Center }) { mut v =>
+            for i in 0u64..cap {
+                let col = ui.Color.from_rgb(gh.cell_colors[i], 1.0)
+                let cst = v.style(ui.Style { radius: theme.RADIUS_HAIRLINE, bg: .Some(col) })
+                v.rect("c_${i}", ui.Box { style: cst, w: .Fill, h: .Fixed(10.0) })
+            }
+        }
+    }
+
+    pop_divider(mut v, "gh_div", p)
+
+    if gh.dirty_repos.len() == 0u64 {
+        v.text("gh_ok", "All repos clean", v.style(theme.text_style(p.green, theme.TYPE_TERM, false)))
+    } else {
+        let cap = if gh.dirty_repos.len() > 5u64 { 5u64 } else { gh.dirty_repos.len() }
+        v.col("gh_repos", ui.Box { w: .Fill, h: .Fill, gap: theme.ROW_GAP }) { mut v =>
+            for i in 0u64..cap {
+                let r = gh.dirty_repos[i]
+                let stat = if r.dirty_count > 0 && r.unpushed > 0 {
+                    "●${r.dirty_count} ↑${r.unpushed}"
+                } else if r.dirty_count > 0 {
+                    "●${r.dirty_count}"
+                } else {
+                    "↑${r.unpushed}"
+                }
+                let st_col = if r.dirty_count > 0 { p.urgent } else { p.blue }
+                let r_st = v.style(theme.selectable_row_style(p, p.bg, false))
+                v.col("gr_${i}", ui.Box { style: r_st, w: .Fill, h: .Fixed(52.0), gap: theme.SPACE_1, justify: .Center }) { mut v =>
+                    if r.path.len() > 0u64 {
+                        v.on_click(Msg.OpenPath { path: r.path.clone() })
+                    }
+                    v.row("r1", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                        v.row("nm", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_SM, align: .Center }) { mut v =>
+                            v.text("n", theme.truncate_utf8(r.name, 16u64), v.style(theme.text_style(p.fg, theme.TYPE_TERM, true)))
+                            if r.branch.len() > 0u64 {
+                                v.text("b", theme.truncate_utf8(r.branch, 10u64), v.style(theme.text_style(p.cyan, theme.TYPE_SUB, false)))
+                            }
+                            v.text("st", stat, v.style(theme.text_style(st_col, theme.TYPE_SUB, true)))
+                        }
+                        v.row("ac", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_XS }) { mut v =>
+                            if r.dirty_count > 0 && r.path.len() > 0u64 {
+                                pop_chip(mut v, "cm", "commit", p.urgent, Msg.GithubCommit { path: r.path.clone() }, p)
+                            }
+                            if r.unpushed > 0 && r.path.len() > 0u64 {
+                                pop_chip(mut v, "ps", "push", p.blue, Msg.GithubPush { path: r.path.clone() }, p)
+                            }
+                        }
+                    }
+                    v.text("p", theme.truncate_utf8(short_home_path(r.path, s.paths.home), 40u64), v.style(theme.muted_style(p, theme.TYPE_SUB)))
+                }
+            }
+        }
+    }
+
+    theme.close_fieldset_tui_with_close<Msg>(mut v, move g, "", title, meta, hue, true, p, Msg.DismissWinPopout)
+}
+
+// ---- 2. Security (`Secmon`) ----
+
+pub fn secmon_popout_size(s: State) -> (f32, f32) {
+    // gap = CARD_GAP (8): kpi(26) + 8 + div(1) + 8 + body = 43 + body
+    let n = if s.secmon_findings.len() > 8u64 { 8u64 } else { s.secmon_findings.len() }
+    let body: f32 = if n == 0u64 { 24.0 } else { n.to_f32() * 28.0 + (n - 1u64).to_f32() * 2.0 }
+    (POPOUT_W, POPOUT_CHROME_H + 43.0 + body)
+}
+
+priv fn secmon_sev_color(sev: str, p: theme.Palette) -> ui.Color {
+    if sev == "critical" || sev == "high" { return p.urgent }
+    if sev == "medium" { return p.orange }
+    if sev == "low" { return p.yellow }
+    p.muted
+}
+
+pub fn draw_pop_secmon(s: State, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let sm = s.secmon
+    let hue = if sm.severe_count > 0 { p.urgent } else if sm.medium_count > 0 { p.orange } else { p.accent }
+    let meta = "${sm.attacks_24h} / 24h"
+    let g = theme.open_fieldset_hue<Msg>(mut v, "pop_sec", theme.CARD_GAP, .Fill, hue, true, p)
+
+    v.row("sec_kpi", ui.Box { w: .Fill, h: .Fixed(26.0), justify: .SpaceBetween, align: .Center }) { mut v =>
+        v.row("cnts", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_MD, align: .Center }) { mut v =>
+            v.text("hi", "High ${sm.severe_count}", v.style(theme.text_style(if sm.severe_count > 0 { p.urgent } else { p.muted }, theme.TYPE_TERM, true)))
+            v.text("md", "Med ${sm.medium_count}", v.style(theme.text_style(if sm.medium_count > 0 { p.orange } else { p.muted }, theme.TYPE_TERM, true)))
+            v.text("lo", "Low ${sm.low_count}", v.style(theme.text_style(p.yellow, theme.TYPE_TERM, false)))
+        }
+        v.row("acts", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_XS }) { mut v =>
+            if sm.report_url.len() > 0u64 {
+                pop_chip(mut v, "rep", "report", p.cyan, Msg.OpenUrl { url: sm.report_url.clone() }, p)
+            }
+            pop_chip(mut v, "chk", "check", p.accent, Msg.SecmonCheckNow, p)
+        }
+    }
+
+    pop_divider(mut v, "sec_div", p)
+
+    if s.secmon_findings.len() == 0u64 {
+        v.text("em", if sm.ok { "No open findings" } else { "Security telemetry unavailable" }, v.style(theme.text_style(if sm.ok { p.green } else { p.muted }, theme.TYPE_TERM, false)))
+    } else {
+        let cap: u64 = 8u64
+        let tot = s.secmon_findings.len()
+        let start = if tot > cap && s.secmon_scroll > tot - cap { tot - cap } else if tot <= cap { 0u64 } else { s.secmon_scroll }
+        let end = if start + cap < tot { start + cap } else { tot }
+        v.col("sec_list", ui.Box { w: .Fill, h: .Fill, gap: theme.SPACE_XXS }) { mut v =>
+            for i in start..end {
+                let f = s.secmon_findings[i]
+                let scol = secmon_sev_color(f.severity, p)
+                let r_st = v.style(theme.selectable_row_style(p, p.bg, false))
+                v.row("sf_${i}", ui.Box { style: r_st, w: .Fill, h: .Fixed(28.0), gap: theme.SPACE_SM, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    if sm.report_url.len() > 0u64 {
+                        v.on_click(Msg.OpenUrl { url: sm.report_url.clone() })
+                    }
+                    v.text("tt", theme.truncate_utf8(f.title, 34u64), v.style(theme.text_style(p.fg, theme.TYPE_TERM, false)))
+                    v.text("sv", f.severity.clone(), v.style(theme.text_style(scol, theme.TYPE_SUB, true)))
+                }
+            }
+        }
+    }
+
+    theme.close_fieldset_tui_with_close<Msg>(mut v, move g, "", "Security", meta, hue, true, p, Msg.DismissWinPopout)
+}
+
+// ---- 3. Weather (+ Native GPU Radar PNG Texture) ----
+
+pub fn weather_popout_size(s: State) -> (f32, f32) {
+    // gap = CARD_GAP (8): kpi(40) + optional days(8+div(1)+8+50=67) + optional rad(8+226=234)
+    let has_radar = pop_icon_id(s, "__weather_radar__") is .Some(_)
+    let rad_h: f32 = if has_radar { 234.0 } else { 0.0 }
+    let days_h: f32 = if s.weather_pop.days.len() > 0u64 { 67.0 } else { 0.0 }
+    (POPOUT_W, POPOUT_CHROME_H + 40.0 + days_h + rad_h)
+}
+
+pub fn draw_pop_weather(s: State, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let wx = s.weather
+    let wp = s.weather_pop
+    let hue = p.accent
+    let city = if wx.location.len() > 0u64 { wx.location.clone() } else { "Weather" }
+    let meta = city
+    let feels = if wp.has_forecast { wp.feels_c } else { wx.feels_c }
+    let wind = if wp.has_forecast { wp.wind_kmh } else { wx.wind_kmh }
+    let hum = if wp.has_forecast { wp.humidity } else { wx.humidity }
+    let g = theme.open_fieldset_hue<Msg>(mut v, "pop_wx", theme.CARD_GAP, .Fill, hue, true, p)
+
+    v.row("wx_kpi", ui.Box { w: .Fill, h: .Fixed(40.0), justify: .SpaceBetween, align: .Center }) { mut v =>
+        v.col("k_t", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+            v.text("l", "Temp", v.style(theme.muted_style(p, theme.TYPE_SUB)))
+            v.text("v", if wx.ok { "${wx.temp_c}°C" } else { "--°C" }, v.style(theme.text_style(p.fg, theme.TYPE_TERM, true)))
+        }
+        v.col("k_f", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+            v.text("l", "Feels", v.style(theme.muted_style(p, theme.TYPE_SUB)))
+            v.text("v", "${feels}°C", v.style(theme.text_style(p.orange, theme.TYPE_TERM, true)))
+        }
+        v.col("k_w", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+            v.text("l", "Wind", v.style(theme.muted_style(p, theme.TYPE_SUB)))
+            v.text("v", "${wind} km/h", v.style(theme.text_style(p.fg, theme.TYPE_TERM, false)))
+        }
+        v.col("k_h", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+            v.text("l", "Hum", v.style(theme.muted_style(p, theme.TYPE_SUB)))
+            v.text("v", "${hum}%", v.style(theme.text_style(p.cyan, theme.TYPE_TERM, false)))
+        }
+        v.col("k_r", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+            v.text("l", "Rain", v.style(theme.muted_style(p, theme.TYPE_SUB)))
+            v.text("v", "${wp.rain_pct}%", v.style(theme.text_style(p.blue, theme.TYPE_TERM, false)))
+        }
+    }
+
+    if wp.days.len() > 0u64 {
+        pop_divider(mut v, "wx_div", p)
+        v.row("wx_days", ui.Box { w: .Fill, h: .Fixed(50.0), justify: .SpaceBetween, align: .Center }) { mut v =>
+            for i in 0u64..wp.days.len() {
+                let d = wp.days[i]
+                v.col("wd_${i}", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_XXS, align: .Center }) { mut v =>
+                    v.text("lb", d.label.clone(), v.style(theme.muted_style(p, theme.TYPE_SUB)))
+                    v.text("tp", "${d.lo_c}°/${d.hi_c}°", v.style(theme.text_style(if i == 0u64 { p.fg } else { p.muted }, theme.TYPE_SUB, i == 0u64)))
+                }
+            }
+        }
+    }
+
+    match pop_icon_id(s, "__weather_radar__") {
+        .Some(img) => {
+            v.row("wx_rad", ui.Box { w: .Fill, h: .Fixed(226.0), align: .Center, justify: .Center }) { mut v =>
+                v.image("rad_img", ui.Size { w: 224.0, h: 224.0 }, img)
+            }
+        },
+        .None => {},
+    }
+
+    theme.close_fieldset_tui_with_close<Msg>(mut v, move g, "", "Weather", meta, hue, true, p, Msg.DismissWinPopout)
+}
+
+// ---- 4. Market Popout (BTC & SPCX Sparkline + News) ----
+
+priv fn fmt_signed_pct(v: f64) -> str {
+    let sign = if v >= 0.0 { "+" } else { "-" }
+    let a = if v >= 0.0 { v } else { -v }
+    let h = (a * 100.0 + 0.5).to_i64()
+    "${sign}${h / 100}.${if (h % 100) < 10 { "0" } else { "" }}${h % 100}%"
+}
+
+priv fn fmt_usd_precise(v: f64) -> str {
+    let a = if v < 0.0 { -v } else { v }
+    if a >= 1000.0 {
+        let w = (a + 0.5).to_i64()
+        let hi = w / 1000
+        let lo = w % 1000
+        let p0 = if lo < 10 { "00" } else if lo < 100 { "0" } else { "" }
+        return "$${hi},${p0}${lo}"
+    }
+    let h = (a * 100.0 + 0.5).to_i64()
+    "$${h / 100}.${if (h % 100) < 10 { "0" } else { "" }}${h % 100}"
+}
+
+pub fn market_popout_size(m: MarketPopoutData) -> (f32, f32) {
+    // gap = CARD_GAP (8): r1(26) + optional r2(8+22=30) + 8 + r3(20) + optional chart(8+72=80) + optional news(8+1+8+list)
+    let pos_h: f32 = if m.has_pos { 30.0 } else { 0.0 }
+    let chart_h: f32 = if m.closes.len() >= 2u64 { 80.0 } else { 0.0 }
+    let news_n = if m.news.len() > 3u64 { 3u64 } else { m.news.len() }
+    let news_h: f32 = if news_n > 0u64 {
+        17.0 + news_n.to_f32() * 26.0 + (news_n - 1u64).to_f32() * 2.0
+    } else {
+        0.0
+    }
+    (POPOUT_W, POPOUT_CHROME_H + 54.0 + pos_h + chart_h + news_h)
+}
+
+pub fn draw_pop_market(s: State, m: MarketPopoutData, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let title = if m.is_btc { "BTC" } else { "SPCX" }
+    let trend_hue = if m.period_pct >= 0.0 { p.green } else { p.urgent }
+    let g = theme.open_fieldset_hue<Msg>(mut v, "pop_mkt", theme.CARD_GAP, .Fill, p.accent, true, p)
+
+    v.row("mk_r1", ui.Box { w: .Fill, h: .Fixed(26.0), justify: .SpaceBetween, align: .Center }) { mut v =>
+        v.text("px", if m.price > 0.0 { fmt_usd_precise(m.price) } else { "—" }, v.style(theme.text_style(p.fg, theme.TYPE_KPI_SM, true)))
+        if m.has_change_24h {
+            let c24 = if m.change_24h_pct >= 0.0 { p.green } else { p.urgent }
+            v.text("d24", fmt_signed_pct(m.change_24h_pct), v.style(theme.text_style(c24, theme.TYPE_TERM, true)))
+        } else {
+            v.text("d30", fmt_signed_pct(m.period_pct), v.style(theme.text_style(trend_hue, theme.TYPE_TERM, true)))
+        }
+    }
+
+    if m.has_pos {
+        let up_col = if m.upnl_pct >= 0.0 { p.green } else { p.urgent }
+        let gbp_w = (m.pos_gbp + 0.5).to_i64()
+        v.row("mk_r2", ui.Box { w: .Fill, h: .Fixed(22.0), justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("gb", "£${gbp_w}", v.style(theme.text_style(p.fg, theme.TYPE_TERM, false)))
+            v.text("pl", fmt_signed_pct(m.upnl_pct), v.style(theme.text_style(up_col, theme.TYPE_TERM, true)))
+        }
+    }
+
+    v.row("mk_r3", ui.Box { w: .Fill, h: .Fixed(20.0), justify: .SpaceBetween, align: .Center }) { mut v =>
+        v.text("p30", "30d ${fmt_signed_pct(m.period_pct)}", v.style(theme.text_style(trend_hue, theme.TYPE_SUB, true)))
+        if m.period_high > 0.0 {
+            v.text("rg", "${fmt_usd_precise(m.period_low)}–${fmt_usd_precise(m.period_high)}", v.style(theme.muted_style(p, theme.TYPE_SUB)))
+        }
+    }
+
+    // Crisp GPU 30d bar sparkline
+    if m.closes.len() >= 2u64 {
+        let lo = m.closes[0u64]
+        let hi = m.closes[0u64]
+        for i in 1u64..m.closes.len() {
+            if m.closes[i] < lo { lo = m.closes[i] }
+            if m.closes[i] > hi { hi = m.closes[i] }
+        }
+        let span = if hi > lo { hi - lo } else { 1.0 }
+        let bar_col = ui.Color.over_srgb(p.bg, trend_hue, 0.75)
+        let b_st = v.style(ui.Style { radius: theme.RADIUS_HAIRLINE, bg: .Some(bar_col) })
+        let cap = if m.closes.len() > 30u64 { 30u64 } else { m.closes.len() }
+        let start = m.closes.len() - cap
+        v.row("mk_ch", ui.Box { w: .Fill, h: .Fixed(72.0), gap: theme.SPACE_XXS, align: .End }) { mut v =>
+            for i in start..m.closes.len() {
+                let norm = ((m.closes[i] - lo) / span).to_f32()
+                let bh = 6.0 + norm * 62.0
+                v.rect("b_${i}", ui.Box { style: b_st, w: .Fill, h: .Fixed(bh) })
+            }
+        }
+    }
+
+    if m.news.len() > 0u64 {
+        pop_divider(mut v, "mk_div", p)
+        let cap = if m.news.len() > 3u64 { 3u64 } else { m.news.len() }
+        v.col("mk_nw", ui.Box { w: .Fill, h: .Fill, gap: theme.SPACE_XXS }) { mut v =>
+            for i in 0u64..cap {
+                let item = m.news[i]
+                let r_st = v.style(theme.selectable_row_style(p, p.bg, false))
+                v.row("nw_${i}", ui.Box { style: r_st, w: .Fill, h: .Fixed(26.0), align: .Center }) { mut v =>
+                    if item.url.len() > 0u64 {
+                        v.on_click(Msg.OpenUrl { url: item.url.clone() })
+                    }
+                    v.text("t", theme.truncate_utf8(item.title, 42u64), v.style(theme.text_style(p.fg, theme.TYPE_SUB, false)))
+                }
+            }
+        }
+    }
+
+    theme.close_fieldset_tui_with_close<Msg>(mut v, move g, "", title, m.source.clone(), p.accent, true, p, Msg.DismissWinPopout)
+}

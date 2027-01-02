@@ -1,0 +1,601 @@
+namespace bar
+
+// ---- Pure Data Models & Parsers for Native GPU Bar Popouts ----
+
+// ---- 1. Audio Devices (pactl JSON sinks & sources) ----
+
+pub struct AudioDeviceItem {
+    pub name: str,
+    pub label: str,
+    pub active: bool,
+    pub muted: bool,
+    pub is_source: bool,
+}
+
+pub struct AudioPopoutData {
+    pub sinks: Vec<AudioDeviceItem> = [],
+    pub sources: Vec<AudioDeviceItem> = [],
+    pub mic_percent: i64 = 0,
+    pub mic_muted: bool = false,
+    pub has_mic: bool = false,
+}
+
+priv fn audio_device_label(node: std.json.DocNode, fallback: str) -> str {
+    match node.get("properties") {
+        .Some(props) => {
+            let dnick = j_str(props, "device.nick")
+            if dnick.len() > 0u64 { return config.plain_text(dnick, 40u64) }
+            let cname = j_str(props, "alsa.card_name")
+            if cname.len() > 0u64 { return config.plain_text(cname, 40u64) }
+        },
+        .None => {},
+    }
+    let desc = j_str(node, "description")
+    config.plain_text(if desc.len() > 0u64 { desc } else { fallback }, 40u64)
+}
+
+pub fn parse_pactl_devices(raw: str, default_name: str, is_source: bool) -> Vec<AudioDeviceItem> {
+    let out: Vec<AudioDeviceItem> = []
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return out }
+    let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(d) = move d_opt else { return out }
+    let arr = d.root()
+    if !arr.is_array() { return out }
+    let def_t = default_name.trim_view()
+    let it = arr.elems()
+    while it.next(arr) is .Some(node) {
+        let name = j_str(node, "name")
+        if name.len() == 0u64 { continue }
+        if is_source && name.ends_with(".monitor") { continue }
+        out.push(AudioDeviceItem {
+            name: name.clone(),
+            label: audio_device_label(node, name),
+            active: def_t.len() > 0u64 && name == def_t,
+            muted: j_bool(node, "mute"),
+            is_source,
+        })
+        if out.len() >= 8u64 { break }
+    }
+    out
+}
+
+// ---- 2. Watch Library (TV Shows -> Seasons -> Episodes & Films) ----
+
+pub struct WatchEpisodeItem {
+    pub name: str,
+    pub path: str,
+}
+
+pub struct WatchSeasonItem {
+    pub name: str,
+    pub path: str,
+    pub episodes: Vec<WatchEpisodeItem> = [],
+}
+
+pub struct WatchShowItem {
+    pub name: str,
+    pub path: str,
+    pub seasons: Vec<WatchSeasonItem> = [],
+    pub episode_count: i64 = 0,
+}
+
+pub struct WatchPopoutData {
+    pub ok: bool = false,
+    pub shows: Vec<WatchShowItem> = [],
+    pub films: Vec<WatchEpisodeItem> = [],
+    pub total_episodes: i64 = 0,
+    pub tab_films: bool = false,
+    pub sel_show: i64 = -1,
+    pub sel_season: i64 = -1,
+    pub scroll: u64 = 0u64,
+}
+
+priv fn collect_watch_episodes(node: std.json.DocNode, mut out: Vec<WatchEpisodeItem>) {
+    let kind = j_str(node, "kind")
+    let has_entries = node.get("entries") is .Some(_)
+    if kind == "file" || (kind.len() == 0u64 && !has_entries) {
+        let nm = config.plain_text(j_str(node, "name"), 44u64)
+        let p = j_str(node, "path")
+        if nm.len() > 0u64 && p.len() > 0u64 {
+            out.push(WatchEpisodeItem { name: nm, path: p })
+        }
+        return
+    }
+    match node.get("entries") {
+        .Some(arr) => {
+            if arr.is_array() {
+                let it = arr.elems()
+                while it.next(arr) is .Some(ch) {
+                    collect_watch_episodes(ch, mut out)
+                }
+            }
+        },
+        .None => {},
+    }
+}
+
+pub fn parse_watch_library(raw: str) -> WatchPopoutData {
+    let w = WatchPopoutData {}
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return w }
+    let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(d) = move d_opt else { return w }
+    let doc = d.root()
+    if !doc.is_object() { return w }
+
+    match doc.get("tv") {
+        .Some(arr) => {
+            if arr.is_array() {
+                let it = arr.elems()
+                while it.next(arr) is .Some(sh) {
+                    let sname = config.plain_text(j_str(sh, "name"), 36u64)
+                    let spath = j_str(sh, "path")
+                    if sname.len() == 0u64 { continue }
+                    let seasons: Vec<WatchSeasonItem> = []
+                    let direct_eps: Vec<WatchEpisodeItem> = []
+                    match sh.get("entries") {
+                        .Some(earr) => {
+                            if earr.is_array() {
+                                let eit = earr.elems()
+                                while eit.next(earr) is .Some(ent) {
+                                    let kind = j_str(ent, "kind")
+                                    if kind == "dir" {
+                                        let sn = config.plain_text(j_str(ent, "name"), 36u64)
+                                        let sp = j_str(ent, "path")
+                                        let eps: Vec<WatchEpisodeItem> = []
+                                        collect_watch_episodes(ent, mut eps)
+                                        if eps.len() > 0u64 {
+                                            seasons.push(WatchSeasonItem { name: sn, path: sp, episodes: eps })
+                                        }
+                                    } else if kind == "file" {
+                                        let fnm = config.plain_text(j_str(ent, "name"), 44u64)
+                                        let fp = j_str(ent, "path")
+                                        if fnm.len() > 0u64 && fp.len() > 0u64 {
+                                            direct_eps.push(WatchEpisodeItem { name: fnm, path: fp })
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                    if direct_eps.len() > 0u64 {
+                        seasons.push(WatchSeasonItem { name: "Episodes", path: spath.clone(), episodes: direct_eps })
+                    }
+                    let ep_tot: i64 = 0
+                    for si in 0u64..seasons.len() {
+                        ep_tot += seasons[si].episodes.len().to_i64()
+                    }
+                    w.total_episodes += ep_tot
+                    w.shows.push(WatchShowItem { name: sname, path: spath, seasons, episode_count: ep_tot })
+                }
+            }
+        },
+        .None => {},
+    }
+
+    match doc.get("films") {
+        .Some(farr) => {
+            if farr.is_array() {
+                let fit = farr.elems()
+                while fit.next(farr) is .Some(fl) {
+                    collect_watch_episodes(fl, mut w.films)
+                }
+            }
+        },
+        .None => {},
+    }
+    w.ok = w.shows.len() > 0u64 || w.films.len() > 0u64 || j_bool(doc, "ok")
+    w
+}
+
+// ---- 3. Network & Evotorrent Queue ----
+
+pub struct NetIfaceRow {
+    pub name: str,
+    pub ipv4: str,
+    pub is_up: bool,
+    pub is_default: bool,
+}
+
+pub struct TorrentRowItem {
+    pub id: i64,
+    pub name: str,
+    pub status: str,
+    pub progress: f32,
+    pub stats_line: str,
+    pub error: str,
+    pub stopped: bool,
+}
+
+pub struct NetworkPopoutData {
+    pub ifaces: Vec<NetIfaceRow> = [],
+    pub default_gw: str = "",
+    pub daemon_up: bool = false,
+    pub down_rate: str = "0 B/s",
+    pub up_rate: str = "0 B/s",
+    pub active_count: i64 = 0,
+    pub torrents: Vec<TorrentRowItem> = [],
+    pub scroll: u64 = 0u64,
+}
+
+pub fn format_bytes_short(n: i64) -> str {
+    if n >= 1_000_000_000_000 {
+        let t = (n / 100_000_000_000)
+        return "${t / 10}.${t % 10} TB"
+    }
+    if n >= 1_000_000_000 {
+        let g = (n / 100_000_000)
+        return "${g / 10}.${g % 10} GB"
+    }
+    if n >= 1_000_000 {
+        let m = (n / 100_000)
+        return "${m / 10}.${m % 10} MB"
+    }
+    if n >= 1000 {
+        return "${n / 1000} KB"
+    }
+    "${n} B"
+}
+
+pub fn parse_net_ifaces(ip_addr_json: str, default_dev: str) -> Vec<NetIfaceRow> {
+    let out: Vec<NetIfaceRow> = []
+    let trimmed = ip_addr_json.trim_view()
+    if trimmed.len() == 0u64 { return out }
+    let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(d) = move d_opt else { return out }
+    let arr = d.root()
+    if !arr.is_array() { return out }
+    let it = arr.elems()
+    while it.next(arr) is .Some(n) {
+        let name = config.plain_text(j_str(n, "ifname"), 24u64)
+        if name.len() == 0u64 || name == "lo" || name.starts_with("docker") || name.starts_with("br-") || name.starts_with("veth") || name.starts_with("virbr") {
+            continue
+        }
+        let oper = j_str(n, "operstate")
+        let is_up = oper == "UP" || oper == "UNKNOWN"
+        let ipv4 = ""
+        match n.get("addr_info") {
+            .Some(ainfo) => {
+                if ainfo.is_array() {
+                    let ait = ainfo.elems()
+                    while ait.next(ainfo) is .Some(a) {
+                        if j_str(a, "family") == "inet" {
+                            ipv4 = config.plain_text(j_str(a, "local"), 24u64)
+                            break
+                        }
+                    }
+                }
+            },
+            .None => {},
+        }
+        if ipv4.len() == 0u64 && !is_up { continue }
+        out.push(NetIfaceRow {
+            name: name.clone(),
+            ipv4,
+            is_up,
+            is_default: default_dev.len() > 0u64 && name == default_dev,
+        })
+        if out.len() >= 4u64 { break }
+    }
+    out
+}
+
+pub fn parse_torrents_popout(raw: str, mut net: NetworkPopoutData) {
+    net.daemon_up = false
+    net.down_rate = "0 B/s"
+    net.up_rate = "0 B/s"
+    net.active_count = 0
+    net.torrents = []
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return }
+    let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(d) = move d_opt else { return }
+    let doc = d.root()
+    if !doc.is_object() || !j_bool(doc, "ok") || !j_bool(doc, "daemonUp") { return }
+    net.daemon_up = true
+    let dr = j_str(doc, "downRate")
+    let ur = j_str(doc, "upRate")
+    if dr.len() > 0u64 { net.down_rate = config.plain_text(dr, 20u64) }
+    if ur.len() > 0u64 { net.up_rate = config.plain_text(ur, 20u64) }
+    net.active_count = j_i64(doc, "activeCount")
+    match doc.get("torrents") {
+        .Some(tarr) => {
+            if tarr.is_array() {
+                let it = tarr.elems()
+                while it.next(tarr) is .Some(t) {
+                    let id = j_i64(t, "id")
+                    let name = config.plain_text(j_str(t, "name"), 56u64)
+                    let status = config.plain_text(j_str(t, "status"), 18u64)
+                    let err = config.plain_text(j_str(t, "error"), 64u64)
+                    let prog_f = match t.get("progress") {
+                        .Some(pv) => pv.as_f64() ?? 0.0,
+                        .None => 0.0,
+                    }
+                    let ratio = if prog_f > 1.0 { (prog_f / 100.0).to_f32() } else { prog_f.to_f32() }
+                    let clamped = if ratio < 0.0 { 0.0 } else if ratio > 1.0 { 1.0 } else { ratio }
+                    let sz = j_i64(t, "sizeBytes")
+                    let dn = j_i64(t, "downBps")
+                    let eta = config.plain_text(j_str(t, "eta"), 16u64)
+                    let seeders = j_i64(t, "seeders")
+                    let leechers = j_i64(t, "leechers")
+                    let st_s = if err.len() > 0u64 {
+                        err.clone()
+                    } else {
+                        let s0 = "S:${seeders} L:${leechers}"
+                        if sz > 0 { s0.push(" · ${format_bytes_short(sz)}") }
+                        if dn > 0 { s0.push(" · ↓ ${format_bytes_short(dn)}/s") }
+                        if dn > 0 && eta.len() > 0u64 && eta != "—" { s0.push(" · ETA ${eta}") }
+                        s0
+                    }
+                    net.torrents.push(TorrentRowItem {
+                        id,
+                        name,
+                        status: status.clone(),
+                        progress: clamped,
+                        stats_line: st_s,
+                        error: err,
+                        stopped: status == "stopped" || status == "paused",
+                    })
+                    if net.torrents.len() >= 20u64 { break }
+                }
+            }
+        },
+        .None => {},
+    }
+}
+
+// ---- 4. Secmon Findings ----
+
+pub struct SecmonFindingItem {
+    pub severity: str,
+    pub target: str,
+    pub title: str,
+}
+
+pub fn parse_secmon_findings(raw: str) -> Vec<SecmonFindingItem> {
+    let out: Vec<SecmonFindingItem> = []
+    let trimmed = raw.trim_view()
+    if trimmed.len() == 0u64 { return out }
+    let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(d) = move d_opt else { return out }
+    let doc = d.root()
+    match doc.get("findings") {
+        .Some(arr) => {
+            if arr.is_array() {
+                let it = arr.elems()
+                while it.next(arr) is .Some(f) {
+                    let sev = config.plain_text(j_str(f, "severity"), 16u64)
+                    let tgt = config.plain_text(j_str(f, "target"), 20u64)
+                    let ttl = config.plain_text(j_str(f, "title"), 64u64)
+                    if ttl.len() > 0u64 {
+                        out.push(SecmonFindingItem { severity: sev, target: tgt, title: ttl })
+                    }
+                    if out.len() >= 24u64 { break }
+                }
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+// ---- 5. Market Detail (BTC / SPCX 30d + News) ----
+
+pub struct MarketNewsItem {
+    pub title: str,
+    pub source: str,
+    pub url: str,
+}
+
+pub struct MarketPopoutData {
+    pub ok: bool = false,
+    pub is_btc: bool = false,
+    pub source: str = "",
+    pub price: f64 = 0.0,
+    pub change_24h_pct: f64 = 0.0,
+    pub has_change_24h: bool = false,
+    pub pos_gbp: f64 = 0.0,
+    pub upnl_pct: f64 = 0.0,
+    pub has_pos: bool = false,
+    pub period_pct: f64 = 0.0,
+    pub period_low: f64 = 0.0,
+    pub period_high: f64 = 0.0,
+    pub closes: Vec<f64> = [],
+    pub news: Vec<MarketNewsItem> = [],
+}
+
+priv fn j_f64(v: std.json.DocNode, k: str) -> f64 {
+    match v.get(k) {
+        .Some(x) => x.as_f64() ?? 0.0,
+        .None => 0.0,
+    }
+}
+
+pub fn parse_market_popout(raw_30: str, raw_news: str, is_btc: bool) -> MarketPopoutData {
+    let m = MarketPopoutData { is_btc }
+    let t = raw_30.trim_view()
+    if t.len() > 0u64 {
+        let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(t)?) } catch { std.json.Bad { .. } => .None }
+        if move d_opt is .Some(d) {
+            let doc = d.root()
+            m.source = config.plain_text(j_str(doc, "source"), 24u64)
+            match doc.get("quote") {
+                .Some(q) => {
+                    m.price = j_f64(q, "price")
+                    if q.get("changePct") is .Some(cp) {
+                        m.change_24h_pct = cp.as_f64() ?? 0.0
+                        m.has_change_24h = true
+                    }
+                },
+                .None => {},
+            }
+            match doc.get("period") {
+                .Some(pr) => {
+                    m.period_pct = j_f64(pr, "changePct")
+                    m.period_low = j_f64(pr, "low")
+                    m.period_high = j_f64(pr, "high")
+                },
+                .None => {},
+            }
+            match doc.get("position") {
+                .Some(pos) => {
+                    m.pos_gbp = j_f64(pos, "value")
+                    m.upnl_pct = j_f64(pos, "upnlPct")
+                    m.has_pos = m.pos_gbp > 0.0
+                },
+                .None => {},
+            }
+            match doc.get("bars") {
+                .Some(arr) => {
+                    if arr.is_array() {
+                        let it = arr.elems()
+                        while it.next(arr) is .Some(b) {
+                            let c = j_f64(b, "close")
+                            let v = if c > 0.0 { c } else { j_f64(b, "value") }
+                            if v > 0.0 { m.closes.push(v) }
+                        }
+                    }
+                },
+                .None => {},
+            }
+            m.ok = m.price > 0.0 || m.closes.len() > 0u64
+        }
+    }
+    let nt = raw_news.trim_view()
+    if nt.len() > 0u64 {
+        let nd_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(nt)?) } catch { std.json.Bad { .. } => .None }
+        if move nd_opt is .Some(nd) {
+            match nd.root().get("items") {
+                .Some(iarr) => {
+                    if iarr.is_array() {
+                        let it = iarr.elems()
+                        while it.next(iarr) is .Some(item) {
+                            let ttl = config.plain_text(j_str(item, "title"), 68u64)
+                            let src = config.plain_text(j_str(item, "source"), 24u64)
+                            let url = config.sanitize_https_url(j_str(item, "url"))
+                            if ttl.len() > 0u64 {
+                                m.news.push(MarketNewsItem { title: ttl, source: src, url })
+                            }
+                            if m.news.len() >= 4u64 { break }
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    m
+}
+
+// ---- 6. Weather Forecast Detail (Open-Meteo hourly/daily + Radar) ----
+
+pub struct WeatherDayItem {
+    pub label: str,
+    pub glyph: str,
+    pub lo_c: i64,
+    pub hi_c: i64,
+    pub rain_pct: i64,
+}
+
+pub struct WeatherPopoutData {
+    pub feels_c: i64 = 0,
+    pub humidity: i64 = 0,
+    pub wind_kmh: i64 = 0,
+    pub rain_pct: i64 = 0,
+    pub days: Vec<WeatherDayItem> = [],
+    pub has_forecast: bool = false,
+}
+
+priv fn wmo_glyph(code: i64) -> str {
+    if code == 0 { return "☀" }
+    if code <= 3 { return "⛅" }
+    if code == 45 || code == 48 { return "🌫" }
+    if code >= 51 && code <= 67 { return "🌧" }
+    if code >= 71 && code <= 77 { return "❄" }
+    if code >= 80 && code <= 82 { return "🌦" }
+    if code >= 95 { return "⛈" }
+    "☁"
+}
+
+priv fn short_day_label(iso_ymd: str, idx: u64) -> str {
+    if idx == 0u64 { return "Today" }
+    if iso_ymd.len() >= 10u64 {
+        let v: view str = iso_ymd[5u64..10u64]
+        return v.to_owned()
+    }
+    iso_ymd.clone()
+}
+
+pub fn parse_weather_forecast(raw: str) -> WeatherPopoutData {
+    let w = WeatherPopoutData {}
+    let t = raw.trim_view()
+    if t.len() == 0u64 { return w }
+    let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(t)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(d) = move d_opt else { return w }
+    let doc = d.root()
+    match doc.get("current") {
+        .Some(cur) => {
+            w.feels_c = (j_f64(cur, "apparent_temperature") + 0.5).to_i64()
+            w.humidity = j_i64(cur, "relative_humidity_2m")
+            w.wind_kmh = (j_f64(cur, "wind_speed_10m") + 0.5).to_i64()
+            w.has_forecast = true
+        },
+        .None => {},
+    }
+    match doc.get("daily") {
+        .Some(dl) => {
+            let times: Vec<str> = []
+            let codes: Vec<i64> = []
+            let his: Vec<i64> = []
+            let los: Vec<i64> = []
+            let rains: Vec<i64> = []
+            if dl.get("time") is .Some(a) && a.is_array() {
+                let it = a.elems()
+                while it.next(a) is .Some(x) { times.push(x.as_str() ?? "") }
+            }
+            if dl.get("weather_code") is .Some(a) && a.is_array() {
+                let it = a.elems()
+                while it.next(a) is .Some(x) { codes.push(x.as_i64() ?? 0) }
+            }
+            if dl.get("temperature_2m_max") is .Some(a) && a.is_array() {
+                let it = a.elems()
+                while it.next(a) is .Some(x) {
+                    let f = x.as_f64() ?? 0.0
+                    his.push((if f >= 0.0 { f + 0.5 } else { f - 0.5 }).to_i64())
+                }
+            }
+            if dl.get("temperature_2m_min") is .Some(a) && a.is_array() {
+                let it = a.elems()
+                while it.next(a) is .Some(x) {
+                    let f = x.as_f64() ?? 0.0
+                    los.push((if f >= 0.0 { f + 0.5 } else { f - 0.5 }).to_i64())
+                }
+            }
+            if dl.get("precipitation_probability_max") is .Some(a) && a.is_array() {
+                let it = a.elems()
+                while it.next(a) is .Some(x) { rains.push(x.as_i64() ?? 0) }
+            }
+            let n = times.len()
+            let cap = if n > 5u64 { 5u64 } else { n }
+            for i in 0u64..cap {
+                let cd = if i < codes.len() { codes[i] } else { 0 }
+                let hi = if i < his.len() { his[i] } else { 0 }
+                let lo = if i < los.len() { los[i] } else { 0 }
+                let rn = if i < rains.len() { rains[i] } else { 0 }
+                if i == 0u64 { w.rain_pct = rn }
+                w.days.push(WeatherDayItem {
+                    label: short_day_label(times[i], i),
+                    glyph: wmo_glyph(cd),
+                    lo_c: lo,
+                    hi_c: hi,
+                    rain_pct: rn,
+                })
+            }
+            if w.days.len() > 0u64 { w.has_forecast = true }
+        },
+        .None => {},
+    }
+    w
+}

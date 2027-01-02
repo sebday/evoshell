@@ -2,7 +2,7 @@
 
 Native Blood (`0.0.30`) Hyprland desktop shell, TUIs, C bridges, themes, and Arch dotfiles. Zero Quickshell. Per-host overrides live in gitignored `hosts/`; secrets live in `pass` (`evoshell/`).
 
-> **UI changes:** Read [docs/HIG.md](docs/HIG.md) before modifying any UI (`bar/`, `overlays/`, `lock/`, `theme/`, `evotui/`, `evopanel/`, `evodash/`, `evoplayer/`, `evotop/tui/`). Use canonical tokens/primitives, fit panels to content, avoid full-row background fills, decorative leading arrows, and redundant footer help lines.
+> **UI changes:** Read [docs/HIG.md](docs/HIG.md) before modifying any UI (`bar/`, `overlays/`, `lock/`, `theme/`, `evotui/`, `evodash/`, `evoplayer/`, `evotop/tui/`). Use canonical tokens/primitives, fit panels to content, avoid full-row background fills, decorative leading arrows, and redundant footer help lines.
 
 ## Manifesto
 
@@ -18,10 +18,10 @@ EvoShell is a personal desktop shell, not a general-purpose product. It is built
 ## Workspace
 
 - **Shared libs**: `theme/` (GPU tokens/primitives), `evotui/` (TUI palette/fieldset/widgets), `config/` (`host.json` + paths/util), `feeds/` (shared calendar, weather, radar parsers), `wl_proto/` (shared Wayland capture protocols), `ipc/`, `proc/`, `sys/`
-- **Unified GPU daemon (`evod` -> `.build/evod`)**: `evod/` combines `bar/` (split into `layout_seb.blood` & `layout_elena.blood`), `overlays/` (OSD, notifications, wallpaper, Super+D runner, live multi-monitor wipe, push state bus), and `evosnap/` (via `evosnap` symlink or `evod snap`)
+- **Unified GPU daemon (`evod` -> `.build/evod`)**: `evod/` combines `bar/` (split into `layout_seb.blood` & `layout_elena.blood`, plus all 14 native GPU bar popout panels), `overlays/` (OSD, notifications, wallpaper, `Power`/`Polkit` native modals, Super+D runner, live multi-monitor wipe, push state bus), and `evosnap/` (via `evosnap` symlink or `evod snap`)
 - **Isolated lockscreen (`evolock` -> `.build/evolock`)**: `lock/`
 - **Unified C bridge (`evo-dbus-bridge` -> `.build/evo-dbus-bridge`)**: `bridges/` (single process running notify, polkit, tray, clip, and idle bridges)
-- **Unified CLI, TUIs & daemons (`evo` -> `.build/evo`)**: `evo/` multi-call binary (zero wgpu/Vulkan deps) routing `evoctl/`, `evodash/`, `evopanel/`, `evorun/`, `evoplayer/` (TUI), `player/` (music daemon/CLI/MPRIS), `evotop/`, `evotheme/`, `evocollect/`, `evosec/`, `evosync/` (Google Drive sync), and `evotorrent/` (BitTorrent) via both `evo <subcmd>` and `argv[0]` symlinks
+- **Unified CLI, TUIs & daemons (`evo` -> `.build/evo`)**: `evo/` multi-call binary (zero wgpu/Vulkan deps) routing `evoctl/`, `evodash/`, `evorun/`, `evoplayer/` (TUI), `player/` (music daemon/CLI/MPRIS), `evotop/`, `evotheme/`, `evocollect/`, `evosec/`, `evosync/` (Google Drive sync), and `evotorrent/` (BitTorrent) via both `evo <subcmd>` and `argv[0]` symlinks
 - **Assets, browser extension & dotfiles**: `evoshell/` (themes, units, helper scripts), `webthemes/` (bundled Brave CSS theming extension synced natively by `evotheme`), `.config/` (Hyprland, Ghostty, Yazi, Brave flags, mimeapps), `.install/`, `scripts/`
 
 Paths (`EVOSHELL_{ROOT,LIB,BIN,CONFIG,STATE,CACHE}`) resolve in [evoshell/bin/evo-paths-lib](evoshell/bin/evo-paths-lib) and [config/lib.blood](config/lib.blood). Per-host overrides live in `~/.config/evoshell/host.json` (parsed in [config/host.blood](config/host.blood)). Secrets resolve natively via `pass` in `evocollect/util.blood` (and [evoshell/bin/evo-secrets-lib](evoshell/bin/evo-secrets-lib) for shell helpers).
@@ -44,7 +44,7 @@ blood build --release --lto thin lock.main -o .build/evolock.tmp && mv -f .build
 | `bar/`, `overlays/`, `evod/`, `evosnap/`, `theme/`, `wl_proto/` | Rebuild `evod.main`, `systemctl --user restart evod.service` |
 | `bridges/` | Rebuild `.build/evo-dbus-bridge`, `systemctl --user restart evod.service` |
 | `lock/` | Rebuild `lock.main` -> `.build/evolock` |
-| `evo/`, `evoctl/`, `evocollect/`, `evotheme/`, `evosec/`, `evosync/`, `evotorrent/`, `player/`, `evotop/`, `evodash/`, `evopanel/`, `evorun/`, `evoplayer/`, `evotui/`, `feeds/`, `config/` | Rebuild `evo.main` -> `.build/evo` (restart affected daemon if changed) |
+| `evo/`, `evoctl/`, `evocollect/`, `evotheme/`, `evosec/`, `evosync/`, `evotorrent/`, `player/`, `evotop/`, `evodash/`, `evorun/`, `evoplayer/`, `evotui/`, `feeds/`, `config/` | Rebuild `evo.main` -> `.build/evo` (restart affected daemon if changed) |
 | `host.json`, `theme.json` | Live (watched) |
 | `.config/hypr/` | `hyprctl reload` |
 
@@ -76,7 +76,7 @@ cmd=(/usr/bin/true)
 evo ipc evo.sys.polkit expect "${cmd[*]}" "Reason shown in prompt"
 pkexec --disable-internal-agent "${cmd[@]}"
 ```
-- **Remote (`laptop`, `pie`, `zotac`)**: use `evoshell/bin/evo-remote-sudo`, which opens the native `evopanel` `Authenticate` popup on `shed` (showing host, reason, and command) and pipes the password straight to remote `sudo -S` over SSH without exposing it:
+- **Remote (`laptop`, `pie`, `zotac`)**: use `evoshell/bin/evo-remote-sudo`, which opens the native `evodesk` `Authenticate` modal on `shed` (showing host, reason, and command) and pipes the password straight to remote `sudo -S` over SSH without exposing it:
 ```bash
 evoshell/bin/evo-remote-sudo laptop "Reason shown in prompt" -- bash /tmp/script.sh
 ```

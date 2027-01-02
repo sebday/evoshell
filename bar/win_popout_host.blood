@@ -146,12 +146,15 @@ priv fn push_codepoint_str(mut out: str, cp: i32) {
     }
 }
 
-priv fn open_win_dismiss_scrim(mw: f32, mh: f32, pos: str, bar_h: f32, out_idx: Option<u32>) -> ui.Window needs { ui.WindowHost, ui.WaylandHost } {
-    let sh = if mh > bar_h { mh - bar_h } else { mh }
+priv fn open_win_dismiss_scrim(mw: f32, mh: f32, pos: str, bar_h: f32, is_bar_mon: bool, out_idx: Option<u32>) -> ui.Window needs { ui.WindowHost, ui.WaylandHost } {
+    let excl = if is_bar_mon { bar_h } else { 0.0 }
+    let sh = if mh > excl { mh - excl } else { mh }
+    let top_m = if is_bar_mon && pos == "top" { bar_h.to_i32() } else { 0 }
+    let bot_m = if is_bar_mon && pos != "top" { bar_h.to_i32() } else { 0 }
     let opts = ui.WaylandOptions {
         layer: .Some(.Top),
-        top: .Some(if pos == "top" { bar_h.to_i32() } else { 0 }),
-        bottom: .Some(if pos == "top" { 0 } else { bar_h.to_i32() }),
+        top: .Some(top_m),
+        bottom: .Some(bot_m),
         left: .Some(0),
         right: .Some(0),
         exclusive_zone: -1,
@@ -167,20 +170,36 @@ priv fn open_win_popout_window(
     id: Panel,
     pos: str,
     bar_h: f32,
+    window_mode: bool,
+    floating: bool,
     out_idx: Option<u32>,
 ) -> ui.Window needs { ui.WindowHost, ui.WaylandHost, std.sys.Env, std.sys.Fs } {
     let margin_v = bar_h.to_i32() + 10
     let margin_h = 10
-    let is_left = id == .Start
-    let opts = ui.WaylandOptions {
-        layer: .Some(.Overlay),
-        top: if pos == "top" { .Some(margin_v) } else { .None },
-        bottom: if pos == "top" { .None } else { .Some(margin_v) },
-        left: if is_left { .Some(margin_h) } else { .None },
-        right: if is_left { .None } else { .Some(margin_h) },
-        exclusive_zone: -1,
-        keyboard: .Exclusive,
-        output: out_idx,
+    let is_left = id == .Start || id == .Btc || id == .Spcx
+    let is_right = id == .Weather || id == .Calendar || (window_mode && !is_left)
+    let opts = if floating {
+        ui.WaylandOptions {
+            layer: .Some(.Overlay),
+            top: .None,
+            bottom: .None,
+            left: .None,
+            right: .None,
+            exclusive_zone: -1,
+            keyboard: .Exclusive,
+            output: out_idx,
+        }
+    } else {
+        ui.WaylandOptions {
+            layer: .Some(.Overlay),
+            top: if pos == "top" { .Some(margin_v) } else { .None },
+            bottom: if pos == "top" { .None } else { .Some(margin_v) },
+            left: if is_left { .Some(margin_h) } else { .None },
+            right: if is_right { .Some(margin_h) } else { .None },
+            exclusive_zone: -1,
+            keyboard: .Exclusive,
+            output: out_idx,
+        }
     }
     let win = ui.Window.open_layer(w, h, "evo-win-popout", .Dark, .FloatingPanel { focus: ui.PanelFocus.Activating }, opts)
     if win.is_open() {
@@ -210,16 +229,25 @@ priv fn pump_win_scrim(
     mut scrim: ui.Window,
     mut s: State,
     mut evs: Vec<ui.engine.HostEvent>,
-) needs { ui.WindowHost, Feed } {
-    if !scrim.is_open() { return }
+    now_ns: u64,
+) -> bool needs { ui.WindowHost, Feed } {
+    if !scrim.is_open() { return false }
     let n = scrim.poll(0u64, mut evs)
+    let resized = false
     for i in 0u64..n {
         let ev = evs[i]
-        if ev.kind == ui.engine.EV_QUIT || ev.kind == ui.engine.EV_DOWN {
+        if ev.kind == ui.engine.EV_QUIT || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_MENU {
             apply_msg(mut s, Msg.DismissWinPopout)
-            return
+            return false
+        }
+        if ev.kind == ui.engine.EV_MOVE && s.pop_leave_ns == 0u64 && s.wifi_pw_ssid.len() == 0u64 && s.start_query.len() == 0u64 {
+            s.pop_leave_ns = now_ns
+        }
+        if ev.kind == ui.engine.EV_RESIZE {
+            resized = true
         }
     }
+    resized
 }
 
 priv fn pump_win_popout(
@@ -236,18 +264,33 @@ priv fn pump_win_popout(
             apply_msg(mut s, Msg.DismissWinPopout)
             return
         }
-        if ev.kind == ui.engine.EV_SCROLL && s.ctrl.active_popout == .Audio {
-            match ev.input(0.0, 0.0) {
-                .Some(ui.Input.Wheel { dy, .. }) => {
-                    if dy < 0.0 {
-                        s.pending_msgs.push(Msg.AudioStep { delta: 5 })
-                        continue
-                    } else if dy > 0.0 {
-                        s.pending_msgs.push(Msg.AudioStep { delta: -5 })
-                        continue
-                    }
+        if ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP || ev.kind == ui.engine.EV_SCROLL || ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_COMMIT || ev.kind == ui.engine.EV_TEXT {
+            s.pop_leave_ns = 0u64
+        }
+        if ev.kind == ui.engine.EV_SCROLL {
+            let dy_val: f32 = match win.event_input(ev, 0.0, 0.0) {
+                .Some(ui.Input.Wheel { dy, .. }) => dy,
+                _ => match ev.input(0.0, 0.0) {
+                    .Some(ui.Input.Wheel { dy, .. }) => dy,
+                    _ => 0.0,
                 },
-                _ => {},
+            }
+            if s.ctrl.active_popout == .Audio {
+                if dy_val < 0.0 {
+                    s.pending_msgs.push(Msg.AudioStep { delta: 5 })
+                    continue
+                } else if dy_val > 0.0 {
+                    s.pending_msgs.push(Msg.AudioStep { delta: -5 })
+                    continue
+                }
+            } else if s.ctrl.active_popout == .Watch || s.ctrl.active_popout == .Network || s.ctrl.active_popout == .Secmon {
+                if dy_val > 0.0 {
+                    s.pending_msgs.push(Msg.PopScroll { delta: 2 })
+                    continue
+                } else if dy_val < 0.0 {
+                    s.pending_msgs.push(Msg.PopScroll { delta: -2 })
+                    continue
+                }
             }
         }
         if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_COMMIT || ev.kind == ui.engine.EV_TEXT {
@@ -261,6 +304,8 @@ priv fn pump_win_popout(
                         ui.KeyIn.Escape => {
                             if s.ctrl.active_popout == .Wifi && s.wifi_pw_ssid.len() > 0u64 {
                                 apply_msg(mut s, Msg.WifiCancelPw)
+                            } else if s.ctrl.active_popout == .Watch && s.watch_pop.sel_show >= 0 {
+                                apply_msg(mut s, Msg.WatchBack)
                             } else {
                                 apply_msg(mut s, Msg.DismissWinPopout)
                             }
@@ -318,6 +363,8 @@ priv fn pump_win_popout(
                                         s.pop_rev = s.pop_rev.wrapping_add(1u64)
                                     }
                                 }
+                            } else if s.ctrl.active_popout == .Watch || s.ctrl.active_popout == .Network || s.ctrl.active_popout == .Secmon {
+                                s.pending_msgs.push(Msg.PopScroll { delta: 1 })
                             }
                             continue
                         },
@@ -332,6 +379,20 @@ priv fn pump_win_popout(
                                     s.start_sel -= 4u64
                                     s.pop_rev = s.pop_rev.wrapping_add(1u64)
                                 }
+                            } else if s.ctrl.active_popout == .Watch || s.ctrl.active_popout == .Network || s.ctrl.active_popout == .Secmon {
+                                s.pending_msgs.push(Msg.PopScroll { delta: -1 })
+                            }
+                            continue
+                        },
+                        ui.KeyIn.PageDown => {
+                            if s.ctrl.active_popout == .Watch || s.ctrl.active_popout == .Network || s.ctrl.active_popout == .Secmon {
+                                s.pending_msgs.push(Msg.PopScroll { delta: 8 })
+                            }
+                            continue
+                        },
+                        ui.KeyIn.PageUp => {
+                            if s.ctrl.active_popout == .Watch || s.ctrl.active_popout == .Network || s.ctrl.active_popout == .Secmon {
+                                s.pending_msgs.push(Msg.PopScroll { delta: -8 })
                             }
                             continue
                         },
@@ -396,7 +457,32 @@ priv fn pump_win_popout(
 }
 
 priv fn sync_popout_textures(mut win: ui.Window, mut s: State) needs { ui.WindowHost, Feed } {
-    if !win.is_open() || !s.pop_tex_dirty || s.ctrl.active_popout != .Start { return }
+    if !win.is_open() || !s.pop_tex_dirty { return }
+    if s.ctrl.active_popout == .Weather {
+        let key = "__weather_radar__"
+        if !s.pop_tex_map.contains_str(key) && !s.pop_failed_icons.contains_str(key) {
+            let rad_p = "${s.paths.cache_dir}/weather/weather-radar.png"
+            let ok = match Feed.read_bytes_optional(rad_p) {
+                .Some(raw) => match decode_icon_rgba(raw.view_of(), 224u32) {
+                    .Some(px) => {
+                        let tid = win.upload_image(px.view_of(), 224u64, 224u64)
+                        s.pop_tex_map.insert(key.clone(), tid)
+                        s.pop_rev = s.pop_rev.wrapping_add(1u64)
+                        true
+                    },
+                    .None => false,
+                },
+                .None => false,
+            }
+            if !ok { let _ = s.pop_failed_icons.insert(key) }
+        }
+        s.pop_tex_dirty = false
+        return
+    }
+    if s.ctrl.active_popout != .Start {
+        s.pop_tex_dirty = false
+        return
+    }
     let want: Vec<str> = []
     let seen: Set<str> = Set.new<str>()
     let pins = start_grid_pins(s)

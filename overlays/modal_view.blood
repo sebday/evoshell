@@ -1,0 +1,284 @@
+namespace overlays
+
+// Pure GPU views for centered Power and Polkit (Authenticate) modals.
+
+pub const POWER_MODAL_W: f32 = 320.0
+pub const POWER_ROW_H: f32 = 34.0
+pub const POWER_MODAL_H: f32 = 228.0
+pub const POLKIT_MODAL_W: f32 = 440.0
+pub const POLKIT_INPUT_H: f32 = 36.0
+pub const POLKIT_BTN_H: f32 = 32.0
+pub const POLKIT_LINE_H: f32 = 22.0
+
+pub struct PowerActionSpec {
+    pub id: str,
+    pub label: str,
+    pub icon: str,
+    pub danger: bool,
+}
+
+pub fn power_action_specs() -> Vec<PowerActionSpec> {
+    [
+        PowerActionSpec { id: "lock", label: "Lock", icon: "󰌾", danger: false },
+        PowerActionSpec { id: "suspend", label: "Suspend", icon: "󰤄", danger: false },
+        PowerActionSpec { id: "logout", label: "Logout", icon: "󰍃", danger: false },
+        PowerActionSpec { id: "reboot", label: "Reboot", icon: "󰜉", danger: true },
+        PowerActionSpec { id: "shutdown", label: "Shutdown", icon: "󰐥", danger: true },
+    ]
+}
+
+pub fn power_step_index(sel: u64, delta: i64, count: u64) -> u64 {
+    if count == 0u64 { return 0u64 }
+    let cur = if sel < count { sel } else { 0u64 }
+    let rem = delta % count.to_i64()
+    let next = cur.to_i64() + rem
+    if next < 0 {
+        (next + count.to_i64()).to_u64()
+    } else if next >= count.to_i64() {
+        (next - count.to_i64()).to_u64()
+    } else {
+        next.to_u64()
+    }
+}
+
+pub fn power_modal_size(_s: OverlayUiState) -> (f32, f32) {
+    (POWER_MODAL_W, POWER_MODAL_H)
+}
+
+pub fn draw_modal_scrim(s: OverlayUiState, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.with_alpha(s.pal.bg, 0.0)) })
+    v.rect("modal_scrim_root", ui.Box { style: st, w: .Fill, h: .Fill })
+}
+
+pub fn draw_power_modal(s: OverlayUiState, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let specs = power_action_specs()
+    let hue = theme.tone_color(p, theme.Tone.Accent)
+    let root_st = v.style(ui.Style {
+        pad: ui.Insets.all(theme.SPACE_XS),
+        bg: .Some(p.bg),
+        clip_children: true,
+    })
+    v.col("power_root", ui.Box { style: root_st, w: .Fill, h: .Fill }) { mut v =>
+        let fs = theme.open_fieldset_hue(mut v, "power_fs", theme.SPACE_XXS, .Fill, hue, true, p)
+        for i in 0u64..specs.len() {
+            let act = specs[i]
+            let hot = i == s.power.sel
+            let r_st = v.style(theme.selectable_row_style(p, p.bg, hot))
+            let ic_col = if hot {
+                if act.danger {
+                    theme.tone_color(p, theme.Tone.Urgent)
+                } else {
+                    theme.tone_color(p, theme.Tone.Accent)
+                }
+            } else {
+                p.muted
+            }
+            v.row("pwr_${i}", ui.Box {
+                style: r_st,
+                w: .Fill,
+                h: .Fixed(POWER_ROW_H),
+                gap: theme.SPACE_MD,
+                align: .Center,
+            }) { mut v =>
+                v.on_click(Msg.PowerRun { idx: i })
+                v.text("ic", act.icon, v.style(theme.icon_style(ic_col, theme.ICON_SM)))
+                v.text("lb", act.label, v.style(theme.text_style(p.fg, theme.TYPE_TERM, hot)))
+            }
+        }
+        theme.close_fieldset_tui_with_close(mut v, move fs, "", "Power", "", hue, true, p, Msg.PowerClose)
+    }
+}
+
+priv fn modal_spinner_frame(tick: u64) -> str {
+    let idx = tick % 10u64
+    if idx == 0u64 { return "⠋" }
+    if idx == 1u64 { return "⠙" }
+    if idx == 2u64 { return "⠹" }
+    if idx == 3u64 { return "⠸" }
+    if idx == 4u64 { return "⠼" }
+    if idx == 5u64 { return "⠴" }
+    if idx == 6u64 { return "⠦" }
+    if idx == 7u64 { return "⠧" }
+    if idx == 8u64 { return "⠇" }
+    "⠏"
+}
+
+priv fn modal_masked_dots(count: u64, max_chars: u64) -> str {
+    let n = if count > max_chars { max_chars } else { count }
+    let b = std.text.Builder.with_capacity(n * 3u64)
+    for _ in 0u64..n {
+        b.push_str("●")
+    }
+    b.finish()
+}
+
+priv fn wrap_two_lines_utf8(text: str, max_chars: u64) -> (str, str) {
+    let clean = text.trim()
+    if clean.len() == 0u64 || max_chars == 0u64 {
+        return ("", "")
+    }
+    if std.text.str_width(clean) <= max_chars {
+        return (clean, "")
+    }
+    let words = clean.split(" ")
+    let line1 = ""
+    let line2 = ""
+    let on_first = true
+    for i in 0u64..words.len() {
+        let w = words[i]
+        if w.len() == 0u64 { continue }
+        if on_first {
+            let cand = if line1.len() == 0u64 { w.clone() } else { "${line1} ${w}" }
+            if std.text.str_width(cand) <= max_chars {
+                line1 = cand
+            } else if line1.len() == 0u64 {
+                line1 = theme.truncate_utf8(w, max_chars)
+                on_first = false
+            } else {
+                on_first = false
+                line2 = w.clone()
+            }
+        } else {
+            let cand2 = if line2.len() == 0u64 { w.clone() } else { "${line2} ${w}" }
+            line2 = cand2
+        }
+    }
+    (theme.truncate_utf8(line1, max_chars), theme.truncate_utf8(line2, max_chars))
+}
+
+priv fn polkit_header_lines(pk: PolkitPromptState) -> Vec<str> {
+    let real_cmd = if pk.command_line.trim_view().len() > 0u64 {
+        pk.command_line.trim()
+    } else {
+        pk.program.trim()
+    }
+    let heading = pk.heading.trim()
+    let msg = pk.message.trim()
+    let custom_heading = heading.len() > 0u64 && heading != "Authentication Required"
+    let out: Vec<str> = []
+    if custom_heading {
+        out.push(theme.truncate_utf8(heading, 36u64))
+        if msg.len() > 0u64 && msg != heading {
+            out.push(theme.truncate_utf8(msg, 36u64))
+        }
+        if real_cmd.len() > 0u64 {
+            out.push(theme.truncate_utf8(real_cmd, 36u64))
+        }
+        return out
+    }
+    let primary = if msg.len() > 0u64 { msg } else { "Authentication required" }
+    if real_cmd.len() > 0u64 {
+        out.push(theme.truncate_utf8(primary, 36u64))
+        out.push(theme.truncate_utf8(real_cmd, 36u64))
+    } else {
+        let (l1, l2) = wrap_two_lines_utf8(primary, 36u64)
+        out.push(if l1.len() > 0u64 { l1 } else { "Authentication required" })
+        if l2.len() > 0u64 {
+            out.push(l2)
+        }
+    }
+    out
+}
+
+pub fn polkit_modal_size(s: OverlayUiState) -> (f32, f32) {
+    let lines = polkit_header_lines(s.polkit)
+    let n = if lines.len() == 0u64 { 1u64 } else if lines.len() > 3u64 { 3u64 } else { lines.len() }
+    let text_h = POLKIT_LINE_H + if n > 1u64 {
+        (n - 1u64).to_f32() * (POLKIT_LINE_H + theme.SPACE_XXS)
+    } else {
+        0.0
+    }
+    let h = 140.0 + text_h
+    (POLKIT_MODAL_W, h)
+}
+
+pub fn draw_polkit_modal(s: OverlayUiState, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let pk = s.polkit
+    let has_err = pk.error.len() > 0u64
+    let hue = if has_err {
+        theme.tone_color(p, theme.Tone.Urgent)
+    } else {
+        theme.tone_color(p, theme.Tone.Accent)
+    }
+    let lines = polkit_header_lines(pk)
+
+    let root_st = v.style(ui.Style {
+        pad: ui.Insets.all(theme.SPACE_XS),
+        bg: .Some(p.bg),
+        clip_children: true,
+    })
+    let input_st = v.style(ui.Style {
+        pad: ui.Insets.xy(theme.SPACE_MD, theme.SPACE_XS),
+        radius: theme.RADIUS_SM,
+        bg: .Some(p.surface),
+        border_w: theme.BORDER_THIN,
+        border: .Some(theme.tui_border_color(p, hue, true)),
+        clip_children: true,
+    })
+    let can_st = v.style(ui.Style {
+        pad: ui.Insets.xy(theme.SPACE_LG, theme.SPACE_XS),
+        radius: theme.RADIUS_SM,
+        bg: .Some(theme.hover_bar_surface(p.bg, p)),
+        hover_bg: .Some(theme.active_surface(p.bg, p)),
+        pressed_bg: .Some(theme.pressed_surface(p.bg, p)),
+    })
+    let ok_fg = theme.on_fill(hue, p)
+    let ok_st = v.style(ui.Style {
+        pad: ui.Insets.xy(theme.SPACE_LG, theme.SPACE_XS),
+        radius: theme.RADIUS_SM,
+        bg: .Some(hue),
+        hover_bg: .Some(ui.Color.over_srgb(hue, p.fg, theme.ALPHA_HOVER_BAR)),
+        pressed_bg: .Some(ui.Color.over_srgb(hue, p.bg, theme.ALPHA_ACTIVE)),
+    })
+
+    v.col("polkit_root", ui.Box { style: root_st, w: .Fill, h: .Fill }) { mut v =>
+        let fs = theme.open_fieldset_hue(mut v, "polkit_fs", theme.CARD_GAP, .Fill, hue, true, p)
+
+        // Header / reason / command lines
+        v.col("pk_hdr", ui.Box { w: .Fill, h: .Hug, gap: theme.SPACE_XXS }) { mut v =>
+            for i in 0u64..lines.len() {
+                let st = if i == 0u64 {
+                    v.style(theme.text_style(p.fg, theme.TYPE_TERM, true))
+                } else {
+                    v.style(theme.muted_style(p, theme.TYPE_TERM))
+                }
+                v.row("pk_l_${i}", ui.Box { w: .Fill, h: .Fixed(POLKIT_LINE_H), align: .Center }) { mut v =>
+                    v.text("t", lines[i].clone(), st)
+                }
+            }
+        }
+
+        // Masked password box (or verifying / urgent error readout)
+        v.row("pk_in", ui.Box { style: input_st, w: .Fill, h: .Fixed(POLKIT_INPUT_H), gap: theme.SPACE_1, align: .Center }) { mut v =>
+            if pk.submitting {
+                let spin = "${modal_spinner_frame(pk.spinner_tick)} Verifying…"
+                v.text("sv", spin, v.style(theme.text_style(hue, theme.TYPE_TERM, true)))
+            } else if pk.pw_chars > 0u64 {
+                v.text("dt", modal_masked_dots(pk.pw_chars, 28u64), v.style(theme.text_style(p.fg, theme.TYPE_TERM, false)))
+                v.text("cr", "▏", v.style(theme.text_style(hue, theme.TYPE_TERM, true)))
+            } else if has_err {
+                v.text("er", theme.truncate_utf8(pk.error, 34u64), v.style(theme.text_style(theme.tone_color(p, theme.Tone.Urgent), theme.TYPE_TERM, true)))
+            } else {
+                v.text("ph", "Password…", v.style(theme.muted_style(p, theme.TYPE_TERM)))
+                v.text("cr", "▏", v.style(theme.text_style(hue, theme.TYPE_TERM, true)))
+            }
+        }
+
+        // Right-aligned [Cancel] [Authorize] action buttons
+        v.row("pk_acts", ui.Box { w: .Fill, h: .Fixed(POLKIT_BTN_H), justify: .End, align: .Center, gap: theme.CARD_GAP }) { mut v =>
+            v.row("pk_can", ui.Box { style: can_st, w: .Hug, h: .Fixed(POLKIT_BTN_H), align: .Center, justify: .Center }) { mut v =>
+                v.on_click(Msg.PolkitCancel)
+                v.text("lb", "Cancel", v.style(theme.text_style(p.fg, theme.TYPE_TERM, false)))
+            }
+            v.row("pk_ok", ui.Box { style: ok_st, w: .Hug, h: .Fixed(POLKIT_BTN_H), align: .Center, justify: .Center }) { mut v =>
+                v.on_click(Msg.PolkitSubmit)
+                v.text("lb", "Authorize", v.style(theme.text_style(ok_fg, theme.TYPE_TERM, true)))
+            }
+        }
+
+        let user_meta = theme.truncate_utf8(pk.user, 18u64)
+        theme.close_fieldset_tui(mut v, move fs, "", "Authenticate", user_meta, hue, true, p)
+    }
+}
