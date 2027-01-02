@@ -164,3 +164,51 @@ test "hypr_parse_clients decodes floating TUI panels and rejects malformed JSON 
     assert hypr_parse_clients("").len() == 0u64
     assert hypr_parse_clients("{bad").len() == 0u64
 }
+
+test "resolve_hypr_sock_path prefers BLOODLAND_SOCKET and preserves Hyprland fallback" {
+    assert resolve_hypr_sock_path("/run/user/1000/bloodland-0.ipc", "/run/user/1000", "abc123") == "/run/user/1000/bloodland-0.ipc"
+    assert resolve_hypr_sock_path("/tmp/bl.ipc", "", "") == "/tmp/bl.ipc"
+    assert resolve_hypr_sock_path("", "/run/user/1000", "abc123") == "/run/user/1000/hypr/abc123/.socket.sock"
+    assert resolve_hypr_sock_path("", "", "abc123") == "/run/user/1000/hypr/abc123/.socket.sock"
+    assert resolve_hypr_sock_path("", "/run/user/1000", "") == ""
+}
+
+test "hypr_roundtrip_path exchanges IPC payloads cleanly over a Unix socket" {
+    provide { std.sys.Host, Host } {
+        let tmp = std.r#test.TempDir.with_prefix("evo-sys-blipc")?
+        let root = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = "${root}/ipc"
+        let (dir_ok, _) = ensure_private_dir(dir)
+        assert dir_ok
+        let sock = "${dir}/bloodland-0.ipc"
+        let (l_opt, _) = listen_unix_0600(sock, 4)
+        let .Some(listener) = move l_opt else { assert false; return }
+        defer std.sys.Net.close_quiet(move listener)
+
+        // Missing socket returns empty cleanly
+        assert hypr_roundtrip_path("${dir}/missing.ipc", "ping", 256u64) == ""
+
+        // Connect client, accept on server, reply synchronously, verify roundtrip
+        let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Unix.connect(sock)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(cfd) = move cfd_opt else { assert false; return }
+        let afd_opt: Option<std.os.Fd> = try { .Some(std.sys.Unix.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(afd) = move afd_opt else {
+            std.sys.Net.close_quiet(move cfd)
+            assert false
+            return
+        }
+        let nb_ok = try { std.sys.Net.set_nonblocking(cfd, true)?; true } catch { std.sys.IoError { .. } => false }
+        assert nb_ok
+        assert hypr_send_all(cfd, "j/activeworkspace", 500000000u64)
+        let rx = std.bytes.Bytes.with_capacity(64u64)
+        let _ = try { std.sys.Net.recv_upto(afd, mut rx, 64u64)?; true } catch { std.sys.IoError { .. } => false }
+        assert std.bytes.Bytes.into_str_lossy(move rx) == "j/activeworkspace"
+        let reply = "{\"id\":2,\"name\":\"2\",\"monitor\":\"BLOOD-1\"}\n"
+        assert hypr_send_all(afd, reply, 500000000u64)
+        std.sys.Net.close_quiet(move afd)
+        let got = hypr_read_bounded(cfd, 256u64, 500000000u64)
+        std.sys.Net.close_quiet(move cfd)
+        assert got == reply
+    }
+}

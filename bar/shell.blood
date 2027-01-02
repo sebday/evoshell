@@ -72,6 +72,21 @@ pub layer LiveBarFeed: Feed needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.
         let _ = try { std.sys.Fs.write_atomic(path, bs)?; true } catch { std.sys.IoError { .. } => false }
     }
 
+    fn save_window_mode(config_dir: str, enabled: bool) {
+        if config_dir.len() > 0u64 {
+            let _ = try { std.sys.Fs.make_dir_all(config_dir)?; true } catch { std.sys.IoError { .. } => false }
+            let path = "${config_dir}/host.json"
+            let existing = ((try { Option.Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }) ?? "")
+            let body = merge_window_mode_shell_json(existing, enabled)
+            let bs: [u8] = body
+            let _ = try { std.sys.Fs.write_atomic(path, bs)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let sock = hypr_sock1_path()
+        if sock.len() > 0u64 {
+            let _ = unix_roundtrip(sock, "reload", 512u64)
+        }
+    }
+
     fn save_taskbar_pins(config_dir: str, pin_ids: Vec<str>) {
         if config_dir.len() == 0u64 { return }
         let _ = try { std.sys.Fs.make_dir_all(config_dir)?; true } catch { std.sys.IoError { .. } => false }
@@ -97,6 +112,18 @@ pub layer LiveBarFeed: Feed needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.
         if norm.len() == 0u64 { return }
         let sock = hypr_sock1_path()
         if sock.len() == 0u64 { return }
+        if sys.is_bloodland() {
+            if focused && !minimized {
+                let _ = unix_roundtrip(sock, "dispatch movetoworkspacesilent special:minimized,address:${norm}", 512u64)
+            } else {
+                if minimized {
+                    let ws_num = query_active_ws_num(sock, active_ws)
+                    let _ = unix_roundtrip(sock, "dispatch movetoworkspacesilent ${ws_num},address:${norm}", 512u64)
+                }
+                let _ = unix_roundtrip(sock, "dispatch focuswindow address:${norm}", 512u64)
+            }
+            return
+        }
         let lua = "eval if type(hl_elena_taskbar_click) == 'function' then hl_elena_taskbar_click('address:${norm}') else return 'NO_HELPER' end"
         let res = unix_roundtrip(sock, lua, 512u64)
         if res.trim_view() == "ok" { return }
@@ -117,6 +144,12 @@ pub layer LiveBarFeed: Feed needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.
         if norm.len() == 0u64 { return }
         let sock = hypr_sock1_path()
         if sock.len() == 0u64 { return }
+        if sys.is_bloodland() {
+            let ws_num = query_active_ws_num(sock, active_ws)
+            let _ = unix_roundtrip(sock, "dispatch movetoworkspacesilent ${ws_num},address:${norm}", 512u64)
+            let _ = unix_roundtrip(sock, "dispatch focuswindow address:${norm}", 512u64)
+            return
+        }
         let lua = "eval if type(hl_elena_focus_window) == 'function' then hl_elena_focus_window('address:${norm}') else return 'NO_HELPER' end"
         let res = unix_roundtrip(sock, lua, 512u64)
         if res.trim_view() == "ok" { return }
@@ -267,16 +300,41 @@ pub layer LiveBarFeed: Feed needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.
         proc.spawn_detached("${home}/.local/bin/evocollect", ["secmon"])
     }
 
-    fn toggle_github_tui() {
-        let home = std.sys.Env.var("HOME") ?? ""
-        if home.len() == 0u64 { return }
-        proc.spawn_detached("${home}/.local/bin/evopanel", ["toggle", "github"])
+    fn query_audio_devices() -> AudioPopoutData {
+        let def_sink = capture_quick("pactl", ["get-default-sink"], 512u64, 1500u64)
+        let sinks_raw = capture_quick("pactl", ["-f", "json", "list", "sinks"], 65536u64, 2000u64)
+        let src_raw = capture_quick("wpctl", ["get-volume", "@DEFAULT_AUDIO_SOURCE@"], 256u64, 1500u64)
+        let mic_v = parse_wpctl_volume(src_raw)
+        AudioPopoutData {
+            sinks: parse_pactl_devices(sinks_raw, def_sink, false),
+            sources: [],
+            mic_percent: mic_v.percent,
+            mic_muted: mic_v.muted,
+            has_mic: src_raw.trim_view().len() > 0u64,
+        }
     }
 
-    fn toggle_panel_tui(slug: str) {
-        let home = std.sys.Env.var("HOME") ?? ""
-        if home.len() == 0u64 || slug.len() == 0u64 { return }
-        proc.spawn_detached("${home}/.local/bin/evopanel", ["toggle", slug.clone()])
+    fn query_net_ifaces() -> (Vec<NetIfaceRow>, str) {
+        let route_raw = capture_quick("ip", ["-j", "-4", "route", "show", "default"], 4096u64, 1000u64)
+        let def_dev = ""
+        let gw = ""
+        let rt = route_raw.trim_view()
+        if rt.len() > 0u64 {
+            let d_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse(rt)?) } catch { std.json.Bad { .. } => .None }
+            if move d_opt is .Some(d) {
+                let arr = d.root()
+                if arr.is_array() {
+                    let it = arr.elems()
+                    while it.next(arr) is .Some(r) {
+                        def_dev = config.plain_text(j_str(r, "dev"), 24u64)
+                        gw = config.plain_text(j_str(r, "gateway"), 24u64)
+                        if def_dev.len() > 0u64 { break }
+                    }
+                }
+            }
+        }
+        let addr_raw = capture_quick("ip", ["-j", "addr", "show"], 32768u64, 1200u64)
+        (parse_net_ifaces(addr_raw, def_dev), gw)
     }
 
     fn step_audio_direct(delta: i64) -> str {
@@ -373,9 +431,54 @@ pub layer LiveBarFeed: Feed needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.
             let _ = capture_quick("powerprofilesctl", ["set", arg1.clone()], 256u64, 2000u64)
             return ""
         }
+        if kind == "audio-mic-mute" {
+            let _ = capture_quick("wpctl", ["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"], 128u64, 1500u64)
+            return ""
+        }
+        if kind == "audio-set-sink" && arg1.len() > 0u64 {
+            let _ = capture_quick("pactl", ["set-default-sink", arg1.clone()], 256u64, 1500u64)
+            return ""
+        }
+        if kind == "evosync" && arg1.len() > 0u64 {
+            let bin = if home.len() > 0u64 { "${home}/.local/bin/evosync" } else { "evosync" }
+            if arg1 == "sync" {
+                proc.spawn_detached(bin, ["sync"])
+            } else {
+                let _ = capture_quick(bin, [arg1.clone()], 512u64, 2500u64)
+            }
+            return ""
+        }
+        if kind == "watch-play" && arg1.len() > 0u64 {
+            let full = if arg1.starts_with("/") { arg1.clone() } else if home.len() > 0u64 { "${home}/${arg1}" } else { arg1.clone() }
+            proc.spawn_detached("mpv", [full])
+            return ""
+        }
+        if kind == "torrent" && arg1.len() > 0u64 && arg2.len() > 0u64 {
+            let bin = if home.len() > 0u64 { "${home}/.local/bin/evotorrent" } else { "evotorrent" }
+            let _ = capture_quick(bin, [arg1.clone(), arg2.clone()], 512u64, 2500u64)
+            return ""
+        }
+        if kind == "git-commit" && arg1.len() > 0u64 && arg2.len() > 0u64 {
+            proc.spawn_detached("/usr/bin/bash", ["${arg2}/modules/github/bin/repo-agent-commit", arg1.clone()])
+            return ""
+        }
+        if kind == "git-push" && arg1.len() > 0u64 && arg2.len() > 0u64 {
+            proc.spawn_detached("/usr/bin/bash", ["${arg2}/modules/github/bin/repo-git-push", arg1.clone()])
+            return ""
+        }
+        if kind == "open-url" && arg1.len() > 0u64 {
+            proc.spawn_detached("xdg-open", [arg1.clone()])
+            return ""
+        }
+        if kind == "open-path" && arg1.len() > 0u64 {
+            proc.spawn_detached("ghostty", ["--gtk-single-instance=false", "--title=Yazi", "-e", "yazi", arg1.clone()])
+            return ""
+        }
         if kind == "start-action" {
             if arg1 == "files" {
-                proc.spawn_detached("thunar", [])
+                proc.spawn_detached("ghostty", ["--gtk-single-instance=false", "--title=Yazi", "-e", "yazi"])
+            } else if arg1 == "themes" {
+                proc.spawn_detached("${home}/.local/bin/evo", ["ipc", "shell", "toggle", "themes"])
             } else if arg1 == "lock" {
                 proc.spawn_detached("${home}/.local/bin/evo", ["system", "lock"])
             } else if arg1 == "reboot" {

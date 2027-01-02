@@ -13,11 +13,27 @@ pub struct HyprWindowInfo {
     pub initial_title: str,
 }
 
-priv fn hypr_sock1_path() -> str needs { std.sys.Env } {
-    let rt = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run/user/1000"
-    let sig = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? ""
-    if sig.len() == 0u64 { return "" }
-    "${rt}/hypr/${sig}/.socket.sock"
+/// Resolves the active compositor IPC socket path.
+/// Prefers `BLOODLAND_SOCKET` when set; otherwise falls back to Hyprland's `.socket.sock`.
+pub fn resolve_hypr_sock_path(bloodland_sock: str, xdg_runtime_dir: str, hypr_sig: str) -> str {
+    if bloodland_sock.len() > 0u64 { return bloodland_sock.clone() }
+    if hypr_sig.len() == 0u64 { return "" }
+    let rt = if xdg_runtime_dir.len() > 0u64 { xdg_runtime_dir } else { "/run/user/1000" }
+    "${rt}/hypr/${hypr_sig}/.socket.sock"
+}
+
+/// Returns `true` when running inside Bloodland (`BLOODLAND_SOCKET` is set and non-empty).
+pub fn is_bloodland() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("BLOODLAND_SOCKET") ?? "").len() > 0u64
+}
+
+/// Returns the active compositor IPC socket path (`BLOODLAND_SOCKET` or Hyprland `.socket.sock`).
+pub fn hypr_sock_path() -> str needs { std.sys.Env } {
+    resolve_hypr_sock_path(
+        std.sys.Env.var("BLOODLAND_SOCKET") ?? "",
+        std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run/user/1000",
+        std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? "",
+    )
 }
 
 priv fn hypr_send_all(fd: std.os.Fd, payload: str, timeout_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -158,9 +174,8 @@ priv fn hypr_read_bounded(fd: std.os.Fd, max_bytes: u64, timeout_ns: u64) -> str
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
-/// Sends a single Hyprland IPC command over `.socket.sock` and returns the bounded response.
-pub fn hypr_roundtrip(payload: str, max_bytes: u64) -> str needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let sock_path = hypr_sock1_path()
+/// Sends a single compositor IPC command over an explicit Unix socket path and returns the bounded response.
+pub fn hypr_roundtrip_path(sock_path: str, payload: str, max_bytes: u64) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if sock_path.len() == 0u64 { return "" }
     let fd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Unix.connect(sock_path)?) } catch { std.sys.IoError { .. } => .None }
     let fd = match move fd_opt { .Some(f) => move f, .None => return "" }
@@ -169,6 +184,11 @@ pub fn hypr_roundtrip(payload: str, max_bytes: u64) -> str needs { std.sys.Env, 
     if !nb_ok { return "" }
     if !hypr_send_all(fd, payload, 1500000000u64) { return "" }
     hypr_read_bounded(fd, max_bytes, 1500000000u64)
+}
+
+/// Sends a single compositor IPC command (Bloodland or Hyprland) and returns the bounded response.
+pub fn hypr_roundtrip(payload: str, max_bytes: u64) -> str needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    hypr_roundtrip_path(hypr_sock_path(), payload, max_bytes)
 }
 
 priv fn hj_str(n: std.json.DocNode, key: str) -> str {
@@ -256,37 +276,14 @@ pub fn hypr_bar_is_top(config_dir: str) -> bool needs { std.sys.Fs } {
     false
 }
 
-/// Resizes a floating TUI panel window directly via Hyprland's UNIX IPC socket (zero bash/hyprctl/jq).
-pub fn hypr_resize_floating_panel(
-    title: str,
-    classes: Vec<str>,
-    target_h: i64,
-    bar_is_top: bool,
-) -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if target_h <= 0 { return false }
-    let clients = hypr_parse_clients(hypr_roundtrip("j/clients", 262144u64))
-    for i in 0u64..clients.len() {
-        let c = clients[i]
-        if !c.floating || !is_safe_addr(c.address) { continue }
-        let cls_ok = str_in_vec(classes, c.class_name) || str_in_vec(classes, c.initial_class)
-        let title_ok = title.len() == 0u64 || c.title == title || c.initial_title == title
-        if cls_ok && title_ok {
-            if c.h == target_h || c.w <= 0 { return false }
-            // Hyprland resizes floating windows around their center; batch resize + move
-            // atomically so the bar-adjacent edge stays pinned with zero mid-frame jump.
-            let new_y = if bar_is_top { c.y } else { c.y + c.h - target_h }
-            let batch = "[[BATCH]]dispatch hl.dsp.window.resize({ x = ${c.w}, y = ${target_h}, relative = false, window = \"address:${c.address}\" });dispatch hl.dsp.window.move({ x = ${c.x}, y = ${new_y}, relative = false, window = \"address:${c.address}\" })"
-            let _ = hypr_roundtrip(batch, 512u64)
-            return true
-        }
-    }
-    false
-}
-
-/// Closes a Hyprland window by address via native UNIX IPC.
+/// Closes a compositor window by address via native UNIX IPC (Bloodland or Hyprland).
 pub fn hypr_close_window(addr: str) -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if !is_safe_addr(addr) { return false }
-    let _ = hypr_roundtrip("dispatch hl.dsp.window.close({ window = \"address:${addr}\" })", 512u64)
+    if is_bloodland() {
+        let _ = hypr_roundtrip("dispatch closewindow address:${addr}", 512u64)
+    } else {
+        let _ = hypr_roundtrip("dispatch hl.dsp.window.close({ window = \"address:${addr}\" })", 512u64)
+    }
     true
 }
 
