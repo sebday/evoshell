@@ -160,13 +160,30 @@ static void make_preview(const char *mime, const uint8_t *data, size_t len, char
             last_sp = false;
         }
     }
-    while (o > 0 && out[o - 1] == ' ') o--;
-    /* Keep valid UTF-8 boundary when truncated */
-    while (o > 0 && (((uint8_t)out[o - 1]) & 0xC0) == 0x80) o--;
+    /* Drop only an incomplete trailing UTF-8 sequence when truncated */
     if (o > 0 && (((uint8_t)out[o - 1]) & 0x80) != 0) {
-        uint8_t lead = (uint8_t)out[o - 1];
-        if ((lead & 0xE0) == 0xC0 || (lead & 0xF0) == 0xE0 || (lead & 0xF8) == 0xF0) o--;
+        size_t cont = 0;
+        while (cont < o && cont < 4 && (((uint8_t)out[o - 1 - cont]) & 0xC0) == 0x80) {
+            cont++;
+        }
+        if (cont == o || cont >= 4) {
+            o -= cont;
+        } else {
+            uint8_t lead = (uint8_t)out[o - 1 - cont];
+            if (lead < 0x80) {
+                o -= cont;
+            } else {
+                size_t need = 0;
+                if (lead >= 0xC2 && lead <= 0xDF) need = 1;
+                else if (lead >= 0xE0 && lead <= 0xEF) need = 2;
+                else if (lead >= 0xF0 && lead <= 0xF4) need = 3;
+                if (need == 0 || cont < need) {
+                    o -= (cont + 1);
+                }
+            }
+        }
     }
+    while (o > 0 && out[o - 1] == ' ') o--;
     out[o] = '\0';
 }
 

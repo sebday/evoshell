@@ -355,7 +355,11 @@ static void handle_client(ClipCtx *ctx, int *cfd_p) {
         }
         char ch;
         ssize_t n = read(cfd, &ch, 1);
-        if (n <= 0) return;
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            return;
+        }
+        if (n == 0) return;
         if (ch == '\n') break;
         if (ch != '\r') header[hlen++] = ch;
     }
@@ -438,7 +442,7 @@ static void handle_client(ClipCtx *ctx, int *cfd_p) {
         if (ctx->owned_src && ctx->owned_data && ctx->owned_len > 0) {
             char hdr[128];
             int hn = snprintf(hdr, sizeof(hdr), "OK %s %zu\n", ctx->owned_mime, ctx->owned_len);
-            if (clip_write_all_fd(cfd, (const uint8_t *)hdr, (size_t)hn)) {
+            if (hn > 0 && (size_t)hn < sizeof(hdr) && clip_write_all_fd(cfd, (const uint8_t *)hdr, (size_t)hn)) {
                 (void)clip_write_all_fd(cfd, ctx->owned_data, ctx->owned_len);
             }
             return;
@@ -451,7 +455,7 @@ static void handle_client(ClipCtx *ctx, int *cfd_p) {
             if (bytes && len > 0) {
                 char hdr[128];
                 int hn = snprintf(hdr, sizeof(hdr), "OK %s %zu\n", ctx->entries[0].mime, len);
-                if (clip_write_all_fd(cfd, (const uint8_t *)hdr, (size_t)hn)) {
+                if (hn > 0 && (size_t)hn < sizeof(hdr) && clip_write_all_fd(cfd, (const uint8_t *)hdr, (size_t)hn)) {
                     (void)clip_write_all_fd(cfd, bytes, len);
                 }
                 free(bytes);
@@ -476,7 +480,8 @@ static void handle_client(ClipCtx *ctx, int *cfd_p) {
             int ln = snprintf(line, sizeof(line), "%llu\t%s\n",
                               (unsigned long long)ctx->entries[i].id,
                               ctx->entries[i].preview);
-            if (ln > 0 && !clip_write_all_fd(cfd, (const uint8_t *)line, (size_t)ln)) break;
+            size_t wlen = (ln > 0 && (size_t)ln < sizeof(line)) ? (size_t)ln : (sizeof(line) - 1);
+            if (ln > 0 && !clip_write_all_fd(cfd, (const uint8_t *)line, wlen)) break;
         }
         return;
     }
@@ -489,7 +494,9 @@ static void handle_client(ClipCtx *ctx, int *cfd_p) {
                 clip_entry_file_path(ctx, &ctx->entries[i], fpath, sizeof(fpath));
                 char line[660];
                 int ln = snprintf(line, sizeof(line), "%s\n", fpath);
-                (void)clip_write_all_fd(cfd, (const uint8_t *)line, (size_t)ln);
+                if (ln > 0 && (size_t)ln < sizeof(line)) {
+                    (void)clip_write_all_fd(cfd, (const uint8_t *)line, (size_t)ln);
+                }
                 return;
             }
         }
@@ -547,12 +554,19 @@ static int open_listen_socket(const char *path) {
 }
 
 int evo_clip_bridge_run(void) {
+    g_clip_finished = 0;
     int stop_fd = evo_bridge_stop_fd();
 
+    char home_buf[512] = "";
     const char *home = getenv("HOME");
     if (!home || !home[0]) {
-        struct passwd *pw = getpwuid(geteuid());
-        if (pw && pw->pw_dir && pw->pw_dir[0]) home = pw->pw_dir;
+        struct passwd pwd;
+        struct passwd *pw = NULL;
+        char pwbuf[1024];
+        if (getpwuid_r(geteuid(), &pwd, pwbuf, sizeof(pwbuf), &pw) == 0 && pw && pw->pw_dir && pw->pw_dir[0]) {
+            snprintf(home_buf, sizeof(home_buf), "%s", pw->pw_dir);
+            home = home_buf;
+        }
     }
     if (!home || !home[0]) {
         fprintf(stderr, "evo-clip-bridge: cannot determine HOME\n");
@@ -596,6 +610,8 @@ int evo_clip_bridge_run(void) {
 
     if (!ctx.seat || !ctx.mgr) {
         fprintf(stderr, "evo-clip-bridge: compositor missing seat or ext-data-control-v1\n");
+        if (ctx.mgr) ext_data_control_manager_v1_destroy(ctx.mgr);
+        if (ctx.seat) wl_seat_destroy(ctx.seat);
         wl_registry_destroy(ctx.reg);
         wl_display_disconnect(ctx.dpy);
         return 1;
