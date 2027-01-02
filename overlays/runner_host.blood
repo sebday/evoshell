@@ -232,24 +232,15 @@ priv fn close_runner_windows(mut rw: RunnerWins) needs { ui.WindowHost } {
     rw.last_rev = 0u64
 }
 
-priv fn push_codepoint_runner(mut s: str, cp: u32) {
-    let b = std.bytes.Bytes.new()
-    if cp < 0x80u32 {
-        b.push_byte(cp.to_u8())
-    } else if cp < 0x800u32 {
-        b.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
-        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    } else if cp < 0x10000u32 {
-        b.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
-        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
-        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    } else if cp <= 0x10FFFFu32 {
-        b.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
-        b.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
-        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
-        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+priv fn push_codepoint_runner(mut s: str, cp: u32) -> bool {
+    if cp < 32u32 || cp == 127u32 { return false }
+    match std.text.Char.check(cp) {
+        .Some(ch) => {
+            std.text.push_char(mut s, ch)
+            true
+        },
+        .None => false,
     }
-    s.push(std.bytes.Bytes.into_str_lossy(move b))
 }
 
 priv fn runner_after_query(mut s: OverlayUiState) needs { std.sys.Fs } {
@@ -359,12 +350,16 @@ priv fn pump_runner(
                     let (eff, _) = evorun.effective_mode_and_filter(s.runner)
                     let step = if eff == evorun.RunnerMode.Emoji { evorun.emoji_grid_cols().to_i32() } else { 1i32 }
                     if dy > 0.0 {
-                        let _ = evorun.apply_ui_msg(mut s.runner, evorun.Msg.ScrollBy { delta: step }, 16u16)
-                        bump_runner(mut s)
+                        if evorun.apply_ui_msg(mut s.runner, evorun.Msg.ScrollBy { delta: step }, 16u16) is evorun.RunnerAct.Redraw {
+                            evorun.ensure_selected_clip_body(mut s.runner)
+                            bump_runner(mut s)
+                        }
                         continue
                     } else if dy < 0.0 {
-                        let _ = evorun.apply_ui_msg(mut s.runner, evorun.Msg.ScrollBy { delta: -step }, 16u16)
-                        bump_runner(mut s)
+                        if evorun.apply_ui_msg(mut s.runner, evorun.Msg.ScrollBy { delta: -step }, 16u16) is evorun.RunnerAct.Redraw {
+                            evorun.ensure_selected_clip_body(mut s.runner)
+                            bump_runner(mut s)
+                        }
                         continue
                     }
                 },
@@ -400,7 +395,10 @@ priv fn pump_runner(
                             continue
                         },
                         ui.KeyIn.Delete => {
-                            if evorun.delete_clip_selected(mut s.runner) { bump_runner(mut s) }
+                            if evorun.delete_clip_selected(mut s.runner) {
+                                evorun.ensure_selected_clip_body(mut s.runner)
+                                bump_runner(mut s)
+                            }
                             continue
                         },
                         ui.KeyIn.Up => {
@@ -493,16 +491,20 @@ priv fn pump_runner(
                                 continue
                             }
                             if mods.opt && !mods.ctrl && !mods.cmd && (ch == 100u32 || ch == 68u32) {
-                                if evorun.delete_clip_selected(mut s.runner) { bump_runner(mut s) }
+                                if evorun.delete_clip_selected(mut s.runner) {
+                                    evorun.ensure_selected_clip_body(mut s.runner)
+                                    bump_runner(mut s)
+                                }
                                 continue
                             }
                             if mods.opt && !mods.ctrl && !mods.cmd && (ch == 120u32 || ch == 88u32) {
                                 if evorun.clear_clip_all(mut s.runner) { bump_runner(mut s) }
                                 continue
                             }
-                            if !mods.ctrl && !mods.cmd && !mods.opt && ch >= 32u32 && ch < 0x110000u32 {
-                                push_codepoint_runner(mut s.runner.query, ch)
-                                runner_after_query(mut s)
+                            if !mods.ctrl && !mods.cmd && !mods.opt {
+                                if push_codepoint_runner(mut s.runner.query, ch) {
+                                    runner_after_query(mut s)
+                                }
                             }
                             continue
                         },
