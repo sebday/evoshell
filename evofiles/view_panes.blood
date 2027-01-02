@@ -59,13 +59,14 @@ priv fn draw_list_view(
     s: State,
     mut v: ui.View<Msg>,
     pane: PaneState,
-    vis: Vec<FileEntry>,
+    rows: Vec<TreeRow>,
     pane_w: f32,
     body_h: f32,
 ) {
     let p = s.pal
     let show_mtime = pane_w >= 460.0
     let name_chars: u64 = if pane_w >= 700.0 { 42u64 } else if pane_w >= 500.0 { 28u64 } else { 18u64 }
+    let allow_expand = !pane.in_trash && !pane.search_mode && pane.filter_text.len() == 0u64
 
     // Column header strip
     v.row("lhdr", ui.Box { w: .Fill, h: .Fixed(22.0), gap: theme.SPACE_SM, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(theme.SPACE_MD, 0.0) }) { mut v =>
@@ -83,36 +84,61 @@ priv fn draw_list_view(
     let avail_h = if body_h > 90.0 { body_h - 78.0 } else { 120.0 }
     let cap_raw = (avail_h / (ROW_H + theme.SPACE_XXS)).to_u64()
     let page_cap = if cap_raw == 0u64 { 1u64 } else { cap_raw }
-    let start = if vis.len() > page_cap && pane.scroll > vis.len() - page_cap {
-        vis.len() - page_cap
-    } else if vis.len() <= page_cap {
+    let start = if rows.len() > page_cap && pane.scroll > rows.len() - page_cap {
+        rows.len() - page_cap
+    } else if rows.len() <= page_cap {
         0u64
     } else {
         pane.scroll
     }
-    let end = if start + page_cap < vis.len() { start + page_cap } else { vis.len() }
+    let end = if start + page_cap < rows.len() { start + page_cap } else { rows.len() }
 
     v.col("lrows", ui.Box { w: .Fill, h: .Fill, gap: theme.SPACE_XXS }) { mut v =>
         for i in start..end {
-            let e = vis[i]
+            let row = rows[i]
+            let e = row.entry
             let is_sel = i == pane.selected
             let is_multi = pane.multi_sel.contains_str(e.path)
             let is_cut = s.clip_op == .Cut && s.clip_paths.len() > 0u64 && path_in_vec(s.clip_paths, e.path)
             let r_st = v.style(theme.selectable_row_style(p, p.bg, is_sel || is_multi))
-            let name_col = if is_cut { p.muted } else if e.is_dir { p.fg } else { p.fg }
+            let name_col = if is_cut { p.muted } else { p.fg }
+            let indent = row.depth.to_f32() * 18.0
+            let depth_trim = row.depth * 2u64
+            let eff_chars = if name_chars > depth_trim + 10u64 { name_chars - depth_trim } else { 10u64 }
 
             v.row("r_${i}", ui.Box { style: r_st, w: .Fill, h: .Fixed(ROW_H), gap: theme.SPACE_SM, align: .Center, justify: .SpaceBetween }) { mut v =>
                 v.on_click(Msg.SelectRow { idx: i, toggle_multi: false })
                 v.on_right_click(Msg.OpenContextMenu { path: e.path.clone() })
-                v.row("rl", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_SM, align: .Center }) { mut v =>
-                    if is_sel {
-                        v.text("cur", "▸", v.style(theme.text_style(p.accent, theme.TYPE_SUB, true)))
-                    } else if is_multi {
-                        v.text("mk", "●", v.style(theme.text_style(p.cyan, theme.TYPE_SUB, true)))
+                v.row("rl", ui.Box {
+                    w: .Hug,
+                    h: .Hug,
+                    gap: theme.SPACE_SM,
+                    align: .Center,
+                    pad: ui.Insets { left: indent, top: 0.0, right: 0.0, bottom: 0.0, specified: true },
+                }) { mut v =>
+                    if e.is_dir && allow_expand {
+                        let disc_st = v.style(ui.Style {
+                            radius: theme.RADIUS_XS,
+                            bg: .None,
+                            hover_bg: .Some(theme.hover_bar_surface(p.bg, p)),
+                            pressed_bg: .Some(theme.pressed_surface(p.bg, p)),
+                        })
+                        let disc_col = if is_sel || row.expanded { p.accent } else { p.muted }
+                        let disc_glyph = if row.expanded { "▾" } else { "▸" }
+                        v.row("disc", ui.Box { style: disc_st, w: .Fixed(18.0), h: .Fixed(22.0), align: .Center, justify: .Center }) { mut v =>
+                            v.on_click(Msg.ToggleTreeDir { path: e.path.clone() })
+                            v.text("g", disc_glyph, v.style(theme.text_style(disc_col, theme.TYPE_SUB, true)))
+                        }
+                    } else {
+                        v.row("sp", ui.Box { w: .Fixed(18.0), h: .Fixed(22.0), align: .Center, justify: .Center }) { mut v =>
+                            if is_multi {
+                                v.text("mk", "●", v.style(theme.text_style(p.cyan, theme.TYPE_SUB, true)))
+                            }
+                        }
                     }
                     v.text("ic", entry_glyph(e.kind), v.style(theme.icon_style(kind_color(e.kind, p), theme.ICON_SM)))
                     let disp = if e.is_symlink { "${e.name} →" } else { e.name.clone() }
-                    v.text("nm", theme.truncate_utf8(disp, name_chars), v.style(theme.text_style(name_col, theme.TYPE_TERM, is_sel)))
+                    v.text("nm", theme.truncate_utf8(disp, eff_chars), v.style(theme.text_style(name_col, theme.TYPE_TERM, is_sel)))
                 }
                 v.row("rr", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_MD, align: .Center }) { mut v =>
                     let sz = if e.is_dir { "—" } else { format_size_human(e.size) }
@@ -214,17 +240,19 @@ pub fn draw_center_panes(s: State, mut v: ui.View<Msg>, center_w: f32, body_h: f
     let is_focused = s.focus == .Primary
     let hue = if is_focused { p.accent } else { p.blue }
     let vis = visible_entries(pane)
+    let tree_rows = if s.view_mode == .List { visible_tree_rows(pane) } else { [] }
+    let total_count = if s.view_mode == .Grid { vis.len() } else { tree_rows.len() }
     let title = pane_title(pane)
-    let meta = pane_right_meta(pane, vis.len())
+    let meta = pane_right_meta(pane, total_count)
 
     v.col("pane_pri", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         let fs = theme.open_fieldset_hue(mut v, "pane_pri_fs", theme.SPACE_XS, .Fill, hue, is_focused, p)
-        if (pane.err.len() > 0u64 && vis.len() == 0u64) || vis.len() == 0u64 {
+        if (pane.err.len() > 0u64 && total_count == 0u64) || total_count == 0u64 {
             draw_empty_state(mut v, pane, p)
         } else if s.view_mode == .Grid {
             draw_grid_view(s, mut v, pane, vis, center_w, body_h)
         } else {
-            draw_list_view(s, mut v, pane, vis, center_w, body_h)
+            draw_list_view(s, mut v, pane, tree_rows, center_w, body_h)
         }
         theme.close_fieldset_tui(mut v, move fs, "", title, meta, hue, is_focused, p)
     }
