@@ -110,8 +110,8 @@ test "BEP 10 inbound ut_pex and ut_metadata match our advertised ID 1 and handsh
 
             // ut_metadata inbound piece must match OUR advertised ID 1, not peer ID 3
             let meta_msg: [u8] = "d8:msg_typei1e5:piecei0eeinfo-bytes"
-            assert parse_metadata_piece(3u8, meta_msg, 1) is .None
-            match parse_metadata_piece(1u8, meta_msg, 1) {
+            assert parse_metadata_piece(3u8, meta_msg, 1, 10) is .None
+            match parse_metadata_piece(1u8, meta_msg, 1, 10) {
                 .Some((idx, chunk)) => {
                     assert idx == 0
                     assert evotorrent_core.bytes_to_str_lossy(chunk.view_of()) == "info-bytes"
@@ -487,6 +487,63 @@ test "seed flag keeps completed torrent seeding and toggling it off closes it im
             let next = eng.set_seed(2, .None)?
             assert !next
             assert eng.session.torrents.len() == 0u64
+        }
+    }
+}
+
+test "parse_session validates hex peer_id, parse_metadata_piece checks length, and parse_tracker_reply bounds ports" {
+    // Corrupt 40-char non-hex peer_id must not yield a 0-byte peer_id.
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evotorrent-sess")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("EVOTORRENT_STATE", root.clone())
+            let sess = parse_session("{\"queue_size\":2,\"next_id\":1,\"download_dir\":\"${root}\",\"peer_id\":\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\",\"torrents\":[]}")?
+            assert sess.peer_id.len() == 20u64
+        }
+    }
+
+    // BEP-9 metadata piece must match exact expected byte length.
+    let hdr = std.bytes.of_str("d8:msg_typei1e5:piecei0ee")
+    let bad_payload = hdr.clone()
+    for _ in 0u64..100u64 { bad_payload.push(65u8) }
+    assert parse_metadata_piece(OUR_UT_METADATA_ID, bad_payload.view_of(), 1, 50) is .None
+    let good_payload = hdr.clone()
+    for _ in 0u64..50u64 { good_payload.push(65u8) }
+    assert parse_metadata_piece(OUR_UT_METADATA_ID, good_payload.view_of(), 1, 50) is .Some((0, _))
+
+    // Non-compact dict tracker reply rejects out-of-range ports (-1, 0, 65537).
+    let treply = parse_tracker_reply(std.bytes.of_str("d5:peersld2:ip7:1.2.3.44:porti-1eed2:ip7:1.2.3.54:porti65537eed2:ip7:1.2.3.64:porti6881eeee"))?
+    assert treply.peers.len() == 1u64
+    assert treply.peers[0u64].host == "1.2.3.6"
+    assert treply.peers[0u64].port == 6881u16
+}
+
+test "Engine.remove queues stopped tracker announce for announced torrents" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("evotorrent-rm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("EVOTORRENT_STATE", root.clone())
+            let t = dummy_torrent(7, false)
+            t.last_announce_ms = 12_345
+            let eng = Engine {
+                session: Session {
+                    queue_size: 2,
+                    next_id: 8,
+                    peer_id: std.Vec.zeroed_u8(20u64),
+                    download_dir: root,
+                    torrents: [t],
+                },
+                listen_raw: -1,
+                swarms: [],
+                last_tick_ms: 0,
+            }
+            eng.remove(7, false)?
+            assert eng.pending_stopped.len() == 1u64
+            assert eng.pending_stopped[0u64].event == "stopped"
         }
     }
 }

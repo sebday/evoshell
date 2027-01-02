@@ -36,8 +36,8 @@ pub fn fetch_remote_target_metainfo(target: str, peer_id: [u8]) -> Vec<u8>
     fail evotorrent_core.TorrentError.Failed { message: "unsupported remote torrent target" }
 }
 
-priv fn parse_metadata_piece(ext_id: u8, payload: [u8], num_pieces: i64) -> Option<(i64, Vec<u8>)> {
-    if ext_id != OUR_UT_METADATA_ID || num_pieces <= 0 { return .None }
+priv fn parse_metadata_piece(ext_id: u8, payload: [u8], num_pieces: i64, meta_size: i64) -> Option<(i64, Vec<u8>)> {
+    if ext_id != OUR_UT_METADATA_ID || num_pieces <= 0 || meta_size <= 0 { return .None }
     let (hdr, used) = match try evotorrent_core.bencode_parse_prefix(payload) {
         .Ok(v) => v,
         .Err(evotorrent_core.TorrentError.Failed { .. }) => return .None,
@@ -51,6 +51,8 @@ priv fn parse_metadata_piece(ext_id: u8, payload: [u8], num_pieces: i64) -> Opti
         .None => -1,
     }
     if msg_type == 1 && p_idx >= 0 && p_idx < num_pieces && used < payload.len() {
+        let expect_len = if p_idx == num_pieces - 1 { meta_size - p_idx * 16_384 } else { 16_384 }
+        if (payload.len() - used).to_i64() != expect_len { return .None }
         return .Some((p_idx, evotorrent_core.slice_bytes(payload, used, payload.len())))
     }
     .None
@@ -234,7 +236,7 @@ priv fn fetch_metadata_from_peer(host: str, port: u16, info_hash: [u8], peer_id:
                     send_ext(fd, ut.to_u8(), std.bytes.of_str(req))?
                 }
             }
-        } else if parse_metadata_piece(ext_id, payload, num_pieces) is .Some((p_idx, chunk_bytes)) {
+        } else if parse_metadata_piece(ext_id, payload, num_pieces, meta_size) is .Some((p_idx, chunk_bytes)) {
             if parts[p_idx.to_u64()].len() == 0u64 {
                 parts[p_idx.to_u64()] = chunk_bytes
                 got_count += 1
