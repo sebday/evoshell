@@ -310,6 +310,40 @@ pub fn draw_center_panes(s: State, mut v: ui.View<Msg>, center_w: f32, body_h: f
     }
 }
 
+priv fn inspector_img_opt(s: State, e: FileEntry) -> Option<ui.ImageId> {
+    match lookup_thumb(s, s.preview.image_path) {
+        .Some(id) => .Some(id),
+        .None => lookup_thumb(s, e.path),
+    }
+}
+
+priv fn inspector_size_label(s: State, e: FileEntry) -> str {
+    if e.is_dir {
+        if s.preview.child_count >= 0 { "${s.preview.child_count} items" } else { "Folder" }
+    } else {
+        format_size_human(e.size)
+    }
+}
+
+priv fn draw_inspector_actions(s: State, mut v: ui.View<Msg>, pane: PaneState, e: FileEntry, p: theme.Palette) {
+    v.row("in_ac1", ui.Box { w: .Fill, h: .Fixed(26.0), gap: theme.SPACE_XS, align: .Center }) { mut v =>
+        if pane.in_trash {
+            draw_action_chip(mut v, "ia_res", "restore", p.green, false, Msg.RestoreTrashSelected, p)
+        } else {
+            draw_action_chip(mut v, "ia_op", "open", p.accent, false, Msg.OpenRow { pane: s.active_pane, idx: pane.selected }, p)
+            draw_action_chip(mut v, "ia_ql", "look", p.cyan, false, Msg.ToggleQuickLook, p)
+            if e.kind == .Video || e.kind == .Audio {
+                draw_action_chip(mut v, "ia_mpv", "mpv", p.orange, false, Msg.OpenInMpv { path: e.path.clone() }, p)
+            }
+        }
+    }
+    if !pane.in_trash && e.kind == .Audio {
+        v.row("in_ac2", ui.Box { w: .Fill, h: .Fixed(26.0), gap: theme.SPACE_XS, align: .Center }) { mut v =>
+            draw_action_chip(mut v, "ia_q", "queue", p.green, false, Msg.QueueInPlayer { path: e.path.clone() }, p)
+        }
+    }
+}
+
 pub fn draw_inspector_pane(s: State, mut v: ui.View<Msg>, body_h: f32) {
     let p = s.pal
     let hue = p.cyan
@@ -329,10 +363,7 @@ pub fn draw_inspector_pane(s: State, mut v: ui.View<Msg>, body_h: f32) {
                     bg: .Some(p.mantle),
                     clip_children: true,
                 })
-                let img_opt: Option<ui.ImageId> = match lookup_thumb(s, s.preview.image_path) {
-                    .Some(id) => .Some(id),
-                    .None => lookup_thumb(s, e.path),
-                }
+                let img_opt = inspector_img_opt(s, e)
                 v.col("insp_hero", ui.Box { style: prev_box_st, w: .Fill, h: .Fixed(136.0), align: .Center, justify: .Center }) { mut v =>
                     match img_opt {
                         .Some(img) => {
@@ -344,11 +375,7 @@ pub fn draw_inspector_pane(s: State, mut v: ui.View<Msg>, body_h: f32) {
                     }
                 }
                 v.text("in_nm", theme.truncate_utf8(e.name, 22u64), v.style(theme.text_style(p.fg, theme.TYPE_TERM, true)))
-                let sz = if e.is_dir {
-                    if s.preview.child_count >= 0 { "${s.preview.child_count} items" } else { "Folder" }
-                } else {
-                    format_size_human(e.size)
-                }
+                let sz = inspector_size_label(s, e)
                 v.text("in_mt1", "${kind_label(e.kind)} · ${sz}", v.style(theme.muted_style(p, theme.TYPE_SUB)))
                 if s.preview.dims.len() > 0u64 {
                     v.text("in_dm", s.preview.dims.clone(), v.style(theme.text_style(p.cyan, theme.TYPE_SUB, false)))
@@ -356,24 +383,7 @@ pub fn draw_inspector_pane(s: State, mut v: ui.View<Msg>, body_h: f32) {
                 v.text("in_mt2", format_mtime_short(e.mtime_sec), v.style(theme.muted_style(p, theme.TYPE_SUB)))
 
                 draw_divider(mut v, "in_dv", p)
-
-                // Contextual action chips
-                v.row("in_ac1", ui.Box { w: .Fill, h: .Fixed(26.0), gap: theme.SPACE_XS, align: .Center }) { mut v =>
-                    if pane.in_trash {
-                        draw_action_chip(mut v, "ia_res", "restore", p.green, false, Msg.RestoreTrashSelected, p)
-                    } else {
-                        draw_action_chip(mut v, "ia_op", "open", p.accent, false, Msg.OpenRow { pane: s.active_pane, idx: pane.selected }, p)
-                        draw_action_chip(mut v, "ia_ql", "look", p.cyan, false, Msg.ToggleQuickLook, p)
-                        if e.kind == .Video || e.kind == .Audio {
-                            draw_action_chip(mut v, "ia_mpv", "mpv", p.orange, false, Msg.OpenInMpv { path: e.path.clone() }, p)
-                        }
-                    }
-                }
-                if !pane.in_trash && e.kind == .Audio {
-                    v.row("in_ac2", ui.Box { w: .Fill, h: .Fixed(26.0), gap: theme.SPACE_XS, align: .Center }) { mut v =>
-                        draw_action_chip(mut v, "ia_q", "queue", p.green, false, Msg.QueueInPlayer { path: e.path.clone() }, p)
-                    }
-                }
+                draw_inspector_actions(s, mut v, pane, e, p)
 
                 // Inline text or archive preview snippet when vertical space allows
                 if body_h >= 420.0 {
@@ -392,6 +402,105 @@ pub fn draw_inspector_pane(s: State, mut v: ui.View<Msg>, body_h: f32) {
                         v.col("in_arc", ui.Box { w: .Fill, h: .Hug, gap: theme.SPACE_1 }) { mut v =>
                             for li in 0u64..n {
                                 v.text("al_${li}", theme.truncate_utf8(s.preview.archive_items[li], 26u64), v.style(theme.muted_style(p, theme.TYPE_SUB)))
+                            }
+                        }
+                    }
+                }
+            },
+        }
+        theme.close_fieldset_tui(mut v, move fs, "", "Inspector", "", hue, false, p)
+    }
+}
+
+pub fn draw_inspector_bottom(s: State, mut v: ui.View<Msg>, vw: f32) {
+    let p = s.pal
+    let hue = p.cyan
+    let pane = active_pane_state(s)
+
+    v.col("insp_wrap", ui.Box { w: .Fill, h: .Fixed(INSPECTOR_BOTTOM_H) }) { mut v =>
+        let fs = theme.open_fieldset_hue(mut v, "insp_fs", theme.SPACE_SM, .Fill, hue, false, p)
+        match selected_entry(s) {
+            .None => {
+                v.col("insp_em", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.text("t", "Nothing selected", v.style(theme.muted_style(p, theme.TYPE_TERM)))
+                }
+            },
+            .Some(e) => {
+                let show_preview_col = vw >= 620.0
+                let prev_box_st = v.style(ui.Style {
+                    radius: theme.RADIUS_SM,
+                    bg: .Some(p.mantle),
+                    clip_children: true,
+                })
+                let mid_st = v.style(ui.Style { clip_children: true })
+                let prev_col_st = v.style(ui.Style { clip_children: true })
+                let img_opt = inspector_img_opt(s, e)
+                let sz = inspector_size_label(s, e)
+
+                v.row("insp_bot", ui.Box { w: .Fill, h: .Fill, gap: theme.SPACE_MD }) { mut v =>
+                    // Left: preview thumbnail / folder/file glyph card
+                    v.col("insp_hero", ui.Box { style: prev_box_st, w: .Fixed(180.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        match img_opt {
+                            .Some(img) => {
+                                v.image("im", ui.Size { w: 168.0, h: 156.0 }, img)
+                            },
+                            .None => {
+                                v.text("ic", entry_glyph(e.kind), v.style(theme.icon_style(kind_color(e.kind, p), theme.HEADER_ICON_PT)))
+                            },
+                        }
+                    }
+
+                    // Middle: name, kind/size/dims, mtime, and contextual action chips
+                    let mid_w: ui.Sizing = if show_preview_col { .Fixed(220.0) } else { .Fill }
+                    v.col("insp_mid", ui.Box { style: mid_st, w: mid_w, h: .Fill, gap: theme.SPACE_XS }) { mut v =>
+                        v.text("in_nm", theme.truncate_utf8(e.name, 19u64), v.style(theme.text_style(p.fg, theme.TYPE_TERM, true)))
+                        v.text("in_mt1", theme.truncate_utf8("${kind_label(e.kind)} · ${sz}", 26u64), v.style(theme.muted_style(p, theme.TYPE_SUB)))
+                        if s.preview.dims.len() > 0u64 {
+                            v.text("in_dm", theme.truncate_utf8(s.preview.dims, 26u64), v.style(theme.text_style(p.cyan, theme.TYPE_SUB, false)))
+                        }
+                        v.text("in_mt2", format_mtime_short(e.mtime_sec), v.style(theme.muted_style(p, theme.TYPE_SUB)))
+                        draw_divider(mut v, "in_dv", p)
+                        draw_inspector_actions(s, mut v, pane, e, p)
+                    }
+
+                    // Right: scrollable/truncated folder contents, text preview lines, or archive items
+                    if show_preview_col {
+                        let dv_st = v.style(ui.Style { bg: .Some(p.divider) })
+                        v.rect("in_vdiv", ui.Box { style: dv_st, w: .Fixed(theme.BORDER_THIN), h: .Fill })
+
+                        let right_w = vw - theme.SPACE_MD * 4.0 - 180.0 - 220.0 - 34.0
+                        let chars_raw = if right_w > 80.0 { (right_w / 8.5).to_u64() } else { 14u64 }
+                        let line_chars = if chars_raw < 14u64 { 14u64 } else if chars_raw > 64u64 { 64u64 } else { chars_raw }
+                        let max_lines: u64 = 7u64
+
+                        v.col("insp_prev", ui.Box { style: prev_col_st, w: .Fill, h: .Fill, gap: theme.SPACE_1 }) { mut v =>
+                            if s.preview.text_lines.len() > 0u64 {
+                                let total = s.preview.text_lines.len()
+                                let hdr = if e.is_dir { "Contents" } else { "Preview" }
+                                v.text("in_ph", hdr, v.style(theme.text_style(p.muted, theme.TYPE_SUB, true)))
+                                let start = if s.preview.scroll < total { s.preview.scroll } else { 0u64 }
+                                let end = if start + max_lines < total { start + max_lines } else { total }
+                                for li in start..end {
+                                    v.text("tl_${li}", theme.truncate_utf8(s.preview.text_lines[li], line_chars), v.style(theme.muted_style(p, theme.TYPE_SUB)))
+                                }
+                            } else if s.preview.archive_items.len() > 0u64 {
+                                let total = s.preview.archive_items.len()
+                                v.text("in_ph", "Archive (${total})", v.style(theme.text_style(p.muted, theme.TYPE_SUB, true)))
+                                let start = if s.preview.scroll < total { s.preview.scroll } else { 0u64 }
+                                let end = if start + max_lines < total { start + max_lines } else { total }
+                                for li in start..end {
+                                    v.text("al_${li}", theme.truncate_utf8(s.preview.archive_items[li], line_chars), v.style(theme.muted_style(p, theme.TYPE_SUB)))
+                                }
+                            } else {
+                                v.text("in_ph", "Location", v.style(theme.text_style(p.muted, theme.TYPE_SUB, true)))
+                                v.text("in_pt", theme.truncate_utf8(e.path, line_chars), v.style(theme.muted_style(p, theme.TYPE_SUB)))
+                                if pane.in_trash && e.trash_orig.len() > 0u64 {
+                                    v.text("in_to", theme.truncate_utf8("Original: ${e.trash_orig}", line_chars), v.style(theme.muted_style(p, theme.TYPE_SUB)))
+                                } else if e.is_dir && s.preview.child_count == 0 {
+                                    v.text("in_em", "Empty folder", v.style(theme.muted_style(p, theme.TYPE_SUB)))
+                                } else if e.is_symlink {
+                                    v.text("in_sy", "Symbolic link", v.style(theme.muted_style(p, theme.TYPE_SUB)))
+                                }
                             }
                         }
                     }

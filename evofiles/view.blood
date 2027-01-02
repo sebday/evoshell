@@ -4,10 +4,23 @@ namespace evofiles
 
 pub const SIDEBAR_W: f32 = 216.0
 pub const INSPECTOR_W: f32 = 256.0
+pub const INSPECTOR_BOTTOM_H: f32 = 208.0
 pub const TOPBAR_H: f32 = 34.0
 pub const STATUSBAR_H: f32 = 30.0
 pub const ROW_H: f32 = 28.0
 pub const PLACE_ROW_H: f32 = 28.0
+
+pub fn inspector_dock_bottom(vw: f32, vh: f32) -> bool {
+    vh > vw
+}
+
+pub fn center_width_for_vp(vw: f32, vh: f32, show_inspector: bool) -> f32 {
+    let show_sidebar = vw >= 720.0
+    let show_insp_right = show_inspector && !inspector_dock_bottom(vw, vh) && vw >= 980.0
+    vw - theme.SPACE_MD * 2.0
+        - (if show_sidebar { SIDEBAR_W + theme.CARD_GAP } else { 0.0 })
+        - (if show_insp_right { INSPECTOR_W + theme.CARD_GAP } else { 0.0 })
+}
 
 pub fn kind_color(kind: EntryKind, p: theme.Palette) -> ui.Color {
     match kind {
@@ -96,10 +109,11 @@ priv fn draw_nav_btn(
     }
 }
 
-priv fn draw_topbar(s: State, mut v: ui.View<Msg>, vw: f32) {
+priv fn draw_topbar(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
     let p = s.pal
     let pane = active_pane_state(s)
     let compact = vw < 980.0
+    let show_info_chip = !compact || (inspector_dock_bottom(vw, vh) && vw >= 540.0)
 
     v.row("topbar", ui.Box { w: .Fill, h: .Fixed(TOPBAR_H), gap: theme.SPACE_SM, align: .Center, justify: .SpaceBetween }) { mut v =>
         // Left: back/forward/up + breadcrumbs or inline path/filter input
@@ -173,6 +187,7 @@ priv fn draw_topbar(s: State, mut v: ui.View<Msg>, vw: f32) {
                             let lbl = lbl_v.clone()
                             let seg_path = seg_path_v.clone()
                             let is_last = i + 1u64 == segs.len()
+                            let is_root_seg = lbl == "/"
                             let seg_st = v.style(ui.Style {
                                 pad: ui.Insets.xy(theme.SPACE_XS, theme.SPACE_1),
                                 radius: theme.RADIUS_XS,
@@ -183,7 +198,7 @@ priv fn draw_topbar(s: State, mut v: ui.View<Msg>, vw: f32) {
                                 v.on_click(Msg.Navigate { pane: s.active_pane, dir: seg_path.clone() })
                                 v.text("l", theme.truncate_utf8(lbl, 16u64), v.style(theme.text_style(if is_last { p.fg } else { p.muted }, theme.TYPE_SUB, is_last)))
                             }
-                            if !is_last {
+                            if !is_last && !is_root_seg {
                                 v.text("bs_${i}", "/", v.style(theme.muted_style(p, theme.TYPE_SUB)))
                             }
                         }
@@ -200,7 +215,11 @@ priv fn draw_topbar(s: State, mut v: ui.View<Msg>, vw: f32) {
             draw_action_chip(mut v, "vm_grid", "grid", if s.view_mode == .Grid { p.accent } else { p.muted }, s.view_mode == .Grid, Msg.SetViewMode { mode: .Grid }, p)
             if !compact {
                 draw_action_chip(mut v, "vm_spl", "split", if s.split_open { p.cyan } else { p.muted }, s.split_open, Msg.ToggleSplit, p)
+            }
+            if show_info_chip {
                 draw_action_chip(mut v, "vm_inf", "info", if s.show_inspector { p.cyan } else { p.muted }, s.show_inspector, Msg.ToggleInspector, p)
+            }
+            if !compact {
                 draw_action_chip(mut v, "vm_srt", sort_label(s.sort_by, s.sort_desc), p.muted, false, Msg.CycleSort, p)
                 draw_action_chip(mut v, "vm_hid", if s.show_hidden { ".all" } else { ".hid" }, if s.show_hidden { p.yellow } else { p.muted }, s.show_hidden, Msg.ToggleHidden, p)
             }
@@ -321,12 +340,13 @@ pub fn draw_evofiles(s: State, mut v: ui.View<Msg>) {
     let vp = v.vp()
     let vw = if vp.w > 320.0 { vp.w } else { 1200.0 }
     let vh = if vp.h > 240.0 { vp.h } else { 760.0 }
+    let is_tall = inspector_dock_bottom(vw, vh)
     let show_sidebar = vw >= 720.0
-    let show_insp = s.show_inspector && vw >= 980.0
+    let show_insp_right = s.show_inspector && !is_tall && vw >= 980.0
+    let show_insp_bottom = s.show_inspector && is_tall && vh >= 520.0
     let body_h = vh - TOPBAR_H - STATUSBAR_H - theme.SPACE_MD * 2.0 - theme.CARD_GAP * 2.0
-    let center_w = vw - theme.SPACE_MD * 2.0
-        - (if show_sidebar { SIDEBAR_W + theme.CARD_GAP } else { 0.0 })
-        - (if show_insp { INSPECTOR_W + theme.CARD_GAP } else { 0.0 })
+        - (if show_insp_bottom { INSPECTOR_BOTTOM_H + theme.CARD_GAP } else { 0.0 })
+    let center_w = center_width_for_vp(vw, vh, s.show_inspector)
 
     let root_st = v.style(ui.Style {
         bg: .Some(p.bg),
@@ -339,15 +359,18 @@ pub fn draw_evofiles(s: State, mut v: ui.View<Msg>) {
             clip_children: true,
         })
         v.col("shell", ui.Box { style: shell_st, w: .Fill, h: .Fill, gap: theme.CARD_GAP }) { mut v =>
-            draw_topbar(s, mut v, vw)
+            draw_topbar(s, mut v, vw, vh)
             v.row("workspace", ui.Box { w: .Fill, h: .Fill, gap: theme.CARD_GAP }) { mut v =>
                 if show_sidebar {
                     draw_places_sidebar(s, mut v, body_h)
                 }
                 draw_center_panes(s, mut v, center_w, body_h)
-                if show_insp {
+                if show_insp_right {
                     draw_inspector_pane(s, mut v, body_h)
                 }
+            }
+            if show_insp_bottom {
+                draw_inspector_bottom(s, mut v, vw)
             }
             draw_statusbar(s, mut v, vw)
         }
