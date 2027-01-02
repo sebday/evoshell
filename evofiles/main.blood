@@ -20,6 +20,7 @@ priv struct HostLoop {
     theme_mtime: i64 = 0,
     host_mtime: i64 = 0,
     icons_mtime: i64 = 0,
+    path_focus_sent: bool = false,
     next_theme_ns: u64 = 0u64,
     last_cursor: Option<ui.PointerCursor> = .None,
 }
@@ -453,6 +454,27 @@ priv fn handle_key_normal(mut s: State, key: ui.KeyIn, mods: ui.Mods, gcols: i64
     }
 }
 
+/// Moves keyboard focus into the native path field the frame the uni-bar opens (click, `L`,
+/// or Ctrl+L); the deferred focus effect resolves once the field mounts.
+priv fn sync_path_field_focus(mut sc: ui.Scene<Msg>, mut s: State, mut lp: HostLoop) {
+    let want = s.focus == .PathBar && s.modal == .Closed
+    if want && !lp.path_focus_sent {
+        focus_path_field(mut sc, mut s)
+    }
+    lp.path_focus_sent = want
+}
+
+/// Runs a `Cmds.focus` effect through the toolkit's dispatch pump so the path field takes focus.
+pub fn focus_path_field(mut sc: ui.Scene<Msg>, mut s: State) {
+    ui.dispatch_with(mut sc, mut s, Msg.Refresh, { a, mut v =>
+        draw_evofiles(a, mut v)
+    }, { mut _a, move _m, move c =>
+        c.focus(path_field_id())
+        move c
+    })
+    sc.invalidate()
+}
+
 priv fn dispatch_pending_msg(mut s: State, mut lp: HostLoop, msg: Msg) needs { FileHost } {
     match msg {
         Msg.SelectRow { idx, toggle_multi } => {
@@ -513,7 +535,21 @@ priv fn pump_events(
                 _ => {},
             }
         }
-        if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_COMMIT || ev.kind == ui.engine.EV_TEXT {
+        let path_field_active = s.focus == .PathBar && s.modal == .Closed
+        if path_field_active && ev.kind == ui.engine.EV_KEY {
+            // Native path field owns typing, caret, selection, and clipboard keys; evofiles keeps
+            // only submit / complete / cancel. Everything else falls through to the scene.
+            if win.event_input(ev, 0.0, 0.0) is .Some(ui.Input.Key { key, mods }) {
+                let own = match key {
+                    ui.KeyIn.Enter | ui.KeyIn.Tab | ui.KeyIn.Escape => true,
+                    _ => false,
+                }
+                if own {
+                    handle_key_in_text_input(mut s, key, mods)
+                    continue
+                }
+            }
+        } else if !path_field_active && (ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_COMMIT || ev.kind == ui.engine.EV_TEXT) {
             match win.event_input(ev, 0.0, 0.0) {
                 .Some(ui.Input.Commit { text, .. }) => {
                     if s.modal == .Rename || s.modal == .NewFolder || s.focus == .PathBar || s.focus == .FilterBar {
@@ -640,6 +676,7 @@ pub fn run_evofiles(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, ui.Wi
             last_rev = s.rev
             sc.invalidate()
         }
+        sync_path_field_focus(mut sc, mut s, mut lp)
         let fk = sc.step_host_with(s, mut win, draw_evofiles)
         if !(fk is ui.engine.FrameKind.Idle) {
             let _ = ui.Window.present(mut win, mut sc, fk, true)
