@@ -218,6 +218,15 @@ pub struct NetworkPopoutData {
     pub active_count: i64 = 0,
     pub torrents: Vec<TorrentRowItem> = [],
     pub scroll: u64 = 0u64,
+    pub add_open: bool = false,
+    pub add_text: str = "",
+    pub add_err: str = "",
+}
+
+pub fn looks_like_torrent_source(raw: str) -> bool {
+    let t = raw.trim_view()
+    if t.len() == 0u64 { return false }
+    t.starts_with("magnet:") || t.starts_with("http://") || t.starts_with("https://") || t.ends_with(".torrent")
 }
 
 pub fn format_bytes_short(n: i64) -> str {
@@ -598,4 +607,87 @@ pub fn parse_weather_forecast(raw: str) -> WeatherPopoutData {
         .None => {},
     }
     w
+}
+
+priv fn dismiss_win_popout_state(mut s: State) {
+    if s.ctrl.dismiss_popout() {
+        s.start_power_open = false
+        s.start_floating = false
+        s.start_float_output = ""
+        s.pop_leave_ns = 0u64
+        s.wifi_pw_ssid = ""
+        s.wifi_pw_text = ""
+        s.wifi_status = ""
+        s.net_pop.add_open = false
+        s.net_pop.add_text = ""
+        s.net_pop.add_err = ""
+        s.pop_rev = s.pop_rev.wrapping_add(1u64)
+        s.bar_rev = s.bar_rev.wrapping_add(1u64)
+    }
+}
+
+priv fn open_win_popout_state(mut s: State, id: Panel) needs { Feed } {
+    s.ctrl.active_popout = id
+    s.pop_leave_ns = 0u64
+    s.start_power_open = false
+    s.wifi_pw_ssid = ""
+    s.wifi_pw_text = ""
+    s.wifi_status = ""
+    if id == .Start {
+        s.start_query = ""
+        s.start_sel = 0u64
+        s.pop_tex_dirty = true
+    } else if id == .Audio {
+        s.volume = parse_wpctl_volume(Feed.query_wpctl_volume())
+        s.audio_pop = Feed.query_audio_devices()
+    } else if id == .Wifi {
+        s.wifi = Feed.query_wifi(true)
+    } else if id == .Bluetooth {
+        let (pw, devs) = Feed.query_bluetooth()
+        s.bt_powered = pw
+        s.bt_devices = devs
+    } else if id == .Battery {
+        s.battery = Feed.query_battery(true)
+    } else if id == .Calendar {
+        let wall = Feed.wall_ns()
+        let off = Feed.zone_offset_sec(wall)
+        let (y, m, d) = civil_date_from_ns(wall, off)
+        s.cal_today_y = y
+        s.cal_today_m = m
+        s.cal_today_d = d
+        s.cal_year = y
+        s.cal_month = m
+    } else if id == .EvoSync {
+        let raw = Feed.query_evosync(s.paths.evoshell_root)
+        if raw.trim_view().len() > 0u64 { s.evosync = parse_evosync_snapshot(raw) }
+    } else if id == .Watch {
+        let wraw = Feed.read_optional("${s.paths.home}/.cache/evo-watch/library.json") ?? ""
+        s.watch_pop = parse_watch_library(wraw)
+    } else if id == .Network {
+        let (ifs, gw) = Feed.query_net_ifaces()
+        s.net_pop = NetworkPopoutData { ifaces: ifs, default_gw: gw }
+        let tor_raw = Feed.read_optional("${s.paths.cache_dir}/evotorrent/status.json") ?? ""
+        parse_torrents_popout(tor_raw, mut s.net_pop)
+    } else if id == .Github {
+        let gh_raw = Feed.read_optional("${s.paths.cache_dir}/github/github.json") ?? ""
+        let dr_raw = Feed.read_optional("${s.paths.cache_dir}/github/repo-dirty.json") ?? ""
+        s.github = parse_github_snapshot(gh_raw, dr_raw)
+    } else if id == .Secmon {
+        let sraw = Feed.read_optional("${s.paths.cache_dir}/secmon/status.json") ?? ""
+        s.secmon = parse_secmon_snapshot(sraw)
+        s.secmon_findings = parse_secmon_findings(sraw)
+        s.secmon_scroll = 0u64
+    } else if id == .Weather {
+        let hraw = Feed.read_optional("${s.paths.cache_dir}/weather/hourly.json") ?? ""
+        s.weather_pop = parse_weather_forecast(hraw)
+        s.pop_tex_dirty = true
+    } else if id == .Btc {
+        let r30 = Feed.read_optional("${s.paths.cache_dir}/stocks/bar/btc-30.json") ?? ""
+        let rnw = Feed.read_optional("${s.paths.cache_dir}/stocks/bar/news-btc.json") ?? ""
+        s.btc_pop = parse_market_popout(r30, rnw, true)
+    } else if id == .Spcx {
+        let r30 = Feed.read_optional("${s.paths.cache_dir}/stocks/bar/spcx-30.json") ?? ""
+        let rnw = Feed.read_optional("${s.paths.cache_dir}/stocks/bar/news-spcx.json") ?? ""
+        s.spcx_pop = parse_market_popout(r30, rnw, false)
+    }
 }

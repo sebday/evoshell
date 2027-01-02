@@ -339,12 +339,17 @@ pub fn draw_pop_watch(s: State, mut v: ui.View<Msg>) {
 // ---- 4. Network & Evotorrent Queue ----
 
 pub fn network_popout_size(s: State) -> (f32, f32) {
-    // gap = CARD_GAP (8): ifs + 8 + div(1) + 8 + tor_hdr(22) + 8 + tor_body = 47 + ifs + tor_body
+    // gap = CARD_GAP (8): ifs + 8 + div(1) + 8 + tor_hdr(26) + optional add(74|100) + 8 + tor_body = 51 + ifs + add_h + tor_body
     let if_n = if s.net_pop.ifaces.len() > 3u64 { 3u64 } else { s.net_pop.ifaces.len() }
     let t_n = if s.net_pop.torrents.len() > 4u64 { 4u64 } else { s.net_pop.torrents.len() }
     let if_h: f32 = if if_n == 0u64 { 24.0 } else { if_n.to_f32() * 24.0 + (if_n - 1u64).to_f32() * 2.0 }
+    let add_h: f32 = if s.net_pop.add_open {
+        74.0 + (if s.net_pop.add_err.len() > 0u64 { 26.0 } else { 0.0 })
+    } else {
+        0.0
+    }
     let t_h: f32 = if t_n == 0u64 { 24.0 } else { t_n.to_f32() * 60.0 + (t_n - 1u64).to_f32() * 8.0 }
-    (POPOUT_W, POPOUT_CHROME_H + 47.0 + if_h + t_h)
+    (POPOUT_W, POPOUT_CHROME_H + 51.0 + if_h + add_h + t_h)
 }
 
 pub fn draw_pop_network(s: State, mut v: ui.View<Msg>) {
@@ -356,7 +361,9 @@ pub fn draw_pop_network(s: State, mut v: ui.View<Msg>) {
 
     v.col("net_ifs", ui.Box { w: .Fill, h: .Hug, gap: theme.SPACE_XXS }) { mut v =>
         if net.ifaces.len() == 0u64 {
-            v.text("em", "No active network interfaces", v.style(theme.muted_style(p, theme.TYPE_TERM)))
+            v.row("em_r", ui.Box { w: .Fill, h: .Fixed(24.0), align: .Center }) { mut v =>
+                v.text("em", "No active network interfaces", v.style(theme.muted_style(p, theme.TYPE_TERM)))
+            }
         } else {
             let cap = if net.ifaces.len() > 3u64 { 3u64 } else { net.ifaces.len() }
             for i in 0u64..cap {
@@ -372,14 +379,48 @@ pub fn draw_pop_network(s: State, mut v: ui.View<Msg>) {
 
     pop_divider(mut v, "net_div", p)
 
-    v.row("tor_hdr", ui.Box { w: .Fill, h: .Fixed(22.0), justify: .SpaceBetween, align: .Center }) { mut v =>
-        v.text("t", "Torrents", v.style(theme.text_style(p.cyan, theme.TYPE_SUB, true)))
-        let st_s = if !net.daemon_up { "Daemon offline" } else if net.torrents.len() == 0u64 { "Queue empty" } else { "${net.active_count} active · ${net.torrents.len()} total" }
-        v.text("s", st_s, v.style(theme.muted_style(p, theme.TYPE_SUB)))
+    v.row("tor_hdr", ui.Box { w: .Fill, h: .Fixed(26.0), justify: .SpaceBetween, align: .Center }) { mut v =>
+        v.row("tl", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_SM, align: .Center }) { mut v =>
+            v.text("t", "Torrents", v.style(theme.text_style(p.cyan, theme.TYPE_SUB, true)))
+            let st_s = if !net.daemon_up { "Daemon offline" } else if net.torrents.len() == 0u64 { "Queue empty" } else { "${net.active_count} active · ${net.torrents.len()} total" }
+            v.text("s", st_s, v.style(theme.muted_style(p, theme.TYPE_SUB)))
+        }
+        pop_chip(mut v, "tor_add", if net.add_open { "cancel" } else { "+ add" }, if net.add_open { p.muted } else { p.accent }, Msg.TorrentAddToggle, p)
+    }
+
+    if net.add_open {
+        let inp_st = v.style(ui.Style {
+            pad: ui.Insets.xy(theme.SPACE_MD, theme.SPACE_XS),
+            radius: theme.RADIUS_SM,
+            bg: .Some(theme.hover_surface(p.bg, p)),
+            border_w: theme.BORDER_THIN,
+            border: .Some(theme.tui_border_color(p, p.accent, true)),
+        })
+        v.row("tor_add_box", ui.Box { style: inp_st, w: .Fill, h: .Fixed(32.0), align: .Center }) { mut v =>
+            if net.add_text.len() > 0u64 {
+                v.text("tx", "${theme.truncate_utf8(net.add_text, 34u64)}▏", v.style(theme.text_style(p.fg, theme.TYPE_SUB, false)))
+            } else {
+                v.text("ph", "magnet:?xt=… or .torrent path", v.style(theme.muted_style(p, theme.TYPE_SUB)))
+            }
+        }
+        if net.add_err.len() > 0u64 {
+            v.row("tor_add_err", ui.Box { w: .Fill, h: .Fixed(18.0), align: .Center }) { mut v =>
+                v.text("er", theme.truncate_utf8(net.add_err, 42u64), v.style(theme.text_style(p.urgent, theme.TYPE_SUB, false)))
+            }
+        }
+        v.row("tor_add_act", ui.Box { w: .Fill, h: .Fixed(26.0), justify: .SpaceBetween, align: .Center }) { mut v =>
+            pop_chip(mut v, "ta_p", "paste", p.cyan, Msg.TorrentAddPaste, p)
+            v.row("ta_r", ui.Box { w: .Hug, h: .Hug, gap: theme.SPACE_XS }) { mut v =>
+                pop_chip(mut v, "ta_c", "cancel", p.muted, Msg.TorrentAddCancel, p)
+                pop_chip(mut v, "ta_g", "start", p.green, Msg.TorrentAddSubmit, p)
+            }
+        }
     }
 
     if net.torrents.len() == 0u64 {
-        v.text("tor_em", if net.daemon_up { "No active downloads" } else { "evotorrent offline" }, v.style(theme.muted_style(p, theme.TYPE_TERM)))
+        v.row("tor_em", ui.Box { w: .Fill, h: .Fixed(24.0), align: .Center }) { mut v =>
+            v.text("t", if net.daemon_up { "No active downloads" } else { "evotorrent offline" }, v.style(theme.muted_style(p, theme.TYPE_TERM)))
+        }
     } else {
         let cap: u64 = 4u64
         let start = if net.torrents.len() > cap && net.scroll > net.torrents.len() - cap { net.torrents.len() - cap } else if net.torrents.len() <= cap { 0u64 } else { net.scroll }
