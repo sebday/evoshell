@@ -2,13 +2,12 @@ namespace evofiles
 
 // ---- Pure GPU Views: Center Files Pane (List, Columns/Miller, Grid) & Inspector ----
 
-pub const GRID_CARD_W: f32 = 132.0
-pub const GRID_CARD_H: f32 = 112.0
-
-pub fn grid_cols_for_width(pane_w: f32) -> u64 {
-    let usable = if pane_w > 40.0 { pane_w - 32.0 } else { 140.0 }
-    let n = (usable / (GRID_CARD_W + theme.CARD_GAP)).to_u64()
-    if n < 2u64 { 2u64 } else if n > 7u64 { 7u64 } else { n }
+pub fn grid_cols_for_width(pane_w: f32, tile_px: i64) -> u64 {
+    let clamped = if tile_px < GRID_THUMB_MIN { GRID_THUMB_MIN } else if tile_px > GRID_THUMB_MAX { GRID_THUMB_MAX } else { tile_px }
+    let tile_w = clamped.to_f32()
+    let usable = if pane_w > 40.0 { pane_w - 32.0 } else { tile_w * 2.0 }
+    let n = ((usable + theme.CARD_GAP) / (tile_w + theme.CARD_GAP)).to_u64()
+    if n < 2u64 { 2u64 } else if n > 8u64 { 8u64 } else { n }
 }
 
 priv fn pane_title(pane: PaneState) -> str {
@@ -210,9 +209,22 @@ priv fn draw_grid_view(
     body_h: f32,
 ) {
     let p = s.pal
-    let gcols = grid_cols_for_width(pane_w)
-    let avail_h = if body_h > 64.0 { body_h - 52.0 } else { 140.0 }
-    let vis_rows_raw = (avail_h / (GRID_CARD_H + theme.CARD_GAP)).to_u64()
+    let tile_px = if s.grid_thumb_px < GRID_THUMB_MIN { GRID_THUMB_MIN } else if s.grid_thumb_px > GRID_THUMB_MAX { GRID_THUMB_MAX } else { s.grid_thumb_px }
+    let tile_w = tile_px.to_f32()
+    let gcols = grid_cols_for_width(pane_w, tile_px)
+    let usable_w = if pane_w > 40.0 { pane_w - 32.0 } else { tile_w * 2.0 }
+    let cell_w = (usable_w - theme.CARD_GAP * (gcols.to_f32() - 1.0)) / gcols.to_f32()
+    let max_thumb_w = if cell_w > 28.0 { cell_w - 24.0 } else { 64.0 }
+    let want_thumb_w = if tile_w > 24.0 { tile_w - 24.0 } else { 64.0 }
+    let thumb_w = if want_thumb_w < max_thumb_w { want_thumb_w } else { max_thumb_w }
+    let thumb_h = (thumb_w * 0.72).to_i64().to_f32()
+    let card_h = thumb_h + 44.0
+    let im_w = if thumb_w > 8.0 { thumb_w - 4.0 } else { thumb_w }
+    let im_h = if thumb_h > 8.0 { thumb_h - 4.0 } else { thumb_h }
+    let name_chars_raw = (thumb_w / 8.0).to_u64()
+    let name_chars = if name_chars_raw < 9u64 { 9u64 } else if name_chars_raw > 30u64 { 30u64 } else { name_chars_raw }
+    let avail_h = if body_h > 64.0 { body_h - 52.0 } else { card_h }
+    let vis_rows_raw = ((avail_h + theme.CARD_GAP) / (card_h + theme.CARD_GAP)).to_u64()
     let vis_rows = if vis_rows_raw == 0u64 { 1u64 } else { vis_rows_raw }
     let start_row = pane.scroll / gcols
     let start_idx = start_row * gcols
@@ -223,18 +235,18 @@ priv fn draw_grid_view(
         let row_i: u64 = 0u64
         let i = start_idx
         while i < end_idx {
-            v.row("gr_${row_i}", ui.Box { w: .Fill, h: .Fixed(GRID_CARD_H), gap: theme.CARD_GAP }) { mut v =>
+            v.row("gr_${row_i}", ui.Box { w: .Fill, h: .Fixed(card_h), gap: theme.CARD_GAP }) { mut v =>
                 for c in 0u64..gcols {
                     let idx = i + c
                     if idx >= end_idx {
-                        v.col("gsp_${idx}", ui.Box { w: .Fill, h: .Fixed(GRID_CARD_H) }) { _ => {} }
+                        v.col("gsp_${idx}", ui.Box { w: .Fill, h: .Fixed(card_h) }) { _ => {} }
                         continue
                     }
                     let e = vis[idx]
                     let is_sel = idx == pane.selected
                     let is_multi = pane.multi_sel.contains_str(e.path)
                     let c_st = v.style(theme.selectable_row_style(p, p.bg, is_sel || is_multi))
-                    v.col("gc_${idx}", ui.Box { style: c_st, w: .Fill, h: .Fixed(GRID_CARD_H), gap: theme.SPACE_XS, align: .Center, justify: .Center }) { mut v =>
+                    v.col("gc_${idx}", ui.Box { style: c_st, w: .Fill, h: .Fixed(card_h), gap: theme.SPACE_XS, align: .Center, justify: .Center }) { mut v =>
                         v.on_click(Msg.SelectRow { idx, toggle_multi: false })
                         v.on_right_click(Msg.OpenContextMenu { path: e.path.clone() })
                         let thumb_st = v.style(ui.Style {
@@ -242,17 +254,18 @@ priv fn draw_grid_view(
                             bg: .Some(p.mantle),
                             clip_children: true,
                         })
-                        v.col("thb", ui.Box { style: thumb_st, w: .Fixed(96.0), h: .Fixed(68.0), align: .Center, justify: .Center }) { mut v =>
+                        v.col("thb", ui.Box { style: thumb_st, w: .Fixed(thumb_w), h: .Fixed(thumb_h), align: .Center, justify: .Center }) { mut v =>
                             match lookup_thumb(s, e.path) {
                                 .Some(img) => {
-                                    v.image("im", ui.Size { w: 92.0, h: 64.0 }, img)
+                                    v.image("im", ui.Size { w: im_w, h: im_h }, img)
                                 },
                                 .None => {
-                                    v.text("ic", entry_glyph(e.kind), v.style(theme.icon_style(kind_color(e.kind, p), theme.ICON_XL)))
+                                    let ic_sz = if tile_px >= 196 { theme.HEADER_ICON_PT } else { theme.ICON_XL }
+                                    v.text("ic", entry_glyph(e.kind), v.style(theme.icon_style(kind_color(e.kind, p), ic_sz)))
                                 },
                             }
                         }
-                        v.text("nm", theme.truncate_utf8(e.name, 13u64), v.style(theme.text_style(p.fg, theme.TYPE_SUB, is_sel)))
+                        v.text("nm", theme.truncate_utf8(e.name, name_chars), v.style(theme.text_style(p.fg, theme.TYPE_SUB, is_sel)))
                     }
                 }
             }
