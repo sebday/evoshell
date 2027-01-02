@@ -1,7 +1,23 @@
 namespace evoshell_web
 
-// `evobar` (Tiling Top Bar & Windows Mode Bottom Taskbar), `evorun`
-// Spotlight Runner, `evotheme` 10-Theme Picker, Windows Start Menu, and About modal.
+// Authentic `evobar` matching `bar/layout_seb.blood` (Tiling Top Bar) and
+// `bar/layout_elena.blood` (Windows Mode Bottom Taskbar).
+
+priv struct TrayBtnSpec {
+    key: str
+    glyph: str
+    title: str
+    extra_cls: str = ""
+}
+
+priv struct MktPillSpec {
+    key: str
+    sym: str
+    px: str
+    delta: str
+    pos: bool
+    pop: u8
+}
 
 priv fn clock_hm(tick: u32) -> str {
     let base_sec = 21u32 * 3600u32 + 4u32 * 60u32 + tick
@@ -16,31 +32,67 @@ priv fn bar_clock(tick: u32) -> str {
     "Fri 1 ${clock_hm(tick)}"
 }
 
-priv fn draw_tray_msg(key: str, glyph: str, title: str, active: bool, move msg: Msg, mut v: web.View<Msg>) {
-    let cls = if active { "eb-tray is-active" } else { "eb-tray" }
-    v.button(key, glyph, move msg, class: cls, title: title)
+priv fn draw_tray_btn(spec: TrayBtnSpec, move msg: Msg, mut v: web.View<Msg>) {
+    let cls = if spec.extra_cls.len() > 0u64 { "eb-tray ${spec.extra_cls}" } else { "eb-tray" }
+    v.button(spec.key, spec.glyph, move msg, class: cls, title: spec.title)
+}
+
+priv fn draw_tray_strip(s: State, mut v: web.View<Msg>) {
+    let ap = s.active_popout
+    let es_cls = if ap == POP_EVOSYNC { "is-active" } else if s.es_syncing { "is-pulse" } else if s.es_paused { "is-warn" } else { "" }
+    let gh_cls = if ap == POP_GITHUB { "is-active" } else if has_dirty_repos(s.repos) { "is-dirty" } else { "" }
+    let sec_cls = if ap == POP_SECMON { "is-active" } else if !s.sec_clean { "is-alert" } else { "" }
+    let net_cls = if ap == POP_NETWORK { "is-active" } else if active_torrent_count(s.torrents) > 0u64 { "is-pulse" } else { "" }
+    let aud_cls = if ap == POP_AUDIO { "is-active" } else if s.vol_muted { "is-alert" } else { "" }
+
+    draw_tray_btn(TrayBtnSpec { key: "tr-es", glyph: "󰋼", title: "EvoSync", extra_cls: es_cls }, .TogglePopout(POP_EVOSYNC), mut v)
+    draw_tray_btn(TrayBtnSpec { key: "tr-wt", glyph: "󰿎", title: "Watch", extra_cls: if ap == POP_WATCH { "is-active" } else { "" } }, .TogglePopout(POP_WATCH), mut v)
+    draw_tray_btn(TrayBtnSpec { key: "tr-gh", glyph: "", title: "GitHub (@sebday)", extra_cls: gh_cls }, .TogglePopout(POP_GITHUB), mut v)
+    draw_tray_btn(TrayBtnSpec { key: "tr-sec", glyph: "󰒃", title: "Security", extra_cls: sec_cls }, .TogglePopout(POP_SECMON), mut v)
+    draw_tray_btn(TrayBtnSpec { key: "tr-net", glyph: "󰈀", title: "Network & Torrents", extra_cls: net_cls }, .TogglePopout(POP_NETWORK), mut v)
+    draw_tray_btn(TrayBtnSpec { key: "tr-aud", glyph: if s.vol_muted { "󰖁" } else { "󰕾" }, title: "Volume", extra_cls: aud_cls }, .TogglePopout(POP_AUDIO), mut v)
+    draw_tray_btn(TrayBtnSpec { key: "tr-thm", glyph: "󰏘", title: "Theme Switcher (T)", extra_cls: if s.overlay == OV_THEME { "is-active" } else { "" } }, .ToggleOverlay(OV_THEME), mut v)
+}
+
+priv fn draw_mkt_pill(spec: MktPillSpec, active_popout: u8, mut v: web.View<Msg>) {
+    let active = active_popout == spec.pop
+    let cls = if active { "eb-mkt is-active" } else { "eb-mkt" }
+    let dcls = if spec.pos { "eb-mkt__d is-green" } else { "eb-mkt__d is-urgent" }
+    let ttl = "${spec.sym} market popout"
+    v.el("button", key: spec.key, class: cls, title: ttl) { v =>
+        v.attr("type", "button")
+        v.on_click(.TogglePopout(spec.pop))
+        v.span(class: if active { "eb-mkt__k is-accent" } else { "eb-mkt__k" }) { v => v.text(spec.sym) }
+        v.span(class: "eb-mkt__v") { v => v.text(spec.px) }
+        v.span(class: dcls) { v => v.text(spec.delta) }
+    }
 }
 
 pub fn draw_evobar(s: State, mut v: web.View<Msg>) {
+    let ap = s.active_popout
     if s.win_mode {
         v.header(class: "evo-bar is-win") { v =>
             v.div(class: "eb-left") { v =>
-                v.el("button", key: "win-start", class: if s.overlay == 3u8 { "eb-start is-active" } else { "eb-start" }) { v =>
-                    v.attr("type", "button")
-                    v.on_click(.ToggleOverlay(3u8))
-                    v.text("Start")
-                }
+                draw_tray_btn(TrayBtnSpec {
+                    key: "win-start",
+                    glyph: "󰣇",
+                    title: "Start Menu",
+                    extra_cls: if ap == POP_START { "is-active eb-start-ic" } else { "eb-start-ic" },
+                }, .TogglePopout(POP_START), mut v)
                 v.div(class: "eb-win-tabs") { v =>
-                    draw_win_tab("wt-0", "Desktop 2×2", 0u8, s.workspace, mut v)
-                    draw_win_tab("wt-1", "evotop", 1u8, s.workspace, mut v)
-                    draw_win_tab("wt-2", "evodash", 2u8, s.workspace, mut v)
-                    draw_win_tab("wt-3", "evoplayer", 3u8, s.workspace, mut v)
+                    draw_win_tab("wt-0", "󰕮 Desktop", 0u8, s.workspace, mut v)
+                    draw_win_tab("wt-1", "󰍛 evotop", 1u8, s.workspace, mut v)
+                    draw_win_tab("wt-2", "󰨇 evodash", 2u8, s.workspace, mut v)
+                    draw_win_tab("wt-3", "󰝚 evoplayer", 3u8, s.workspace, mut v)
                 }
             }
             v.div(class: "eb-right") { v =>
-                v.button("wb-th", theme_name(s.theme_idx), .ToggleOverlay(2u8), class: "eb-pill", title: "Theme picker (T)")
+                v.div(class: "eb-win-tray") { v =>
+                    draw_tray_strip(s, mut v)
+                }
                 v.button("wb-tile", "Tiling", .ToggleWinMode, class: "eb-pill is-accent-pill", title: "Return to Hyprland Tiling Mode (W)")
-                v.span(class: "eb-clock") { v => v.text(bar_clock(s.tick)) }
+                v.button("wb-wx", "3°C", .TogglePopout(POP_WEATHER), class: if ap == POP_WEATHER { "eb-side-btn is-active" } else { "eb-side-btn" }, title: "Weather (Derby)")
+                v.button("wb-clk", bar_clock(s.tick), .TogglePopout(POP_CALENDAR), class: if ap == POP_CALENDAR { "eb-side-btn is-active" } else { "eb-side-btn" }, title: "Calendar")
             }
         }
         return
@@ -48,7 +100,16 @@ pub fn draw_evobar(s: State, mut v: web.View<Msg>) {
 
     v.header(class: "evo-bar") { v =>
         v.div(class: "eb-left") { v =>
-            v.span(class: "eb-wx") { v => v.text("3°C") }
+            draw_tray_btn(TrayBtnSpec {
+                key: "tb-start",
+                glyph: "󰣇",
+                title: "Start Menu",
+                extra_cls: if ap == POP_START { "is-active" } else { "" },
+            }, .TogglePopout(POP_START), mut v)
+            v.div(class: "eb-desk-only eb-mkts") { v =>
+                draw_mkt_pill(MktPillSpec { key: "stk-btc", sym: "BTC", px: "$88,768", delta: "-1.1%", pos: false, pop: POP_BTC }, ap, mut v)
+                draw_mkt_pill(MktPillSpec { key: "stk-spx", sym: "SPCX", px: "$182.82", delta: "+0.4%", pos: true, pop: POP_SPCX }, ap, mut v)
+            }
             v.div(class: "eb-ws-pills", label: "Workspaces") { v =>
                 draw_ws_pill("ws-0", "1", "Desktop 2×2 (1)", 0u8, s.workspace, mut v)
                 draw_ws_pill("ws-1", "2", "evotop (2)", 1u8, s.workspace, mut v)
@@ -57,18 +118,12 @@ pub fn draw_evobar(s: State, mut v: web.View<Msg>) {
             }
         }
         v.nav(class: "eb-center", label: "EvoShell tray") { v =>
-            draw_tray_msg("tr-run", "󰍉", "EvoRun launcher (/)", s.overlay == 1u8, .ToggleOverlay(1u8), mut v)
-            draw_tray_msg("tr-thm", "󰏘", "EvoTheme palettes (T)", s.overlay == 2u8, .ToggleOverlay(2u8), mut v)
-            draw_tray_msg("tr-win", "󰖳", "Windows Mode (W)", s.win_mode, .ToggleWinMode, mut v)
-            draw_tray_msg("tr-aud", if s.playing { "󰕾" } else { "󰖁" }, "Toggle EvoPlayer synth (Space)", s.playing, .TogglePlay, mut v)
-            draw_tray_msg("tr-gh", "", "About EvoShell & GitHub", s.overlay == 4u8, .ToggleOverlay(4u8), mut v)
-            draw_tray_msg("tr-sync", "󰋼", "About EvoShell", s.overlay == 4u8, .ToggleOverlay(4u8), mut v)
+            draw_tray_strip(s, mut v)
         }
         v.div(class: "eb-right") { v =>
-            v.button("tb-run", "/", .ToggleOverlay(1u8), class: "eb-pill eb-desk-only", title: "EvoRun launcher (/)")
-            v.button("tb-th", theme_name(s.theme_idx), .ToggleOverlay(2u8), class: "eb-pill eb-desk-only", title: "Theme picker (T)")
-            v.button("tb-win", "Win", .ToggleWinMode, class: "eb-pill eb-desk-only", title: "Switch to Windows Mode (W)")
-            v.span(class: "eb-clock") { v => v.text(bar_clock(s.tick)) }
+            v.button("tb-run", "󰍉", .ToggleOverlay(OV_RUNNER), class: if s.overlay == OV_RUNNER { "eb-tray is-active eb-desk-only" } else { "eb-tray eb-desk-only" }, title: "EvoRun search (/)")
+            v.button("tb-wx", "3°C", .TogglePopout(POP_WEATHER), class: if ap == POP_WEATHER { "eb-side-btn is-active" } else { "eb-side-btn" }, title: "Weather (Derby)")
+            v.button("tb-clk", bar_clock(s.tick), .TogglePopout(POP_CALENDAR), class: if ap == POP_CALENDAR { "eb-side-btn is-active" } else { "eb-side-btn" }, title: "Calendar")
         }
     }
 }
@@ -81,203 +136,4 @@ priv fn draw_ws_pill(key: str, lbl: str, title: str, ws: u8, cur: u8, mut v: web
 priv fn draw_win_tab(key: str, lbl: str, ws: u8, cur: u8, mut v: web.View<Msg>) {
     let cls = if cur == ws { "eb-wtab is-active" } else { "eb-wtab" }
     v.button(key, lbl, .SetWorkspace(ws), class: cls)
-}
-
-// ── Floating Overlays ────────────────────────────────────────────────────────
-
-pub fn draw_overlays(s: State, mut v: web.View<Msg>) {
-    if s.toast.len() > 0u64 {
-        v.div(class: "evo-toast") { v =>
-            v.span(class: "et-dot", decorative: true) { _ => }
-            v.text(s.toast)
-        }
-    }
-    if s.overlay == 0u8 { return }
-
-    // Backdrop click closes overlay
-    v.div(class: "evo-backdrop") { v =>
-        v.on_click(.CloseOverlay)
-    }
-
-    if s.overlay == 1u8 {
-        draw_evorun(s, mut v)
-    } else if s.overlay == 2u8 {
-        draw_evotheme(s, mut v)
-    } else if s.overlay == 3u8 {
-        draw_start_menu(s, mut v)
-    } else if s.overlay == 4u8 {
-        draw_about_modal(s, mut v)
-    }
-}
-
-priv fn draw_evorun(s: State, mut v: web.View<Msg>) {
-    let (has_math, math_ans) = eval_math(s.run_q)
-    let items = runner_matches(s.run_q)
-    v.div(class: "evo-modal evo-run") { v =>
-        v.div(class: "er-search") { v =>
-            v.span(class: "er-glyph", decorative: true) { v => v.text("❯") }
-            v.el("input", key: "er-in", class: "er-input", label: "EvoRun search") { v =>
-                v.attr("type", "text")
-                v.attr("placeholder", "Search apps, themes (catppuccin, lumon…), or math (2560*1440)…")
-                v.attr("autofocus", "")
-                v.value(s.run_q)
-                v.on(web.INPUT, web.Listen {}) { ev => .Some(.RunQuery(ev.value.clone())) }
-                v.on(web.KEY_DOWN, web.Listen {}) { ev =>
-                    if ev.key == "Enter" || ev.key == "Escape" || ev.key == "ArrowDown" || ev.key == "ArrowUp" {
-                        .Some(.RunKey(ev.key.clone()))
-                    } else { .None }
-                }
-            }
-            v.button("er-esc", "ESC", .CloseOverlay, class: "er-kbd")
-        }
-        v.div(class: "er-list") { v =>
-            if has_math {
-                v.div(class: "er-row is-math") { v =>
-                    v.div(class: "er-row__main") { v =>
-                        v.span(class: "er-row__title") { v => v.text("= ${math_ans}") }
-                        v.span(class: "er-row__sub") { v => v.text(s.run_q.trim()) }
-                    }
-                    v.span(class: "er-badge is-green") { v => v.text("CALC") }
-                }
-            }
-            for i in 0u64..items.len() {
-                let it = items[i]
-                let cls = if s.run_sel.to_u64() == i { "er-row is-sel" } else { "er-row" }
-                let rk = "err-${it.id}"
-                v.el("button", key: rk, class: cls) { v =>
-                    v.attr("type", "button")
-                    v.on_click(.RunExec(it.id))
-                    v.div(class: "er-row__main") { v =>
-                        v.span(class: "er-row__title") { v => v.text(it.title) }
-                        v.span(class: "er-row__sub") { v => v.text(it.sub) }
-                    }
-                    v.span(class: "er-badge") { v => v.text(it.badge) }
-                }
-            }
-        }
-    }
-}
-
-priv fn draw_evotheme(s: State, mut v: web.View<Msg>) {
-    v.div(class: "evo-modal evo-theme-modal") { v =>
-        v.div(class: "em-hdr") { v =>
-            v.div(class: "em-hdr__l") { v =>
-                v.span(class: "em-title") { v => v.text("evotheme · 10 live palettes") }
-                v.span(class: "em-sub") { v => v.text("Click any theme to repaint the bar, tiles, charts & wallpaper instantly") }
-            }
-            v.button("etm-close", "✕", .CloseOverlay, class: "er-kbd")
-        }
-        v.div(class: "eth-grid") { v =>
-            for t in 0u8..theme_count() {
-                let active = s.theme_idx == t
-                let tcls = if active { "eth-card is-active" } else { "eth-card" }
-                let tk = "thc-${t}"
-                let wpcls = "eth-card__wp wp-${theme_slug(t)}"
-                let s0 = "eth-sw sw-${t}-0"
-                let s1 = "eth-sw sw-${t}-1"
-                let s2 = "eth-sw sw-${t}-2"
-                let s3 = "eth-sw sw-${t}-3"
-                v.el("button", key: tk, class: tcls) { v =>
-                    v.attr("type", "button")
-                    v.on_click(.SetTheme(t))
-                    v.div(class: wpcls) { v =>
-                        v.div(class: "eth-swatches") { v =>
-                            v.span(class: s0) { _ => }
-                            v.span(class: s1) { _ => }
-                            v.span(class: s2) { _ => }
-                            v.span(class: s3) { _ => }
-                        }
-                    }
-                    v.div(class: "eth-card__meta") { v =>
-                        v.span(class: "eth-card__name") { v => v.text(theme_name(t)) }
-                        v.span(class: "eth-card__tag") { v => v.text(theme_tag(t)) }
-                    }
-                }
-            }
-        }
-    }
-}
-
-priv fn draw_start_menu(s: State, mut v: web.View<Msg>) {
-    v.div(class: "evo-start-menu") { v =>
-        v.div(class: "esm-hdr") { v =>
-            v.span(class: "esm-title") { v => v.text("Pinned · EvoShell") }
-            v.button("esm-run", "Search (/)", .ToggleOverlay(1u8), class: "er-kbd")
-        }
-        v.div(class: "esm-grid") { v =>
-            draw_start_tile("st-desk", "⊞", "Desktop 2×2", 0u8, mut v)
-            draw_start_tile("st-top", "◈", "evotop", 1u8, mut v)
-            draw_start_tile("st-dash", "▤", "evodash", 2u8, mut v)
-            draw_start_tile("st-play", "♫", "evoplayer", 3u8, mut v)
-            draw_start_tile("st-thm", "◐", "evotheme", 4u8, mut v)
-            draw_start_tile("st-aud", "🔊", if s.audio_on { "Mute Synth" } else { "Play Synth" }, 6u8, mut v)
-            draw_start_tile("st-til", "⊟", "Tiling Mode", 5u8, mut v)
-            draw_start_tile("st-abt", "ℹ", "About", 7u8, mut v)
-        }
-        v.div(class: "esm-foot") { v =>
-            v.span(class: "esm-user") { v => v.text("● seb@evoshell") }
-            v.link("https://github.com/sebday/evoshell", class: "esm-link") { v =>
-                v.attr("target", "_blank")
-                v.attr("rel", "noreferrer")
-                v.text("GitHub ↗")
-            }
-        }
-    }
-}
-
-priv fn draw_start_tile(key: str, ico: str, lbl: str, exec_id: u8, mut v: web.View<Msg>) {
-    v.el("button", key: key, class: "esm-tile") { v =>
-        v.attr("type", "button")
-        v.on_click(.RunExec(exec_id))
-        v.span(class: "esm-tile__ico", decorative: true) { v => v.text(ico) }
-        v.span(class: "esm-tile__lbl") { v => v.text(lbl) }
-    }
-}
-
-priv fn draw_about_modal(s: State, mut v: web.View<Msg>) {
-    v.div(class: "evo-modal evo-about-modal") { v =>
-        v.div(class: "em-hdr") { v =>
-            v.div(class: "em-hdr__l") { v =>
-                v.span(class: "em-title") { v => v.text("EVOSHELL · Arch + Hyprland in Blood") }
-                v.span(class: "em-sub") { v => v.text("Pure Blood + WebAssembly interactive desktop demo · active theme: ${theme_name(s.theme_idx)}") }
-            }
-            v.button("eab-close", "✕", .CloseOverlay, class: "er-kbd")
-        }
-        v.div(class: "eab-body") { v =>
-            v.p(class: "eab-p") { v =>
-                v.text("EvoShell is Sebastien Day's personal Arch Linux + Hyprland + Ghostty desktop shell — built as a single Blood monorepo combining Wayland Vulkan GPU surfaces (evobar, evorun, evotheme, Windows Mode taskbar, lockscreen) and native TUIs (evotop, evodash, evoplayer, evosec, evosync).")
-            }
-            v.div(class: "eab-keys") { v =>
-                draw_about_key("1 – 4", "Switch workspaces (2×2 Desk, evotop, evodash, evoplayer)", mut v)
-                draw_about_key("T", "Open evotheme (10 live themes & wallpapers)", mut v)
-                draw_about_key("/  or  Ctrl+K", "Open evorun spotlight launcher & calculator", mut v)
-                draw_about_key("W", "Toggle Hyprland Tiling Mode ↔ Windows Mode taskbar", mut v)
-                draw_about_key("Space", "Play / Pause evoplayer (click 🔇 in player for live WebAudio synth)", mut v)
-            }
-            v.div(class: "eab-links") { v =>
-                v.link("https://github.com/sebday/evoshell", class: "eab-btn is-primary") { v =>
-                    v.attr("target", "_blank")
-                    v.attr("rel", "noreferrer")
-                    v.text("View on GitHub ↗")
-                }
-                v.link("https://amiblood.dev", class: "eab-btn") { v =>
-                    v.attr("target", "_blank")
-                    v.attr("rel", "noreferrer")
-                    v.text("AmiBlood ↗")
-                }
-                v.link("https://sebday.dev", class: "eab-btn") { v =>
-                    v.attr("target", "_blank")
-                    v.attr("rel", "noreferrer")
-                    v.text("sebday.dev ↗")
-                }
-            }
-        }
-    }
-}
-
-priv fn draw_about_key(k: str, desc: str, mut v: web.View<Msg>) {
-    v.div(class: "eab-krow") { v =>
-        v.span(class: "er-kbd") { v => v.text(k) }
-        v.span(class: "eab-kdesc") { v => v.text(desc) }
-    }
 }
