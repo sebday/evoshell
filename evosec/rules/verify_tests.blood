@@ -469,3 +469,39 @@ test "check_evosync flags OAuth expiry, active-session daemon down, and paused w
     }
     assert saw_elena_oauth && !saw_elena_down && saw_bob_down && !saw_carol && saw_dave_paused
 }
+
+test "multi-item fact and finding joins omit stray braces" {
+    let ufw = """
+tool=ufw
+Status: active
+Default: deny (incoming), allow (outgoing), disabled (routed)
+To                         Action      From
+--                         ------      ----
+22/tcp                     ALLOW IN    192.0.2.10
+443/tcp                    ALLOW IN    Anywhere
+"""
+    let secs = Map.new<str, str>()
+    secs.insert("meta", "now=1760868000\nboot_time=1760700000\n")
+    secs.insert("firewall", ufw)
+    secs.insert("reboot", "reboot_required_file=1\nrunning=6.1\nnewest_same_flavour=6.2\n")
+    secs.insert("journal", "2026-10-19T10:00:01+00:00 box sshd[1]: Failed password for alice from 203.0.113.55 port 5000 ssh2\n2026-10-19T10:00:02+00:00 box sshd[2]: Failed password for bob from 203.0.113.55 port 5001 ssh2\n")
+    let ev = evaluate_host(test_host(), [make_doc(secs)], .None, true, 1760868000)
+    let fw = ev.facts.facets.lookup("firewall") ?? Map.new()
+    let ufw_fact = fw.lookup("ufw") ?? ""
+    assert ufw_fact.contains("22/tcp ALLOW IN 192.0.2.10 | 443/tcp ALLOW IN Anywhere")
+    assert !ufw_fact.contains("}")
+    let saw_reboot = false
+    let saw_ssh_fail = false
+    for f in ev.findings {
+        if f.fingerprint == "box:reboot" {
+            saw_reboot = true
+            assert f.detail.contains("; ") && !f.detail.contains("}")
+        }
+        if f.fingerprint == "box:ssh-fail:203.0.113.55" {
+            saw_ssh_fail = true
+            assert f.evidence.len() == 1u64
+            assert f.evidence[0u64].contains(", ") && !f.evidence[0u64].contains("}")
+        }
+    }
+    assert saw_reboot && saw_ssh_fail
+}
